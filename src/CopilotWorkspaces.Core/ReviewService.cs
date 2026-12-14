@@ -69,7 +69,7 @@ public sealed class ReviewService(RunCommand run)
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
-        var json = await run(directory, "gh",
+        var json = await RunGitHubAsync(directory, repository,
             ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft"],
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
@@ -81,7 +81,7 @@ public sealed class ReviewService(RunCommand run)
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
-        var json = await run(directory, "gh",
+        var json = await RunGitHubAsync(directory, repository,
             ["issue", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,labels"],
             cancellationToken).ConfigureAwait(false);
         var issues = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueArray)
@@ -90,10 +90,23 @@ public sealed class ReviewService(RunCommand run)
             issue.Labels?.Select(label => label.Name).ToArray() ?? [])).ToArray();
     }
 
+    private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await run(directory, "gh", arguments, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (error is not GitHubAuthException && GitHubAuth.IsAuthFailure(error.Message))
+        {
+            throw new GitHubAuthException(repository[..repository.IndexOf('/')], error.Message, error);
+        }
+    }
+
     public async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
         ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
-        var diff = await run(workspace.Directory, "gh",
+        var diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "diff", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--color", "never"],
             cancellationToken).ConfigureAwait(false);
 

@@ -6,12 +6,37 @@ namespace CopilotWorkspaces.Core;
 public delegate Task<string> RunCommand(
     string directory, string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken);
 
-public sealed class CommandException(string message, Exception? inner = null) : Exception(message, inner);
+public class CommandException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>A GitHub CLI command failed because the stored credentials for <see cref="Host"/> are missing or expired.</summary>
+public sealed class GitHubAuthException(string host, string message, Exception? inner = null)
+    : CommandException(message, inner)
+{
+    public string Host { get; } = host;
+}
 
 internal static class CommandRunner
 {
-    public static async Task<string> RunAsync(
-        string directory, string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    // gh uses these in preference to stored credentials, and refuses to refresh stored credentials while one is set.
+    internal static readonly string[] GitHubTokenVariables =
+        ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
+    private static volatile bool s_useStoredGitHubCredentials;
+
+    /// <summary>
+    /// Stops passing inherited GitHub token variables to later commands, so the credentials the user just renewed
+    /// in the app are used instead of a token from the launching environment.
+    /// </summary>
+    public static void UseStoredGitHubCredentials() => s_useStoredGitHubCredentials = true;
+
+    public static Task<string> RunAsync(
+        string directory, string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken) =>
+        RunAsync(directory, executable, arguments, onErrorLine: null, useStoredGitHubCredentials: false, cancellationToken);
+
+    /// <param name="onErrorLine">Receives each standard error line as it is written, for interactive flows.</param>
+    /// <param name="useStoredGitHubCredentials">Removes inherited GitHub token variables for this command.</param>
+    public static async Task<string> RunAsync(string directory, string executable, IReadOnlyList<string> arguments,
+        Action<string>? onErrorLine, bool useStoredGitHubCredentials, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var startInfo = new ProcessStartInfo(executable)
@@ -24,6 +49,14 @@ internal static class CommandRunner
             CreateNoWindow = true,
         };
         startInfo.Environment["GH_PROMPT_DISABLED"] = "1";
+        if (useStoredGitHubCredentials || s_useStoredGitHubCredentials)
+        {
+            foreach (var variable in GitHubTokenVariables)
+            {
+                startInfo.Environment.Remove(variable);
+            }
+        }
+
         foreach (var argument in arguments)
         {
             startInfo.ArgumentList.Add(argument);
@@ -41,7 +74,9 @@ internal static class CommandRunner
 
         process.StandardInput.Close();
         var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        var stderr = onErrorLine is null
+            ? process.StandardError.ReadToEndAsync(cancellationToken)
+            : ReadLinesAsync(process.StandardError, onErrorLine, cancellationToken);
         try
         {
             await Task.WhenAll(process.WaitForExitAsync(cancellationToken), stdout, stderr).ConfigureAwait(false);
@@ -70,5 +105,18 @@ internal static class CommandRunner
         }
 
         return await stdout.ConfigureAwait(false);
+    }
+
+    private static async Task<string> ReadLinesAsync(
+        StreamReader reader, Action<string> onLine, CancellationToken cancellationToken)
+    {
+        var all = new System.Text.StringBuilder();
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        {
+            all.AppendLine(line);
+            onLine(line);
+        }
+
+        return all.ToString();
     }
 }

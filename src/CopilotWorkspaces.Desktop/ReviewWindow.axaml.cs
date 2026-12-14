@@ -39,6 +39,7 @@ public sealed partial class ReviewWindow : Window
         {
             CancelLoad();
             CancelListRefreshes();
+            _authFlow?.Cancel();
             _sessionLoad?.Cancel();
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
@@ -140,6 +141,7 @@ public sealed partial class ReviewWindow : Window
                 _workspace = update(current, items);
                 display(_workspace);
                 UpdateReviewStatus();
+                ClearAuthExpired(current.Repository);
             }
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
@@ -150,7 +152,13 @@ public sealed partial class ReviewWindow : Window
             if (refresh.Load == load)
             {
                 count.Text = shownCount;
-                Status.Text = $"Couldn't refresh {noun}: {error.Message}";
+                Status.Text = error is GitHubAuthException
+                    ? $"Couldn't refresh {noun}: GitHub sign-in expired."
+                    : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
+                if (error is GitHubAuthException auth)
+                {
+                    ShowAuthExpired(auth.Host);
+                }
             }
         }
         finally
@@ -208,6 +216,7 @@ public sealed partial class ReviewWindow : Window
         RepositoryLabel.Text = workspace.Repository;
         RemoteBadge.Text = workspace.Remote.ToUpperInvariant();
         UpdateReviewStatus();
+        ClearAuthExpired(workspace.Repository);
     }
 
     private void DisplayRequests(ReviewWorkspace workspace)
@@ -237,6 +246,8 @@ public sealed partial class ReviewWindow : Window
             Status.Text = $"{workspace.PullRequests.Count} open pull requests · {workspace.Issues.Count} open issues";
         }
     }
+
+    private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
     // The list commands are capped at 100 items.
     private static string CountText(int count) =>
@@ -311,8 +322,12 @@ public sealed partial class ReviewWindow : Window
         {
             if (_load == load)
             {
-                Status.Text = error.Message;
+                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
                 onFailure?.Invoke();
+                if (error is GitHubAuthException auth)
+                {
+                    ShowAuthExpired(auth.Host);
+                }
             }
         }
         finally
