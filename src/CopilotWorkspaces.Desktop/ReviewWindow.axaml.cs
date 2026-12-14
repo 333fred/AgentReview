@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
@@ -13,9 +15,12 @@ public sealed partial class ReviewWindow : Window
     private ReviewWorkspace? _workspace;
     private CancellationTokenSource? _load;
     private ListBox? _pendingG;
+    private ListBox? _pendingZ;
     private IReadOnlyList<DiffRow>? _diffRows;
     private string? _shownDiffTitle;
     private readonly Dictionary<string, ReviewSnapshot> _reviewCache = new(WorkspaceStore.PathComparer);
+    private readonly ListRefresh _requestsRefresh = new();
+    private readonly ListRefresh _issuesRefresh = new();
     private long _accessOrder;
 
     public ReviewWindow() : this(null)
@@ -29,9 +34,11 @@ public sealed partial class ReviewWindow : Window
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Diff.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Sessions.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
+        Issues.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Closed += (_, _) =>
         {
             CancelLoad();
+            CancelListRefreshes();
             _sessionLoad?.Cancel();
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
@@ -64,6 +71,7 @@ public sealed partial class ReviewWindow : Window
         _activeWorkspace = target;
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;
+        UpdateSidebarVisibility();
         if (target is null)
         {
             _sessionLoad?.Cancel();
@@ -93,54 +101,148 @@ public sealed partial class ReviewWindow : Window
         }
     }
 
-    private async void RefreshReviews(object? sender, RoutedEventArgs args)
+    private async void RefreshRequests(object? sender, RoutedEventArgs args) =>
+        await RefreshListAsync(_requestsRefresh, RequestsCount, "pull requests",
+            (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
+            (workspace, items) => workspace with { PullRequests = items }, DisplayRequests);
+
+    private async void RefreshIssues(object? sender, RoutedEventArgs args) =>
+        await RefreshListAsync(_issuesRefresh, IssuesCount, "issues",
+            (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
+            (workspace, items) => workspace with { Issues = items }, DisplayIssues);
+
+    /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
+    private async Task RefreshListAsync<T>(ListRefresh refresh, TextBlock count, string noun,
+        Func<ReviewWorkspace, CancellationToken, Task<T>> fetch,
+        Func<ReviewWorkspace, T, ReviewWorkspace> update, Action<ReviewWorkspace> display)
     {
-        if (_activeWorkspace is { } active)
+        if (_workspace is not { } workspace)
         {
-            _reviewCache.Remove(active.Directory);
-            await LoadCheckoutAsync(active.Directory);
+            if (_activeWorkspace is { } active)
+            {
+                await LoadCheckoutAsync(active.Directory);
+            }
+
+            return;
         }
+
+        refresh.Load?.Cancel();
+        using var load = new CancellationTokenSource();
+        refresh.Load = load;
+        var shownCount = count.Text;
+        count.Text = "…";
+        try
+        {
+            var items = await Task.Run(() => fetch(workspace, load.Token), load.Token);
+            if (refresh.Load == load && _workspace is { } current
+                && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory))
+            {
+                _workspace = update(current, items);
+                display(_workspace);
+                UpdateReviewStatus();
+            }
+        }
+        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
+        {
+            if (refresh.Load == load)
+            {
+                count.Text = shownCount;
+                Status.Text = $"Couldn't refresh {noun}: {error.Message}";
+            }
+        }
+        finally
+        {
+            if (refresh.Load == load)
+            {
+                refresh.Load = null;
+            }
+        }
+    }
+
+    private void CancelListRefreshes()
+    {
+        _requestsRefresh.Load?.Cancel();
+        _issuesRefresh.Load?.Cancel();
     }
 
     private void ResetReview()
     {
+        CancelListRefreshes();
         _workspace = null;
         Requests.ItemsSource = null;
-        OpenDiffButton.IsEnabled = false;
+        Issues.ItemsSource = null;
+        RequestsCount.Text = "–";
+        IssuesCount.Text = "–";
+        RequestsHint.Text = "Loading pull requests...";
+        IssuesHint.Text = "Loading issues...";
+        RequestsHint.IsVisible = true;
+        IssuesHint.IsVisible = true;
+        RemoteBadge.Text = "";
         _diffRows = null;
         _shownDiffTitle = null;
         Diff.ItemsSource = null;
         DiffTitle.Text = "Diff";
-        DiffHint.Text = "Select a pull request and open its diff.";
+        DiffHint.Text = "Select a pull request to open its diff.";
         DiffHint.IsVisible = true;
     }
 
     private Task LoadCheckoutAsync(string directory)
     {
         ResetReview();
-        return LoadAsync("Loading pull requests...", token => _reviews.OpenAsync(directory, token), DisplayReview);
+        return LoadAsync("Loading pull requests and issues...", token => _reviews.OpenAsync(directory, token),
+            DisplayReview, () =>
+            {
+                RequestsHint.Text = "Couldn't load pull requests.";
+                IssuesHint.Text = "Couldn't load issues.";
+            });
     }
 
     private void DisplayReview(ReviewWorkspace workspace)
     {
         _workspace = workspace;
-        Requests.ItemsSource = workspace.PullRequests;
-        RepositoryLabel.Text = $"{workspace.Repository} ({workspace.Remote})";
-        Status.Text = workspace.PullRequests.Count switch
-        {
-            0 => "No open pull requests.",
-            1 => "1 open pull request.",
-            100 => "Showing the 100 most recent open pull requests.",
-            var count => $"{count} open pull requests."
-        };
+        DisplayRequests(workspace);
+        DisplayIssues(workspace);
+        RepositoryLabel.Text = workspace.Repository;
+        RemoteBadge.Text = workspace.Remote.ToUpperInvariant();
+        UpdateReviewStatus();
     }
 
-    private void RequestSelectionChanged(object? sender, SelectionChangedEventArgs args) =>
-        OpenDiffButton.IsEnabled = _workspace is not null && Requests.SelectedItem is PullRequest;
+    private void DisplayRequests(ReviewWorkspace workspace)
+    {
+        var selected = (Requests.SelectedItem as PullRequest)?.Number;
+        Requests.ItemsSource = workspace.PullRequests;
+        Requests.SelectedItem = workspace.PullRequests.FirstOrDefault(request => request.Number == selected);
+        RequestsCount.Text = CountText(workspace.PullRequests.Count);
+        RequestsHint.Text = "No open pull requests.";
+        RequestsHint.IsVisible = workspace.PullRequests.Count == 0;
+    }
 
-    private async void OpenDiff(object? sender, RoutedEventArgs args) => await OpenSelectedDiffAsync();
+    private void DisplayIssues(ReviewWorkspace workspace)
+    {
+        var selected = (Issues.SelectedItem as Issue)?.Number;
+        Issues.ItemsSource = workspace.Issues;
+        Issues.SelectedItem = workspace.Issues.FirstOrDefault(issue => issue.Number == selected);
+        IssuesCount.Text = CountText(workspace.Issues.Count);
+        IssuesHint.Text = "No open issues.";
+        IssuesHint.IsVisible = workspace.Issues.Count == 0;
+    }
 
-    private async void RequestDoubleTapped(object? sender, TappedEventArgs args)
+    private void UpdateReviewStatus()
+    {
+        if (_workspace is { } workspace)
+        {
+            Status.Text = $"{workspace.PullRequests.Count} open pull requests · {workspace.Issues.Count} open issues";
+        }
+    }
+
+    // The list commands are capped at 100 items.
+    private static string CountText(int count) =>
+        count >= 100 ? "100+" : count.ToString(CultureInfo.CurrentCulture);
+
+    private async void RequestTapped(object? sender, TappedEventArgs args)
     {
         if (args.Source is Avalonia.Visual visual
             && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is not null)
@@ -244,11 +346,30 @@ public sealed partial class ReviewWindow : Window
         }
 
         var pendingG = _pendingG == list;
+        var pendingZ = _pendingZ == list;
         _pendingG = null;
+        _pendingZ = null;
         if (list == Requests && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
         {
             args.Handled = true;
             await OpenSelectedDiffAsync();
+            return;
+        }
+
+        if (args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None && SectionExpander(list) is not null)
+        {
+            _pendingZ = list;
+            args.Handled = true;
+            return;
+        }
+
+        if (pendingZ && args.Key == Key.A && args.KeyModifiers == KeyModifiers.None
+            && SectionExpander(list) is { } expander)
+        {
+            expander.IsChecked = false;
+            UpdateSections();
+            expander.Focus();
+            args.Handled = true;
             return;
         }
 
@@ -288,4 +409,9 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int RequestIndex, string? DiffTitle,
         IReadOnlyList<DiffRow>? Rows, int DiffIndex, long AccessOrder);
+
+    private sealed class ListRefresh
+    {
+        public CancellationTokenSource? Load { get; set; }
+    }
 }

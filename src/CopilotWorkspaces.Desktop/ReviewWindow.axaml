@@ -2,57 +2,42 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:core="using:CopilotWorkspaces.Core"
         x:Class="CopilotWorkspaces.Desktop.ReviewWindow"
-        Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480">
-  <Window.Resources>
-    <ResourceDictionary>
-      <ResourceDictionary.ThemeDictionaries>
-        <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="Shell">#F1F4F8</SolidColorBrush>
-          <SolidColorBrush x:Key="Surface">#FFFFFF</SolidColorBrush>
-          <SolidColorBrush x:Key="Rail">#E7EDF5</SolidColorBrush>
-          <SolidColorBrush x:Key="Line">#D8E0EB</SolidColorBrush>
-          <SolidColorBrush x:Key="Muted">#52627A</SolidColorBrush>
-          <SolidColorBrush x:Key="Badge">#D5E4FA</SolidColorBrush>
-          <SolidColorBrush x:Key="BadgeInk">#1C427A</SolidColorBrush>
-          <SolidColorBrush x:Key="Added">#14613D</SolidColorBrush>
-        </ResourceDictionary>
-        <ResourceDictionary x:Key="Dark">
-          <SolidColorBrush x:Key="Shell">#141A23</SolidColorBrush>
-          <SolidColorBrush x:Key="Surface">#1B2330</SolidColorBrush>
-          <SolidColorBrush x:Key="Rail">#101621</SolidColorBrush>
-          <SolidColorBrush x:Key="Line">#303C4E</SolidColorBrush>
-          <SolidColorBrush x:Key="Muted">#A3B1C6</SolidColorBrush>
-          <SolidColorBrush x:Key="Badge">#293E60</SolidColorBrush>
-          <SolidColorBrush x:Key="BadgeInk">#D5E5FF</SolidColorBrush>
-          <SolidColorBrush x:Key="Added">#76D9AA</SolidColorBrush>
-        </ResourceDictionary>
-      </ResourceDictionary.ThemeDictionaries>
-    </ResourceDictionary>
-  </Window.Resources>
+        Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480"
+        Background="{StaticResource Base00}" Foreground="{StaticResource Base05}">
   <Window.Styles>
     <Style Selector="TextBlock.muted">
-      <Setter Property="Foreground" Value="{DynamicResource Muted}" />
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
     </Style>
     <Style Selector="TextBlock.eyebrow">
-      <Setter Property="Foreground" Value="{DynamicResource Muted}" />
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
       <Setter Property="FontSize" Value="11" />
       <Setter Property="FontWeight" Value="SemiBold" />
-      <Setter Property="LetterSpacing" Value="1.2" />
+      <Setter Property="LetterSpacing" Value="1.1" />
     </Style>
     <Style Selector="Border.card">
-      <Setter Property="Background" Value="{DynamicResource Surface}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+      <Setter Property="Background" Value="{StaticResource Float}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Line}" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="CornerRadius" Value="8" />
     </Style>
+
+    <!-- Workspace rail -->
     <Style Selector="Border.badge">
-      <Setter Property="Width" Value="34" />
-      <Setter Property="Height" Value="34" />
+      <Setter Property="Width" Value="36" />
+      <Setter Property="Height" Value="36" />
       <Setter Property="CornerRadius" Value="9" />
-      <Setter Property="Background" Value="{DynamicResource Badge}" />
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="2" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <BrushTransition Property="Background" Duration="0:0:0.12" />
+          <BrushTransition Property="BorderBrush" Duration="0:0:0.12" />
+        </Transitions>
+      </Setter>
     </Style>
     <Style Selector="Border.badge TextBlock">
-      <Setter Property="Foreground" Value="{DynamicResource BadgeInk}" />
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
       <Setter Property="HorizontalAlignment" Value="Center" />
       <Setter Property="VerticalAlignment" Value="Center" />
       <Setter Property="FontWeight" Value="SemiBold" />
@@ -63,50 +48,182 @@
     </Style>
     <Style Selector="ListBox.rail ListBoxItem">
       <Setter Property="Width" Value="48" />
-      <Setter Property="Height" Value="48" />
+      <Setter Property="Height" Value="46" />
       <Setter Property="Padding" Value="0" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
-      <Setter Property="CornerRadius" Value="10" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem:pointerover Border.badge">
+      <Setter Property="Background" Value="{StaticResource Base02}" />
     </Style>
     <Style Selector="ListBox.rail ListBoxItem:selected Border.badge">
-      <Setter Property="BorderBrush" Value="{DynamicResource SystemControlForegroundAccentBrush}" />
-      <Setter Property="BorderThickness" Value="2" />
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
     </Style>
-    <Style Selector="TextBlock.added">
-      <Setter Property="Foreground" Value="{DynamicResource Added}" />
+    <Style Selector="ListBox.rail ListBoxItem:selected Border.badge TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Base07}" />
     </Style>
-    <Style Selector="TextBlock.removed">
-      <Setter Property="Foreground" Value="{DynamicResource SystemControlErrorTextForegroundBrush}" />
+
+    <!-- Sidebar sections -->
+    <Style Selector="ListBox.side ListBoxItem">
+      <Setter Property="Padding" Value="10,6" />
+      <Setter Property="Margin" Value="0,1" />
+      <Setter Property="CornerRadius" Value="6" />
     </Style>
-    <Style Selector="TextBlock.header">
+    <Style Selector="ListBox.side ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <Style Selector="Border.sectionHeader">
+      <Setter Property="Background" Value="{StaticResource Base00}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Base01}" />
+      <Setter Property="BorderThickness" Value="0,1,0,0" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Margin" Value="0,0,0,4" />
+    </Style>
+    <Style Selector="Path.sectionIcon">
+      <Setter Property="Width" Value="16" />
+      <Setter Property="Height" Value="16" />
+      <Setter Property="StrokeThickness" Value="1.4" />
+      <Setter Property="StrokeLineCap" Value="Round" />
+      <Setter Property="StrokeJoin" Value="Round" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="ToggleButton.section">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="8,7" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+    <Style Selector="ToggleButton.section /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ToggleButton.section:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ToggleButton.section Path.chevron">
+      <Setter Property="RenderTransform" Value="rotate(0deg)" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.12" />
+        </Transitions>
+      </Setter>
+    </Style>
+    <Style Selector="ToggleButton.section:checked Path.chevron">
+      <Setter Property="RenderTransform" Value="rotate(90deg)" />
+    </Style>
+    <Style Selector="Border.count">
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="6,0" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Border.count TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+      <Setter Property="FontSize" Value="11" />
+    </Style>
+    <Style Selector="Button.ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="7,3" />
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+    </Style>
+    <Style Selector="Button.ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="7,5" />
+    </Style>
+    <Style Selector="ToggleButton.ghost /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost:checked /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Foreground" Value="{StaticResource Accent}" />
+    </Style>
+
+    <!-- Diff -->
+    <Style Selector="ListBox.diff ListBoxItem">
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinHeight" Value="20" />
+      <Setter Property="BorderThickness" Value="2,0,0,0" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+    </Style>
+    <Style Selector="ListBox.diff ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ListBox.diff ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+    </Style>
+    <Style Selector="Border.line">
+      <Setter Property="Padding" Value="12,0" />
+    </Style>
+    <Style Selector="Border.line.added">
+      <Setter Property="Background" Value="{StaticResource DiffAdd}" />
+    </Style>
+    <Style Selector="Border.line.removed">
+      <Setter Property="Background" Value="{StaticResource DiffDelete}" />
+    </Style>
+    <Style Selector="Border.line TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
+    </Style>
+    <Style Selector="Border.line.added TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Green}" />
+    </Style>
+    <Style Selector="Border.line.removed TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Red}" />
+    </Style>
+    <Style Selector="Border.line.header TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Blue}" />
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
-    <Style Selector="ListBox.diff ListBoxItem">
-      <Setter Property="Padding" Value="10,0" />
-      <Setter Property="MinHeight" Value="21" />
+
+    <Style Selector="ProgressBar.loading">
+      <Setter Property="Foreground" Value="{StaticResource Accent}" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="MinHeight" Value="2" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <DoubleTransition Property="Opacity" Duration="0:0:0.2" />
+        </Transitions>
+      </Setter>
     </Style>
   </Window.Styles>
 
-  <Grid ColumnDefinitions="64,*" Background="{DynamicResource Shell}">
-    <Border Grid.Column="0" Background="{DynamicResource Rail}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
-      <Grid RowDefinitions="Auto,*,Auto" Margin="7,12">
-        <TextBlock Text="CW" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,8,0,20" />
-        <ListBox x:Name="WorkspaceRail" Classes="rail" Grid.Row="1" SelectionChanged="WorkspaceSelectionChanged"
+  <Grid ColumnDefinitions="60,Auto,*">
+    <!-- Workspace rail -->
+    <Border Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+      <Grid RowDefinitions="*,Auto" Margin="6,12">
+        <ListBox x:Name="WorkspaceRail" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
                  Tapped="WorkspaceTapped"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
           <ListBox.ItemTemplate>
             <DataTemplate x:DataType="core:SavedWorkspace">
-              <Border Classes="badge" ToolTip.Tip="{Binding Name}" AutomationProperties.Name="{Binding Name}">
+              <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
+                      AutomationProperties.Name="{Binding Name}">
                 <TextBlock Text="{Binding Icon}" />
               </Border>
             </DataTemplate>
           </ListBox.ItemTemplate>
         </ListBox>
-        <ToggleButton x:Name="SettingsButton" Grid.Row="2" Click="ToggleSettings" Width="48" Height="42"
-                      HorizontalContentAlignment="Center" ToolTip.Tip="Workspace settings"
+        <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="1" Click="ToggleSettings" Width="44" Height="40"
+                      HorizontalAlignment="Center" HorizontalContentAlignment="Center"
+                      ToolTip.Tip="Workspace settings" ToolTip.Placement="Right"
                       AutomationProperties.Name="Workspace settings">
-          <PathIcon Width="19" Height="19">
+          <PathIcon Width="18" Height="18">
             <PathIcon.Data>
               <GeometryGroup FillRule="NonZero">
                 <RectangleGeometry Rect="2,5,20,2" />
@@ -122,126 +239,205 @@
       </Grid>
     </Border>
 
-    <Grid Grid.Column="1" x:Name="ReviewPage">
-      <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
-        <StackPanel Spacing="12">
-          <TextBlock Classes="eyebrow" Text="GET STARTED" />
-          <TextBlock Text="Your workspaces" FontSize="28" FontWeight="SemiBold" />
-          <TextBlock x:Name="WelcomeMessage" Classes="muted" TextWrapping="Wrap" Text="Loading saved workspaces..." />
-          <Button Content="Manage repositories" Click="OpenSettings" />
+    <!-- Workspace sidebar -->
+    <Border x:Name="Sidebar" Grid.Column="1" Width="300" IsVisible="False" Background="{StaticResource Sidebar}"
+            BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+      <Grid RowDefinitions="Auto,*">
+        <StackPanel Margin="16,14,12,10" Spacing="2">
+          <TextBlock x:Name="WorkspaceTitle" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Base06}"
+                     TextTrimming="CharacterEllipsis" />
+          <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
         </StackPanel>
-      </Border>
-
-      <Grid x:Name="WorkspacePage" RowDefinitions="Auto,3,*,Auto" IsVisible="False">
-        <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
-          <Grid ColumnDefinitions="Auto,*,Auto" Margin="16,11" ColumnSpacing="12">
-            <ToggleButton x:Name="SessionsToggle" Click="ToggleSessions" IsChecked="True" Content="Sessions"
-                          ToolTip.Tip="Toggle sessions (Ctrl+B)" AutomationProperties.Name="Toggle sessions pane" />
-            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-              <TextBlock x:Name="WorkspaceTitle" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-              <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
-            </StackPanel>
-            <Button Grid.Column="2" Content="Refresh reviews" Click="RefreshReviews" VerticalAlignment="Center" />
-          </Grid>
-        </Border>
-
-        <ProgressBar x:Name="Loading" Grid.Row="1" Height="3" Opacity="0" />
-        <Grid Grid.Row="2" ColumnDefinitions="Auto,*">
-          <Border x:Name="SessionsPane" Width="248" Background="{DynamicResource Surface}"
-                  BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
-            <Grid RowDefinitions="Auto,*">
-              <Grid ColumnDefinitions="*,Auto" Margin="16,14,10,8">
-                <TextBlock x:Name="SessionsHeader" Text="SESSIONS" Classes="eyebrow" VerticalAlignment="Center" />
-                <Button Grid.Column="1" Classes="icon" Click="RefreshSessions" ToolTip.Tip="Refresh sessions"
-                        AutomationProperties.Name="Refresh sessions" Padding="6,2" Content="↻" />
+        <Grid x:Name="Sections" Grid.Row="1" RowDefinitions="Auto,Auto,*,0" Margin="6,0,6,6">
+          <Grid x:Name="IssuesSection" Margin="0,0,0,10" RowDefinitions="Auto,*">
+            <Border Classes="sectionHeader">
+              <Grid ColumnDefinitions="*,Auto">
+                <ToggleButton x:Name="IssuesExpander" Classes="section" IsChecked="False" Click="SectionToggled"
+                              AutomationProperties.Name="Issues section">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Path Classes="chevron" Data="M 2,0 L 6,4 L 2,8" Stroke="{StaticResource Base04}" StrokeThickness="1.5"
+                          Width="8" Height="8" VerticalAlignment="Center" />
+                    <Path Classes="sectionIcon" Data="M 2,8 A 6,6 0 1 1 14,8 A 6,6 0 1 1 2,8 Z M 7,8 A 1,1 0 1 1 9,8 A 1,1 0 1 1 7,8 Z" Stroke="{StaticResource Green}" />
+                    <TextBlock Text="ISSUES" Classes="eyebrow" VerticalAlignment="Center" />
+                    <Border Classes="count"><TextBlock x:Name="IssuesCount" Text="0" /></Border>
+                  </StackPanel>
+                </ToggleButton>
+                <Button Grid.Column="1" Classes="ghost" Click="RefreshIssues" ToolTip.Tip="Refresh issues"
+                        AutomationProperties.Name="Refresh issues" Content="↻" />
               </Grid>
-              <ListBox x:Name="Sessions" Classes="sessions" Grid.Row="1" Margin="6,0,6,8"
-                       AutomationProperties.Name="Sessions in this workspace">
+            </Border>
+            <Panel x:Name="IssuesBody" Grid.Row="1" IsVisible="False">
+              <ListBox x:Name="Issues" Classes="side" AutomationProperties.Name="Open issues">
+                <ListBox.ItemsPanel>
+                  <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="core:Issue">
+                    <StackPanel Spacing="1" ToolTip.Tip="{Binding Title}">
+                      <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="IssuesHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Margin="12,4" IsHitTestVisible="False" Text="Loading issues..." />
+            </Panel>
+          </Grid>
+
+          <Grid x:Name="RequestsSection" Grid.Row="1" Margin="0,0,0,10" RowDefinitions="Auto,*">
+            <Border Classes="sectionHeader">
+              <Grid ColumnDefinitions="*,Auto">
+                <ToggleButton x:Name="RequestsExpander" Classes="section" IsChecked="False" Click="SectionToggled"
+                              AutomationProperties.Name="Pull requests section">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Path Classes="chevron" Data="M 2,0 L 6,4 L 2,8" Stroke="{StaticResource Base04}" StrokeThickness="1.5"
+                          Width="8" Height="8" VerticalAlignment="Center" />
+                    <Path Classes="sectionIcon" Data="M 2.25,3.5 A 1.75,1.75 0 1 1 5.75,3.5 A 1.75,1.75 0 1 1 2.25,3.5 Z M 2.25,12.5 A 1.75,1.75 0 1 1 5.75,12.5 A 1.75,1.75 0 1 1 2.25,12.5 Z M 10.25,12.5 A 1.75,1.75 0 1 1 13.75,12.5 A 1.75,1.75 0 1 1 10.25,12.5 Z M 4,5.25 L 4,10.75 M 12,10.75 L 12,7 C 12,5.25 11,4.5 9.5,4.5 L 7.5,4.5 M 9,3 L 7.5,4.5 L 9,6" Stroke="{StaticResource Magenta}" />
+                    <TextBlock Text="PULL REQUESTS" Classes="eyebrow" VerticalAlignment="Center" />
+                    <Border Classes="count"><TextBlock x:Name="RequestsCount" Text="0" /></Border>
+                  </StackPanel>
+                </ToggleButton>
+                <Button Grid.Column="1" Classes="ghost" Click="RefreshRequests" ToolTip.Tip="Refresh pull requests"
+                        AutomationProperties.Name="Refresh pull requests" Content="↻" />
+              </Grid>
+            </Border>
+            <Panel x:Name="RequestsBody" Grid.Row="1" IsVisible="False">
+              <ListBox x:Name="Requests" Classes="side" Tapped="RequestTapped"
+                       AutomationProperties.Name="Open pull requests">
+                <ListBox.ItemsPanel>
+                  <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="core:PullRequest">
+                    <StackPanel Spacing="1" ToolTip.Tip="{Binding Title}">
+                      <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="RequestsHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Margin="12,4" IsHitTestVisible="False" Text="Loading pull requests..." />
+            </Panel>
+          </Grid>
+
+          <Grid x:Name="SessionsSection" Grid.Row="2" RowDefinitions="Auto,*">
+            <Border Classes="sectionHeader">
+              <Grid ColumnDefinitions="*,Auto">
+                <ToggleButton x:Name="SessionsExpander" Classes="section" IsChecked="True" Click="SectionToggled"
+                              AutomationProperties.Name="Sessions section">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Path Classes="chevron" Data="M 2,0 L 6,4 L 2,8" Stroke="{StaticResource Base04}" StrokeThickness="1.5"
+                          Width="8" Height="8" VerticalAlignment="Center" />
+                    <Path Classes="sectionIcon" Data="M 2,3 L 14,3 L 14,13 L 2,13 Z M 4.5,6 L 7,8 L 4.5,10 M 8.5,10.5 L 11.5,10.5" Stroke="{StaticResource Cyan}" />
+                    <TextBlock Text="SESSIONS" Classes="eyebrow" VerticalAlignment="Center" />
+                    <Border Classes="count"><TextBlock x:Name="SessionsCount" Text="0" /></Border>
+                  </StackPanel>
+                </ToggleButton>
+                <Button Grid.Column="1" Classes="ghost" Click="RefreshSessions" ToolTip.Tip="Refresh sessions"
+                        AutomationProperties.Name="Refresh sessions" Content="↻" />
+              </Grid>
+            </Border>
+            <Panel x:Name="SessionsBody" Grid.Row="1">
+              <ListBox x:Name="Sessions" Classes="side" AutomationProperties.Name="Sessions in this workspace">
                 <ListBox.ItemsPanel>
                   <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
                 </ListBox.ItemsPanel>
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="core:CopilotSession">
-                    <Grid ColumnDefinitions="7,*" ColumnSpacing="9" ToolTip.Tip="{Binding Directory}">
-                      <Ellipse Width="7" Height="7" Margin="0,6,0,0" VerticalAlignment="Top"
-                               Fill="{DynamicResource Added}" IsVisible="{Binding IsActive}"
-                               ToolTip.Tip="Running" />
-                      <StackPanel Grid.Column="1" Spacing="2">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" ToolTip.Tip="{Binding Directory}">
+                      <StackPanel Spacing="1">
                         <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11.5"
-                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
+                      <Ellipse Grid.Column="1" Width="7" Height="7" Margin="0,6,0,0" VerticalAlignment="Top"
+                               Fill="{StaticResource Green}" IsVisible="{Binding IsActive}" ToolTip.Tip="Running" />
                     </Grid>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
               </ListBox>
-              <TextBlock x:Name="SessionsHint" Grid.Row="1" Classes="muted" FontSize="12" TextWrapping="Wrap"
-                         Margin="16,4" IsHitTestVisible="False" Text="Loading sessions..." />
-            </Grid>
-          </Border>
-
-          <Grid Grid.Column="1" ColumnDefinitions="245,8,*" Margin="12">
-            <Border Classes="card">
-              <Grid RowDefinitions="Auto,*,Auto">
-                <TextBlock Text="Pull requests" Margin="12,11" FontWeight="SemiBold" />
-                <ListBox x:Name="Requests" Grid.Row="1" SelectionChanged="RequestSelectionChanged"
-                         DoubleTapped="RequestDoubleTapped" Margin="5,0" AutomationProperties.Name="Open pull requests">
-                  <ListBox.ItemsPanel>
-                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
-                  </ListBox.ItemsPanel>
-                  <ListBox.ItemTemplate>
-                    <DataTemplate x:DataType="core:PullRequest">
-                      <StackPanel Spacing="2">
-                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Summary}" FontSize="12" Classes="muted" />
-                      </StackPanel>
-                    </DataTemplate>
-                  </ListBox.ItemTemplate>
-                </ListBox>
-                <Button x:Name="OpenDiffButton" Grid.Row="2" Margin="12,9" IsEnabled="False"
-                        Click="OpenDiff" Content="Open diff" ToolTip.Tip="Enter" />
-              </Grid>
-            </Border>
-            <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
-            <Border Grid.Column="2" Classes="card">
-              <Grid RowDefinitions="Auto,*">
-                <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="12,11">
-                  <TextBlock x:Name="DiffTitle" Text="Diff" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" />
-                </Border>
-                <ListBox x:Name="Diff" Classes="diff" Grid.Row="1" ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                         AutomationProperties.Name="Pull request diff">
-                  <ListBox.ItemsPanel>
-                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
-                  </ListBox.ItemsPanel>
-                  <ListBox.ItemTemplate>
-                    <DataTemplate x:DataType="core:DiffRow">
-                      <TextBlock Text="{Binding Text}" FontFamily="Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"
-                                 Classes.added="{Binding IsAdded}" Classes.removed="{Binding IsRemoved}"
-                                 Classes.header="{Binding IsHeader}" FontSize="13" LineHeight="21" />
-                    </DataTemplate>
-                  </ListBox.ItemTemplate>
-                </ListBox>
-                <TextBlock x:Name="DiffHint" Grid.Row="1" Classes="muted" Text="Select a pull request and open its diff."
-                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-              </Grid>
-            </Border>
+              <TextBlock x:Name="SessionsHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Margin="12,4" IsHitTestVisible="False" Text="Loading sessions..." />
+            </Panel>
           </Grid>
         </Grid>
-        <Border Grid.Row="3" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"
-                Background="{DynamicResource Surface}" Padding="14,8">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-            <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
-            <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="j/k move · gg/G jump" />
+      </Grid>
+    </Border>
+
+    <!-- Main content -->
+    <Grid Grid.Column="2" x:Name="ReviewPage">
+      <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
+        <StackPanel Spacing="12">
+          <TextBlock Classes="eyebrow" Text="GET STARTED" />
+          <TextBlock Text="Your workspaces" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+          <TextBlock x:Name="WelcomeMessage" Classes="muted" TextWrapping="Wrap" Text="Loading saved workspaces..." />
+          <Button Content="Manage repositories" Classes="accent" Click="OpenSettings" />
+        </StackPanel>
+      </Border>
+
+      <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
+        <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="Auto,*" Margin="8,7" ColumnSpacing="8">
+            <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
+                          ToolTip.Tip="Toggle sidebar (Ctrl+B)" AutomationProperties.Name="Toggle sidebar">
+              <PathIcon Width="16" Height="16">
+                <PathIcon.Data>
+                  <GeometryGroup FillRule="EvenOdd">
+                    <RectangleGeometry Rect="1,2,22,20" />
+                    <RectangleGeometry Rect="3,4,5,16" />
+                    <RectangleGeometry Rect="10,4,11,16" />
+                  </GeometryGroup>
+                </PathIcon.Data>
+              </PathIcon>
+            </ToggleButton>
+            <TextBlock x:Name="DiffTitle" Grid.Column="1" Text="Diff" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+          </Grid>
+        </Border>
+
+        <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
+        <Panel Grid.Row="2">
+          <ListBox x:Name="Diff" Classes="diff" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   AutomationProperties.Name="Pull request diff">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="core:DiffRow">
+                <Border Classes="line" Classes.added="{Binding IsAdded}" Classes.removed="{Binding IsRemoved}"
+                        Classes.header="{Binding IsHeader}">
+                  <TextBlock Text="{Binding Text}" FontFamily="{StaticResource CodeFont}" FontSize="13" LineHeight="20" />
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <TextBlock x:Name="DiffHint" Classes="muted" Text="Select a pull request to open its diff."
+                     HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+        </Panel>
+
+        <Border Grid.Row="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+            <Border Background="{StaticResource Accent}" Padding="10,3">
+              <TextBlock x:Name="RemoteBadge" Foreground="{StaticResource Rail}" FontWeight="Bold" FontSize="11.5"
+                         VerticalAlignment="Center" />
+            </Border>
+            <TextBlock x:Name="Status" Grid.Column="1" FontSize="12" Foreground="{StaticResource Base04}"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       AutomationProperties.LiveSetting="Polite" />
+            <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
+                       Text="j/k move · gg/G jump · za fold · C-h/C-l pane · C-b sidebar" />
           </Grid>
         </Border>
       </Grid>
     </Grid>
 
-    <Grid Grid.Column="1" x:Name="SettingsPage" IsVisible="False" RowDefinitions="Auto,*,Auto" Margin="28,22">
+    <!-- Settings -->
+    <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="SettingsPage" IsVisible="False" RowDefinitions="Auto,*,Auto" Margin="28,22">
       <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,18">
         <StackPanel Spacing="5">
           <TextBlock Classes="eyebrow" Text="PREFERENCES" />
-          <TextBlock Text="Workspace settings" FontSize="28" FontWeight="SemiBold" />
+          <TextBlock Text="Workspace settings" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
           <TextBlock Classes="muted" Text="Manage the local repositories in your workspace rail." />
         </StackPanel>
         <Button Grid.Column="1" VerticalAlignment="Center" Content="Done" Click="CloseSettings" />
@@ -249,16 +445,16 @@
       <Border Grid.Row="1" Classes="card" Padding="18" HorizontalAlignment="Stretch">
         <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
           <Grid ColumnDefinitions="*,Auto">
-            <TextBlock Text="Saved repositories" FontWeight="SemiBold" FontSize="16" VerticalAlignment="Center" />
+            <TextBlock Text="Saved repositories" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
             <Button x:Name="AddRepositoryButton" Grid.Column="1" Content="Add repository..." Classes="accent" Click="AddRepository" />
           </Grid>
-          <ListBox x:Name="SavedRepositories" Grid.Row="1" SelectionChanged="SavedRepositorySelectionChanged"
+          <ListBox x:Name="SavedRepositories" Classes="side" Grid.Row="1" SelectionChanged="SavedRepositorySelectionChanged"
                    AutomationProperties.Name="Saved repositories">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="core:SavedWorkspace">
                 <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
                   <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
-                  <StackPanel Grid.Column="1" Spacing="2">
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                     <TextBlock Text="{Binding Directory}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
                   </StackPanel>

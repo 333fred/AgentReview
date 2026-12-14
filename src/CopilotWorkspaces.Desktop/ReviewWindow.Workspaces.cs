@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
@@ -13,6 +14,7 @@ public sealed partial class ReviewWindow
     private readonly WorkspaceStore _store = WorkspaceStore.CreateDefault();
     private readonly SessionCatalog _sessionCatalog = SessionCatalog.CreateDefault();
     private CancellationTokenSource? _sessionLoad;
+    private ToggleButton? _pendingZExpander;
     private SavedWorkspace[] _savedWorkspaces = [];
     private SavedWorkspace? _activeWorkspace;
     private bool _settingsReady;
@@ -96,14 +98,85 @@ public sealed partial class ReviewWindow
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
+        UpdateSidebarVisibility();
         if (visible && SavedRepositories.SelectedItem is null)
         {
             SavedRepositories.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
         }
     }
 
-    private void ToggleSessions(object? sender, RoutedEventArgs args) =>
-        SessionsPane.IsVisible = SessionsToggle.IsChecked == true;
+    private void ToggleSidebar(object? sender, RoutedEventArgs args) => UpdateSidebarVisibility();
+
+    private void UpdateSidebarVisibility() =>
+        Sidebar.IsVisible = !SettingsPage.IsVisible && _activeWorkspace is not null && SidebarToggle.IsChecked == true;
+
+    private void SectionToggled(object? sender, RoutedEventArgs args) => UpdateSections();
+
+    /// <summary>Expanded sections share the sidebar height; collapsed ones shrink to their header.</summary>
+    private void UpdateSections()
+    {
+        var anyExpanded = false;
+        foreach (var (row, expander, body) in SidebarSections())
+        {
+            var expanded = expander.IsChecked == true;
+            body.IsVisible = expanded;
+            Sections.RowDefinitions[row].Height = expanded ? GridLength.Star : GridLength.Auto;
+            anyExpanded |= expanded;
+        }
+
+        Sections.RowDefinitions[^1].Height = anyExpanded ? new GridLength(0) : GridLength.Star;
+    }
+
+    private (int Row, ToggleButton Expander, Panel Body)[] SidebarSections() =>
+    [
+        (0, IssuesExpander, IssuesBody),
+        (1, RequestsExpander, RequestsBody),
+        (2, SessionsExpander, SessionsBody),
+    ];
+
+    private ToggleButton? SectionExpander(ListBox list) =>
+        list == Sessions ? SessionsExpander : list == Requests ? RequestsExpander : list == Issues ? IssuesExpander : null;
+
+    private ListBox SectionList(ToggleButton expander) =>
+        expander == SessionsExpander ? Sessions : expander == RequestsExpander ? Requests : Issues;
+
+    private static void FocusList(ListBox list)
+    {
+        if (list.SelectedIndex < 0 && list.ItemCount > 0)
+        {
+            list.SelectedIndex = 0;
+        }
+
+        if (list.SelectedIndex >= 0)
+        {
+            list.ScrollIntoView(list.SelectedIndex);
+            if (list.ContainerFromIndex(list.SelectedIndex) is { } container)
+            {
+                container.Focus(NavigationMethod.Directional);
+                return;
+            }
+        }
+
+        list.Focus(NavigationMethod.Directional);
+    }
+
+    private void FocusSidebar()
+    {
+        SidebarToggle.IsChecked = true;
+        UpdateSidebarVisibility();
+        var sections = SidebarSections();
+        var target = sections.FirstOrDefault(section =>
+                section.Expander.IsChecked == true && SectionList(section.Expander).SelectedIndex >= 0)
+            .Expander ?? sections.FirstOrDefault(section => section.Expander.IsChecked == true).Expander;
+        if (target is null)
+        {
+            SessionsExpander.Focus(NavigationMethod.Directional);
+        }
+        else
+        {
+            FocusList(SectionList(target));
+        }
+    }
 
     private async void RefreshSessions(object? sender, RoutedEventArgs args)
     {
@@ -120,7 +193,7 @@ public sealed partial class ReviewWindow
         using var load = new CancellationTokenSource();
         _sessionLoad = load;
         Sessions.ItemsSource = null;
-        SessionsHeader.Text = "SESSIONS";
+        SessionsCount.Text = "–";
         SessionsHint.Text = "Loading sessions...";
         SessionsHint.IsVisible = true;
         try
@@ -145,7 +218,7 @@ public sealed partial class ReviewWindow
             }
 
             Sessions.ItemsSource = sessions;
-            SessionsHeader.Text = sessions.Count == 0 ? "SESSIONS" : $"SESSIONS · {sessions.Count}";
+            SessionsCount.Text = sessions.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
             SessionsHint.Text = "No Copilot sessions have run in this workspace yet.";
             SessionsHint.IsVisible = sessions.Count == 0;
         }
@@ -170,12 +243,63 @@ public sealed partial class ReviewWindow
 
     private void OnWindowKey(object? sender, KeyEventArgs args)
     {
-        if (ReviewPage.IsVisible && WorkspacePage.IsVisible
-            && args.Key == Key.B && args.KeyModifiers == KeyModifiers.Control)
+        if (!ReviewPage.IsVisible || !WorkspacePage.IsVisible)
         {
-            SessionsToggle.IsChecked = !SessionsPane.IsVisible;
-            ToggleSessions(sender, args);
-            args.Handled = true;
+            return;
+        }
+
+        if (args.KeyModifiers == KeyModifiers.Control)
+        {
+            switch (args.Key)
+            {
+                case Key.B:
+                    SidebarToggle.IsChecked = SidebarToggle.IsChecked != true;
+                    UpdateSidebarVisibility();
+                    args.Handled = true;
+                    return;
+                case Key.H:
+                    FocusSidebar();
+                    args.Handled = true;
+                    return;
+                case Key.L:
+                    FocusList(Diff);
+                    args.Handled = true;
+                    return;
+            }
+        }
+
+        if (args.Source is ToggleButton expander && SidebarSections().Any(section => section.Expander == expander)
+            && args.KeyModifiers == KeyModifiers.None)
+        {
+            var pendingZ = _pendingZExpander == expander;
+            _pendingZExpander = null;
+            switch (args.Key)
+            {
+                case Key.Z:
+                    _pendingZExpander = expander;
+                    args.Handled = true;
+                    break;
+                case Key.A when pendingZ:
+                    expander.IsChecked = expander.IsChecked != true;
+                    UpdateSections();
+                    args.Handled = true;
+                    break;
+                case Key.L or Key.Enter when expander.IsChecked == true:
+                    FocusList(SectionList(expander));
+                    args.Handled = true;
+                    break;
+                case Key.J or Key.K:
+                    var sections = SidebarSections();
+                    var index = Array.FindIndex(sections, section => section.Expander == expander)
+                        + (args.Key == Key.J ? 1 : -1);
+                    if (index >= 0 && index < sections.Length)
+                    {
+                        sections[index].Expander.Focus(NavigationMethod.Directional);
+                    }
+
+                    args.Handled = true;
+                    break;
+            }
         }
     }
 

@@ -23,6 +23,8 @@ public sealed class ReviewServiceTests
                 ("checkout", "git", ["remote", "get-url", var name]) when name == remote => Task.FromResult(url + "\n"),
                 ("checkout", "gh", ["pr", "list", "--repo", var name, ..]) when name == repository =>
                     Task.FromResult("""[{"number":42,"title":"Fix a regression","author":{"login":"dev"},"isDraft":true}]"""),
+                ("checkout", "gh", ["issue", "list", "--repo", var name, ..]) when name == repository =>
+                    Task.FromResult("""[{"number":7,"title":"Crash","author":null,"labels":[{"name":"bug"},{"name":"P1"}]}]"""),
                 ("checkout", "gh", ["pr", "diff", "42", "--repo", var name, "--color", "never"]) when name == repository =>
                     Task.FromResult("--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old text\n+++ new text\n"),
                 _ => throw new AssertFailedException($"Unexpected command in {directory}: {program} {string.Join(' ', args)}"),
@@ -35,6 +37,8 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(repository, workspace.Repository);
         var request = workspace.PullRequests.Single();
         Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true), request);
+        var issue = workspace.Issues.Single();
+        Assert.AreEqual("#7 · [deleted] · bug, P1", issue.Summary);
 
         var diff = await service.LoadDiffAsync(workspace, request.Number, token);
         CollectionAssert.AreEqual(new DiffRow[]
@@ -68,7 +72,7 @@ public sealed class ReviewServiceTests
     public async Task EmptyDiffHasNoRows()
     {
         var service = new ReviewService((_, _, _, _) => Task.FromResult(""));
-        var rows = await service.LoadDiffAsync(new("checkout", "origin", "github.com/org/main", []),
+        var rows = await service.LoadDiffAsync(new("checkout", "origin", "github.com/org/main", [], []),
             42, TestContext.CancellationToken);
         Assert.IsEmpty(rows);
     }

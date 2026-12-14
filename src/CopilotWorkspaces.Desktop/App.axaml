@@ -1,7 +1,55 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             x:Class="CopilotWorkspaces.Desktop.App">
+             x:Class="CopilotWorkspaces.Desktop.App"
+             RequestedThemeVariant="Dark">
+  <!-- base16-ocean, with the darker panel shades from the nvim theme overrides. -->
+  <Application.Resources>
+    <SolidColorBrush x:Key="Base00">#2B303B</SolidColorBrush>
+    <SolidColorBrush x:Key="Base01">#343D46</SolidColorBrush>
+    <SolidColorBrush x:Key="Base02">#4F5B66</SolidColorBrush>
+    <SolidColorBrush x:Key="Base03">#65737E</SolidColorBrush>
+    <SolidColorBrush x:Key="Base04">#A7ADBA</SolidColorBrush>
+    <SolidColorBrush x:Key="Base05">#C0C5CE</SolidColorBrush>
+    <SolidColorBrush x:Key="Base06">#DFE1E8</SolidColorBrush>
+    <SolidColorBrush x:Key="Base07">#EFF1F5</SolidColorBrush>
+    <SolidColorBrush x:Key="Red">#BF616A</SolidColorBrush>
+    <SolidColorBrush x:Key="Orange">#D08770</SolidColorBrush>
+    <SolidColorBrush x:Key="Yellow">#EBCB8B</SolidColorBrush>
+    <SolidColorBrush x:Key="Green">#A3BE8C</SolidColorBrush>
+    <SolidColorBrush x:Key="Cyan">#96B5B4</SolidColorBrush>
+    <SolidColorBrush x:Key="Blue">#8FA1B3</SolidColorBrush>
+    <SolidColorBrush x:Key="Magenta">#B48EAD</SolidColorBrush>
+    <SolidColorBrush x:Key="Accent">#518CC7</SolidColorBrush>
+
+    <SolidColorBrush x:Key="Rail">#1D2027</SolidColorBrush>
+    <SolidColorBrush x:Key="Sidebar">#21252D</SolidColorBrush>
+    <SolidColorBrush x:Key="Float">#252932</SolidColorBrush>
+    <SolidColorBrush x:Key="Line">#1A1D23</SolidColorBrush>
+    <SolidColorBrush x:Key="CursorLine">#323843</SolidColorBrush>
+    <SolidColorBrush x:Key="Visual">#3F5570</SolidColorBrush>
+    <SolidColorBrush x:Key="DiffAdd">#304038</SolidColorBrush>
+    <SolidColorBrush x:Key="DiffDelete">#442F35</SolidColorBrush>
+
+    <FontFamily x:Key="CodeFont">Monaspace Neon NF,Monaspace Neon,Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas</FontFamily>
+  </Application.Resources>
   <Application.Styles>
-    <FluentTheme />
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Dark"
+                               Accent="#518CC7"
+                               RegionColor="#2B303B"
+                               ErrorText="#BF616A"
+                               AltHigh="#2B303B" AltLow="#2B303B" AltMedium="#2B303B"
+                               AltMediumHigh="#2B303B" AltMediumLow="#2B303B"
+                               BaseHigh="#EFF1F5" BaseMediumHigh="#C0C5CE" BaseMedium="#A7ADBA"
+                               BaseMediumLow="#65737E" BaseLow="#343D46"
+                               ChromeAltLow="#C0C5CE" ChromeBlackHigh="#000000" ChromeBlackLow="#C0C5CE"
+                               ChromeBlackMedium="#1D2027" ChromeBlackMediumLow="#1D2027"
+                               ChromeDisabledHigh="#4F5B66" ChromeDisabledLow="#65737E"
+                               ChromeGray="#65737E" ChromeHigh="#4F5B66" ChromeLow="#21252D"
+                               ChromeMedium="#252932" ChromeMediumLow="#2B303B" ChromeWhite="#EFF1F5"
+                               ListLow="#323843" ListMedium="#3F5570" />
+      </FluentTheme.Palettes>
+    </FluentTheme>
   </Application.Styles>
 </Application>

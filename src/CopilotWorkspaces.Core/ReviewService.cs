@@ -9,8 +9,16 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}";
 }
 
+public sealed record Issue(int Number, string Title, string Author, IReadOnlyList<string> Labels)
+{
+    public string Summary => Labels.Count == 0
+        ? $"#{Number} · {Author}"
+        : $"#{Number} · {Author} · {string.Join(", ", Labels)}";
+}
+
 public sealed record ReviewWorkspace(
-    string Directory, string Remote, string Repository, IReadOnlyList<PullRequest> PullRequests);
+    string Directory, string Remote, string Repository,
+    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues);
 
 public enum DiffKind { Context, Header, Added, Removed }
 
@@ -52,14 +60,34 @@ public sealed class ReviewService(RunCommand run)
         var url = (await run(root, "git", ["remote", "get-url", remote], cancellationToken)
             .ConfigureAwait(false)).TrimEnd('\r', '\n');
         var repository = GitHubRepository.ParseRemote(remote, url);
-        var json = await run(root, "gh",
+        var pullRequests = ListPullRequestsAsync(root, repository, cancellationToken);
+        var issues = ListIssuesAsync(root, repository, cancellationToken);
+        await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
+        return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
+    }
+
+    public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
+        string directory, string repository, CancellationToken cancellationToken)
+    {
+        var json = await run(directory, "gh",
             ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft"],
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        var pullRequests = requests.Select(pr => new PullRequest(
-            pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft)).ToArray();
-        return new(root, remote, repository, pullRequests);
+        return requests.Select(pr => new PullRequest(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft))
+            .ToArray();
+    }
+
+    public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
+        string directory, string repository, CancellationToken cancellationToken)
+    {
+        var json = await run(directory, "gh",
+            ["issue", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,labels"],
+            cancellationToken).ConfigureAwait(false);
+        var issues = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueArray)
+            ?? throw new JsonException("GitHub CLI returned no issue list.");
+        return issues.Select(issue => new Issue(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
+            issue.Labels?.Select(label => label.Name).ToArray() ?? [])).ToArray();
     }
 
     public async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
@@ -105,5 +133,14 @@ internal sealed record GitHubPullRequest(
 
 internal sealed record GitHubAuthor([property: JsonPropertyName("login")] string? Login);
 
+internal sealed record GitHubIssue(
+    [property: JsonPropertyName("number")] int Number,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("author")] GitHubAuthor? Author,
+    [property: JsonPropertyName("labels")] GitHubLabel[]? Labels);
+
+internal sealed record GitHubLabel([property: JsonPropertyName("name")] string Name);
+
 [JsonSerializable(typeof(GitHubPullRequest[]))]
+[JsonSerializable(typeof(GitHubIssue[]))]
 internal sealed partial class GitHubJsonContext : JsonSerializerContext;
