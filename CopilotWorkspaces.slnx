@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CopilotWorkspaces.Core/CopilotWorkspaces.Core.csproj" />
+    <Project Path="src/CopilotWorkspaces.Desktop/CopilotWorkspaces.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CopilotWorkspaces.Core.Tests/CopilotWorkspaces.Core.Tests.csproj" />
+  </Folder>
+</Solution>

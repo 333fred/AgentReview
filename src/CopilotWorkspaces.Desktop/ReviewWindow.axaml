@@ -1,0 +1,283 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:core="using:CopilotWorkspaces.Core"
+        x:Class="CopilotWorkspaces.Desktop.ReviewWindow"
+        Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480">
+  <Window.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="Shell">#F1F4F8</SolidColorBrush>
+          <SolidColorBrush x:Key="Surface">#FFFFFF</SolidColorBrush>
+          <SolidColorBrush x:Key="Rail">#E7EDF5</SolidColorBrush>
+          <SolidColorBrush x:Key="Line">#D8E0EB</SolidColorBrush>
+          <SolidColorBrush x:Key="Muted">#52627A</SolidColorBrush>
+          <SolidColorBrush x:Key="Badge">#D5E4FA</SolidColorBrush>
+          <SolidColorBrush x:Key="BadgeInk">#1C427A</SolidColorBrush>
+          <SolidColorBrush x:Key="Added">#14613D</SolidColorBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="Shell">#141A23</SolidColorBrush>
+          <SolidColorBrush x:Key="Surface">#1B2330</SolidColorBrush>
+          <SolidColorBrush x:Key="Rail">#101621</SolidColorBrush>
+          <SolidColorBrush x:Key="Line">#303C4E</SolidColorBrush>
+          <SolidColorBrush x:Key="Muted">#A3B1C6</SolidColorBrush>
+          <SolidColorBrush x:Key="Badge">#293E60</SolidColorBrush>
+          <SolidColorBrush x:Key="BadgeInk">#D5E5FF</SolidColorBrush>
+          <SolidColorBrush x:Key="Added">#76D9AA</SolidColorBrush>
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Window.Resources>
+  <Window.Styles>
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}" />
+    </Style>
+    <Style Selector="TextBlock.eyebrow">
+      <Setter Property="Foreground" Value="{DynamicResource Muted}" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="LetterSpacing" Value="1.2" />
+    </Style>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{DynamicResource Surface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+    </Style>
+    <Style Selector="Border.badge">
+      <Setter Property="Width" Value="34" />
+      <Setter Property="Height" Value="34" />
+      <Setter Property="CornerRadius" Value="9" />
+      <Setter Property="Background" Value="{DynamicResource Badge}" />
+    </Style>
+    <Style Selector="Border.badge TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource BadgeInk}" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="ListBox">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem">
+      <Setter Property="Width" Value="48" />
+      <Setter Property="Height" Value="48" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="CornerRadius" Value="10" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem:selected Border.badge">
+      <Setter Property="BorderBrush" Value="{DynamicResource SystemControlForegroundAccentBrush}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+    <Style Selector="TextBlock.added">
+      <Setter Property="Foreground" Value="{DynamicResource Added}" />
+    </Style>
+    <Style Selector="TextBlock.removed">
+      <Setter Property="Foreground" Value="{DynamicResource SystemControlErrorTextForegroundBrush}" />
+    </Style>
+    <Style Selector="TextBlock.header">
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="ListBox.diff ListBoxItem">
+      <Setter Property="Padding" Value="10,0" />
+      <Setter Property="MinHeight" Value="21" />
+    </Style>
+  </Window.Styles>
+
+  <Grid ColumnDefinitions="64,*" Background="{DynamicResource Shell}">
+    <Border Grid.Column="0" Background="{DynamicResource Rail}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+      <Grid RowDefinitions="Auto,*,Auto" Margin="7,12">
+        <TextBlock Text="CW" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" Margin="0,8,0,20" />
+        <ListBox x:Name="WorkspaceRail" Classes="rail" Grid.Row="1" SelectionChanged="WorkspaceSelectionChanged"
+                 Tapped="WorkspaceTapped"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="core:SavedWorkspace">
+              <Border Classes="badge" ToolTip.Tip="{Binding Name}" AutomationProperties.Name="{Binding Name}">
+                <TextBlock Text="{Binding Icon}" />
+              </Border>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <ToggleButton x:Name="SettingsButton" Grid.Row="2" Click="ToggleSettings" Width="48" Height="42"
+                      HorizontalContentAlignment="Center" ToolTip.Tip="Workspace settings"
+                      AutomationProperties.Name="Workspace settings">
+          <PathIcon Width="19" Height="19">
+            <PathIcon.Data>
+              <GeometryGroup FillRule="NonZero">
+                <RectangleGeometry Rect="2,5,20,2" />
+                <RectangleGeometry Rect="2,11,20,2" />
+                <RectangleGeometry Rect="2,17,20,2" />
+                <RectangleGeometry Rect="6,3,3,6" />
+                <RectangleGeometry Rect="15,9,3,6" />
+                <RectangleGeometry Rect="8,15,3,6" />
+              </GeometryGroup>
+            </PathIcon.Data>
+          </PathIcon>
+        </ToggleButton>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Column="1" x:Name="ReviewPage">
+      <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
+        <StackPanel Spacing="12">
+          <TextBlock Classes="eyebrow" Text="GET STARTED" />
+          <TextBlock Text="Your workspaces" FontSize="28" FontWeight="SemiBold" />
+          <TextBlock x:Name="WelcomeMessage" Classes="muted" TextWrapping="Wrap" Text="Loading saved workspaces..." />
+          <Button Content="Manage repositories" Click="OpenSettings" />
+        </StackPanel>
+      </Border>
+
+      <Grid x:Name="WorkspacePage" RowDefinitions="Auto,3,*,Auto" IsVisible="False">
+        <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="Auto,*,Auto" Margin="16,11" ColumnSpacing="12">
+            <ToggleButton x:Name="SessionsToggle" Click="ToggleSessions" IsChecked="True" Content="Sessions"
+                          ToolTip.Tip="Toggle sessions (Ctrl+B)" AutomationProperties.Name="Toggle sessions pane" />
+            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+              <TextBlock x:Name="WorkspaceTitle" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+              <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+            <Button Grid.Column="2" Content="Refresh reviews" Click="RefreshReviews" VerticalAlignment="Center" />
+          </Grid>
+        </Border>
+
+        <ProgressBar x:Name="Loading" Grid.Row="1" Height="3" Opacity="0" />
+        <Grid Grid.Row="2" ColumnDefinitions="Auto,*">
+          <Border x:Name="SessionsPane" Width="248" Background="{DynamicResource Surface}"
+                  BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
+            <Grid RowDefinitions="Auto,*">
+              <Grid ColumnDefinitions="*,Auto" Margin="16,14,10,8">
+                <TextBlock x:Name="SessionsHeader" Text="SESSIONS" Classes="eyebrow" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Classes="icon" Click="RefreshSessions" ToolTip.Tip="Refresh sessions"
+                        AutomationProperties.Name="Refresh sessions" Padding="6,2" Content="↻" />
+              </Grid>
+              <ListBox x:Name="Sessions" Classes="sessions" Grid.Row="1" Margin="6,0,6,8"
+                       AutomationProperties.Name="Sessions in this workspace">
+                <ListBox.ItemsPanel>
+                  <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="core:CopilotSession">
+                    <Grid ColumnDefinitions="7,*" ColumnSpacing="9" ToolTip.Tip="{Binding Directory}">
+                      <Ellipse Width="7" Height="7" Margin="0,6,0,0" VerticalAlignment="Top"
+                               Fill="{DynamicResource Added}" IsVisible="{Binding IsActive}"
+                               ToolTip.Tip="Running" />
+                      <StackPanel Grid.Column="1" Spacing="2">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11.5"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="SessionsHint" Grid.Row="1" Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Margin="16,4" IsHitTestVisible="False" Text="Loading sessions..." />
+            </Grid>
+          </Border>
+
+          <Grid Grid.Column="1" ColumnDefinitions="245,8,*" Margin="12">
+            <Border Classes="card">
+              <Grid RowDefinitions="Auto,*,Auto">
+                <TextBlock Text="Pull requests" Margin="12,11" FontWeight="SemiBold" />
+                <ListBox x:Name="Requests" Grid.Row="1" SelectionChanged="RequestSelectionChanged"
+                         DoubleTapped="RequestDoubleTapped" Margin="5,0" AutomationProperties.Name="Open pull requests">
+                  <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                  </ListBox.ItemsPanel>
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="core:PullRequest">
+                      <StackPanel Spacing="2">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Summary}" FontSize="12" Classes="muted" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <Button x:Name="OpenDiffButton" Grid.Row="2" Margin="12,9" IsEnabled="False"
+                        Click="OpenDiff" Content="Open diff" ToolTip.Tip="Enter" />
+              </Grid>
+            </Border>
+            <GridSplitter Grid.Column="1" ResizeDirection="Columns" Background="Transparent" />
+            <Border Grid.Column="2" Classes="card">
+              <Grid RowDefinitions="Auto,*">
+                <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="12,11">
+                  <TextBlock x:Name="DiffTitle" Text="Diff" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" />
+                </Border>
+                <ListBox x:Name="Diff" Classes="diff" Grid.Row="1" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                         AutomationProperties.Name="Pull request diff">
+                  <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                  </ListBox.ItemsPanel>
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="core:DiffRow">
+                      <TextBlock Text="{Binding Text}" FontFamily="Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"
+                                 Classes.added="{Binding IsAdded}" Classes.removed="{Binding IsRemoved}"
+                                 Classes.header="{Binding IsHeader}" FontSize="13" LineHeight="21" />
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock x:Name="DiffHint" Grid.Row="1" Classes="muted" Text="Select a pull request and open its diff."
+                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              </Grid>
+            </Border>
+          </Grid>
+        </Grid>
+        <Border Grid.Row="3" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"
+                Background="{DynamicResource Surface}" Padding="14,8">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <TextBlock x:Name="Status" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
+            <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="j/k move · gg/G jump" />
+          </Grid>
+        </Border>
+      </Grid>
+    </Grid>
+
+    <Grid Grid.Column="1" x:Name="SettingsPage" IsVisible="False" RowDefinitions="Auto,*,Auto" Margin="28,22">
+      <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,18">
+        <StackPanel Spacing="5">
+          <TextBlock Classes="eyebrow" Text="PREFERENCES" />
+          <TextBlock Text="Workspace settings" FontSize="28" FontWeight="SemiBold" />
+          <TextBlock Classes="muted" Text="Manage the local repositories in your workspace rail." />
+        </StackPanel>
+        <Button Grid.Column="1" VerticalAlignment="Center" Content="Done" Click="CloseSettings" />
+      </Grid>
+      <Border Grid.Row="1" Classes="card" Padding="18" HorizontalAlignment="Stretch">
+        <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Text="Saved repositories" FontWeight="SemiBold" FontSize="16" VerticalAlignment="Center" />
+            <Button x:Name="AddRepositoryButton" Grid.Column="1" Content="Add repository..." Classes="accent" Click="AddRepository" />
+          </Grid>
+          <ListBox x:Name="SavedRepositories" Grid.Row="1" SelectionChanged="SavedRepositorySelectionChanged"
+                   AutomationProperties.Name="Saved repositories">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="core:SavedWorkspace">
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                  <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
+                  <StackPanel Grid.Column="1" Spacing="2">
+                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding Directory}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <TextBlock x:Name="SavedRepositoriesHint" Grid.Row="1" Classes="muted" Text="No saved repositories yet."
+                     HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+          <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+            <TextBox x:Name="RepositoryName" PlaceholderText="Workspace name" AutomationProperties.Name="Workspace name" />
+            <Button x:Name="RenameRepositoryButton" Grid.Column="1" Content="Save name" Click="RenameRepository" />
+            <Button x:Name="RemoveRepositoryButton" Grid.Column="2" Content="Remove" Click="RemoveRepository"
+                    ToolTip.Tip="Remove from the app without changing the checkout" />
+          </Grid>
+        </Grid>
+      </Border>
+      <TextBlock x:Name="SettingsStatus" Grid.Row="2" Margin="0,12,0,0" Classes="muted" TextWrapping="Wrap"
+                 AutomationProperties.LiveSetting="Polite" />
+    </Grid>
+  </Grid>
+</Window>

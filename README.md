@@ -1,0 +1,7 @@
+# Copilot Workspaces
+
+A keyboard-first desktop workspace for reviewing changes and working with Copilot. The first slice opens local Git checkouts, lists open GitHub pull requests from `upstream` (or `origin` if there is no `upstream`), and displays a read-only diff.
+
+Requires the .NET 11 SDK, Git, and an authenticated GitHub CLI (`gh auth login`). Run `dotnet run --project src/CopilotWorkspaces.Desktop` and manage saved checkouts in Settings, or pass `-- <checkout-path>` to add and open one. Use `j`/`k` to move, `gg`/`G` to jump to the ends, `Enter` to open a diff, and `Ctrl+B` to toggle the Sessions pane. The pane lists the Copilot CLI sessions that ran in the workspace's checkout or its linked worktrees, with running sessions first.
+
+For a Native AOT build, run `dotnet publish src/CopilotWorkspaces.Desktop -c Release -r <runtime-id>` on the target OS with its native build toolchain installed.
