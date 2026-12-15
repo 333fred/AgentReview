@@ -62,4 +62,27 @@ public sealed class EditorModelTests
         Assert.AreEqual(1, projected.Single(row => row.Left == "old").LeftNumber);
         Assert.AreEqual(1, projected.Single(row => row.Right == "new").RightNumber);
     }
+
+    [TestMethod]
+    public void ExpandToFileFillsUnchangedLinesAroundHunksWithBothSidesNumbered()
+    {
+        var hunks = DiffProjection.Split(DiffProjection.Parse(
+            "diff --git a/f b/f\n@@ -2 +2,2 @@\n-two\n+TWO\n+inserted\n@@ -5 +5,0 @@\n-five\n"));
+        var expanded = DiffProjection.ExpandToFile(hunks, "one\r\nTWO\r\ninserted\r\nthree\r\nfour\r\nsix\r\n");
+
+        Assert.IsNotNull(expanded);
+        CollectionAssert.AreEqual(new (int?, string, int?)[]
+        {
+            (1, "one", 1), (2, "TWO", 2), (null, "inserted", 3), (3, "three", 4),
+            (4, "four", 5), (5, "", null), (6, "six", 6),
+        }, expanded.Select(line => (line.LeftNumber, line.Right, line.RightNumber)).ToArray());
+        Assert.IsFalse(expanded.Any(line => line.IsHeader));
+    }
+
+    [TestMethod]
+    public void ExpandToFileRejectsAHeadThatDoesNotMatchThePatch()
+    {
+        var hunks = DiffProjection.Split(DiffProjection.Parse("@@ -2 +2 @@\n-old\n+new\n"));
+        Assert.IsNull(DiffProjection.ExpandToFile(hunks, "one\nsomething else\n"));
+    }
 }

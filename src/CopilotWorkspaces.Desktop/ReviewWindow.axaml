@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:core="using:CopilotWorkspaces.Core"
+        xmlns:desktop="using:CopilotWorkspaces.Desktop"
         xmlns:editor="using:CopilotWorkspaces.Desktop.Editor"
         x:Class="CopilotWorkspaces.Desktop.ReviewWindow"
         Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480"
@@ -370,7 +371,7 @@
 
         <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
           <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="Auto,*,Auto" Margin="8,7" ColumnSpacing="8">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="8,7" ColumnSpacing="8">
               <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
                             ToolTip.Tip="Toggle sidebar (Ctrl+B)" AutomationProperties.Name="Toggle sidebar">
                 <PathIcon Width="16" Height="16">
@@ -387,20 +388,45 @@
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
               <TextBlock x:Name="ChatTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
-              <ToggleButton x:Name="PrototypeToggle" Grid.Column="2" Content="Editor lab"
+              <Button x:Name="EnableRoslynButton" Grid.Column="2" IsVisible="False"
+                      Content="Trust checkout for C# highlighting" Click="EnableRoslyn"
+                      ToolTip.Tip="Roslyn loads local projects, which can run code. Enable only for a trusted checkout." />
+              <ToggleButton x:Name="PrototypeToggle" Grid.Column="3" Content="Editor lab"
                             Click="ToggleEditorPrototype" ToolTip.Tip="Open the native composition prototype" />
             </Grid>
           </Border>
 
           <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
           <Panel Grid.Row="2">
-            <Panel x:Name="DiffPane">
-              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
-                <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
-              </ScrollViewer>
-              <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a pull request or Copilot session from the sidebar."
-                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-            </Panel>
+            <Grid x:Name="DiffPane" ColumnDefinitions="Auto,*">
+              <Border x:Name="ReviewBrowser" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
+                      BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+                <Grid Margin="8" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="6">
+                  <TextBlock Classes="eyebrow" Text="CHANGED FILES" Margin="4,2" />
+                  <TextBox x:Name="ReviewFileSearch" Grid.Row="1" PlaceholderText="Search by path"
+                           AutomationProperties.Name="Search changed files" TextChanged="ReviewFileSearchChanged" />
+                  <ListBox x:Name="ReviewFiles" Classes="side" Grid.Row="2" Tapped="ReviewFileTapped"
+                           AutomationProperties.Name="Pull request overview and changed files">
+                    <ListBox.ItemTemplate>
+                      <DataTemplate x:DataType="desktop:ReviewBrowserItem">
+                        <TextBlock Text="{Binding Label}" ToolTip.Tip="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                      </DataTemplate>
+                    </ListBox.ItemTemplate>
+                  </ListBox>
+                  <TextBlock x:Name="ReviewFilesHint" Grid.Row="3" Classes="muted" FontSize="12"
+                             TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                </Grid>
+              </Border>
+              <Panel Grid.Column="1">
+                <editor:ReviewOverviewView x:Name="ReviewOverview" />
+                <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+                              IsVisible="False">
+                  <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
+                </ScrollViewer>
+                <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a pull request or Copilot session from the sidebar."
+                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              </Panel>
+            </Grid>
             <Panel x:Name="ChatPane" IsVisible="False">
               <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
                 <editor:DocumentSurface x:Name="Chat" AutomationProperties.Name="Read-only Copilot transcript" />

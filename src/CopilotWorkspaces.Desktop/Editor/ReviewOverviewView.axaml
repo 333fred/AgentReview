@@ -1,0 +1,128 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="CopilotWorkspaces.Desktop.Editor.ReviewOverviewView">
+  <UserControl.Styles>
+    <Style Selector="SelectableTextBlock.markdown">
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
+    </Style>
+    <Style Selector="SelectableTextBlock.markdown.heading">
+      <Setter Property="Foreground" Value="{StaticResource Base06}" />
+    </Style>
+    <Style Selector="SelectableTextBlock.markdown.code">
+      <Setter Property="FontFamily" Value="{StaticResource CodeFont}" />
+    </Style>
+    <Style Selector="Border.markdown-code">
+      <Setter Property="Background" Value="{StaticResource Sidebar}" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Padding" Value="10,8" />
+    </Style>
+    <Style Selector="Border.markdown-quote">
+      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+      <Setter Property="BorderThickness" Value="3,0,0,0" />
+      <Setter Property="Padding" Value="10,0,0,0" />
+    </Style>
+    <Style Selector="Border.markdown-rule">
+      <Setter Property="Background" Value="{StaticResource Base02}" />
+      <Setter Property="Height" Value="1" />
+    </Style>
+    <Style Selector="Border.markdown-cell">
+      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+      <Setter Property="BorderThickness" Value="0,0,1,1" />
+      <Setter Property="Padding" Value="8,5" />
+    </Style>
+    <Style Selector="Border.markdown-cell.header">
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+    </Style>
+    <Style Selector="Border.markdown-table">
+      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+      <Setter Property="BorderThickness" Value="1,1,0,0" />
+    </Style>
+    <Style Selector="Border.comment">
+      <Setter Property="BoxShadow" Value="0 2 8 0 #59000000" />
+    </Style>
+    <Style Selector="Border.comment-header">
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+      <Setter Property="CornerRadius" Value="7,7,0,0" />
+      <Setter Property="Padding" Value="14,8" />
+    </Style>
+  </UserControl.Styles>
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <Grid Margin="28,22" RowDefinitions="Auto,Auto,*" RowSpacing="16" MaxWidth="1120"
+          HorizontalAlignment="Center">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+        <StackPanel Spacing="8">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Border x:Name="StatePill" Background="{StaticResource Green}" CornerRadius="12" Padding="9,3">
+              <SelectableTextBlock x:Name="StateText" Foreground="{StaticResource Rail}"
+                                   FontWeight="SemiBold" FontSize="12" />
+            </Border>
+            <SelectableTextBlock x:Name="RepositoryText" Classes="muted" VerticalAlignment="Center" />
+          </StackPanel>
+          <SelectableTextBlock x:Name="TitleText" FontSize="25" FontWeight="SemiBold"
+                               Foreground="{StaticResource Base06}" TextWrapping="Wrap" />
+          <SelectableTextBlock x:Name="BranchText" Foreground="{StaticResource Base04}" TextWrapping="Wrap" />
+        </StackPanel>
+      </Grid>
+
+      <Border Grid.Row="1" Classes="card" Padding="16">
+        <Grid RowDefinitions="Auto,Auto" RowSpacing="14">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Spacing="3">
+              <TextBlock Text="Review readiness" FontSize="16" FontWeight="SemiBold"
+                         Foreground="{StaticResource Base06}" />
+              <SelectableTextBlock x:Name="ReadinessText" Classes="muted" TextWrapping="Wrap" />
+            </StackPanel>
+            <SelectableTextBlock x:Name="ReviewDecisionText" Grid.Column="1" VerticalAlignment="Center"
+                                 FontWeight="SemiBold" Foreground="{StaticResource Base06}" TextWrapping="Wrap" />
+          </Grid>
+          <Grid Grid.Row="1" ColumnDefinitions="*,*,*" ColumnSpacing="16">
+            <StackPanel Spacing="3">
+              <TextBlock Text="Checks" Classes="eyebrow" />
+              <SelectableTextBlock x:Name="ChecksSummary" Foreground="{StaticResource Base06}" TextWrapping="Wrap" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Spacing="3">
+              <TextBlock Text="Conversation" Classes="eyebrow" />
+              <SelectableTextBlock x:Name="ConversationSummary" Foreground="{StaticResource Base06}" TextWrapping="Wrap" />
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="3">
+              <TextBlock Text="Approvals" Classes="eyebrow" />
+              <SelectableTextBlock x:Name="ApprovalsSummary" Foreground="{StaticResource Base06}" TextWrapping="Wrap" />
+            </StackPanel>
+          </Grid>
+        </Grid>
+      </Border>
+
+      <Grid Grid.Row="2" ColumnDefinitions="*,250" ColumnSpacing="16">
+        <StackPanel Spacing="16">
+          <Border Classes="card" Padding="16">
+            <StackPanel Spacing="10">
+              <TextBlock Text="Description" FontSize="16" FontWeight="SemiBold"
+                         Foreground="{StaticResource Base06}" />
+              <ContentControl x:Name="DescriptionBody" HorizontalContentAlignment="Stretch" />
+            </StackPanel>
+          </Border>
+          <StackPanel Spacing="8">
+            <TextBlock Text="Activity" FontSize="16" FontWeight="SemiBold"
+                       Foreground="{StaticResource Base06}" />
+            <StackPanel x:Name="ActivityItems" Spacing="12" />
+          </StackPanel>
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Spacing="14">
+          <StackPanel Spacing="8">
+            <TextBlock Text="Reviewers" Classes="eyebrow" />
+            <StackPanel x:Name="ReviewerItems" Spacing="8" />
+          </StackPanel>
+          <StackPanel Spacing="8">
+            <TextBlock Text="Labels" Classes="eyebrow" />
+            <WrapPanel x:Name="LabelItems" />
+          </StackPanel>
+          <StackPanel Spacing="8">
+            <TextBlock Text="Checks" Classes="eyebrow" />
+            <StackPanel x:Name="CheckItems" Spacing="8" />
+          </StackPanel>
+        </StackPanel>
+      </Grid>
+    </Grid>
+  </ScrollViewer>
+</UserControl>

@@ -110,6 +110,78 @@ public static partial class DiffProjection
         }
     }
 
+    /// <summary>
+    /// Fills the unchanged text around a file's hunks from its head revision, dropping hunk markers.
+    /// Returns null when the patch doesn't match <paramref name="head"/>, so callers can keep the hunks.
+    /// </summary>
+    public static IReadOnlyList<ProjectedDiffLine>? ExpandToFile(
+        IReadOnlyList<ProjectedDiffLine> lines, string head, CancellationToken cancellationToken = default)
+    {
+        var headLines = new List<string>();
+        using (var reader = new StringReader(head))
+        {
+            while (reader.ReadLine() is { } line)
+            {
+                headLines.Add(line);
+            }
+        }
+
+        var result = new List<ProjectedDiffLine>(Math.Max(lines.Count, headLines.Count));
+        var nextLeft = 1;
+        var nextRight = 1;
+        foreach (var line in lines)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (line.IsHeader)
+            {
+                continue;
+            }
+
+            if (line.RightNumber is { } right)
+            {
+                if (right < nextRight || right > headLines.Count || headLines[right - 1] != line.Right)
+                {
+                    return null;
+                }
+
+                Fill(right);
+            }
+            else if (line.LeftNumber is { } leftOnly)
+            {
+                Fill(nextRight + Math.Max(0, leftOnly - nextLeft));
+            }
+
+            if (line.LeftNumber is { } left)
+            {
+                if (left != nextLeft)
+                {
+                    return null;
+                }
+
+                nextLeft = left + 1;
+            }
+
+            if (line.RightNumber is { } added)
+            {
+                nextRight = added + 1;
+            }
+
+            result.Add(line);
+        }
+
+        Fill(headLines.Count + 1);
+        return result;
+
+        void Fill(int untilRight)
+        {
+            for (; nextRight < untilRight && nextRight <= headLines.Count; nextRight++, nextLeft++)
+            {
+                var text = headLines[nextRight - 1];
+                result.Add(new(text, text, nextLeft, nextRight, DiffKind.Context, DiffKind.Context));
+            }
+        }
+    }
+
     [GeneratedRegex(@"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")]
     private static partial Regex HunkHeader();
 }

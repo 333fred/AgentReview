@@ -44,7 +44,7 @@ public sealed partial class EditorPrototype : UserControl
         _metrics.Tick += (_, _) => Metrics.Text =
             $"{Surface.RenderedLines} visible lines / {Surface.CachedLines} cached";
         _conversation.Add(new ProseBlock("LOCAL DEMO / no agent connection",
-            "Code, diffs, review notes and conversations share this viewport. Select lines with the mouse or Shift+J/K, "
+            "Code, diffs, review notes and conversations share this viewport. Drag to select text or use Shift+J/K to select lines, "
             + "copy with Ctrl+C, and collapse a block by clicking its header or pressing za. "
             + "Enter or i focuses an editable draft; Escape returns to document navigation. "
             + "Stream demo produces local sample output while you browse. Neovim and AHP are not connected."));

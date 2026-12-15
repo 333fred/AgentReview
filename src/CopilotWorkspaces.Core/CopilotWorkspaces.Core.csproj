@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CopilotWorkspaces.Core.Tests" />
+    <InternalsVisibleTo Include="CopilotWorkspaces.Desktop" />
   </ItemGroup>
 </Project>

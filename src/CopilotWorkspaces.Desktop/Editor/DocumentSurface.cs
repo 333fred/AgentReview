@@ -8,6 +8,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
+using Avalonia.Utilities;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
 
@@ -33,6 +34,17 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private static readonly IBrush SelectionBrush = Brush.Parse("#3F5570");
     private static readonly IBrush AddedBrush = Brush.Parse("#304038");
     private static readonly IBrush RemovedBrush = Brush.Parse("#442F35");
+    private static readonly IReadOnlyDictionary<SyntaxKind, IBrush> SyntaxBrushes = new Dictionary<SyntaxKind, IBrush>
+    {
+        [SyntaxKind.Comment] = Brush.Parse("#83929F"),
+        [SyntaxKind.Keyword] = Brush.Parse("#B48EAD"),
+        [SyntaxKind.String] = Brush.Parse("#A3BE8C"),
+        [SyntaxKind.Number] = Brush.Parse("#D08770"),
+        [SyntaxKind.Type] = Brush.Parse("#EBCB8B"),
+        [SyntaxKind.Function] = Brush.Parse("#8FA1B3"),
+        [SyntaxKind.Property] = Brush.Parse("#96B5B4"),
+        [SyntaxKind.Constant] = Brush.Parse("#D08770"),
+    };
     private static readonly Pen BorderPen = new(Brush.Parse("#1A1D23"));
     private readonly Typeface _codeFont = new(new FontFamily(
         "Monaspace Neon NF,Monaspace Neon,Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"));
@@ -50,8 +62,9 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private Position _anchor;
     private int _cursorColumn;
     private int _anchorColumn;
-    private bool _textSelection;
-    private bool _showCursorHighlight = true;
+    private SelectionMode _selectionMode;
+    private int? _diffSelectionSide;
+    private bool _showKeyboardCursor;
     private bool _dragging;
     private bool _pendingG;
     private bool _pendingZ;
@@ -69,7 +82,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 e.Handled = true;
             }
         }, RoutingStrategies.Tunnel);
-        AutomationProperties.SetName(this, "Composite document. Read-only text with line selection; Enter edits drafts.");
+        AutomationProperties.SetName(this, "Composite document. Selectable read-only text; Enter edits drafts.");
         using var sample = CreateText("M", ForegroundBrush);
         _characterWidth = sample.Width;
     }
@@ -115,14 +128,16 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var selectionBlock = _anchor.Block < _blocks.Count ? _blocks[_anchor.Block] : null;
         var cursorRow = _cursor.Row;
         var anchorRow = _anchor.Row;
+        var preserveRows = preservePosition && _selectionMode == SelectionMode.Rows;
         ClearLayouts();
         _roots = blocks;
         _blocks = blocks.Any(block => block is ActivityBlock) ? VisibleBlocks(blocks).ToArray() : blocks;
         _cursor = _anchor = default;
-        _textSelection = false;
+        _selectionMode = SelectionMode.None;
+        _dragging = false;
         if (!preservePosition)
         {
-            _showCursorHighlight = blocks.Count > 0 && blocks[0].Transcript is null;
+            _showKeyboardCursor = false;
         }
 
         _offset = default;
@@ -156,6 +171,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (preservePosition && selectionBlock is not null && IndexOf(selectionBlock) is var anchorIndex && anchorIndex >= 0)
         {
             _anchor = new(anchorIndex, Math.Min(anchorRow, LastRow(anchorIndex)));
+            if (preserveRows && cursorBlock is not null && IndexOf(cursorBlock) >= 0)
+            {
+                _selectionMode = SelectionMode.Rows;
+            }
         }
     }
 
@@ -208,7 +227,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (cursor.Block >= 0 && cursor.Block < _blocks.Count)
         {
             _cursor = _anchor = new(cursor.Block, Math.Clamp(cursor.Row, 0, LastRow(cursor.Block)));
-            _textSelection = false;
+            _selectionMode = SelectionMode.None;
             RevealCursor();
         }
     }
@@ -219,7 +238,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (index >= 0)
         {
             _cursor = _anchor = new(index, 0);
-            _textSelection = false;
+            _selectionMode = SelectionMode.None;
             Offset = new(Offset.X, _heights.GetTop(index));
             InvalidateVisual();
         }
@@ -227,7 +246,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     public string GetSelectedText()
     {
-        if (_blocks.Count == 0)
+        if (_blocks.Count == 0 || _selectionMode == SelectionMode.None)
         {
             return "";
         }
@@ -239,18 +258,24 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         {
             var block = _blocks[b];
             var first = b == start.Block ? start.Row : 0;
-            var last = b == end.Block ? end.Row : block.RowCount - 1;
+            var last = b == end.Block ? end.Row : LastRow(b);
             for (var row = first; row <= last; row++)
             {
+                var position = new Position(b, row);
+                var line = _selectionMode == SelectionMode.Text ? SelectionText(position) : block.GetRow(row);
+                if (line is null)
+                {
+                    continue;
+                }
+
                 if (!firstRow)
                 {
                     text.AppendLine();
                 }
 
-                var line = block.GetRow(row);
-                if (_textSelection)
+                if (_selectionMode == SelectionMode.Text)
                 {
-                    var (left, right) = SelectedColumns(new(b, row), line.Length);
+                    var (left, right) = SelectedColumns(position, line.Length);
                     text.Append(line.AsSpan(left, right - left));
                 }
                 else
@@ -274,12 +299,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         _viewport = size;
         if (widthChanged)
         {
-            foreach (var layout in _proseLayouts.Values)
-            {
-                layout.Dispose();
-            }
-
-            _proseLayouts.Clear();
+            ClearLayouts();
             RebuildHeights(invalidate: false);
         }
 
@@ -423,6 +443,13 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             title.Draw(context, new Point(x + 12, section.Y + titleInset));
         }
 
+        if (_showKeyboardCursor && _selectionMode == SelectionMode.None && index == _cursor.Block)
+        {
+            var rowTop = block.IsCollapsed || block is ActivityBlock ? 0
+                : BodyOffset(block) + (block is DiffBlock diffBlock ? DiffTops(diffBlock)[_cursor.Row] : _cursor.Row) * LineHeight;
+            context.FillRectangle(AccentBrush, new Rect(x, section.Y + rowTop, 2, LineHeight));
+        }
+
         if (block.IsCollapsed)
         {
             return;
@@ -438,7 +465,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 }
 
                 var origin = new Point(x + ProseInset(block), bodyTop + (HasFrame(block) ? 6 : 0));
-                if (_textSelection)
+                if (_selectionMode == SelectionMode.Text)
                 {
                     var (start, end) = SelectedColumns(new(index, 0), proseBlock.Document.TextLength);
                     DrawTextHighlight(context, prose, origin, start, end);
@@ -459,46 +486,69 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 });
                 break;
             case DiffBlock diff:
-                DrawRows(diff.RowCount, (row, rowY) =>
+                var tops = DiffTops(diff);
+                var half = width / 2;
+                var sideColumns = DiffColumns(diff, Viewport.Width);
+                var fullColumns = DiffFullColumns(diff, Viewport.Width);
+                var firstRow = RowAtVisualLine(tops, (int)Math.Floor(-bodyTop / LineHeight));
+                for (var row = firstRow; row < diff.RowCount && bodyTop + tops[row] * LineHeight < Bounds.Height; row++)
                 {
-                    var half = width / 2;
+                    var rowY = bodyTop + tops[row] * LineHeight;
+                    var rowHeight = (tops[row + 1] - tops[row]) * LineHeight;
+                    RenderedLines++;
                     if (diff.Lines.Count == 0 || diff.Lines[row].IsHeader)
                     {
-                        DrawSelection(row, rowY);
-                        DrawLine(row, 0, diff.GetRow(row), Padding + 12, rowY,
-                            new Rect(Padding + 1, rowY, width - 2, LineHeight));
-                        return;
+                        if (IsSelected(index, row))
+                        {
+                            context.FillRectangle(SelectionBrush, new Rect(x + 1, rowY, width - 2, rowHeight));
+                        }
+
+                        var header = diff.GetRow(row);
+                        var segmentY = rowY;
+                        foreach (var (start, length) in TextWrap.Segments(header, fullColumns))
+                        {
+                            DrawLine(row, -1, header.Substring(start, length), x + 12, segmentY,
+                                new Rect(x + 1, segmentY, width - 2, LineHeight), start, header.Length);
+                            segmentY += LineHeight;
+                        }
+
+                        continue;
                     }
 
                     var line = diff.Lines[row];
-                    DrawSide(line.Left, line.LeftNumber, line.LeftKind, 0, Padding);
-                    DrawSide(line.Right, line.RightNumber, line.RightKind, 1, Padding + half);
-                    context.DrawLine(BorderPen, new Point(Padding + half, rowY),
-                        new Point(Padding + half, rowY + LineHeight));
-                    void DrawSide(string text, int? number, DiffKind kind, int side, double x)
+                    DrawSide(line.Left, line.LeftNumber, line.LeftKind, 0, x);
+                    DrawSide(line.Right, line.RightNumber, line.RightKind, 1, x + half);
+                    context.DrawLine(BorderPen, new Point(x + half, rowY), new Point(x + half, rowY + rowHeight));
+                    void DrawSide(string text, int? number, DiffKind kind, int side, double sideX)
                     {
                         if (kind is DiffKind.Added or DiffKind.Removed)
                         {
                             context.FillRectangle(kind == DiffKind.Added ? AddedBrush : RemovedBrush,
-                                new Rect(x + 1, rowY, half - 2, LineHeight));
+                                new Rect(sideX + 1, rowY, half - 2, rowHeight));
                         }
 
                         if (IsSelected(index, row))
                         {
-                            context.FillRectangle(SelectionBrush, new Rect(x + 1, rowY, half - 2, LineHeight));
+                            context.FillRectangle(SelectionBrush, new Rect(sideX + 1, rowY, half - 2, rowHeight));
                         }
 
                         if (number.HasValue)
                         {
-                            DrawNumber(number.Value, x, rowY);
+                            DrawNumber(number.Value, sideX, rowY);
                         }
 
-                        var start = Math.Min(text.Length, Math.Max(0, (int)(Offset.X / _characterWidth) - 2));
-                        DrawLine(row, side, text.Substring(start, Math.Min(WindowCharacters, text.Length - start)),
-                            x + Gutter + start * _characterWidth - Offset.X, rowY,
-                            new Rect(x + Gutter, rowY, Math.Max(0, half - Gutter - 2), LineHeight), start);
+                        var syntax = (side == 0 ? diff.Highlight?.Left : diff.Highlight?.Right)?.GetValueOrDefault(row);
+                        var segmentY = rowY;
+                        foreach (var (start, length) in TextWrap.Segments(text, sideColumns))
+                        {
+                            DrawLine(row, side, text.Substring(start, length), sideX + Gutter, segmentY,
+                                new Rect(sideX + Gutter, segmentY, Math.Max(0, half - Gutter - 2), LineHeight), start,
+                                text.Length, syntax);
+                            segmentY += LineHeight;
+                        }
                     }
-                });
+                }
+
                 break;
         }
 
@@ -527,28 +577,58 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
-        void DrawLine(int row, int side, string text, double x, double rowY, Rect clip, int start = 0, int codeLength = 0)
+        void DrawLine(int row, int side, string text, double x, double rowY, Rect clip,
+            int start = 0, int lineLength = 0, IReadOnlyList<SyntaxSpan>? syntax = null)
         {
             var key = (index, row, side, start);
             used.Add(key);
             if (!_lineLayouts.TryGetValue(key, out var layout))
             {
-                layout = CreateText(text.Replace("\t", "    "), ForegroundBrush);
+                layout = CreateText(text.Replace("\t", "    "), ForegroundBrush,
+                    styles: syntax is { Count: > 0 } ? SyntaxStyles(text, start, syntax) : null);
                 _lineLayouts.Add(key, layout);
             }
 
             using (context.PushClip(clip))
             {
                 var origin = new Point(x, rowY);
-                if (_textSelection && codeLength > 0)
+                if (_selectionMode == SelectionMode.Text && lineLength > 0
+                    && (block is not DiffBlock || (_diffSelectionSide is { } selectedSide
+                        ? index == _anchor.Block && side == selectedSide
+                        : new Position(index, row) == _anchor)))
                 {
-                    var (left, right) = SelectedColumns(new(index, row), codeLength);
+                    var (left, right) = SelectedColumns(new(index, row), lineLength);
                     DrawTextHighlight(context, layout, origin, DisplayColumn(text, left - start), DisplayColumn(text, right - start));
                 }
 
                 layout.Draw(context, origin);
             }
         }
+    }
+
+    internal void RefreshSyntaxHighlighting()
+    {
+        ClearLayouts();
+        InvalidateVisual();
+    }
+
+    private List<ValueSpan<TextRunProperties>> SyntaxStyles(string text, int start, IReadOnlyList<SyntaxSpan> syntax)
+    {
+        var styles = new List<ValueSpan<TextRunProperties>>();
+        var previous = 0;
+        foreach (var span in syntax.OrderBy(span => span.Start))
+        {
+            var first = Math.Max(previous, DisplayColumn(text, span.Start - start));
+            var end = DisplayColumn(text, span.Start + span.Length - start);
+            if (end > first)
+            {
+                styles.Add(new(first, end - first,
+                    new GenericTextRunProperties(_codeFont, 13, foregroundBrush: SyntaxBrushes[span.Kind])));
+                previous = end;
+            }
+        }
+
+        return styles;
     }
 
     private (int Start, string Text, int LineLength) CodeWindow(CodeBlock code, int row)
@@ -575,43 +655,102 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var section = GetSectionBounds(position.Block);
         var x = section.X;
         var y = point.Y - section.Y - BodyOffset(block);
-        if (block is ProseBlock prose && _proseLayouts.TryGetValue(block, out var layout))
+        if (block is ProseBlock prose)
         {
-            var hit = layout.HitTestPoint(new Point(point.X - x - ProseInset(block), y));
-            return Math.Clamp(hit.TextPosition, 0, prose.Document.TextLength);
+            var relativePoint = new Point(point.X - x - ProseInset(block), y - (HasFrame(block) ? 6 : 0));
+            if (_proseLayouts.TryGetValue(block, out var layout))
+            {
+                return layout.HitTestPoint(relativePoint).TextPosition;
+            }
+
+            using var temporary = CreateText(prose.Document.Text, ForegroundBrush,
+                ProseWidth(block, Viewport.Width), wrap: true, prose: true);
+            return temporary.HitTestPoint(relativePoint).TextPosition;
         }
 
-        if (block is CodeBlock code && !block.IsCollapsed)
+        if (block is DiffBlock diff)
         {
-            var (start, text, _) = CodeWindow(code, position.Row);
-            var relativePoint = new Point(
-                point.X - x - Gutter - start * _characterWidth + Offset.X, y - position.Row * LineHeight);
-            int display;
-            if (_lineLayouts.TryGetValue((position.Block, position.Row, 0, start), out var cached))
+            var side = _diffSelectionSide;
+            var text = SelectionText(position);
+            if (text is null)
             {
-                display = cached.HitTestPoint(relativePoint).TextPosition;
-            }
-            else
-            {
-                using var temporary = CreateText(text.Replace("\t", "    "), ForegroundBrush);
-                display = temporary.HitTestPoint(relativePoint).TextPosition;
+                return 0;
             }
 
-            for (var i = 0; i < text.Length; i++)
+            var relativeY = y - DiffTops(diff)[position.Row] * LineHeight;
+            var columns = side.HasValue ? DiffColumns(diff, Viewport.Width) : DiffFullColumns(diff, Viewport.Width);
+            var segments = TextWrap.Segments(text, columns);
+            if (relativeY >= segments.Count * LineHeight)
             {
-                var width = text[i] == '\t' ? 4 : 1;
-                if (display < width)
-                {
-                    return start + i + (display >= 2 ? 1 : 0);
-                }
-
-                display -= width;
+                return text.Length;
             }
 
-            return start + text.Length;
+            var visualLine = Math.Max(0, (int)Math.Floor(relativeY / LineHeight));
+            var (start, length) = segments[visualLine];
+            var inset = side.HasValue ? Gutter + side.Value * section.Width / 2 : 12;
+            return HitLineColumn(position, side ?? -1, start, text.Substring(start, length), point.X - x - inset);
         }
 
-        return point.X <= x ? 0 : block.GetRow(position.Row).Length;
+        var (codeStart, codeText, _) = CodeWindow((CodeBlock)block, position.Row);
+        return HitLineColumn(position, 0, codeStart, codeText,
+            point.X - x - Gutter - codeStart * _characterWidth + Offset.X);
+    }
+
+    private int HitLineColumn(Position position, int side, int start, string text, double x)
+    {
+        var point = new Point(x, LineHeight / 2);
+        int display;
+        if (_lineLayouts.TryGetValue((position.Block, position.Row, side, start), out var layout))
+        {
+            display = layout.HitTestPoint(point).TextPosition;
+        }
+        else
+        {
+            using var temporary = CreateText(text.Replace("\t", "    "), ForegroundBrush);
+            display = temporary.HitTestPoint(point).TextPosition;
+        }
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var width = text[i] == '\t' ? TextWrap.TabWidth : 1;
+            if (display < width)
+            {
+                return start + i + (display >= 2 ? 1 : 0);
+            }
+
+            display -= width;
+        }
+
+        return start + text.Length;
+    }
+
+    private string? SelectionText(Position position)
+    {
+        var block = _blocks[position.Block];
+        if (block.IsCollapsed)
+        {
+            return null;
+        }
+
+        if (block is DiffBlock diff)
+        {
+            if (_anchor.Block != position.Block)
+            {
+                return null;
+            }
+
+            if (_diffSelectionSide is not { } side)
+            {
+                return position == _anchor ? diff.GetRow(position.Row) : null;
+            }
+
+            var line = diff.Lines[position.Row];
+            return line.IsHeader ? null : side == 0
+                ? (line.LeftNumber.HasValue ? line.Left : null)
+                : (line.RightNumber.HasValue ? line.Right : null);
+        }
+
+        return block is CodeBlock or ProseBlock ? block.GetRow(position.Row) : null;
     }
 
     private (int Start, int End) SelectedColumns(Position position, int length)
@@ -638,7 +777,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var column = 0;
         foreach (var character in text.AsSpan(0, Math.Clamp(sourceColumn, 0, text.Length)))
         {
-            column += character == '\t' ? 4 : 1;
+            column += character == '\t' ? TextWrap.TabWidth : 1;
         }
 
         return column;
@@ -664,37 +803,53 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
 
         Focus();
+        _showKeyboardCursor = false;
         var point = e.GetPosition(this);
         var position = HitTest(point);
         if (position is not { } hit)
         {
+            _selectionMode = SelectionMode.None;
+            InvalidateVisual();
             return;
         }
 
         var block = _blocks[hit.Block];
         var section = GetSectionBounds(hit.Block);
         var headerY = point.Y - section.Y;
-        var withinHeader = block.Transcript?.IsUser != true
-            || (point.X >= section.Left && point.X < section.Right);
-        _showCursorHighlight = block.Transcript is null;
-        if (withinHeader && headerY >= 0 && headerY < FoldHeaderHeight(block))
+        var withinSection = point.X >= section.Left && point.X < section.Right;
+        if (withinSection && headerY >= 0 && headerY < FoldHeaderHeight(block))
         {
             ToggleBlock(hit.Block);
         }
-        else
+        else if (withinSection && IsTextBody(block) && headerY >= BodyOffset(block))
         {
+            int? side = block is DiffBlock diff && diff.Lines.Count > 0 && !diff.Lines[hit.Row].IsHeader
+                ? (point.X < section.Center.X ? 0 : 1) : null;
+            var extend = e.KeyModifiers.HasFlag(KeyModifiers.Shift) && _selectionMode == SelectionMode.Text
+                && _diffSelectionSide == side
+                && (block is not DiffBlock ? _blocks[_anchor.Block] is not DiffBlock
+                    : side.HasValue ? _anchor.Block == hit.Block : _anchor == hit);
             _cursor = hit;
-            var selectText = block.Transcript is not null;
-            _cursorColumn = selectText ? HitTextColumn(hit, point) : 0;
-            if (!e.KeyModifiers.HasFlag(KeyModifiers.Shift) || selectText != _textSelection)
+            _diffSelectionSide = side;
+            if (!extend)
             {
                 _anchor = hit;
+            }
+
+            _cursorColumn = HitTextColumn(hit, point);
+            if (!extend)
+            {
                 _anchorColumn = _cursorColumn;
             }
 
-            _textSelection = selectText;
+            _selectionMode = SelectionMode.Text;
             _dragging = true;
             e.Pointer.Capture(this);
+        }
+        else
+        {
+            _cursor = _anchor = hit;
+            _selectionMode = SelectionMode.None;
         }
 
         e.Handled = true;
@@ -710,17 +865,28 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
 
         var point = e.GetPosition(this);
-        if (HitTest(point) is { } hit)
+        if (_blocks[_anchor.Block] is DiffBlock diff)
+        {
+            var y = point.Y - GetSectionBounds(_anchor.Block).Y - BodyOffset(diff);
+            _cursor = _diffSelectionSide.HasValue
+                ? new(_anchor.Block, RowAtVisualLine(DiffTops(diff), (int)Math.Floor(y / LineHeight)))
+                : _anchor;
+        }
+        else if (HitTest(point) is { } hit && IsTextBody(_blocks[hit.Block]) && _blocks[hit.Block] is not DiffBlock)
         {
             _cursor = hit;
-            if (_textSelection)
-            {
-                _cursorColumn = HitTextColumn(hit, point);
-            }
-
-            InvalidateVisual();
         }
+        else
+        {
+            return;
+        }
+
+        _cursorColumn = HitTextColumn(_cursor, point);
+        InvalidateVisual();
     }
+
+    private static bool IsTextBody(SurfaceBlock block) =>
+        !block.IsCollapsed && block is CodeBlock or ProseBlock or DiffBlock;
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
@@ -757,11 +923,17 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (e.Key == Key.C && e.KeyModifiers == KeyModifiers.Control)
         {
             e.Handled = true;
+            var text = GetSelectedText();
+            if (text.Length == 0)
+            {
+                return;
+            }
+
             if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
             {
                 try
                 {
-                    await clipboard.SetTextAsync(GetSelectedText());
+                    await clipboard.SetTextAsync(text);
                     StatusChanged?.Invoke("Copied selected text.");
                 }
                 catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException)
@@ -782,6 +954,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             return;
         }
 
+        var previousCursor = _cursor;
         switch (e.Key)
         {
             case Key.J or Key.Down:
@@ -807,7 +980,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             case Key.A when pendingZ && FoldHeaderHeight(_blocks[_cursor.Block]) > 0:
             case Key.Enter when _blocks[_cursor.Block] is ActivityBlock:
                 ToggleBlock(_cursor.Block);
-                break;
+                _showKeyboardCursor = true;
+                RevealCursor();
+                e.Handled = true;
+                return;
             case Key.Enter or Key.I when _blocks[_cursor.Block] is DraftBlock draft:
                 if (draft.IsCollapsed)
                 {
@@ -831,13 +1007,22 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 return;
         }
 
-        if (e.KeyModifiers != KeyModifiers.Shift || e.Key == Key.G)
+        if (e.KeyModifiers == KeyModifiers.Shift && e.Key != Key.G)
+        {
+            if (_selectionMode != SelectionMode.Rows)
+            {
+                _anchor = previousCursor;
+            }
+
+            _selectionMode = SelectionMode.Rows;
+        }
+        else
         {
             _anchor = _cursor;
+            _selectionMode = SelectionMode.None;
         }
 
-        _textSelection = false;
-        _showCursorHighlight = true;
+        _showKeyboardCursor = true;
         RevealCursor();
         e.Handled = true;
     }
@@ -845,16 +1030,19 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private void RevealCursor()
     {
         var block = _blocks[_cursor.Block];
-        var y = _heights.GetTop(_cursor.Block)
-            + (block.IsCollapsed || block is ActivityBlock
-                ? TopContentInset(block) : BodyInset(block) + _cursor.Row * LineHeight);
+        var folded = block.IsCollapsed || block is ActivityBlock;
+        var (rowTop, rowHeight) = folded ? (0.0, LineHeight)
+            : block is DiffBlock diff && DiffTops(diff) is var tops
+                ? (tops[_cursor.Row] * LineHeight, (tops[_cursor.Row + 1] - tops[_cursor.Row]) * LineHeight)
+                : (_cursor.Row * LineHeight, LineHeight);
+        var y = _heights.GetTop(_cursor.Block) + (folded ? TopContentInset(block) : BodyInset(block) + rowTop);
         if (y < Offset.Y)
         {
             Offset = new(Offset.X, y);
         }
-        else if (y + LineHeight > Offset.Y + Viewport.Height)
+        else if (y + rowHeight > Offset.Y + Viewport.Height)
         {
-            Offset = new(Offset.X, y + LineHeight - Viewport.Height);
+            Offset = new(Offset.X, Math.Min(y, y + rowHeight - Viewport.Height));
         }
 
         InvalidateVisual();
@@ -884,7 +1072,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var block = _blocks[index];
         block.IsCollapsed = !block.IsCollapsed;
         _cursor = _anchor = new(index, 0);
-        _textSelection = false;
+        _selectionMode = SelectionMode.None;
         if (block is ActivityBlock)
         {
             var horizontalOffset = Offset.X;
@@ -905,16 +1093,37 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             return null;
         }
 
-        var row = (int)Math.Floor((point.Y + Offset.Y - _heights.GetTop(index) - BodyInset(_blocks[index])) / LineHeight);
+        var y = point.Y + Offset.Y - _heights.GetTop(index) - BodyInset(_blocks[index]);
+        if (_blocks[index] is DiffBlock { IsCollapsed: false } diff)
+        {
+            return new(index, Math.Clamp(RowAtVisualLine(DiffTops(diff), (int)Math.Floor(y / LineHeight)), 0, LastRow(index)));
+        }
+
+        var row = (int)Math.Floor(y / LineHeight);
         return new(index, Math.Clamp(row, 0, LastRow(index)));
     }
+
+    private static int RowAtVisualLine(int[] tops, int line)
+    {
+        var found = Array.BinarySearch(tops, Math.Max(0, line));
+        return Math.Clamp(found >= 0 ? found : ~found - 1, 0, Math.Max(0, tops.Length - 2));
+    }
+
+    private int DiffColumns(SurfaceBlock block, double surfaceWidth) =>
+        Math.Max(8, (int)((BlockWidth(block, surfaceWidth) / 2 - Gutter - 4) / _characterWidth));
+
+    private int DiffFullColumns(SurfaceBlock block, double surfaceWidth) =>
+        Math.Max(8, (int)((BlockWidth(block, surfaceWidth) - 16) / _characterWidth));
+
+    private int[] DiffTops(DiffBlock diff) =>
+        diff.RowTops(DiffColumns(diff, Viewport.Width), DiffFullColumns(diff, Viewport.Width));
 
     private (Position Start, Position End) Selection() =>
         _anchor.CompareTo(_cursor) <= 0 ? (_anchor, _cursor) : (_cursor, _anchor);
 
     private bool IsSelected(int block, int row)
     {
-        if (_textSelection || (!_showCursorHighlight && _anchor == _cursor))
+        if (_selectionMode != SelectionMode.Rows)
         {
             return false;
         }
@@ -974,7 +1183,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         {
             CodeBlock code => code.MaximumColumns * _characterWidth + Gutter
                 + BlockLeft(code) + Padding + 2 * UserContentInset(code),
-            DiffBlock diff => (diff.MaximumColumns * _characterWidth + Gutter) * 2 + Padding * 2,
+            DiffBlock => Viewport.Width,
             _ => Viewport.Width,
         }).DefaultIfEmpty(Viewport.Width).Max());
         if (invalidate)
@@ -1056,7 +1265,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             * Math.Max(prose.Document.LineCount,
                 Math.Ceiling(prose.Document.TextLength / (ProseWidth(block, Viewport.Width) / 8)))),
         DraftBlock draft => HeaderHeight + draft.EditorHeight + 56 + Gap,
-        _ => TopContentInset(block) + FoldHeaderHeight(block) + block.RowCount * LineHeight
+        _ => TopContentInset(block) + FoldHeaderHeight(block)
+            + (block is DiffBlock diff ? DiffTops(diff)[^1] : block.RowCount) * LineHeight
             + (HasFrame(block) ? 2 * FrameBodyPadding : 0) + BottomContentInset(block),
     };
 
@@ -1088,10 +1298,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     }
 
     private TextLayout CreateText(string text, IBrush foreground, double width = double.PositiveInfinity,
-        bool wrap = false, bool prose = false) =>
+        bool wrap = false, bool prose = false, IReadOnlyList<ValueSpan<TextRunProperties>>? styles = null) =>
         new(text, prose ? Typeface.Default : _codeFont, prose ? 14 : 13, foreground,
             textWrapping: wrap ? TextWrapping.Wrap : TextWrapping.NoWrap, maxWidth: width,
-            lineHeight: LineHeight);
+            lineHeight: LineHeight, textStyleOverrides: styles);
 
     private void ClearLayouts()
     {
@@ -1141,4 +1351,5 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     }
 
     private sealed record DraftControls(DraftEditor Editor, Button Submit, Button Resize);
+    private enum SelectionMode { None, Text, Rows }
 }

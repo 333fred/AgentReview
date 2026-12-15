@@ -1,0 +1,198 @@
+using System.Text;
+using System.Text.Json;
+using System.Xml;
+using CopilotWorkspaces.Core;
+
+namespace CopilotWorkspaces.Desktop.Editor;
+
+internal sealed record DiffHighlight(
+    IReadOnlyDictionary<int, List<SyntaxSpan>> Left,
+    IReadOnlyDictionary<int, List<SyntaxSpan>> Right);
+
+internal static class ReviewDiffHighlighting
+{
+    public static async Task<(Dictionary<DiffBlock, DiffHighlight> Files, string? Notice)> HighlightAsync(
+        ReviewService reviews, PullRequestDiff review, IReadOnlyList<SurfaceBlock> blocks,
+        bool enableRoslyn, CancellationToken token)
+    {
+        var files = new Dictionary<DiffBlock, DiffHighlight>();
+        var unsupported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var notices = new HashSet<string>(StringComparer.Ordinal);
+        RoslynHighlighting? roslyn = null;
+        var roslynUnavailable = false;
+        var treeSitterUnavailable = false;
+        try
+        {
+            foreach (var block in blocks.OfType<DiffBlock>())
+            {
+                token.ThrowIfCancellationRequested();
+                var left = await HighlightSide(block, right: false).ConfigureAwait(false);
+                var right = await HighlightSide(block, right: true).ConfigureAwait(false);
+                files.Add(block, new(left, right));
+            }
+        }
+        finally
+        {
+            if (roslyn is not null)
+            {
+                await roslyn.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        return (files, notices.Count == 0 ? null : string.Join(" · ", notices));
+
+        async Task<Dictionary<int, List<SyntaxSpan>>> HighlightSide(DiffBlock block, bool right)
+        {
+            var path = ReviewDiffPaths.SidePath(block, right);
+            if (path is null)
+            {
+                return [];
+            }
+
+            var rows = block.Lines.Select((line, index) => (Index: index,
+                    Number: right ? line.RightNumber : line.LeftNumber, Text: right ? line.Right : line.Left))
+                .Where(row => row.Number.HasValue).ToArray();
+            if (rows.Length == 0)
+            {
+                return [];
+            }
+
+            var extension = Path.GetExtension(path);
+            var languageKey = extension.Length > 0 ? extension : Path.GetFileName(path);
+            if (enableRoslyn && right && review.Worktree is { } worktree && !roslynUnavailable
+                && extension.Equals(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    if (roslyn is null && !await reviews.IsCheckedOutAsync(worktree, review.Head, timeout.Token)
+                        .ConfigureAwait(false))
+                    {
+                        throw new CommandException("The worktree is no longer at the pull request revision.");
+                    }
+
+                    var source = (await reviews.ReadCommitFileAsync(worktree, review.Head, path, timeout.Token)
+                        .ConfigureAwait(false)).Replace("\r\n", "\n", StringComparison.Ordinal);
+                    if (source.Length <= WorkspaceFiles.MaximumFileBytes && !source.Contains('\0'))
+                    {
+                        var lines = source.Split('\n');
+                        if (rows.All(row => row.Number is > 0 && row.Number <= lines.Length
+                            && lines[row.Number.Value - 1] == row.Text))
+                        {
+                            roslyn ??= await RoslynHighlighting.OpenAsync(worktree, timeout.Token).ConfigureAwait(false);
+                            var semantic = await roslyn.HighlightAsync(path, source, timeout.Token).ConfigureAwait(false);
+                            var projected = Project(rows.Select(row => (row.Index, row.Number!.Value - 1, row.Text)), semantic);
+                            if (projected.Count > 0)
+                            {
+                                return projected;
+                            }
+
+                            notices.Add("Roslyn returned no semantic tokens; using Tree-sitter where available.");
+                        }
+                        else
+                        {
+                            notices.Add("The patch does not match the local C# source; using Tree-sitter for that file.");
+                        }
+                    }
+                    else
+                    {
+                        notices.Add("A C# file exceeds the semantic highlighting limit; using Tree-sitter for the reviewed lines.");
+                    }
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    roslynUnavailable = true;
+                    notices.Add("Roslyn highlighting timed out; using Tree-sitter where available.");
+                }
+                catch (Exception error) when (error is CommandException or IOException or JsonException or InvalidDataException)
+                {
+                    roslynUnavailable = true;
+                    notices.Add($"Roslyn highlighting unavailable: {FirstLine(error.Message)}");
+                }
+            }
+
+            if (treeSitterUnavailable || unsupported.Contains(languageKey))
+            {
+                return [];
+            }
+
+            using var syntaxTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            syntaxTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+            try
+            {
+                // The patch lacks unchanged text between hunks; preserve that break without fabricating source lines.
+                var text = new StringBuilder();
+                var map = new List<(int Index, int Line, string Text)>();
+                int? previous = null;
+                var lineIndex = 0;
+                foreach (var row in rows)
+                {
+                    syntaxTimeout.Token.ThrowIfCancellationRequested();
+                    if (previous is not null && row.Number != previous + 1)
+                    {
+                        text.Append('\n');
+                        lineIndex++;
+                    }
+
+                    map.Add((row.Index, lineIndex++, row.Text));
+                    text.Append(row.Text).Append('\n');
+                    previous = row.Number;
+                }
+
+                if (text.Length > WorkspaceFiles.MaximumFileBytes)
+                {
+                    notices.Add("Some diffs exceed the Tree-sitter highlighting limit.");
+                    return [];
+                }
+
+                var syntax = await SyntaxHighlighting.TreeSitterAsync(path, text.ToString(), syntaxTimeout.Token)
+                    .ConfigureAwait(false);
+                return Project(map, syntax);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                treeSitterUnavailable = true;
+                notices.Add("Tree-sitter highlighting timed out.");
+            }
+            catch (CommandException error)
+            {
+                treeSitterUnavailable = error.InnerException is System.ComponentModel.Win32Exception;
+                unsupported.Add(languageKey);
+                notices.Add($"Tree-sitter highlighting unavailable: {FirstLine(error.Message)}");
+            }
+            catch (Exception error) when (error is IOException or XmlException or InvalidDataException or UnauthorizedAccessException)
+            {
+                unsupported.Add(languageKey);
+                notices.Add($"Tree-sitter highlighting unavailable: {FirstLine(error.Message)}");
+            }
+
+            return [];
+        }
+    }
+
+    private static Dictionary<int, List<SyntaxSpan>> Project(IEnumerable<(int Index, int Line, string Text)> rows,
+        IReadOnlyDictionary<int, List<SyntaxSpan>> spans)
+    {
+        var result = new Dictionary<int, List<SyntaxSpan>>();
+        foreach (var row in rows)
+        {
+            if (spans.TryGetValue(row.Line, out var line))
+            {
+                var matching = line.Where(span => span.Start >= 0 && span.Length > 0
+                    && span.Start <= row.Text.Length - span.Length).ToList();
+                if (matching.Count > 0)
+                {
+                    result[row.Index] = matching;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    internal static bool HasCSharpHead(DiffBlock block) =>
+        string.Equals(Path.GetExtension(ReviewDiffPaths.SidePath(block, right: true)), ".cs", StringComparison.OrdinalIgnoreCase);
+
+    private static string FirstLine(string text) => text.Split('\n', 2)[0].TrimEnd('\r');
+}

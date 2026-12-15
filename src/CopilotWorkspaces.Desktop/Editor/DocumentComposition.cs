@@ -145,11 +145,11 @@ public static class DocumentComposition
         }
     }
 
-    public static IReadOnlyList<SurfaceBlock> Review(
+    public static IReadOnlyList<DiffBlock> Review(
         IReadOnlyList<DiffRow> rows, CancellationToken cancellationToken = default)
     {
         const string fileHeader = "diff --git ";
-        var blocks = new List<SurfaceBlock>();
+        var blocks = new List<DiffBlock>();
         var slice = new List<DiffRow>();
         var title = "Diff";
         foreach (var row in rows)
@@ -171,7 +171,17 @@ public static class DocumentComposition
         {
             if (slice.Count > 0)
             {
-                blocks.Add(new DiffBlock(title, DiffProjection.Split(slice, cancellationToken)));
+                var hunks = slice.FindIndex(row => row.Kind != DiffKind.Header
+                    || row.Text.StartsWith("@@", StringComparison.Ordinal));
+                if (hunks < 0)
+                {
+                    hunks = slice.Count;
+                }
+
+                var metadata = slice.Take(hunks).Select(row => row.Text).ToArray();
+                blocks.Add(new DiffBlock(ReviewDiffPaths.DisplayPath(metadata) ?? title,
+                    DiffProjection.Split(slice[hunks..], cancellationToken), metadata,
+                    ReviewDiffPaths.EmptyChange(metadata)));
                 slice.Clear();
             }
         }

@@ -61,23 +61,114 @@ public sealed class CodeBlock : SurfaceBlock
     }
 }
 
-public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lines) : SurfaceBlock(title)
+public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lines,
+    IReadOnlyList<string>? metadata = null, string emptyText = "No tracked changes against HEAD.") : SurfaceBlock(title)
 {
-    public IReadOnlyList<ProjectedDiffLine> Lines { get; } = lines;
-    public int MaximumColumns { get; } = lines.Select(line => Math.Max(line.Left.Length, line.Right.Length))
-        .DefaultIfEmpty(0).Max();
+    private int _wrapColumns = -1;
+    private int _fullColumns = -1;
+    private int[] _rowTops = [];
+
+    internal DiffHighlight? Highlight { get; set; }
+
+    /// <summary>File-level patch lines (paths, modes, renames) that precede the first hunk and aren't displayed.</summary>
+    public IReadOnlyList<string> Metadata { get; } = metadata ?? [];
+    public IReadOnlyList<ProjectedDiffLine> Lines { get; private set; } = lines;
+    public bool IsWholeFile { get; private set; }
     public override int RowCount => Math.Max(1, Lines.Count);
+
+    internal void ShowWholeFile(IReadOnlyList<ProjectedDiffLine> lines)
+    {
+        Lines = lines;
+        IsWholeFile = true;
+        Highlight = null;
+        _wrapColumns = -1;
+    }
+
+    /// <summary>Visual-line offsets of each row when sides wrap at <paramref name="columns"/> and full-width rows at <paramref name="fullColumns"/>; the last entry is the total.</summary>
+    internal int[] RowTops(int columns, int fullColumns)
+    {
+        if (columns != _wrapColumns || fullColumns != _fullColumns)
+        {
+            var tops = new int[RowCount + 1];
+            for (var row = 0; row < RowCount; row++)
+            {
+                tops[row + 1] = tops[row] + VisualLines(row, columns, fullColumns);
+            }
+
+            _rowTops = tops;
+            _wrapColumns = columns;
+            _fullColumns = fullColumns;
+        }
+
+        return _rowTops;
+    }
+
+    private int VisualLines(int row, int columns, int fullColumns)
+    {
+        if (Lines.Count == 0 || Lines[row].IsHeader)
+        {
+            return TextWrap.Segments(GetRow(row), fullColumns).Count;
+        }
+
+        var line = Lines[row];
+        return Math.Max(TextWrap.Segments(line.Left, columns).Count, TextWrap.Segments(line.Right, columns).Count);
+    }
+
     public override string GetRow(int row)
     {
         if (Lines.Count == 0)
         {
-            return "No tracked changes against HEAD.";
+            return emptyText;
         }
 
         var line = Lines[row];
         return line.IsHeader ? line.Left
             : line.LeftKind == DiffKind.Context && line.RightKind == DiffKind.Context ? $" {line.Left}"
             : $"{(line.LeftNumber.HasValue ? $"-{line.Left}" : "")}{(line.LeftNumber.HasValue && line.RightNumber.HasValue ? "\n" : "")}{(line.RightNumber.HasValue ? $"+{line.Right}" : "")}";
+    }
+}
+
+internal static class TextWrap
+{
+    public const int TabWidth = 4;
+
+    /// <summary>Greedy monospace wrap that prefers breaking after whitespace and never splits a surrogate pair.</summary>
+    public static List<(int Start, int Length)> Segments(string text, int columns)
+    {
+        columns = Math.Max(1, columns);
+        var segments = new List<(int Start, int Length)>();
+        var start = 0;
+        while (true)
+        {
+            var column = 0;
+            var index = start;
+            var lastBreak = -1;
+            while (index < text.Length)
+            {
+                var width = text[index] == '\t' ? TabWidth : 1;
+                if (column + width > columns && index > start)
+                {
+                    break;
+                }
+
+                column += width;
+                index += char.IsHighSurrogate(text[index]) && index + 1 < text.Length ? 2 : 1;
+                if (text[index - 1] is ' ' or '\t')
+                {
+                    lastBreak = index;
+                }
+            }
+
+            if (index >= text.Length)
+            {
+                segments.Add((start, text.Length - start));
+                return segments;
+            }
+
+            var end = lastBreak > start ? lastBreak : index;
+            segments.Add((start, end - start));
+            start = end;
+        }
     }
 }
 

@@ -20,6 +20,9 @@ public sealed record ReviewWorkspace(
     string Directory, string Remote, string Repository,
     IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues);
 
+public sealed record PullRequestDiff(
+    IReadOnlyList<DiffRow> Rows, string Head, string? Worktree, bool IsLocalPatch, string? Notice);
+
 public enum DiffKind { Context, Header, Added, Removed }
 
 public sealed record DiffRow(string Text, DiffKind Kind)
@@ -113,7 +116,139 @@ public sealed class ReviewService(RunCommand run)
         cancellationToken.ThrowIfCancellationRequested();
         return DiffProjection.Parse(diff, cancellationToken);
     }
+
+    internal async Task<PullRequestDetails> LoadPullRequestDetailsAsync(
+        ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
+                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup"],
+            cancellationToken).ConfigureAwait(false);
+        var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
+        if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
+        {
+            throw new JsonException("GitHub did not return valid pull request revisions.");
+        }
+
+        return details;
+    }
+
+    internal async Task<PullRequestDiff> LoadPullRequestDiffAsync(
+        ReviewWorkspace workspace, int number, PullRequestDetails details, CancellationToken cancellationToken)
+    {
+        string? notice = null;
+        string? worktree = null;
+        try
+        {
+            var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], cancellationToken)
+                .ConfigureAwait(false);
+            worktree = FindWorktree(listing, details.Head);
+            if (worktree is not null)
+            {
+                var mergeBase = (await run(worktree, "git", ["merge-base", details.Base, details.Head], cancellationToken)
+                    .ConfigureAwait(false)).TrimEnd('\r', '\n');
+                if (!IsObjectId(mergeBase))
+                {
+                    throw new CommandException("Git did not return a valid merge base.");
+                }
+
+                var patch = await run(worktree, "git",
+                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames",
+                        "--src-prefix=a/", "--dst-prefix=b/", mergeBase, details.Head, "--"],
+                    cancellationToken).ConfigureAwait(false);
+                return new(DiffProjection.Parse(patch, cancellationToken), details.Head, worktree, true, null);
+            }
+        }
+        catch (CommandException error)
+        {
+            notice = $"Using the GitHub patch because the local diff is unavailable: {error.Message}";
+        }
+
+        var rows = await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false);
+        return new(rows, details.Head, worktree, false, notice);
+    }
+
+    internal async Task<bool> IsCheckedOutAsync(string worktree, string commit, CancellationToken token) =>
+        string.Equals((await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).TrimEnd('\r', '\n'),
+            commit, StringComparison.OrdinalIgnoreCase);
+
+    internal Task<string> ReadCommitFileAsync(string worktree, string commit, string path, CancellationToken cancellationToken) =>
+        run(worktree, "git", ["show", $"{commit}:{path}"], cancellationToken);
+
+    /// <summary>Reads a file at the pull request head, from local objects when present and otherwise from GitHub.</summary>
+    internal async Task<string> ReadPullRequestFileAsync(
+        ReviewWorkspace workspace, PullRequestDiff diff, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadCommitFileAsync(diff.Worktree ?? workspace.Directory, diff.Head, path, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+
+        var slash = workspace.Repository.IndexOf('/');
+        var encoded = string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
+        return await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.raw",
+                $"repos/{workspace.Repository[(slash + 1)..]}/contents/{encoded}?ref={diff.Head}"],
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsObjectId(string? value) =>
+        value is { Length: 40 or 64 } && value.All(char.IsAsciiHexDigit);
+
+    private static string? FindWorktree(string listing, string head)
+    {
+        foreach (var record in listing.Split("\0\0", StringSplitOptions.RemoveEmptyEntries))
+        {
+            var fields = record.TrimStart('\0').Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length > 1 && fields[0].StartsWith("worktree ", StringComparison.Ordinal)
+                && fields[1].Equals($"HEAD {head}", StringComparison.OrdinalIgnoreCase)
+                && !fields.Any(field => field == "prunable" || field.StartsWith("prunable ", StringComparison.Ordinal)))
+            {
+                return fields[0]["worktree ".Length..];
+            }
+        }
+
+        return null;
+    }
 }
+
+internal sealed record PullRequestDetails(
+    [property: JsonPropertyName("baseRefOid")] string Base,
+    [property: JsonPropertyName("headRefOid")] string Head,
+    [property: JsonPropertyName("baseRefName")] string BaseBranch,
+    [property: JsonPropertyName("headRefName")] string HeadBranch,
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("labels")] GitHubLabel[]? Labels,
+    [property: JsonPropertyName("comments")] GitHubComment[]? Comments,
+    [property: JsonPropertyName("reviews")] GitHubReview[]? Reviews,
+    [property: JsonPropertyName("latestReviews")] GitHubReview[]? LatestReviews,
+    [property: JsonPropertyName("reviewDecision")] string? ReviewDecision,
+    [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks);
+
+internal sealed record GitHubComment(
+    [property: JsonPropertyName("author")] GitHubAuthor? Author,
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt,
+    [property: JsonPropertyName("isMinimized")] bool IsMinimized);
+
+internal sealed record GitHubReview(
+    [property: JsonPropertyName("author")] GitHubAuthor? Author,
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("submittedAt")] DateTimeOffset? SubmittedAt);
+
+internal sealed record GitHubCheck(
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("workflowName")] string? Workflow,
+    [property: JsonPropertyName("status")] string? Status,
+    [property: JsonPropertyName("conclusion")] string? Conclusion,
+    [property: JsonPropertyName("context")] string? Context,
+    [property: JsonPropertyName("state")] string? State);
 
 internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("number")] int Number,
@@ -133,4 +268,5 @@ internal sealed record GitHubLabel([property: JsonPropertyName("name")] string N
 
 [JsonSerializable(typeof(GitHubPullRequest[]))]
 [JsonSerializable(typeof(GitHubIssue[]))]
+[JsonSerializable(typeof(PullRequestDetails))]
 internal sealed partial class GitHubJsonContext : JsonSerializerContext;

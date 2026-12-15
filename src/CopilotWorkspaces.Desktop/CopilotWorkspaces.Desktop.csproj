@@ -8,6 +8,8 @@
     <InternalsVisibleTo Include="CopilotWorkspaces.Desktop.Tests" />
     <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="HtmlAgilityPack" Version="1.13.1" />
+    <PackageReference Include="Markdig" Version="1.6.0" />
     <ProjectReference Include="../CopilotWorkspaces.Core/CopilotWorkspaces.Core.csproj" />
   </ItemGroup>
 </Project>

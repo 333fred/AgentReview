@@ -77,5 +77,66 @@ public sealed class ReviewServiceTests
         Assert.IsEmpty(rows);
     }
 
+    [TestMethod]
+    [DataRow(true, true)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    public async Task PullRequestDiffUsesOnlyAnExactCheckedOutHead(bool exactHead, bool hasMergeBase)
+    {
+        var head = new string('a', 40);
+        var target = new string('b', 40);
+        var mergeBase = new string('c', 40);
+        const string worktree = "linked\ncheckout";
+        var service = new ReviewService((directory, program, args, _) =>
+            (directory, program, args) switch
+            {
+                ("checkout", "gh", ["pr", "view", "42", "--repo", "github.com/org/main", "--json", var fields])
+                    when fields.Split(',').Contains("baseRefOid") && fields.Split(',').Contains("headRefOid") =>
+                    Task.FromResult($$"""{"baseRefOid":"{{target}}","headRefOid":"{{head}}"}"""),
+                ("checkout", "git", ["worktree", "list", "--porcelain", "-z"]) =>
+                    Task.FromResult($"worktree checkout\0HEAD {target}\0\0worktree {worktree}\0HEAD {(exactHead ? head : target)}\0detached\0\0"),
+                (worktree, "git", ["merge-base", var a, var b]) when exactHead && a == target && b == head =>
+                    hasMergeBase ? Task.FromResult(mergeBase + "\n") : throw new CommandException("Missing merge base"),
+                (worktree, "git", ["diff", "--no-ext-diff", "--no-textconv", .., var a, var b, "--"])
+                    when exactHead && hasMergeBase && a == mergeBase && b == head =>
+                    Task.FromResult("@@ -0,0 +1 @@\n+local\n"),
+                ("checkout", "gh", ["pr", "diff", "42", ..]) when !exactHead || !hasMergeBase =>
+                    Task.FromResult("@@ -0,0 +1 @@\n+remote\n"),
+                _ => throw new AssertFailedException($"Unexpected command in {directory}: {program} {string.Join(' ', args)}"),
+            });
+
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var details = await service.LoadPullRequestDetailsAsync(workspace, 42, TestContext.CancellationToken);
+        var result = await service.LoadPullRequestDiffAsync(workspace, 42, details, TestContext.CancellationToken);
+
+        Assert.AreEqual(head, result.Head);
+        Assert.AreEqual(exactHead ? worktree : null, result.Worktree);
+        Assert.AreEqual(exactHead && hasMergeBase, result.IsLocalPatch);
+        Assert.AreEqual(result.IsLocalPatch ? "+local" : "+remote", result.Rows.Single(row => row.IsAdded).Text);
+        if (exactHead && !hasMergeBase)
+        {
+            StringAssert.Contains(result.Notice!, "Missing merge base");
+        }
+    }
+
+    [TestMethod]
+    public void TreeSitterMarkupPreservesUtf16OffsetsAcrossEscapesAndLines()
+    {
+        var spans = SyntaxHighlighting.ParseTreeSitterMarkup(
+            "<div class=\"highlight\">\n<pre><code>&#x1F600;<span class=\"string\">&lt;&amp;\nx</span>"
+            + "<span class=\"keyword\">if</span>\n</code></pre>\n</div>", "\U0001F600<&\nxif");
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(2, 2, SyntaxKind.String) }, spans[0]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 1, SyntaxKind.String), new(1, 2, SyntaxKind.Keyword) }, spans[1]);
+        Assert.ThrowsExactly<InvalidDataException>(() => SyntaxHighlighting.ParseTreeSitterMarkup("<code>other</code>", "source"));
+    }
+
+    [TestMethod]
+    public void RoslynTokenOffsetsResetOnTheNextLine()
+    {
+        var spans = RoslynHighlighting.Decode([1, 4, 5, 0, 0, 0, 6, 2, 1, 0, 2, 1, 3, 0, 0], ["class", "method"]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(4, 5, SyntaxKind.Type), new(10, 2, SyntaxKind.Function) }, spans[1]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(1, 3, SyntaxKind.Type) }, spans[3]);
+    }
+
     public TestContext TestContext { get; set; } = null!;
 }
