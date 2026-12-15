@@ -81,6 +81,11 @@ public sealed partial class ReviewWindow : Window
 
         WorkspaceTitle.Text = target.Name;
         RepositoryLabel.Text = target.Directory;
+        if (Prototype.IsVisible)
+        {
+            _ = Prototype.OpenWorkspaceAsync(target.Directory);
+        }
+
         _ = LoadSessionsAsync(target);
         if (_reviewCache.TryGetValue(target.Directory, out var cached))
         {

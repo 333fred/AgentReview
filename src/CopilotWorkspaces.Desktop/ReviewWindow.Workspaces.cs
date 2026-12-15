@@ -262,7 +262,14 @@ public sealed partial class ReviewWindow
                     args.Handled = true;
                     return;
                 case Key.L:
-                    FocusList(Diff);
+                    if (Prototype.IsVisible)
+                    {
+                        Prototype.FocusDocument();
+                    }
+                    else
+                    {
+                        FocusList(Diff);
+                    }
                     args.Handled = true;
                     return;
             }
@@ -300,6 +307,15 @@ public sealed partial class ReviewWindow
                     args.Handled = true;
                     break;
             }
+        }
+    }
+
+    private async void ToggleEditorPrototype(object? sender, RoutedEventArgs args)
+    {
+        Prototype.IsVisible = PrototypeToggle.IsChecked == true;
+        if (Prototype.IsVisible && _activeWorkspace is { } workspace)
+        {
+            await Prototype.OpenWorkspaceAsync(workspace.Directory);
         }
     }
 

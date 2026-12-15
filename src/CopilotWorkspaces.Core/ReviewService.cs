@@ -110,31 +110,8 @@ public sealed class ReviewService(RunCommand run)
             ["pr", "diff", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--color", "never"],
             cancellationToken).ConfigureAwait(false);
 
-        var rows = new List<DiffRow>();
-        var inHunk = false;
-        using var reader = new StringReader(diff);
-        while (reader.ReadLine() is { } line)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (line.StartsWith("diff --git ", StringComparison.Ordinal))
-            {
-                inHunk = false;
-            }
-            else if (line.StartsWith("@@", StringComparison.Ordinal))
-            {
-                rows.Add(new(line, DiffKind.Header));
-                inHunk = true;
-                continue;
-            }
-
-            var kind = !inHunk ? DiffKind.Header
-                : line.StartsWith('+') ? DiffKind.Added
-                : line.StartsWith('-') ? DiffKind.Removed
-                : DiffKind.Context;
-            rows.Add(new(line, kind));
-        }
-
-        return rows;
+        cancellationToken.ThrowIfCancellationRequested();
+        return DiffProjection.Parse(diff, cancellationToken);
     }
 }
 

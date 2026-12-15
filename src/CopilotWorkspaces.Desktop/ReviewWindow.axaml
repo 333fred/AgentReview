@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:core="using:CopilotWorkspaces.Core"
+        xmlns:editor="using:CopilotWorkspaces.Desktop.Editor"
         x:Class="CopilotWorkspaces.Desktop.ReviewWindow"
         Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480"
         Background="{StaticResource Base00}" Foreground="{StaticResource Base05}">
@@ -405,7 +406,7 @@
 
         <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
           <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="Auto,*" Margin="8,7" ColumnSpacing="8">
+            <Grid ColumnDefinitions="Auto,*,Auto" Margin="8,7" ColumnSpacing="8">
               <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
                             ToolTip.Tip="Toggle sidebar (Ctrl+B)" AutomationProperties.Name="Toggle sidebar">
                 <PathIcon Width="16" Height="16">
@@ -420,6 +421,8 @@
               </ToggleButton>
               <TextBlock x:Name="DiffTitle" Grid.Column="1" Text="Diff" VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <ToggleButton x:Name="PrototypeToggle" Grid.Column="2" Content="Editor lab"
+                            Click="ToggleEditorPrototype" ToolTip.Tip="Open the native composition prototype" />
             </Grid>
           </Border>
 
@@ -441,6 +444,7 @@
             </ListBox>
             <TextBlock x:Name="DiffHint" Classes="muted" Text="Select a pull request to open its diff."
                        HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            <editor:EditorPrototype x:Name="Prototype" IsVisible="False" />
           </Panel>
 
           <Border Grid.Row="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
