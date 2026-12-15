@@ -6,6 +6,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
 
 namespace CopilotWorkspaces.Desktop;
 
@@ -16,8 +17,7 @@ public sealed partial class ReviewWindow : Window
     private CancellationTokenSource? _load;
     private ListBox? _pendingG;
     private ListBox? _pendingZ;
-    private IReadOnlyList<DiffRow>? _diffRows;
-    private string? _shownDiffTitle;
+    private ReviewDocument? _shownDiff;
     private readonly Dictionary<string, ReviewSnapshot> _reviewCache = new(WorkspaceStore.PathComparer);
     private readonly ListRefresh _requestsRefresh = new();
     private readonly ListRefresh _issuesRefresh = new();
@@ -32,15 +32,17 @@ public sealed partial class ReviewWindow : Window
         InitializeComponent();
         RepositoryName.TextChanged += (_, _) => UpdateRepositoryActions();
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
-        Diff.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Sessions.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Issues.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
+        Diff.StatusChanged += message => Status.Text = message;
+        Chat.StatusChanged += message => Status.Text = message;
         Closed += (_, _) =>
         {
             CancelLoad();
             CancelListRefreshes();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
+            CancelTranscript();
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
         AddHandler(KeyDownEvent, OnWindowKey, RoutingStrategies.Tunnel);
@@ -59,7 +61,7 @@ public sealed partial class ReviewWindow : Window
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, current.Directory)))
         {
             _reviewCache[current.Directory] = new(
-                _workspace, Requests.SelectedIndex, _shownDiffTitle, _diffRows, Diff.SelectedIndex, ++_accessOrder);
+                _workspace, Requests.SelectedIndex, _shownDiff, Diff.CursorPosition, ++_accessOrder);
             if (_reviewCache.Count > 4)
             {
                 _reviewCache.Remove(_reviewCache.MinBy(entry => entry.Value.AccessOrder).Key);
@@ -69,6 +71,10 @@ public sealed partial class ReviewWindow : Window
         CancelLoad();
         SetLoading(false);
         ResetReview();
+        CancelTranscript();
+        Chat.SetBlocks([]);
+        _showingChat = false;
+        UpdateDocumentPane();
         _activeWorkspace = target;
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;
@@ -91,14 +97,10 @@ public sealed partial class ReviewWindow : Window
         {
             DisplayReview(cached.Workspace);
             Requests.SelectedIndex = cached.RequestIndex;
-            if (cached.Rows is { } rows && cached.DiffTitle is { } title)
+            if (cached.Document is { } document)
             {
-                DisplayDiff(title, rows);
-                Diff.SelectedIndex = cached.DiffIndex;
-                if (cached.DiffIndex >= 0)
-                {
-                    Diff.ScrollIntoView(cached.DiffIndex);
-                }
+                DisplayDiff(document);
+                Diff.RestoreCursor(cached.Cursor);
             }
         }
         else
@@ -194,11 +196,10 @@ public sealed partial class ReviewWindow : Window
         RequestsHint.IsVisible = true;
         IssuesHint.IsVisible = true;
         RemoteBadge.Text = "";
-        _diffRows = null;
-        _shownDiffTitle = null;
-        Diff.ItemsSource = null;
+        _shownDiff = null;
+        Diff.SetBlocks([]);
         DiffTitle.Text = "Diff";
-        DiffHint.Text = "Select a pull request to open its diff.";
+        DiffHint.Text = "Open a pull request or Copilot session from the sidebar.";
         DiffHint.IsVisible = true;
     }
 
@@ -275,33 +276,28 @@ public sealed partial class ReviewWindow : Window
         }
 
         var title = $"#{request.Number} {request.Title}";
-        _diffRows = null;
-        _shownDiffTitle = null;
+        _shownDiff = null;
         DiffTitle.Text = title;
         DiffHint.Text = "Loading diff...";
         DiffHint.IsVisible = true;
-        Diff.ItemsSource = null;
+        Diff.SetBlocks([]);
+        ShowDocument(chat: false);
         Diff.Focus();
-        await LoadAsync($"Loading diff for #{request.Number}...",
-            token => _reviews.LoadDiffAsync(workspace, request.Number, token),
-            rows => DisplayDiff(title, rows),
-            () => DiffHint.Text = "Couldn't load the diff.");
+        await LoadAsync($"Loading diff for #{request.Number}...", async token =>
+        {
+            var rows = await _reviews.LoadDiffAsync(workspace, request.Number, token);
+            return new ReviewDocument(title, DocumentComposition.Review(rows, token), rows.Count);
+        }, DisplayDiff, () => DiffHint.Text = "Couldn't load the diff.");
     }
 
-    private void DisplayDiff(string title, IReadOnlyList<DiffRow> rows)
+    private void DisplayDiff(ReviewDocument document)
     {
-        _shownDiffTitle = title;
-        _diffRows = rows;
-        DiffTitle.Text = title;
-        Diff.ItemsSource = rows;
-        DiffHint.IsVisible = rows.Count == 0;
+        _shownDiff = document;
+        DiffTitle.Text = document.Title;
+        Diff.SetBlocks(document.Blocks);
+        DiffHint.IsVisible = document.RowCount == 0;
         DiffHint.Text = "This pull request has no diff.";
-        if (rows.Count > 0)
-        {
-            Diff.SelectedIndex = 0;
-        }
-
-        Status.Text = rows.Count == 0 ? "This pull request has no diff." : $"{rows.Count:N0} diff lines.";
+        Status.Text = document.RowCount == 0 ? "This pull request has no diff." : $"{document.RowCount:N0} diff lines.";
     }
 
     private async Task LoadAsync<T>(string message, Func<CancellationToken, Task<T>> work, Action<T> display,
@@ -376,6 +372,13 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        if (list == Sessions && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
+        {
+            args.Handled = true;
+            await OpenSelectedSessionAsync();
+            return;
+        }
+
         if (args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None && SectionExpander(list) is not null)
         {
             _pendingZ = list;
@@ -427,8 +430,10 @@ public sealed partial class ReviewWindow : Window
         args.Handled = true;
     }
 
-    private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int RequestIndex, string? DiffTitle,
-        IReadOnlyList<DiffRow>? Rows, int DiffIndex, long AccessOrder);
+    private sealed record ReviewDocument(string Title, IReadOnlyList<SurfaceBlock> Blocks, int RowCount);
+
+    private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int RequestIndex, ReviewDocument? Document,
+        (int Block, int Row) Cursor, long AccessOrder);
 
     private sealed class ListRefresh
     {

@@ -19,10 +19,14 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private const double LineHeight = 21;
     private const double Gap = 14;
     private const double Padding = 18;
+    private const double TranscriptMargin = 4;
+    private const double TextInset = 14;
+    private const double FrameBodyPadding = 8;
     private const double Gutter = 58;
     private const int WindowCharacters = 512;
     private static readonly IBrush BackgroundBrush = Brush.Parse("#252932");
     private static readonly IBrush HeaderBrush = Brush.Parse("#21252D");
+    private static readonly IBrush UserIslandBrush = Brush.Parse("#354252");
     private static readonly IBrush ForegroundBrush = Brush.Parse("#C0C5CE");
     private static readonly IBrush MutedBrush = Brush.Parse("#65737E");
     private static readonly IBrush AccentBrush = Brush.Parse("#8FA1B3");
@@ -35,6 +39,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private readonly Dictionary<SurfaceBlock, TextLayout> _proseLayouts = [];
     private readonly Dictionary<(int Block, int Row, int Side, int Start), TextLayout> _lineLayouts = [];
     private readonly Dictionary<DraftBlock, DraftControls> _drafts = [];
+    private IReadOnlyList<SurfaceBlock> _roots = [];
     private IReadOnlyList<SurfaceBlock> _blocks = [];
     private BlockHeightIndex _heights = new([]);
     private Vector _offset;
@@ -43,6 +48,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private double _characterWidth = 8;
     private Position _cursor;
     private Position _anchor;
+    private int _cursorColumn;
+    private int _anchorColumn;
+    private bool _textSelection;
+    private bool _showCursorHighlight = true;
     private bool _dragging;
     private bool _pendingG;
     private bool _pendingZ;
@@ -107,11 +116,18 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var cursorRow = _cursor.Row;
         var anchorRow = _anchor.Row;
         ClearLayouts();
-        _blocks = blocks;
+        _roots = blocks;
+        _blocks = blocks.Any(block => block is ActivityBlock) ? VisibleBlocks(blocks).ToArray() : blocks;
         _cursor = _anchor = default;
+        _textSelection = false;
+        if (!preservePosition)
+        {
+            _showCursorHighlight = blocks.Count > 0 && blocks[0].Transcript is null;
+        }
+
         _offset = default;
         _pendingG = _pendingZ = false;
-        foreach (var removed in _drafts.Keys.Where(draft => !blocks.Contains(draft)).ToArray())
+        foreach (var removed in _drafts.Keys.Where(draft => !_blocks.Contains(draft)).ToArray())
         {
             var controls = _drafts[removed];
             RemoveChild(controls.Editor);
@@ -121,7 +137,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             _drafts.Remove(removed);
         }
 
-        foreach (var draft in blocks.OfType<DraftBlock>().Where(draft => !_drafts.ContainsKey(draft)))
+        foreach (var draft in _blocks.OfType<DraftBlock>().Where(draft => !_drafts.ContainsKey(draft)))
         {
             AddDraft(draft);
         }
@@ -140,6 +156,21 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (preservePosition && selectionBlock is not null && IndexOf(selectionBlock) is var anchorIndex && anchorIndex >= 0)
         {
             _anchor = new(anchorIndex, Math.Min(anchorRow, LastRow(anchorIndex)));
+        }
+    }
+
+    private static IEnumerable<SurfaceBlock> VisibleBlocks(IReadOnlyList<SurfaceBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            yield return block;
+            if (block is ActivityBlock { IsCollapsed: false } activity)
+            {
+                foreach (var child in VisibleBlocks(activity.Children))
+                {
+                    yield return child;
+                }
+            }
         }
     }
 
@@ -170,12 +201,25 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     public bool IsAtEnd => Extent.Height - Viewport.Height - Offset.Y < LineHeight * 2;
 
+    internal (int Block, int Row) CursorPosition => (_cursor.Block, _cursor.Row);
+
+    internal void RestoreCursor((int Block, int Row) cursor)
+    {
+        if (cursor.Block >= 0 && cursor.Block < _blocks.Count)
+        {
+            _cursor = _anchor = new(cursor.Block, Math.Clamp(cursor.Row, 0, LastRow(cursor.Block)));
+            _textSelection = false;
+            RevealCursor();
+        }
+    }
+
     public void ScrollToBlock(SurfaceBlock block)
     {
         var index = IndexOf(block);
         if (index >= 0)
         {
             _cursor = _anchor = new(index, 0);
+            _textSelection = false;
             Offset = new(Offset.X, _heights.GetTop(index));
             InvalidateVisual();
         }
@@ -203,7 +247,17 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                     text.AppendLine();
                 }
 
-                text.Append(block.GetRow(row));
+                var line = block.GetRow(row);
+                if (_textSelection)
+                {
+                    var (left, right) = SelectedColumns(new(b, row), line.Length);
+                    text.Append(line.AsSpan(left, right - left));
+                }
+                else
+                {
+                    text.Append(line);
+                }
+
                 firstRow = false;
             }
         }
@@ -240,12 +294,13 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 {
                     if (!_proseLayouts.TryGetValue(block, out var layout))
                     {
-                        layout = CreateText(prose.Document.Text, ForegroundBrush,
-                            Math.Max(40, size.Width - Padding * 2 - 28), wrap: true, prose: true);
+                        var output = block.Transcript?.IsOutput == true;
+                        layout = CreateText(prose.Document.Text, output ? AccentBrush : ForegroundBrush,
+                            ProseWidth(block, size.Width), wrap: true, prose: true);
                         _proseLayouts.Add(block, layout);
                     }
 
-                    _heights.SetHeight(i, HeaderHeight + layout.Height + Padding * 2 + Gap);
+                    _heights.SetHeight(i, ProseHeight(block, layout.Height));
                 }
             }
         }
@@ -328,14 +383,44 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         HashSet<(int Block, int Row, int Side, int Start)> used)
     {
         var block = _blocks[index];
-        var y = _heights.GetTop(index) - Offset.Y;
-        var height = _heights[index] - Gap;
-        var width = Math.Max(1, Bounds.Width - Padding * 2);
-        context.DrawRectangle(BackgroundBrush, BorderPen, new Rect(Padding, y, width, height), 5, 5);
-        context.FillRectangle(HeaderBrush, new Rect(Padding, y, width, HeaderHeight));
-        using (var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush, width - 28))
+        var section = GetSectionBounds(index);
+        var (x, width) = (section.X, section.Width);
+        if (block.Transcript is { IsUser: true } user)
         {
-            title.Draw(context, new Point(Padding + 12, y + 9));
+            var topRadius = user.StartsUserMessage ? new Vector(8, 8) : default;
+            var bottomRadius = user.EndsUserMessage ? new Vector(8, 8) : default;
+            context.DrawRectangle(UserIslandBrush, null,
+                new RoundedRect(GetUserCardSegmentBounds(index), topRadius, topRadius, bottomRadius, bottomRadius));
+        }
+
+        if (block.Transcript?.Speaker is { } speaker)
+        {
+            using var heading = CreateText(speaker, ForegroundBrush, prose: true);
+            heading.Draw(context, new Point(x + TextInset, section.Y - LineHeight - 2 * TranscriptMargin));
+        }
+
+        var foldHeight = FoldHeaderHeight(block);
+        if (foldHeight > 0)
+        {
+            var activity = block is ActivityBlock;
+            if (activity)
+            {
+                if (IsSelected(index, 0))
+                {
+                    context.FillRectangle(SelectionBrush, section);
+                }
+            }
+            else
+            {
+                context.DrawRectangle(BackgroundBrush, BorderPen, section, 5, 5);
+                context.FillRectangle(HeaderBrush, new Rect(x, section.Y, width, foldHeight));
+            }
+
+            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush,
+                width - 2 * TextInset,
+                prose: activity);
+            var titleInset = block.Transcript is null ? 9 : (foldHeight - title.Height) / 2;
+            title.Draw(context, new Point(x + 12, section.Y + titleInset));
         }
 
         if (block.IsCollapsed)
@@ -343,39 +428,34 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             return;
         }
 
-        var bodyTop = y + HeaderHeight + 8;
+        var bodyTop = section.Y + BodyOffset(block);
         switch (block)
         {
-            case ProseBlock when _proseLayouts.TryGetValue(block, out var prose):
+            case ProseBlock proseBlock when _proseLayouts.TryGetValue(block, out var prose):
                 if (IsSelected(index, 0))
                 {
-                    context.FillRectangle(SelectionBrush, new Rect(Padding + 1, bodyTop, width - 2, prose.Height));
+                    context.FillRectangle(SelectionBrush, new Rect(x + 1, bodyTop, width - 2, prose.Height));
                 }
 
-                prose.Draw(context, new Point(Padding + 14, bodyTop + 6));
+                var origin = new Point(x + ProseInset(block), bodyTop + (HasFrame(block) ? 6 : 0));
+                if (_textSelection)
+                {
+                    var (start, end) = SelectedColumns(new(index, 0), proseBlock.Document.TextLength);
+                    DrawTextHighlight(context, prose, origin, start, end);
+                }
+
+                prose.Draw(context, origin);
                 RenderedLines += prose.TextLines.Count;
                 break;
             case CodeBlock code:
                 DrawRows(code.RowCount, (row, rowY) =>
                 {
                     DrawSelection(row, rowY);
-                    DrawNumber(row + 1, Padding, rowY);
-                    var line = code.Document.GetLineByNumber(row + 1);
-                    var start = Math.Min(line.Length, Math.Max(0, (int)(Offset.X / _characterWidth) - 2));
-                    if (start > 0 && start < line.Length && char.IsLowSurrogate(code.Document.GetCharAt(line.Offset + start)))
-                    {
-                        start--;
-                    }
-
-                    var length = Math.Min(WindowCharacters, line.Length - start);
-                    if (length > 0 && char.IsHighSurrogate(code.Document.GetCharAt(line.Offset + start + length - 1)))
-                    {
-                        length--;
-                    }
-
-                    DrawLine(row, 0, code.Document.GetText(line.Offset + start, length),
-                        Padding + Gutter + start * _characterWidth - Offset.X, rowY,
-                        new Rect(Padding + Gutter, rowY, Math.Max(0, width - Gutter), LineHeight), start);
+                    DrawNumber(row + 1, x, rowY);
+                    var (start, text, lineLength) = CodeWindow(code, row);
+                    DrawLine(row, 0, text,
+                        x + Gutter + start * _characterWidth - Offset.X, rowY,
+                        new Rect(x + Gutter, rowY, Math.Max(0, width - Gutter), LineHeight), start, lineLength);
                 });
                 break;
             case DiffBlock diff:
@@ -426,7 +506,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         {
             if (IsSelected(index, row))
             {
-                context.FillRectangle(SelectionBrush, new Rect(Padding + 1, rowY, width - 2, LineHeight));
+                context.FillRectangle(SelectionBrush, new Rect(x + 1, rowY, width - 2, LineHeight));
             }
         }
 
@@ -447,7 +527,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
-        void DrawLine(int row, int side, string text, double x, double rowY, Rect clip, int start = 0)
+        void DrawLine(int row, int side, string text, double x, double rowY, Rect clip, int start = 0, int codeLength = 0)
         {
             var key = (index, row, side, start);
             used.Add(key);
@@ -459,7 +539,118 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
             using (context.PushClip(clip))
             {
-                layout.Draw(context, new Point(x, rowY));
+                var origin = new Point(x, rowY);
+                if (_textSelection && codeLength > 0)
+                {
+                    var (left, right) = SelectedColumns(new(index, row), codeLength);
+                    DrawTextHighlight(context, layout, origin, DisplayColumn(text, left - start), DisplayColumn(text, right - start));
+                }
+
+                layout.Draw(context, origin);
+            }
+        }
+    }
+
+    private (int Start, string Text, int LineLength) CodeWindow(CodeBlock code, int row)
+    {
+        var line = code.Document.GetLineByNumber(row + 1);
+        var start = Math.Min(line.Length, Math.Max(0, (int)(Offset.X / _characterWidth) - 2));
+        if (start > 0 && start < line.Length && char.IsLowSurrogate(code.Document.GetCharAt(line.Offset + start)))
+        {
+            start--;
+        }
+
+        var length = Math.Min(WindowCharacters, line.Length - start);
+        if (length > 0 && char.IsHighSurrogate(code.Document.GetCharAt(line.Offset + start + length - 1)))
+        {
+            length--;
+        }
+
+        return (start, code.Document.GetText(line.Offset + start, length), line.Length);
+    }
+
+    private int HitTextColumn(Position position, Point point)
+    {
+        var block = _blocks[position.Block];
+        var section = GetSectionBounds(position.Block);
+        var x = section.X;
+        var y = point.Y - section.Y - BodyOffset(block);
+        if (block is ProseBlock prose && _proseLayouts.TryGetValue(block, out var layout))
+        {
+            var hit = layout.HitTestPoint(new Point(point.X - x - ProseInset(block), y));
+            return Math.Clamp(hit.TextPosition, 0, prose.Document.TextLength);
+        }
+
+        if (block is CodeBlock code && !block.IsCollapsed)
+        {
+            var (start, text, _) = CodeWindow(code, position.Row);
+            var relativePoint = new Point(
+                point.X - x - Gutter - start * _characterWidth + Offset.X, y - position.Row * LineHeight);
+            int display;
+            if (_lineLayouts.TryGetValue((position.Block, position.Row, 0, start), out var cached))
+            {
+                display = cached.HitTestPoint(relativePoint).TextPosition;
+            }
+            else
+            {
+                using var temporary = CreateText(text.Replace("\t", "    "), ForegroundBrush);
+                display = temporary.HitTestPoint(relativePoint).TextPosition;
+            }
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var width = text[i] == '\t' ? 4 : 1;
+                if (display < width)
+                {
+                    return start + i + (display >= 2 ? 1 : 0);
+                }
+
+                display -= width;
+            }
+
+            return start + text.Length;
+        }
+
+        return point.X <= x ? 0 : block.GetRow(position.Row).Length;
+    }
+
+    private (int Start, int End) SelectedColumns(Position position, int length)
+    {
+        var order = _anchor.CompareTo(_cursor);
+        var (start, end) = Selection();
+        if (position.CompareTo(start) < 0 || position.CompareTo(end) > 0)
+        {
+            return (0, 0);
+        }
+
+        if (order == 0)
+        {
+            return (Math.Clamp(Math.Min(_anchorColumn, _cursorColumn), 0, length),
+                Math.Clamp(Math.Max(_anchorColumn, _cursorColumn), 0, length));
+        }
+
+        return (position == start ? Math.Clamp(order < 0 ? _anchorColumn : _cursorColumn, 0, length) : 0,
+            position == end ? Math.Clamp(order < 0 ? _cursorColumn : _anchorColumn, 0, length) : length);
+    }
+
+    private static int DisplayColumn(string text, int sourceColumn)
+    {
+        var column = 0;
+        foreach (var character in text.AsSpan(0, Math.Clamp(sourceColumn, 0, text.Length)))
+        {
+            column += character == '\t' ? 4 : 1;
+        }
+
+        return column;
+    }
+
+    private static void DrawTextHighlight(DrawingContext context, TextLayout layout, Point origin, int start, int end)
+    {
+        if (end > start)
+        {
+            foreach (var rect in layout.HitTestTextRange(start, end - start))
+            {
+                context.FillRectangle(SelectionBrush, new Rect(origin + new Vector(rect.X, rect.Y), rect.Size));
             }
         }
     }
@@ -480,18 +671,28 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             return;
         }
 
-        _cursor = hit;
-        if (!e.KeyModifiers.HasFlag(KeyModifiers.Shift))
-        {
-            _anchor = hit;
-        }
-
-        if (point.Y + Offset.Y - _heights.GetTop(hit.Block) < HeaderHeight)
+        var block = _blocks[hit.Block];
+        var section = GetSectionBounds(hit.Block);
+        var headerY = point.Y - section.Y;
+        var withinHeader = block.Transcript?.IsUser != true
+            || (point.X >= section.Left && point.X < section.Right);
+        _showCursorHighlight = block.Transcript is null;
+        if (withinHeader && headerY >= 0 && headerY < FoldHeaderHeight(block))
         {
             ToggleBlock(hit.Block);
         }
         else
         {
+            _cursor = hit;
+            var selectText = block.Transcript is not null;
+            _cursorColumn = selectText ? HitTextColumn(hit, point) : 0;
+            if (!e.KeyModifiers.HasFlag(KeyModifiers.Shift) || selectText != _textSelection)
+            {
+                _anchor = hit;
+                _anchorColumn = _cursorColumn;
+            }
+
+            _textSelection = selectText;
             _dragging = true;
             e.Pointer.Capture(this);
         }
@@ -503,9 +704,20 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (_dragging && HitTest(e.GetPosition(this)) is { } hit)
+        if (!_dragging)
+        {
+            return;
+        }
+
+        var point = e.GetPosition(this);
+        if (HitTest(point) is { } hit)
         {
             _cursor = hit;
+            if (_textSelection)
+            {
+                _cursorColumn = HitTextColumn(hit, point);
+            }
+
             InvalidateVisual();
         }
     }
@@ -592,7 +804,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 _pendingZ = true;
                 e.Handled = true;
                 return;
-            case Key.A when pendingZ:
+            case Key.A when pendingZ && FoldHeaderHeight(_blocks[_cursor.Block]) > 0:
+            case Key.Enter when _blocks[_cursor.Block] is ActivityBlock:
                 ToggleBlock(_cursor.Block);
                 break;
             case Key.Enter or Key.I when _blocks[_cursor.Block] is DraftBlock draft:
@@ -623,8 +836,18 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             _anchor = _cursor;
         }
 
+        _textSelection = false;
+        _showCursorHighlight = true;
+        RevealCursor();
+        e.Handled = true;
+    }
+
+    private void RevealCursor()
+    {
+        var block = _blocks[_cursor.Block];
         var y = _heights.GetTop(_cursor.Block)
-            + (_blocks[_cursor.Block].IsCollapsed ? 0 : HeaderHeight + 8 + _cursor.Row * LineHeight);
+            + (block.IsCollapsed || block is ActivityBlock
+                ? TopContentInset(block) : BodyInset(block) + _cursor.Row * LineHeight);
         if (y < Offset.Y)
         {
             Offset = new(Offset.X, y);
@@ -634,7 +857,6 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             Offset = new(Offset.X, y + LineHeight - Viewport.Height);
         }
 
-        e.Handled = true;
         InvalidateVisual();
     }
 
@@ -662,7 +884,17 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var block = _blocks[index];
         block.IsCollapsed = !block.IsCollapsed;
         _cursor = _anchor = new(index, 0);
-        ContentChanged(block);
+        _textSelection = false;
+        if (block is ActivityBlock)
+        {
+            var horizontalOffset = Offset.X;
+            SetBlocks(_roots, preservePosition: true);
+            Offset = new(horizontalOffset, Offset.Y);
+        }
+        else
+        {
+            ContentChanged(block);
+        }
     }
 
     private Position? HitTest(Point point)
@@ -673,7 +905,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             return null;
         }
 
-        var row = (int)Math.Floor((point.Y + Offset.Y - _heights.GetTop(index) - HeaderHeight - 8) / LineHeight);
+        var row = (int)Math.Floor((point.Y + Offset.Y - _heights.GetTop(index) - BodyInset(_blocks[index])) / LineHeight);
         return new(index, Math.Clamp(row, 0, LastRow(index)));
     }
 
@@ -682,6 +914,11 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     private bool IsSelected(int block, int row)
     {
+        if (_textSelection || (!_showCursorHighlight && _anchor == _cursor))
+        {
+            return false;
+        }
+
         var (start, end) = Selection();
         var position = new Position(block, row);
         return position.CompareTo(start) >= 0 && position.CompareTo(end) <= 0;
@@ -735,7 +972,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         _heights = new(_blocks.Select(EstimateHeight));
         _contentWidth = Math.Max(Viewport.Width, _blocks.Select(block => block switch
         {
-            CodeBlock code => code.MaximumColumns * _characterWidth + Gutter + Padding * 2,
+            CodeBlock code => code.MaximumColumns * _characterWidth + Gutter
+                + BlockLeft(code) + Padding + 2 * UserContentInset(code),
             DiffBlock diff => (diff.MaximumColumns * _characterWidth + Gutter) * 2 + Padding * 2,
             _ => Viewport.Width,
         }).DefaultIfEmpty(Viewport.Width).Max());
@@ -747,15 +985,79 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
     }
 
-    private double EstimateHeight(SurfaceBlock block) => block.IsCollapsed ? HeaderHeight + Gap : block switch
+    private static bool HasFrame(SurfaceBlock block) =>
+        block is not ActivityBlock && block.Transcript is not { IsOutput: true }
+        && (block is not ProseBlock || block.Transcript is null);
+
+    internal Rect GetSectionBounds(int index)
+    {
+        var block = _blocks[index];
+        var (left, width) = BlockLayout(block, Bounds.Width);
+        var side = UserContentInset(block);
+        var top = TopContentInset(block);
+        return new Rect(left + side, _heights.GetTop(index) - Offset.Y + top, Math.Max(1, width - 2 * side),
+            _heights[index] - top - BottomContentInset(block));
+    }
+
+    internal Rect GetUserCardSegmentBounds(int index)
+    {
+        var block = _blocks[index];
+        var (left, width) = BlockLayout(block, Bounds.Width);
+        var top = block.Transcript?.StartsUserMessage == true ? TranscriptMargin : 0;
+        var bottom = block.Transcript?.EndsUserMessage == true ? TranscriptMargin : 0;
+        return new Rect(left, _heights.GetTop(index) - Offset.Y + top, width, _heights[index] - top - bottom);
+    }
+
+    internal static (double Left, double Width) BlockLayout(SurfaceBlock block, double surfaceWidth) =>
+        (BlockLeft(block), BlockWidth(block, surfaceWidth));
+    private static double BlockLeft(SurfaceBlock block) => block.Transcript switch
+    {
+        { IsUser: true } => Padding + 96,
+        { } transcript => Padding + 36 + 18 * transcript.Depth,
+        _ => Padding,
+    };
+    private static double BlockWidth(SurfaceBlock block, double width) =>
+        Math.Max(1, width - BlockLeft(block) - Padding);
+    private static double UserContentInset(SurfaceBlock block) =>
+        block.Transcript?.IsUser == true ? TextInset : 0;
+    private static double ProseInset(SurfaceBlock block) => TextInset - UserContentInset(block);
+    private static double ProseWidth(SurfaceBlock block, double width) =>
+        Math.Max(40, BlockWidth(block, width) - 2 * TextInset);
+    private static double TopContentInset(SurfaceBlock block) => block.Transcript switch
+    {
+        { StartsUserMessage: true } => TranscriptMargin + TextInset,
+        { Speaker: not null } => LineHeight + 3 * TranscriptMargin,
+        not null => TranscriptMargin,
+        _ => 0,
+    };
+    private static double BottomContentInset(SurfaceBlock block) => block.Transcript switch
+    {
+        { EndsUserMessage: true } => TranscriptMargin + TextInset,
+        not null => TranscriptMargin,
+        _ => Gap,
+    };
+    private static double FoldHeaderHeight(SurfaceBlock block) =>
+        HasFrame(block) ? HeaderHeight : block is ActivityBlock ? 26 : 0;
+    private static double BodyOffset(SurfaceBlock block) =>
+        FoldHeaderHeight(block) + (HasFrame(block) ? FrameBodyPadding : 0);
+    private static double BodyInset(SurfaceBlock block) =>
+        TopContentInset(block) + BodyOffset(block);
+
+    private static double ProseHeight(SurfaceBlock block, double textHeight) =>
+        TopContentInset(block) + FoldHeaderHeight(block) + textHeight
+        + (HasFrame(block) ? Padding * 2 : 0) + BottomContentInset(block);
+
+    private double EstimateHeight(SurfaceBlock block) => block.IsCollapsed || block is ActivityBlock
+        ? TopContentInset(block) + FoldHeaderHeight(block) + BottomContentInset(block) : block switch
     {
         ProseBlock prose when _proseLayouts.TryGetValue(prose, out var layout) =>
-            HeaderHeight + layout.Height + Padding * 2 + Gap,
-        ProseBlock prose => HeaderHeight + Padding * 2 + Gap + LineHeight
+            ProseHeight(block, layout.Height),
+        ProseBlock prose => ProseHeight(block, LineHeight
             * Math.Max(prose.Document.LineCount,
-                Math.Ceiling(prose.Document.TextLength / Math.Max(1, (Viewport.Width - Padding * 2) / 8))),
+                Math.Ceiling(prose.Document.TextLength / (ProseWidth(block, Viewport.Width) / 8)))),
         DraftBlock draft => HeaderHeight + draft.EditorHeight + 56 + Gap,
-        _ => HeaderHeight + block.RowCount * LineHeight + 16 + Gap,
+        _ => TopContentInset(block) + FoldHeaderHeight(block) + block.RowCount * LineHeight
+            + (HasFrame(block) ? 2 * FrameBodyPadding : 0) + BottomContentInset(block),
     };
 
     private (int Index, double Within) CaptureScrollAnchor()

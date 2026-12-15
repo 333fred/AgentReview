@@ -268,7 +268,7 @@ public sealed partial class ReviewWindow
                     }
                     else
                     {
-                        FocusList(Diff);
+                        (_showingChat ? Chat : Diff).Focus();
                     }
                     args.Handled = true;
                     return;
@@ -312,7 +312,7 @@ public sealed partial class ReviewWindow
 
     private async void ToggleEditorPrototype(object? sender, RoutedEventArgs args)
     {
-        Prototype.IsVisible = PrototypeToggle.IsChecked == true;
+        UpdateDocumentPane();
         if (Prototype.IsVisible && _activeWorkspace is { } workspace)
         {
             await Prototype.OpenWorkspaceAsync(workspace.Directory);

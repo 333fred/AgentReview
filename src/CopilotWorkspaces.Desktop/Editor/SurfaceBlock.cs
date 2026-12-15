@@ -3,12 +3,31 @@ using CopilotWorkspaces.Core.Text;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
+internal sealed record TranscriptAppearance(
+    string? Speaker, bool IsUser = false, int Depth = 0, bool IsOutput = false,
+    bool StartsUserMessage = false, bool EndsUserMessage = false);
+
 public abstract class SurfaceBlock(string title)
 {
     public string Title { get; } = title;
     public bool IsCollapsed { get; set; }
+    internal TranscriptAppearance? Transcript { get; set; }
     public abstract int RowCount { get; }
     public abstract string GetRow(int row);
+}
+
+internal sealed class ActivityBlock : SurfaceBlock
+{
+    public ActivityBlock(string title, int depth, IReadOnlyList<SurfaceBlock> children) : base(title)
+    {
+        Children = children;
+        Transcript = new(null, Depth: depth);
+        IsCollapsed = true;
+    }
+
+    public IReadOnlyList<SurfaceBlock> Children { get; }
+    public override int RowCount => 1;
+    public override string GetRow(int row) => Title;
 }
 
 public sealed class CodeBlock : SurfaceBlock

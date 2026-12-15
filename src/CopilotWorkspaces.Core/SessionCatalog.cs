@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 
 namespace CopilotWorkspaces.Core;
 
@@ -21,6 +22,12 @@ public sealed record CopilotSession(
         }
     }
 }
+
+public abstract record SessionEntry;
+public sealed record SessionMessage(bool IsAssistant, string Text) : SessionEntry;
+public sealed record SessionThinking(DateTimeOffset? RecordedAt = null, string? Summary = null) : SessionEntry;
+public sealed record SessionTool(string Title, bool? Succeeded = null, string? Name = null, string? Output = null)
+    : SessionEntry;
 
 /// <summary>Reads the Copilot CLI's local session state to find the sessions that ran in a workspace.</summary>
 public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProcessRunning)
@@ -80,6 +87,187 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
 
         return sessions.OrderByDescending(session => session.IsActive)
             .ThenByDescending(session => session.UpdatedAt).ToArray();
+    }
+
+    public async Task<IReadOnlyList<SessionEntry>> ReadTranscriptAsync(
+        CopilotSession session, CancellationToken cancellationToken)
+    {
+        if (session.Id.Length == 0 || !session.Id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            throw new InvalidDataException("Invalid Copilot session ID.");
+        }
+
+        var path = Path.Combine(stateDirectory, session.Id, "events.jsonl");
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
+        using var reader = new StreamReader(stream);
+        var entries = new List<SessionEntry>();
+        var tools = new Dictionary<string, int>(StringComparer.Ordinal);
+        var thinkingIndex = -1;
+        var summaries = new HashSet<string>(StringComparer.Ordinal);
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            using var entry = JsonDocument.Parse(line);
+            var root = entry.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String)
+            {
+                throw new JsonException("Invalid Copilot session event.");
+            }
+
+            var eventType = type.GetString();
+            if (eventType is not ("user.message" or "assistant.message" or "tool.execution_start" or "tool.execution_complete"))
+            {
+                continue;
+            }
+
+            if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object)
+            {
+                throw new JsonException("Copilot transcript event is missing its data.");
+            }
+
+            if (ReadText(data, "parentToolCallId") is not null)
+            {
+                continue;
+            }
+
+            if (eventType is "tool.execution_start" or "tool.execution_complete")
+            {
+                var callId = ReadText(data, "toolCallId");
+                if (eventType == "tool.execution_start")
+                {
+                    if (callId is not null)
+                    {
+                        tools[callId] = entries.Count;
+                    }
+
+                    var name = ReadText(data, "toolName");
+                    entries.Add(new SessionTool(ReadText(data, "toolTitle") ?? name ?? "Tool", Name: name));
+                }
+                else if (callId is not null && tools.Remove(callId, out var index) && entries[index] is SessionTool tool)
+                {
+                    entries[index] = tool with
+                    {
+                        Succeeded = data.TryGetProperty("success", out var success)
+                            && success.ValueKind is JsonValueKind.True or JsonValueKind.False
+                                ? success.GetBoolean() : null,
+                        Output = ReadToolOutput(data),
+                    };
+                }
+
+                continue;
+            }
+
+            var isAssistant = eventType == "assistant.message";
+            if (!isAssistant)
+            {
+                thinkingIndex = -1;
+                summaries.Clear();
+            }
+            else if (HasText(data, "reasoningText") || HasText(data, "reasoningOpaque")
+                || data.TryGetProperty("reasoningBlocks", out var blocks)
+                    && blocks.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            {
+                var summary = ReadThinkingSummary(data);
+                if (thinkingIndex < 0)
+                {
+                    var recordedAt = root.TryGetProperty("timestamp", out var timestamp)
+                        && timestamp.ValueKind == JsonValueKind.String
+                        && timestamp.TryGetDateTimeOffset(out var time) ? time : (DateTimeOffset?)null;
+                    thinkingIndex = entries.Count;
+                    entries.Add(new SessionThinking(recordedAt, summary));
+                    if (summary is not null)
+                    {
+                        summaries.Add(summary);
+                    }
+                }
+                else if (summary is not null && summaries.Add(summary) && entries[thinkingIndex] is SessionThinking thinking)
+                {
+                    entries[thinkingIndex] = thinking with
+                    {
+                        Summary = thinking.Summary is { } previous ? $"{previous}\n\n{summary}" : summary,
+                    };
+                }
+            }
+
+            if (ReadText(data, "content") is { } text)
+            {
+                entries.Add(new SessionMessage(isAssistant, text));
+            }
+        }
+
+        return entries;
+    }
+
+    private static bool HasText(JsonElement data, string key) =>
+        data.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String && !value.ValueEquals(""u8);
+
+    private static string? ReadText(JsonElement data, string key)
+    {
+        if (!data.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (value.ValueKind != JsonValueKind.String)
+        {
+            throw new JsonException($"Copilot transcript field '{key}' is not text.");
+        }
+
+        var text = value.GetString();
+        return string.IsNullOrWhiteSpace(text) ? null : text;
+    }
+
+    private static string? ReadThinkingSummary(JsonElement data)
+    {
+        if (!data.TryGetProperty("reasoningBlocks", out var reasoning) || reasoning.ValueKind != JsonValueKind.Object
+            || !reasoning.TryGetProperty("blocks", out var blocks) || blocks.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var parts = blocks.EnumerateArray()
+            .Where(block => block.ValueKind == JsonValueKind.Object && block.TryGetProperty("summary", out var summary)
+                && summary.ValueKind == JsonValueKind.Array)
+            .SelectMany(block => ReadTextParts(block.GetProperty("summary"), "summary_text")).ToArray();
+        return parts.Length == 0 ? null : string.Join("\n\n", parts);
+    }
+
+    private static string? ReadToolOutput(JsonElement data)
+    {
+        string? output = null;
+        if (data.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object)
+        {
+            output = ReadText(result, "detailedContent");
+            if (output is null && result.TryGetProperty("contents", out var contents) && contents.ValueKind == JsonValueKind.Array)
+            {
+                var parts = ReadTextParts(contents, "text").ToArray();
+                output = parts.Length == 0 ? null : string.Join('\n', parts);
+            }
+
+            output ??= ReadText(result, "content");
+        }
+
+        var errorMessage = data.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+            ? ReadText(error, "message") : null;
+        return errorMessage is null || errorMessage == output ? output
+            : output is null ? errorMessage : $"{errorMessage}\n\n{output}";
+    }
+
+    private static IEnumerable<string> ReadTextParts(JsonElement parts, string type)
+    {
+        foreach (var part in parts.EnumerateArray())
+        {
+            if (part.ValueKind == JsonValueKind.Object && ReadText(part, "type") == type && ReadText(part, "text") is { } text)
+            {
+                yield return text;
+            }
+        }
     }
 
     private bool HasLiveLock(string directory)

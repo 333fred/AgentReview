@@ -155,43 +155,6 @@
       <Setter Property="Foreground" Value="{StaticResource Accent}" />
     </Style>
 
-    <!-- Diff -->
-    <Style Selector="ListBox.diff ListBoxItem">
-      <Setter Property="Padding" Value="0" />
-      <Setter Property="MinHeight" Value="20" />
-      <Setter Property="BorderThickness" Value="2,0,0,0" />
-      <Setter Property="BorderBrush" Value="Transparent" />
-    </Style>
-    <Style Selector="ListBox.diff ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="Transparent" />
-    </Style>
-    <Style Selector="ListBox.diff ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="{StaticResource CursorLine}" />
-      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
-    </Style>
-    <Style Selector="Border.line">
-      <Setter Property="Padding" Value="12,0" />
-    </Style>
-    <Style Selector="Border.line.added">
-      <Setter Property="Background" Value="{StaticResource DiffAdd}" />
-    </Style>
-    <Style Selector="Border.line.removed">
-      <Setter Property="Background" Value="{StaticResource DiffDelete}" />
-    </Style>
-    <Style Selector="Border.line TextBlock">
-      <Setter Property="Foreground" Value="{StaticResource Base05}" />
-    </Style>
-    <Style Selector="Border.line.added TextBlock">
-      <Setter Property="Foreground" Value="{StaticResource Green}" />
-    </Style>
-    <Style Selector="Border.line.removed TextBlock">
-      <Setter Property="Foreground" Value="{StaticResource Red}" />
-    </Style>
-    <Style Selector="Border.line.header TextBlock">
-      <Setter Property="Foreground" Value="{StaticResource Blue}" />
-      <Setter Property="FontWeight" Value="SemiBold" />
-    </Style>
-
     <Style Selector="ProgressBar.loading">
       <Setter Property="Foreground" Value="{StaticResource Accent}" />
       <Setter Property="Background" Value="Transparent" />
@@ -368,7 +331,8 @@
                 </Grid>
               </Border>
               <Panel x:Name="SessionsBody" Grid.Row="1">
-                <ListBox x:Name="Sessions" Classes="side" AutomationProperties.Name="Sessions in this workspace">
+                <ListBox x:Name="Sessions" Classes="side" Tapped="SessionTapped"
+                         AutomationProperties.Name="Sessions in this workspace">
                   <ListBox.ItemsPanel>
                     <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
@@ -421,6 +385,8 @@
               </ToggleButton>
               <TextBlock x:Name="DiffTitle" Grid.Column="1" Text="Diff" VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <TextBlock x:Name="ChatTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
               <ToggleButton x:Name="PrototypeToggle" Grid.Column="2" Content="Editor lab"
                             Click="ToggleEditorPrototype" ToolTip.Tip="Open the native composition prototype" />
             </Grid>
@@ -428,22 +394,20 @@
 
           <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
           <Panel Grid.Row="2">
-            <ListBox x:Name="Diff" Classes="diff" ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                     AutomationProperties.Name="Pull request diff">
-              <ListBox.ItemsPanel>
-                <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
-              </ListBox.ItemsPanel>
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="core:DiffRow">
-                  <Border Classes="line" Classes.added="{Binding IsAdded}" Classes.removed="{Binding IsRemoved}"
-                          Classes.header="{Binding IsHeader}">
-                    <TextBlock Text="{Binding Text}" FontFamily="{StaticResource CodeFont}" FontSize="13" LineHeight="20" />
-                  </Border>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-            <TextBlock x:Name="DiffHint" Classes="muted" Text="Select a pull request to open its diff."
-                       HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            <Panel x:Name="DiffPane">
+              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
+              </ScrollViewer>
+              <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a pull request or Copilot session from the sidebar."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Panel>
+            <Panel x:Name="ChatPane" IsVisible="False">
+              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                <editor:DocumentSurface x:Name="Chat" AutomationProperties.Name="Read-only Copilot transcript" />
+              </ScrollViewer>
+              <TextBlock x:Name="ChatHint" Classes="muted" TextWrapping="Wrap" Margin="24"
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Panel>
             <editor:EditorPrototype x:Name="Prototype" IsVisible="False" />
           </Panel>
 
