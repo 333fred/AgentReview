@@ -8,11 +8,13 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// <summary>
 /// Caches each listed repository's open pull requests and issues in a disposable SQLite database, so a workspace can
 /// show its lists at startup while they refresh. A checkout is cached by its path, with the remote it was listed from,
-/// and a repository without one by its GitHub identity. Deleting the file only costs the next startup its head start.
+/// and a repository without one by its GitHub identity. Pinned pull requests and issues that aren't listed, such as
+/// closed ones, are cached individually by repository and number. Deleting the file only costs the next startup its
+/// head start.
 /// </summary>
 public sealed class MetadataCacheStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 2;
+    private const int SchemaVersion = 3;
 
     private const string Schema = """
         CREATE TABLE sources (
@@ -38,7 +40,21 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             head_owner TEXT,
             PRIMARY KEY (source, kind, position)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 2;
+
+        CREATE TABLE details (
+            repository TEXT NOT NULL,
+            kind INTEGER NOT NULL CHECK (kind IN (1, 2)),
+            number INTEGER NOT NULL CHECK (number > 0),
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            is_draft INTEGER NOT NULL,
+            labels TEXT,
+            state TEXT,
+            head_branch TEXT,
+            head_owner TEXT,
+            PRIMARY KEY (repository, kind, number)
+        ) WITHOUT ROWID;
+        PRAGMA user_version = 3;
         """;
 
     // Label names are free text; the unit separator can't be typed into one.
@@ -173,6 +189,101 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
     }
 
+    /// <summary>The cached details of a repository's pull requests among <paramref name="numbers"/>.</summary>
+    public Dictionary<int, PullRequest> LoadPullRequestDetails(string repository, IEnumerable<int> numbers) =>
+        LoadDetails(repository, WorkspaceItemKind.PullRequest, numbers, (statement, number) =>
+            new PullRequest(number, _database.ReadText(statement, 0)!, _database.ReadText(statement, 1)!,
+                raw.sqlite3_column_int(statement, 2) != 0, _database.ReadText(statement, 4))
+            {
+                Repository = repository,
+                HeadBranch = _database.ReadText(statement, 5),
+                HeadOwner = _database.ReadText(statement, 6),
+            });
+
+    /// <summary>The cached details of a repository's issues among <paramref name="numbers"/>.</summary>
+    public Dictionary<int, Issue> LoadIssueDetails(string repository, IEnumerable<int> numbers) =>
+        LoadDetails(repository, WorkspaceItemKind.Issue, numbers, (statement, number) =>
+            new Issue(number, _database.ReadText(statement, 0)!, _database.ReadText(statement, 1)!,
+                _database.ReadText(statement, 3) is { Length: > 0 } labels ? labels.Split(LabelSeparator) : [],
+                _database.ReadText(statement, 4))
+            {
+                Repository = repository,
+            });
+
+    /// <summary>Replaces the cached details of individual pull requests and issues of a repository.</summary>
+    public void SaveDetails(string repository, IEnumerable<PullRequest> requests, IEnumerable<Issue> issues)
+    {
+        var key = repository.ToLowerInvariant();
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            _database.Connect(create: true);
+            _database.Exec("BEGIN IMMEDIATE");
+            try
+            {
+                EnsureSchema(create: true);
+                const string upsert = """
+                    INSERT OR REPLACE INTO details (repository, kind, number, title, author, is_draft, labels, state,
+                        head_branch, head_owner)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    """;
+                foreach (var request in requests)
+                {
+                    _database.Run(upsert, key, (int)WorkspaceItemKind.PullRequest, request.Number, request.Title,
+                        request.Author, request.IsDraft ? 1 : 0, null, request.State, request.HeadBranch, request.HeadOwner);
+                }
+
+                foreach (var issue in issues)
+                {
+                    _database.Run(upsert, key, (int)WorkspaceItemKind.Issue, issue.Number, issue.Title, issue.Author, 0,
+                        string.Join(LabelSeparator, issue.Labels), issue.State, null, null);
+                }
+
+                _database.Exec("COMMIT");
+            }
+            catch
+            {
+                _hasSchema = false;
+                _database.Rollback();
+                throw;
+            }
+        }
+    }
+
+    private Dictionary<int, T> LoadDetails<T>(string repository, WorkspaceItemKind kind, IEnumerable<int> numbers,
+        Func<sqlite3_stmt, int, T> read)
+    {
+        var found = new Dictionary<int, T>();
+        var key = repository.ToLowerInvariant();
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            {
+                return found;
+            }
+
+            _database.Exec("BEGIN");
+            try
+            {
+                foreach (var number in numbers)
+                {
+                    _database.Query("""
+                        SELECT title, author, is_draft, labels, state, head_branch, head_owner FROM details
+                        WHERE repository = ?1 AND kind = ?2 AND number = ?3
+                        """, statement => found[number] = read(statement, number), key, (int)kind, number);
+                }
+            }
+            finally
+            {
+                _database.Exec("COMMIT");
+            }
+        }
+
+        return found;
+    }
+
     /// <summary>Drops the cached listings of a checkout and of its repository, if any.</summary>
     public void Forget(string? checkout, string? repository)
     {
@@ -192,6 +303,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             if (repository is not null)
             {
                 _database.Run("DELETE FROM sources WHERE key = ?1", Key(null, repository));
+                _database.Run("DELETE FROM details WHERE repository = ?1", repository.ToLowerInvariant());
             }
         }
     }
@@ -225,7 +337,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 return false;
             }
 
-            _database.Exec("DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS sources;");
+            _database.Exec("DROP TABLE IF EXISTS details; DROP TABLE IF EXISTS items; DROP TABLE IF EXISTS sources;");
             _database.Exec(Schema);
         }
 

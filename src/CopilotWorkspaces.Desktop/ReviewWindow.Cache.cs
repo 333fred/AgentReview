@@ -31,6 +31,21 @@ public sealed partial class ReviewWindow
         }
     }
 
+    private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
+        IReadOnlyList<int> numbers)
+    {
+        try
+        {
+            return await Task.Run(() => kind == WorkspaceItemKind.PullRequest
+                ? _metadataCache.LoadPullRequestDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value)
+                : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return [];
+        }
+    }
+
     private void ForgetListing(string? checkout, string? repository) =>
         QueueBackgroundWrite(() => _metadataCache.Forget(checkout, repository), "Couldn't update the metadata cache");
 
@@ -127,11 +142,15 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (_primaryRefresh == load && !ShowingDocumentStatus)
+            if (_primaryRefresh == load)
             {
-                Status.Text = $"Couldn't refresh pull requests and issues: "
-                    + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
-                    + $"Showing the lists from {age}.";
+                if (!ShowingDocumentStatus)
+                {
+                    Status.Text = $"Couldn't refresh pull requests and issues: "
+                        + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
+                        + $"Showing the lists from {age}.";
+                }
+
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);

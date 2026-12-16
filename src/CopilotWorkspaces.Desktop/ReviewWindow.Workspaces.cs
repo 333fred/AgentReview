@@ -229,6 +229,7 @@ public sealed partial class ReviewWindow
         Sessions.ItemsSource = null;
         SessionsCount.Text = "–";
         SessionsHint.Text = "Loading sessions...";
+        _sessionFailure = null;
         SessionsHint.IsVisible = true;
         try
         {
@@ -278,7 +279,7 @@ public sealed partial class ReviewWindow
         {
             if (_sessionLoad == load)
             {
-                SessionsHint.Text = $"Couldn't read Copilot sessions: {error.Message}";
+                SessionsHint.Text = _sessionFailure = $"Couldn't read Copilot sessions: {error.Message}";
             }
         }
         finally

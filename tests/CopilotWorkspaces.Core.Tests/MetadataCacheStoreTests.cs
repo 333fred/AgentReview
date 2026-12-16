@@ -46,6 +46,31 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
+    public void PinnedDetailsRoundTripByRepositoryAndNumber()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
+        Assert.IsEmpty(store.LoadPullRequestDetails("github.com/example/parser", [1]));
+        store.SaveDetails("github.com/example/parser",
+            [new(1, "Old", "octocat", false, "CLOSED"), new(2, "Fork", "hubot", true, "MERGED") { HeadBranch = "fix", HeadOwner = "hubot" }],
+            [new(1, "Same number", "monalisa", ["bug", "docs"], "CLOSED")]);
+        store.SaveDetails("GitHub.com/Example/Parser", [new(1, "Renamed", "octocat", false, "CLOSED")], []);
+
+        var requests = store.LoadPullRequestDetails("github.com/example/parser", [1, 2, 3]);
+        CollectionAssert.AreEquivalent(new[] { 1, 2 }, requests.Keys.ToArray());
+        Assert.AreEqual("Renamed", requests[1].Title);
+        Assert.AreEqual(new PullRequest(2, "Fork", "hubot", true, "MERGED")
+            { Repository = "github.com/example/parser", HeadBranch = "fix", HeadOwner = "hubot" }, requests[2]);
+        var issue = store.LoadIssueDetails("github.com/example/parser", [1])[1];
+        Assert.AreEqual("Same number", issue.Title);
+        CollectionAssert.AreEqual(new[] { "bug", "docs" }, issue.Labels.ToArray());
+        Assert.IsEmpty(store.LoadIssueDetails("github.com/example/docs", [1]));
+
+        store.Forget(null, "github.com/example/parser");
+        Assert.IsEmpty(store.LoadPullRequestDetails("github.com/example/parser", [1, 2]));
+    }
+
+    [TestMethod]
     public void ForgettingDropsCheckoutAndRepositoryListings()
     {
         using var directory = new TemporaryDirectory();

@@ -901,7 +901,8 @@ public sealed class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
-        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(docs.Id)]));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+            [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -914,6 +915,7 @@ public sealed class DocumentSurfaceTests
             cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/docs",
                 [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [], HasCheckout: false),
                 DateTimeOffset.UtcNow.AddHours(-3));
+            cache.SaveDetails("github.com/org/docs", [new(3, "Old fix", "monalisa", false, "MERGED")], []);
         }
 
         var online = false;
@@ -921,6 +923,8 @@ public sealed class DocumentSurfaceTests
         {
             ("gh", ["pr", "list", ..]) when online => Task.FromResult("""[{"number":6,"title":"Fresh guide","author":{"login":"hubot"},"isDraft":false}]"""),
             ("gh", ["issue", "list", ..]) when online => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "3", ..]) when online => Task.FromResult(
+                """{"number":3,"title":"Old fix, renamed","author":{"login":"monalisa"},"isDraft":false,"state":"MERGED"}"""),
             _ => Task.FromException<string>(new CommandException("offline")),
         });
 
@@ -930,8 +934,12 @@ public sealed class DocumentSurfaceTests
         try
         {
             window.Show();
-            await WaitFor(() => status.Text?.StartsWith("Couldn't refresh", StringComparison.Ordinal) == true);
-            Assert.AreEqual("Cached guide", requests.Items.OfType<PullRequest>().Single().Title);
+            await WaitFor(() => status.Text?.StartsWith("Couldn't refresh", StringComparison.Ordinal) == true
+                && requests.Items.OfType<PullRequest>().First().Title == "Old fix");
+            CollectionAssert.AreEqual(new[] { "Old fix", "Cached guide" },
+                requests.Items.OfType<PullRequest>().Select(request => request.Title).ToArray(),
+                "A pinned item that can't be fetched keeps its cached details.");
+            StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
             StringAssert.Contains(status.Text, "offline. Showing the lists from 3 hours ago.");
         }
         finally
@@ -945,8 +953,9 @@ public sealed class DocumentSurfaceTests
         try
         {
             window.Show();
-            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(request => request.Number == 6));
-            Assert.AreEqual(1, requests.Items.OfType<PullRequest>().Count());
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(request => request.Number == 6)
+                && requests.Items.OfType<PullRequest>().First().Title == "Old fix, renamed");
+            Assert.AreEqual(2, requests.Items.OfType<PullRequest>().Count());
         }
         finally
         {
@@ -955,6 +964,7 @@ public sealed class DocumentSurfaceTests
 
         using var refreshed = new MetadataCacheStore(cachePath);
         Assert.AreEqual("Fresh guide", refreshed.Load(null, "github.com/org/docs")!.Workspace.PullRequests.Single().Title);
+        Assert.AreEqual("Old fix, renamed", refreshed.LoadPullRequestDetails("github.com/org/docs", [3, 4])[3].Title);
         return true;
     }, TestContext.CancellationToken);
 

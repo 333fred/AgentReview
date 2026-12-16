@@ -15,6 +15,7 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object> _pinnedDetails = [];
     private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
+    private string? _sessionFailure;
 
     private WorkspaceRecord? ShownWorkspaceRecord =>
         _activeWorkspace is { } shown ? _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id) : null;
@@ -90,27 +91,60 @@ public sealed partial class ReviewWindow
         return items;
     }
 
+    /// <summary>
+    /// Fetches pinned items that aren't listed. Their cached details show while they're fetched, and stay when the
+    /// fetch fails.
+    /// </summary>
     private async Task LoadPinnedAsync<T>(ReviewWorkspace workspace, Guid repository, WorkspaceItemKind kind,
         List<int> numbers, Func<int, T> failed, Func<ReviewWorkspace, int, CancellationToken, Task<T>> load)
         where T : class
     {
-        var results = await Task.WhenAll(numbers.Select(number => Task.Run(async () =>
+        var fetches = numbers.Select(number => Task.Run(async () =>
         {
             try
             {
-                return (number, await load(workspace, number, CancellationToken.None));
+                return (number, Item: await load(workspace, number, CancellationToken.None), Fetched: true);
             }
             catch (Exception error) when (error is CommandException or IOException or System.Text.Json.JsonException)
             {
-                return (number, failed(number));
+                return (number, Item: failed(number), Fetched: false);
             }
-        })));
-        foreach (var (number, item) in results)
+        })).ToArray();
+
+        var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
+        foreach (var (number, item) in cached)
         {
-            _pinnedLoading.Remove((repository, kind, number));
-            _pinnedDetails[(repository, kind, number)] = item;
+            _pinnedDetails.TryAdd((repository, kind, number), item);
         }
 
+        if (cached.Count > 0)
+        {
+            ShowPinned(repository, kind);
+        }
+
+        var results = await Task.WhenAll(fetches);
+        foreach (var (number, item, fetched) in results)
+        {
+            _pinnedLoading.Remove((repository, kind, number));
+            if (fetched || !cached.ContainsKey(number))
+            {
+                _pinnedDetails[(repository, kind, number)] = item;
+            }
+        }
+
+        var saved = results.Where(result => result.Fetched).Select(result => result.Item).ToArray();
+        if (saved.Length > 0)
+        {
+            var name = workspace.Repository;
+            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),
+                "Couldn't update the metadata cache");
+        }
+
+        ShowPinned(repository, kind);
+    }
+
+    private void ShowPinned(Guid repository, WorkspaceItemKind kind)
+    {
         if (_activeWorkspace?.Repository?.Id == repository || _otherReviews.ContainsKey(repository))
         {
             if (kind == WorkspaceItemKind.PullRequest)
@@ -158,7 +192,7 @@ public sealed partial class ReviewWindow
             RestoreFocus(Sessions);
         }
         SessionsCount.Text = sessions.Length.ToString(System.Globalization.CultureInfo.CurrentCulture);
-        SessionsHint.Text = "No Copilot sessions have run in this workspace yet.";
+        SessionsHint.Text = _sessionFailure ?? "No Copilot sessions have run in this workspace yet.";
         SessionsHint.IsVisible = sessions.Length == 0;
     }
 
