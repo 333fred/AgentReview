@@ -83,9 +83,23 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Link sessions to the open PRs whose head branch they ran on (fork PRs require the session's repository to be the fork). Each PR shows its session count, and either side's menu opens the other.
 - [ ] Link sessions to issues once session metadata records the issue it works on; the Copilot CLI's `workspace.yaml` doesn't today.
 
+### Phase 5: proposed, not started
+
+These need review before work starts.
+
+- [ ] Add items by reference: paste a PR or issue URL, or `owner/repo#123`, to add it to a workspace. Unknown repositories join the catalog as remote-only.
+- [ ] Mark pinned and listed PRs that have iterations since the last visit, from the review state and the listing's head commit, so the sidebar shows what needs another look.
+- [ ] Show running sessions distinctly in the sidebar, and keep the list current while the window is open.
+- [ ] Refresh lists in the background on a modest cadence while the window is focused, respecting `gh` rate limits. Measure whether conditional requests through `gh api` are worth it.
+- [ ] Prune the metadata cache at startup: listings of checkouts and repositories no longer in the catalog, and details of items no longer pinned anywhere.
+- [ ] Quick open across a workspace's items (PRs, issues, sessions, files) from the keyboard.
+- [ ] Hide merged and closed pinned items on request, without removing them from the workspace.
+- [ ] Measure cold start with the catalog and caches under NativeAOT, and set a budget for first paint with cached lists.
+- [ ] Decide the open questions below, especially per-workspace checkout choice now that repositories hold several checkouts.
+
 ### Open questions
 
-- Whether a workspace should own a default checkout, or always derive it from its first repository item.
+- Whether a workspace should own a default checkout, or always derive it from its first repository item. Repositories now hold several checkouts and review in their primary one; a workspace might instead choose its checkout per repository item.
 - Whether sessions without a repository (chat-only) belong in workspaces.
 - Whether workspaces sync across machines. If they do, the catalog needs stable remote identities and must not persist local paths in shared data.
 - Whether a fork checkout should also record its `origin` fork as a second repository, for PRs opened from the fork.
