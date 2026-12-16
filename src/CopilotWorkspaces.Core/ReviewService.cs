@@ -10,6 +10,9 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>Whether the shown workspace pins this pull request rather than listing it as an open suggestion.</summary>
     public bool IsPinned { get; init; }
 
+    /// <summary>The <c>host/owner/name</c> repository the pull request belongs to.</summary>
+    public string? Repository { get; init; }
+
     public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}{StateSuffix(State)}";
 
     internal static string StateSuffix(string? state) => state is null or "" or "OPEN" ? ""
@@ -20,14 +23,19 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
 {
     public bool IsPinned { get; init; }
 
+    /// <summary>The <c>host/owner/name</c> repository the issue belongs to.</summary>
+    public string? Repository { get; init; }
+
     public string Summary => (Labels.Count == 0
         ? $"#{Number} · {Author}"
         : $"#{Number} · {Author} · {string.Join(", ", Labels)}") + PullRequest.StateSuffix(State);
 }
 
+/// <param name="Directory">The checkout, or a neutral working directory when <paramref name="HasCheckout"/> is false.</param>
+/// <param name="HasCheckout">False for a repository reviewed only through GitHub.</param>
 public sealed record ReviewWorkspace(
     string Directory, string Remote, string Repository,
-    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues);
+    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true);
 
 public sealed record PullRequestDiff(
     IReadOnlyList<DiffRow> Rows, string Head, string? Worktree, bool IsLocalPatch, string? Notice);
@@ -70,6 +78,17 @@ public sealed class ReviewService(RunCommand run)
         return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
     }
 
+    /// <summary>Lists a repository that has no checkout. Reviews of it come entirely from GitHub.</summary>
+    public async Task<ReviewWorkspace> OpenRemoteAsync(string repository, CancellationToken cancellationToken)
+    {
+        var directory = Path.GetTempPath();
+        var pullRequests = ListPullRequestsAsync(directory, repository, cancellationToken);
+        var issues = ListIssuesAsync(directory, repository, cancellationToken);
+        await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
+        return new(directory, "", repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false),
+            HasCheckout: false);
+    }
+
     public async Task<RepositoryRecord> IdentifyRepositoryAsync(string directory, CancellationToken cancellationToken)
     {
         var (root, _, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
@@ -99,7 +118,7 @@ public sealed class ReviewService(RunCommand run)
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => new PullRequest(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft))
+        return requests.Select(pr => new PullRequest(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft) { Repository = repository })
             .ToArray();
     }
 
@@ -112,7 +131,7 @@ public sealed class ReviewService(RunCommand run)
         var issues = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueArray)
             ?? throw new JsonException("GitHub CLI returned no issue list.");
         return issues.Select(issue => new Issue(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
-            issue.Labels?.Select(label => label.Name).ToArray() ?? [])).ToArray();
+            issue.Labels?.Select(label => label.Name).ToArray() ?? []) { Repository = repository }).ToArray();
     }
 
     /// <summary>Loads one pull request in any state, for pinned items that the open list doesn't include.</summary>
@@ -125,7 +144,7 @@ public sealed class ReviewService(RunCommand run)
             cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return new(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft, pr.State);
+        return new(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft, pr.State) { Repository = repository };
     }
 
     /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>
@@ -139,7 +158,7 @@ public sealed class ReviewService(RunCommand run)
         var issue = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
         return new(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
-            issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State);
+            issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State) { Repository = repository };
     }
 
     private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
@@ -187,6 +206,12 @@ public sealed class ReviewService(RunCommand run)
     {
         string? notice = null;
         string? worktree = null;
+        if (!workspace.HasCheckout)
+        {
+            return new(await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false),
+                details.Head, null, false, null);
+        }
+
         try
         {
             var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], cancellationToken)
@@ -228,13 +253,16 @@ public sealed class ReviewService(RunCommand run)
     internal async Task<string> ReadPullRequestFileAsync(
         ReviewWorkspace workspace, PullRequestDiff diff, string path, CancellationToken cancellationToken)
     {
-        try
+        if (diff.Worktree is not null || workspace.HasCheckout)
         {
-            return await ReadCommitFileAsync(diff.Worktree ?? workspace.Directory, diff.Head, path, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
-        {
+            try
+            {
+                return await ReadCommitFileAsync(diff.Worktree ?? workspace.Directory, diff.Head, path, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
         }
 
         var slash = workspace.Repository.IndexOf('/');
@@ -249,14 +277,17 @@ public sealed class ReviewService(RunCommand run)
     internal async Task<(IReadOnlyList<string> Files, bool Truncated)> ListPullRequestFilesAsync(
         ReviewWorkspace workspace, PullRequestDiff diff, CancellationToken cancellationToken)
     {
-        try
+        if (diff.Worktree is not null || workspace.HasCheckout)
         {
-            var listing = await run(diff.Worktree ?? workspace.Directory, "git",
-                ["ls-tree", "-r", "--name-only", "-z", diff.Head], cancellationToken).ConfigureAwait(false);
-            return (listing.Split('\0', StringSplitOptions.RemoveEmptyEntries), false);
-        }
-        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
-        {
+            try
+            {
+                var listing = await run(diff.Worktree ?? workspace.Directory, "git",
+                    ["ls-tree", "-r", "--name-only", "-z", diff.Head], cancellationToken).ConfigureAwait(false);
+                return (listing.Split('\0', StringSplitOptions.RemoveEmptyEntries), false);
+            }
+            catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
         }
 
         var slash = workspace.Repository.IndexOf('/');
@@ -289,16 +320,19 @@ public sealed class ReviewService(RunCommand run)
             throw new ArgumentException("Iteration ranges need full commit IDs.", nameof(range));
         }
 
-        try
+        if (worktree is not null || workspace.HasCheckout)
         {
-            var patch = await run(worktree ?? workspace.Directory, "git",
-                ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
-                    "--src-prefix=a/", "--dst-prefix=b/", $"{range.From}...{range.To}", "--"],
-                cancellationToken).ConfigureAwait(false);
-            return DiffProjection.Parse(patch, cancellationToken);
-        }
-        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
-        {
+            try
+            {
+                var patch = await run(worktree ?? workspace.Directory, "git",
+                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
+                        "--src-prefix=a/", "--dst-prefix=b/", $"{range.From}...{range.To}", "--"],
+                    cancellationToken).ConfigureAwait(false);
+                return DiffProjection.Parse(patch, cancellationToken);
+            }
+            catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
         }
 
         var slash = workspace.Repository.IndexOf('/');

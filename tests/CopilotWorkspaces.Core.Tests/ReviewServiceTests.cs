@@ -36,7 +36,7 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(remote, workspace.Remote);
         Assert.AreEqual(repository, workspace.Repository);
         var request = workspace.PullRequests.Single();
-        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true), request);
+        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true) { Repository = repository }, request);
         var issue = workspace.Issues.Single();
         Assert.AreEqual("#7 · [deleted] · bug, P1", issue.Summary);
 
@@ -49,6 +49,33 @@ public sealed class ReviewServiceTests
             new("--- old text", DiffKind.Removed),
             new("+++ new text", DiffKind.Added),
         }, diff.ToArray());
+    }
+
+    [TestMethod]
+    public async Task RepositoryWithoutACheckoutIsReviewedEntirelyThroughGitHub()
+    {
+        var head = new string('b', 40);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", "--repo", "github.com/org/docs", ..]) =>
+                Task.FromResult("""[{"number":9,"title":"Typo","author":{"login":"dev"},"isDraft":false}]"""),
+            ("gh", ["issue", "list", "--repo", "github.com/org/docs", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "diff", "9", ..]) => Task.FromResult("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("gh", ["api", .., var path]) when path.Contains("/contents/f?ref=" + head, StringComparison.Ordinal) =>
+                Task.FromResult("b\n"),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        var token = TestContext.CancellationToken;
+        var workspace = await service.OpenRemoteAsync("github.com/org/docs", token);
+        Assert.IsFalse(workspace.HasCheckout);
+        Assert.AreEqual("github.com/org/docs", workspace.PullRequests.Single().Repository);
+
+        var details = new PullRequestDetails(new string('a', 40), head, "main", "fix", "OPEN", "", null, null, null, null,
+            null, null);
+        var diff = await service.LoadPullRequestDiffAsync(workspace, 9, details, token);
+        Assert.IsNull(diff.Notice, "Without a checkout there is no local diff to fall back from.");
+        Assert.AreEqual("b\n", await service.ReadPullRequestFileAsync(workspace, diff, "f", token));
     }
 
     [TestMethod]
