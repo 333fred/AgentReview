@@ -12,7 +12,7 @@ namespace CopilotWorkspaces.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly WorkspaceCatalogStore _store;
-    private readonly SessionCatalog _sessionCatalog = SessionCatalog.CreateDefault();
+    private readonly SessionCatalog _sessionCatalog;
     private CancellationTokenSource? _sessionLoad;
     private ToggleButton? _pendingZExpander;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
@@ -269,8 +269,7 @@ public sealed partial class ReviewWindow
             }
 
             _listedSessions = sessions;
-            DisplaySessions();
-
+            RefreshLinks();
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {

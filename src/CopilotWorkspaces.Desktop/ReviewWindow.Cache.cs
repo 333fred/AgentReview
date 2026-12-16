@@ -31,6 +31,9 @@ public sealed partial class ReviewWindow
         }
     }
 
+    private void ForgetListing(string? checkout, string? repository) =>
+        QueueBackgroundWrite(() => _metadataCache.Forget(checkout, repository), "Couldn't update the metadata cache");
+
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
         var fetched = DateTimeOffset.UtcNow;
@@ -109,8 +112,14 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
+                // The lists' counts don't replace the status of a pull request opened from the cached lists.
+                var status = ShowingDocumentStatus ? Status.Text : null;
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
+                if (status is not null)
+                {
+                    Status.Text = status;
+                }
             }
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
@@ -118,7 +127,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (_primaryRefresh == load)
+            if (_primaryRefresh == load && !ShowingDocumentStatus)
             {
                 Status.Text = $"Couldn't refresh pull requests and issues: "
                     + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
@@ -138,6 +147,8 @@ public sealed partial class ReviewWindow
             }
         }
     }
+
+    private bool ShowingDocumentStatus => _shownReview is not null || _load is not null;
 
     private void CancelPrimaryRefresh()
     {

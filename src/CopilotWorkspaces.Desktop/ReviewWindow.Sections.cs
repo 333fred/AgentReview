@@ -83,6 +83,7 @@ public sealed partial class ReviewWindow
             _otherReviews[repository.Id] = cached.Workspace;
             DisplayRequests(_workspace);
             DisplayIssues(_workspace);
+            DisplaySessions();
         }
 
         try
@@ -133,6 +134,7 @@ public sealed partial class ReviewWindow
 
         DisplayRequests(_workspace);
         DisplayIssues(_workspace);
+        DisplaySessions();
         if (_shownReview is null)
         {
             UpdateReviewStatus();

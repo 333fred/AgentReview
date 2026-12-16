@@ -114,7 +114,7 @@ public sealed partial class ReviewWindow
         }
 
         var menu = new ContextMenu { Placement = PlacementMode.BottomEdgeAlignedRight };
-        foreach (var entry in BuildItemMenu(target, pinnable: true))
+        foreach (var entry in BuildItemMenu(target, pinnable: true, item))
         {
             menu.Items.Add(entry);
         }

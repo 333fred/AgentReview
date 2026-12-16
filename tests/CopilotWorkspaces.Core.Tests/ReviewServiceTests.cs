@@ -8,6 +8,27 @@ namespace CopilotWorkspaces.Core.Tests;
 public sealed class ReviewServiceTests
 {
     [TestMethod]
+    public void PullRequestsLinkSessionsOnTheirHeadBranch()
+    {
+        static CopilotSession Session(string? branch, string? repository) =>
+            new("id", "Session", "/repo", branch, DateTimeOffset.UnixEpoch, false) { Repository = repository };
+
+        var local = new PullRequest(4, "Spans", "octocat", false) { Repository = "github.com/example/parser", HeadBranch = "spans" };
+        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", "Example/Parser")));
+        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", null)), "Sessions without a recorded repository match by branch.");
+        Assert.IsFalse(local.IsWorkedOnBy(Session("spans", "example/other")));
+        Assert.IsFalse(local.IsWorkedOnBy(Session("Spans", "example/parser")));
+        Assert.IsFalse((local with { HeadBranch = null }).IsWorkedOnBy(Session("spans", "example/parser")));
+
+        var fork = local with { HeadOwner = "hubot" };
+        Assert.IsTrue(fork.IsWorkedOnBy(Session("spans", "hubot/parser")));
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", "example/parser")), "A fork's branch isn't the upstream branch.");
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", null)));
+
+        Assert.AreEqual("#4 · octocat · 2 sessions", (local with { SessionCount = 2 }).Summary);
+    }
+
+    [TestMethod]
     [DataRow("origin\nupstream\n", "upstream", "git@github.com:org/main.git", "github.com/org/main")]
     [DataRow("origin\n", "origin", "https://github.com/me/fork.git", "github.com/me/fork")]
     [DataRow("origin\nupstream\n", "upstream", "ssh://git@ssh.github.com:443/org/main.git", "github.com/org/main")]

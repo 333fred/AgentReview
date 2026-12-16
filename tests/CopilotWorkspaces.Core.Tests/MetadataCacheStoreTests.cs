@@ -13,8 +13,8 @@ public sealed class MetadataCacheStoreTests
         var checkout = Path.Combine(directory.Root, "parser");
         var fetched = DateTimeOffset.FromUnixTimeMilliseconds(1_800_000_000_000);
         var parser = new ReviewWorkspace(checkout, "upstream", "github.com/example/parser",
-            [new(40, "Spans", "octocat", false) { Repository = "github.com/example/parser" },
-                new(42, "Tokenizer", "hubot", true) { Repository = "github.com/example/parser" }],
+            [new(40, "Spans", "octocat", false) { Repository = "github.com/example/parser", HeadBranch = "spans" },
+                new(42, "Tokenizer", "hubot", true) { Repository = "github.com/example/parser", HeadBranch = "main", HeadOwner = "hubot" }],
             [new(3, "Crash", "monalisa", ["bug", "needs: triage"]) { Repository = "github.com/example/parser" },
                 new(4, "Docs", "octocat", []) { Repository = "github.com/example/parser" }]);
         var docs = new ReviewWorkspace(Path.GetTempPath(), "", "github.com/example/docs",
@@ -43,6 +43,24 @@ public sealed class MetadataCacheStoreTests
         Assert.IsFalse(remote.Workspace.HasCheckout);
         Assert.AreEqual(12, remote.Workspace.PullRequests.Single().Number);
         Assert.IsNull(reopened.Load(null, "github.com/example/parser"), "A checkout's listing is cached by its path.");
+    }
+
+    [TestMethod]
+    public void ForgettingDropsCheckoutAndRepositoryListings()
+    {
+        using var directory = new TemporaryDirectory();
+        var checkout = Path.Combine(directory.Root, "parser");
+        var parser = new ReviewWorkspace(checkout, "origin", "github.com/example/parser", [], []);
+        var docs = new ReviewWorkspace(Path.GetTempPath(), "", "github.com/example/docs", [], [], HasCheckout: false);
+        using var store = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
+        store.Forget(checkout, null);
+        store.Save(checkout, parser, DateTimeOffset.UnixEpoch);
+        store.Save(null, docs, DateTimeOffset.UnixEpoch);
+
+        store.Forget(checkout, "github.com/example/docs");
+
+        Assert.IsNull(store.Load(checkout, null));
+        Assert.IsNull(store.Load(null, "github.com/example/docs"));
     }
 
     [TestMethod]

@@ -16,6 +16,7 @@ public sealed class SessionCatalogTests
                 cwd: /repo/src
                 git_root: /repo
                 branch: main
+                repository: example/parser
                 name: 'It''s quoted: yes'
                 updated_at: 2026-01-01T00:00:00.000Z
                 """);
@@ -31,6 +32,8 @@ public sealed class SessionCatalogTests
             Write(state, "running", """
                 id: running
                 cwd: /repo
+                host_type: ado
+                repository: example/parser
                 summary: "Double \"quoted\" summary"
                 updated_at: 2025-01-01T00:00:00.000Z
                 """);
@@ -56,6 +59,8 @@ public sealed class SessionCatalogTests
             Assert.IsTrue(sessions[0].IsActive);
             Assert.IsFalse(sessions[1].IsActive);
             Assert.AreEqual("main", sessions[2].Branch);
+            Assert.AreEqual("example/parser", sessions[2].Repository);
+            Assert.IsNull(sessions[0].Repository, "Only GitHub repositories are recorded.");
 
             var pinned = await catalog.ListAsync(["/repo"], TestContext.CancellationToken, new HashSet<string> { "sibling" });
             CollectionAssert.Contains(pinned.Select(session => session.Id).ToArray(), "sibling",

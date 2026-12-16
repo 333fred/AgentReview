@@ -127,6 +127,7 @@ public sealed partial class ReviewWindow
         if (current.LocalPath is { } previous)
         {
             _reviewCache.Remove(previous);
+            ForgetListing(previous, null);
         }
 
         SelectRepository(id);
@@ -156,6 +157,8 @@ public sealed partial class ReviewWindow
             {
                 _reviewCache.Remove(directory);
             }
+
+            ForgetListing(selected.Repository.LocalPath, selected.Repository.Slug);
 
             SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
         }))

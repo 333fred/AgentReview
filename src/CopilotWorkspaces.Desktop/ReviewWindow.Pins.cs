@@ -30,13 +30,13 @@ public sealed partial class ReviewWindow
         : [];
 
     private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
-        ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
+        WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
             request => request with { IsPinned = true },
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
                 { IsPinned = true, Repository = workspace.Repository },
             number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)
                 { IsPinned = true, Repository = workspace.Repository },
-            (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token));
+            (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token)));
 
     private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, Guid? repository) =>
         ComposePinned(workspace, repository, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
@@ -135,6 +135,12 @@ public sealed partial class ReviewWindow
 
     private void DisplaySessions()
     {
+        if (_sessionLoad is not null && _listedSessions.Count == 0)
+        {
+            // The load shows the sessions once they're read.
+            return;
+        }
+
         var selected = (Sessions.SelectedItem as CopilotSession)?.Id;
         var focused = Sessions.IsKeyboardFocusWithin;
         var pinned = PinnedSessionIds();
@@ -144,6 +150,7 @@ public sealed partial class ReviewWindow
             .. pinned.Where(byId.ContainsKey).Select(id => byId[id] with { IsPinned = true }),
             .. _listedSessions.Where(session => !pinned.Contains(session.Id, StringComparer.Ordinal)),
         ];
+        sessions = [.. sessions.Select(session => session with { PullRequest = LinkedPullRequest(session)?.Number })];
         Sessions.ItemsSource = sessions;
         Sessions.SelectedItem = sessions.FirstOrDefault(session => session.Id == selected);
         if (focused)
@@ -194,14 +201,19 @@ public sealed partial class ReviewWindow
         }
 
         menu.Items.Clear();
-        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry))
+        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry, item))
         {
             menu.Items.Add(entry);
         }
     }
-    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable)
+    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
     {
-        var menu = new List<Control>();
+        var menu = new List<Control>(LinkMenuEntries(item));
+        if (menu.Count > 0)
+        {
+            menu.Add(new Separator());
+        }
+
         var shown = ShownWorkspaceRecord;
         if (pinnable && shown is not null)
         {

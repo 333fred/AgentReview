@@ -10,7 +10,14 @@ public sealed record CopilotSession(
     /// <summary>Whether the shown workspace pins this session rather than listing it as a recent one.</summary>
     public bool IsPinned { get; init; }
 
-    public string Detail => Branch is null ? RelativeTime : $"{Branch} · {RelativeTime}";
+    /// <summary>The <c>owner/name</c> GitHub repository the Copilot CLI recorded for the session's checkout.</summary>
+    public string? Repository { get; init; }
+
+    /// <summary>The open pull request whose head branch the session ran on.</summary>
+    public int? PullRequest { get; init; }
+
+    public string Detail => string.Join(" · ", new[]
+        { PullRequest is { } number ? $"#{number}" : null, Branch, RelativeTime }.OfType<string>());
 
     public string RelativeTime
     {
@@ -87,7 +94,10 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
             var updated = values.GetValueOrDefault("updated_at") ?? values.GetValueOrDefault("created_at");
             var updatedAt = DateTimeOffset.TryParse(updated, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : DateTimeOffset.MinValue;
-            sessions.Add(new(id, title, cwd, values.GetValueOrDefault("branch"), updatedAt, HasLiveLock(directory)));
+            sessions.Add(new(id, title, cwd, values.GetValueOrDefault("branch"), updatedAt, HasLiveLock(directory))
+            {
+                Repository = values.GetValueOrDefault("host_type") is null or "github" ? values.GetValueOrDefault("repository") : null,
+            });
         }
 
         return sessions.OrderByDescending(session => session.IsActive)

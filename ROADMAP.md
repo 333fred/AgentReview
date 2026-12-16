@@ -80,7 +80,8 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [ ] Persist local review thread states alongside, once threads render (see the comments work above).
 - [x] Cache each repository's open PR and issue lists in a disposable SQLite database, and show them at startup while fresh lists load. A checkout is cached by path along with the remote it was listed from, so pull requests open from the cached list. A failed refresh keeps the cached lists and says how old they are.
 - [ ] Cache pinned items' details (closed PRs and issues) too, so pinned items don't each wait on `gh` at startup.
-- [ ] Link sessions to the PRs and issues they touch when the session's metadata identifies them.
+- [x] Link sessions to the open PRs whose head branch they ran on (fork PRs require the session's repository to be the fork). Each PR shows its session count, and either side's menu opens the other.
+- [ ] Link sessions to issues once session metadata records the issue it works on; the Copilot CLI's `workspace.yaml` doesn't today.
 
 ### Open questions
 

@@ -12,7 +12,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// </summary>
 public sealed class MetadataCacheStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
 
     private const string Schema = """
         CREATE TABLE sources (
@@ -34,9 +34,11 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             author TEXT NOT NULL,
             is_draft INTEGER NOT NULL,
             labels TEXT,
+            head_branch TEXT,
+            head_owner TEXT,
             PRIMARY KEY (source, kind, position)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
         """;
 
     // Label names are free text; the unit separator can't be typed into one.
@@ -88,7 +90,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 var issues = new List<Issue>();
                 var repositoryName = workspace!.Repository;
                 db.Query("""
-                    SELECT kind, number, title, author, is_draft, labels FROM items WHERE source = ?1
+                    SELECT kind, number, title, author, is_draft, labels, head_branch, head_owner FROM items WHERE source = ?1
                     ORDER BY kind, position
                     """, statement =>
                 {
@@ -100,6 +102,8 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                         requests.Add(new(number, title, author, raw.sqlite3_column_int(statement, 4) != 0)
                         {
                             Repository = repositoryName,
+                            HeadBranch = db.ReadText(statement, 6),
+                            HeadOwner = db.ReadText(statement, 7),
                         });
                     }
                     else
@@ -140,21 +144,21 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                     """, key, workspace.Directory, workspace.Remote, workspace.Repository, workspace.HasCheckout ? 1 : 0,
                     fetchedAt.ToUnixTimeMilliseconds());
                 const string insert = """
-                    INSERT INTO items (source, kind, position, number, title, author, is_draft, labels)
-                    VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    INSERT INTO items (source, kind, position, number, title, author, is_draft, labels, head_branch, head_owner)
+                    VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                     """;
                 for (var index = 0; index < workspace.PullRequests.Count; index++)
                 {
                     var request = workspace.PullRequests[index];
                     _database.Run(insert, key, (int)WorkspaceItemKind.PullRequest, index, request.Number, request.Title,
-                        request.Author, request.IsDraft ? 1 : 0, null);
+                        request.Author, request.IsDraft ? 1 : 0, null, request.HeadBranch, request.HeadOwner);
                 }
 
                 for (var index = 0; index < workspace.Issues.Count; index++)
                 {
                     var issue = workspace.Issues[index];
                     _database.Run(insert, key, (int)WorkspaceItemKind.Issue, index, issue.Number, issue.Title, issue.Author,
-                        0, string.Join(LabelSeparator, issue.Labels));
+                        0, string.Join(LabelSeparator, issue.Labels), null, null);
                 }
 
                 _database.Exec("COMMIT");
@@ -165,6 +169,29 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 _hasSchema = false;
                 _database.Rollback();
                 throw;
+            }
+        }
+    }
+
+    /// <summary>Drops the cached listings of a checkout and of its repository, if any.</summary>
+    public void Forget(string? checkout, string? repository)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!File.Exists(FilePath) || !EnsureSchema(create: false))
+            {
+                return;
+            }
+
+            if (checkout is not null)
+            {
+                _database.Run("DELETE FROM sources WHERE key = ?1", Key(checkout, null));
+            }
+
+            if (repository is not null)
+            {
+                _database.Run("DELETE FROM sources WHERE key = ?1", Key(null, repository));
             }
         }
     }

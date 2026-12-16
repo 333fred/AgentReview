@@ -13,7 +13,28 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>The <c>host/owner/name</c> repository the pull request belongs to.</summary>
     public string? Repository { get; init; }
 
-    public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}{StateSuffix(State)}";
+    /// <summary>The branch the pull request merges from.</summary>
+    public string? HeadBranch { get; init; }
+
+    /// <summary>The owner of the fork the head branch lives in, or null when it's in the same repository.</summary>
+    public string? HeadOwner { get; init; }
+
+    /// <summary>How many of the shown workspace's Copilot sessions ran on the head branch.</summary>
+    public int SessionCount { get; init; }
+
+    public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}{StateSuffix(State)}"
+        + (SessionCount switch { 0 => "", 1 => " · 1 session", _ => $" · {SessionCount} sessions" });
+
+    /// <summary>
+    /// Whether a session ran on this pull request's head branch. A fork's branch only matches sessions whose
+    /// repository is that fork, so a fork's <c>main</c> doesn't claim every session on the upstream's <c>main</c>.
+    /// </summary>
+    public bool IsWorkedOnBy(CopilotSession session) =>
+        HeadBranch is { Length: > 0 } branch && string.Equals(session.Branch, branch, StringComparison.Ordinal)
+        && (HeadOwner is null
+            ? session.Repository is null || Repository is null
+                || Repository.EndsWith("/" + session.Repository, StringComparison.OrdinalIgnoreCase)
+            : session.Repository?.StartsWith(HeadOwner + "/", StringComparison.OrdinalIgnoreCase) == true);
 
     internal static string StateSuffix(string? state) => state is null or "" or "OPEN" ? ""
         : $" · {char.ToUpperInvariant(state[0])}{state[1..].ToLowerInvariant()}";
@@ -114,12 +135,11 @@ public sealed class ReviewService(RunCommand run)
         string directory, string repository, CancellationToken cancellationToken)
     {
         var json = await RunGitHubAsync(directory, repository,
-            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft"],
+            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner"],
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => new PullRequest(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft) { Repository = repository })
-            .ToArray();
+        return requests.Select(pr => pr.ToPullRequest(repository)).ToArray();
     }
 
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
@@ -140,11 +160,11 @@ public sealed class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,isDraft,state"],
+                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner"],
             cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return new(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft, pr.State) { Repository = repository };
+        return pr.ToPullRequest(repository);
     }
 
     /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>
@@ -410,7 +430,19 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("isDraft")] bool IsDraft,
-    [property: JsonPropertyName("state")] string? State = null);
+    [property: JsonPropertyName("state")] string? State = null,
+    [property: JsonPropertyName("headRefName")] string? HeadRefName = null,
+    [property: JsonPropertyName("isCrossRepository")] bool IsCrossRepository = false,
+    [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null)
+{
+    public PullRequest ToPullRequest(string repository) =>
+        new(Number, Title, Author?.Login ?? "[deleted]", IsDraft, State)
+        {
+            Repository = repository,
+            HeadBranch = HeadRefName,
+            HeadOwner = IsCrossRepository ? HeadRepositoryOwner?.Login ?? "" : null,
+        };
+}
 
 internal sealed record GitHubAuthor([property: JsonPropertyName("login")] string? Login);
 

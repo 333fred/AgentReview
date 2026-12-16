@@ -35,9 +35,10 @@ public sealed partial class ReviewWindow : Window
     }
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
-        ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null)
+        ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null)
     {
         _reviews = reviews;
+        _sessionCatalog = sessions ?? SessionCatalog.CreateDefault();
         _store = store;
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
@@ -103,7 +104,8 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        if (_workspace is not null && _activeWorkspace is { Directory: { } currentDirectory } &&
+        // A cached listing that is still refreshing isn't kept, so returning lists the repository again.
+        if (_workspace is not null && _primaryRefresh is null && _activeWorkspace is { Directory: { } currentDirectory } &&
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
@@ -324,6 +326,7 @@ public sealed partial class ReviewWindow : Window
         _workspace = workspace;
         DisplayRequests(workspace);
         DisplayIssues(workspace);
+        DisplaySessions();
         RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
             ? $"{workspace.Repository} and {others.Length} more"
             : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
@@ -849,7 +852,7 @@ public sealed partial class ReviewWindow : Window
             if (_load == load)
             {
                 _load = null;
-                SetLoading(false);
+                SetLoading(_primaryRefresh is not null);
             }
         }
     }

@@ -1413,6 +1413,72 @@ public sealed class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task SessionsLinkToThePullRequestsOnTheirBranch() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-links");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var state = Directory.CreateTempSubdirectory("session-links-").FullName;
+        foreach (var (id, branch, repository) in new[]
+            { ("topic", "topic", "org/main"), ("fork", "fork-fix", "org/main"), ("other", "main", "org/main") })
+        {
+            Directory.CreateDirectory(Path.Combine(state, id));
+            File.WriteAllText(Path.Combine(state, id, "workspace.yaml"),
+                $"id: {id}\ncwd: {checkout}\nbranch: {branch}\nrepository: {repository}\nname: Session {id}\n");
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"Topic","author":{"login":"a"},"isDraft":false,"headRefName":"topic","isCrossRepository":false},
+                 {"number":2,"title":"Fork","author":{"login":"b"},"isDraft":false,"headRefName":"fork-fix",
+                  "isCrossRepository":true,"headRepositoryOwner":{"login":"b"}}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(checkout, service, new WorkspaceCatalogStore(database),
+            sessions: new SessionCatalog(state, _ => false));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("Requests")!;
+            var sessions = window.FindControl<ListBox>("Sessions")!;
+            await WaitFor(() => sessions.Items.Count == 3 && requests.Items.Count == 2);
+            var topic = requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1);
+            Assert.AreEqual(1, topic.SessionCount);
+            Assert.AreEqual(0, requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2).SessionCount,
+                "A fork's branch isn't the upstream branch of the same name.");
+            var linked = sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "topic");
+            Assert.AreEqual(1, linked.PullRequest);
+            StringAssert.StartsWith(linked.Detail, "#1 · topic");
+            Assert.IsNull(sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "other").PullRequest);
+
+            var sessionMenu = window.BuildItemMenu(window.DescribeItem(linked)!, pinnable: true, linked);
+            Assert.AreEqual("Open pull request #1", ((MenuItem)sessionMenu[0]).Header);
+            var requestMenu = window.BuildItemMenu(window.DescribeItem(topic)!, pinnable: true, topic);
+            Assert.AreEqual("Open session: Session topic", ((MenuItem)requestMenu[0]).Header);
+            Assert.IsInstanceOfType<Separator>(requestMenu[1]);
+
+            ((MenuItem)requestMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");
+            Assert.AreEqual("topic", ((CopilotSession)sessions.SelectedItem!).Id);
+            ((MenuItem)sessionMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.Contains("#1", StringComparison.Ordinal) == true);
+            Assert.AreEqual(1, ((PullRequest)requests.SelectedItem!).Number);
+        }
+        finally
+        {
+            window.Close();
+            Directory.Delete(state, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     private static async Task WaitFor(Func<bool> done)
     {
         for (var wait = 0; !done(); wait++)
