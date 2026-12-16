@@ -20,11 +20,12 @@ public sealed partial class ReviewWindow
     private WorkspaceEntry? _activeWorkspace;
     private bool _settingsReady;
     private bool _changingSettings;
+    private Task? _quietChange;
     private bool _updatingLists;
 
     private async Task InitializeWorkspacesAsync(string? checkout)
     {
-        UpdateRepositoryActions();
+        UpdateSettingsActions();
         try
         {
             var catalog = await Task.Run(_store.Load);
@@ -62,9 +63,10 @@ public sealed partial class ReviewWindow
         {
             WorkspaceRail.ItemsSource = workspaces;
             WorkspaceRail.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == active);
-            SavedRepositories.ItemsSource = workspaces;
-            SavedRepositories.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
-            SavedRepositoriesHint.IsVisible = workspaces.Length == 0;
+            SavedWorkspaces.ItemsSource = workspaces;
+            SavedWorkspaces.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
+            SavedWorkspacesHint.IsVisible = workspaces.Length == 0;
+            SetRepositoryList(catalog);
         }
         finally
         {
@@ -73,7 +75,7 @@ public sealed partial class ReviewWindow
 
         if (keepName)
         {
-            UpdateRepositoryActions();
+            UpdateSettingsActions();
         }
         else
         {
@@ -106,13 +108,14 @@ public sealed partial class ReviewWindow
 
     private void ShowSettings(bool visible)
     {
+        CancelRemovalConfirmation();
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
         UpdateSidebarVisibility();
-        if (visible && SavedRepositories.SelectedItem is null)
+        if (visible && SavedWorkspaces.SelectedItem is null)
         {
-            SavedRepositories.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
+            SavedWorkspaces.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
         }
     }
 
@@ -330,11 +333,11 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async void AddRepository(object? sender, RoutedEventArgs args)
+    private async void AddCheckout(object? sender, RoutedEventArgs args)
     {
         if (await RunSettingsChangeAsync(async () =>
         {
-            var folders = await StorageProvider.OpenFolderPickerAsync(new() { Title = "Add a Git repository" });
+            var folders = await StorageProvider.OpenFolderPickerAsync(new() { Title = "Create a workspace from a checkout" });
             if (folders.Count == 0)
             {
                 return;
@@ -351,28 +354,9 @@ public sealed partial class ReviewWindow
 
     private async Task AddCheckoutAsync(string path)
     {
-        var repository = await Task.Run(async () =>
-        {
-            var root = await _reviews.FindCheckoutAsync(path, CancellationToken.None);
-            try
-            {
-                return await _reviews.IdentifyRepositoryAsync(root, CancellationToken.None);
-            }
-            catch (Exception error) when (error is CommandException or FormatException)
-            {
-                return new RepositoryRecord(Guid.NewGuid(), LocalPath: root);
-            }
-        });
-        if (repository.Slug is { } slug && _catalog.FindRepositoryBySlug(slug) is { LocalPath: { } other }
-            && !WorkspaceStore.PathComparer.Equals(other, RepositoryRecord.NormalizePath(repository.LocalPath!)))
-        {
-            // Another checkout of the same remote already owns the identity. Until repositories can hold several
-            // checkouts, this one stays a separate local-only repository.
-            repository = repository with { Host = null, Owner = null, Name = null };
-        }
-
+        var repository = await ResolveCheckoutAsync(path);
         if (_savedWorkspaces.FirstOrDefault(workspace =>
-                WorkspaceStore.PathComparer.Equals(workspace.Directory, RepositoryRecord.NormalizePath(repository.LocalPath!)))
+                WorkspaceStore.PathComparer.Equals(workspace.Directory, repository.LocalPath))
             is { } existing)
         {
             SetWorkspaceLists(_catalog, existing.Id, existing.Id);
@@ -388,10 +372,10 @@ public sealed partial class ReviewWindow
         SettingsStatus.Text = $"Added {workspace.Name}.";
     }
 
-    private async void RenameRepository(object? sender, RoutedEventArgs args)
+    private async void RenameWorkspace(object? sender, RoutedEventArgs args)
     {
-        if (SavedRepositories.SelectedItem is not WorkspaceEntry selected
-            || RepositoryName.Text?.Trim() is not { Length: > 0 } name || name == selected.Name)
+        if (SavedWorkspaces.SelectedItem is not WorkspaceEntry selected
+            || WorkspaceName.Text?.Trim() is not { Length: > 0 } name || name == selected.Name)
         {
             return;
         }
@@ -407,9 +391,9 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async void RemoveRepository(object? sender, RoutedEventArgs args)
+    private async void RemoveWorkspace(object? sender, RoutedEventArgs args)
     {
-        if (SavedRepositories.SelectedItem is not WorkspaceEntry selected)
+        if (SavedWorkspaces.SelectedItem is not WorkspaceEntry selected)
         {
             return;
         }
@@ -458,23 +442,35 @@ public sealed partial class ReviewWindow
 
             // The user may have switched workspaces during the save, so keep whatever is selected now.
             var shown = _activeWorkspace?.Id;
-            var selected = SavedRepositories.SelectedItem as WorkspaceEntry;
+            var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
             SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
             _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
         }, quiet: true);
     }
+
     private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false)
     {
+        // A quiet change is a background save the user didn't ask for. It leaves the controls enabled, so a change the
+        // user starts meanwhile waits for it instead of being dropped.
+        while (!quiet && _quietChange is { } running)
+        {
+            await running;
+        }
+
         if (!_settingsReady || _changingSettings)
         {
             return false;
         }
 
-        // A quiet change is a background save the user didn't ask for, so it doesn't disable the controls while it runs.
         _changingSettings = true;
-        if (!quiet)
+        var quietDone = quiet ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        if (quietDone is not null)
         {
-            UpdateRepositoryActions();
+            _quietChange = quietDone.Task;
+        }
+        else
+        {
+            UpdateSettingsActions();
         }
 
         try
@@ -491,11 +487,17 @@ public sealed partial class ReviewWindow
         finally
         {
             _changingSettings = false;
-            UpdateRepositoryActions();
+            if (quietDone is not null)
+            {
+                _quietChange = null;
+                quietDone.SetResult();
+            }
+
+            UpdateSettingsActions();
         }
     }
 
-    private void SavedRepositorySelectionChanged(object? sender, SelectionChangedEventArgs args)
+    private void SavedWorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
         if (!_updatingLists)
         {
@@ -505,19 +507,28 @@ public sealed partial class ReviewWindow
 
     private void UpdateNameField()
     {
-        RepositoryName.Text = (SavedRepositories.SelectedItem as WorkspaceEntry)?.Name;
-        UpdateRepositoryActions();
+        WorkspaceName.Text = (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Name;
+        UpdateSettingsActions();
     }
 
-    private void UpdateRepositoryActions()
+    private void UpdateSettingsActions()
     {
         var canChange = _settingsReady && !_changingSettings;
-        var selected = SavedRepositories.SelectedItem as WorkspaceEntry;
+        var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
+        AddCheckoutButton.IsEnabled = canChange;
+        RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;
+        WorkspaceName.IsEnabled = RemoveWorkspaceButton.IsEnabled;
+        RenameWorkspaceButton.IsEnabled = WorkspaceName.IsEnabled
+            && WorkspaceName.Text?.Trim() is { Length: > 0 } name && name != selected?.Name;
+
+        var repository = RepositoryList.SelectedItem as RepositoryEntry;
+        if (_confirmingRemoval is { } confirming && confirming != repository?.Id)
+        {
+            CancelRemovalConfirmation();
+        }
+
         AddRepositoryButton.IsEnabled = canChange;
-        RemoveRepositoryButton.IsEnabled = canChange && selected is not null;
-        RepositoryName.IsEnabled = RemoveRepositoryButton.IsEnabled;
-        RenameRepositoryButton.IsEnabled = RepositoryName.IsEnabled
-            && RepositoryName.Text?.Trim() is { Length: > 0 } name && name != selected?.Name;
+        LocateRepositoryButton.IsEnabled = RemoveRepositoryButton.IsEnabled = canChange && repository is not null;
     }
 }

@@ -110,6 +110,27 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog AddWorkspace(WorkspaceRecord workspace) =>
         this with { Workspaces = [.. Workspaces, workspace] };
 
+    /// <summary>Replaces the repository with the same id. The catalog validates the result when it's saved.</summary>
+    public WorkspaceCatalog ReplaceRepository(RepositoryRecord repository) =>
+        this with { Repositories = [.. Repositories.Select(existing => existing.Id == repository.Id ? repository : existing)] };
+
+    /// <summary>
+    /// Removes a repository and the repository, pull request, and issue items that point at it. Sessions stay, since
+    /// the repository is only their context.
+    /// </summary>
+    public WorkspaceCatalog RemoveRepository(Guid id) => new(
+        [.. Repositories.Where(repository => repository.Id != id)],
+        [.. Workspaces.Select(workspace => workspace with
+        {
+            Items = [.. workspace.Items
+                .Where(item => item.Kind == WorkspaceItemKind.Session || item.RepositoryId != id)
+                .Select(item => item.RepositoryId == id ? item with { RepositoryId = null } : item)],
+        })]);
+
+    /// <summary>Workspaces with any item that points at the repository.</summary>
+    public IEnumerable<WorkspaceRecord> WorkspacesUsing(Guid repository) =>
+        Workspaces.Where(workspace => workspace.Items.Any(item => item.RepositoryId == repository));
+
     public WorkspaceCatalog UpdateWorkspace(Guid id, Func<WorkspaceRecord, WorkspaceRecord> update) =>
         this with { Workspaces = [.. Workspaces.Select(workspace => workspace.Id == id ? update(workspace) : workspace)] };
 

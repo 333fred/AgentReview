@@ -530,40 +530,80 @@
           <StackPanel Spacing="5">
             <TextBlock Classes="eyebrow" Text="PREFERENCES" />
             <TextBlock Text="Workspace settings" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
-            <TextBlock Classes="muted" Text="Manage the local repositories in your workspace rail." />
+            <TextBlock Classes="muted" Text="Manage your workspaces and the repositories they draw from." />
           </StackPanel>
           <Button Grid.Column="1" VerticalAlignment="Center" Content="Done" Click="CloseSettings" />
         </Grid>
-        <Border Grid.Row="1" Classes="card" Padding="18" HorizontalAlignment="Stretch">
-          <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Text="Saved repositories" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
-              <Button x:Name="AddRepositoryButton" Grid.Column="1" Content="Add repository..." Classes="accent" Click="AddRepository" />
+        <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="16">
+          <Border Classes="card" Padding="18">
+            <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="Workspaces" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+                <Button x:Name="AddCheckoutButton" Grid.Column="1" Content="New from checkout..." Classes="accent" Click="AddCheckout"
+                        ToolTip.Tip="Create a workspace for a local Git checkout" />
+              </Grid>
+              <ListBox x:Name="SavedWorkspaces" Classes="side" Grid.Row="1" SelectionChanged="SavedWorkspaceSelectionChanged"
+                       AutomationProperties.Name="Workspaces">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="desktop:WorkspaceEntry">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                      <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
+                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   ToolTip.Tip="{Binding Detail}" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="SavedWorkspacesHint" Grid.Row="1" Classes="muted" Text="No workspaces yet."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <TextBox x:Name="WorkspaceName" PlaceholderText="Workspace name" AutomationProperties.Name="Workspace name" />
+                <Button x:Name="RenameWorkspaceButton" Grid.Column="1" Content="Save name" Click="RenameWorkspace" />
+                <Button x:Name="RemoveWorkspaceButton" Grid.Column="2" Content="Remove" Click="RemoveWorkspace"
+                        ToolTip.Tip="Remove the workspace. Its repositories stay in the app." />
+              </Grid>
             </Grid>
-            <ListBox x:Name="SavedRepositories" Classes="side" Grid.Row="1" SelectionChanged="SavedRepositorySelectionChanged"
-                     AutomationProperties.Name="Saved repositories">
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="desktop:WorkspaceEntry">
-                  <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
-                    <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
-                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
-                  </Grid>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-            <TextBlock x:Name="SavedRepositoriesHint" Grid.Row="1" Classes="muted" Text="No saved repositories yet."
-                       HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
-            <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-              <TextBox x:Name="RepositoryName" PlaceholderText="Workspace name" AutomationProperties.Name="Workspace name" />
-              <Button x:Name="RenameRepositoryButton" Grid.Column="1" Content="Save name" Click="RenameRepository" />
-              <Button x:Name="RemoveRepositoryButton" Grid.Column="2" Content="Remove" Click="RemoveRepository"
-                      ToolTip.Tip="Remove from the app without changing the checkout" />
+          </Border>
+          <Border Grid.Column="1" Classes="card" Padding="18">
+            <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="Repositories" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+                <Button x:Name="AddRepositoryButton" Grid.Column="1" Content="Add repository..." Click="AddRepository"
+                        ToolTip.Tip="Add a local Git checkout without creating a workspace" />
+              </Grid>
+              <ListBox x:Name="RepositoryList" Classes="side" Grid.Row="1" SelectionChanged="RepositorySelectionChanged"
+                       AutomationProperties.Name="Repositories">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="desktop:RepositoryEntry">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                      <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
+                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Checkout}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Usage}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="RepositoryListHint" Grid.Row="1" Classes="muted" Text="No repositories yet."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <SelectableTextBlock x:Name="RepositoryDetails" Foreground="{StaticResource Base04}" FontSize="12" TextWrapping="Wrap"
+                                     VerticalAlignment="Center" AutomationProperties.Name="Selected repository checkout" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="LocateRepositoryButton" Content="Locate checkout..." Click="LocateRepository"
+                          ToolTip.Tip="Choose the local checkout this repository reviews from" />
+                  <Button x:Name="RemoveRepositoryButton" Content="Remove" Click="RemoveRepository"
+                          ToolTip.Tip="Remove the repository and its items from every workspace. Its checkout is not changed." />
+                </StackPanel>
+              </Grid>
             </Grid>
-          </Grid>
-        </Border>
+          </Border>
+        </Grid>
         <TextBlock x:Name="SettingsStatus" Grid.Row="2" Margin="0,12,0,0" Classes="muted" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
       </Grid>

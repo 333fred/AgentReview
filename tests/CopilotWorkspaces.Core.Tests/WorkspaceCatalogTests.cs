@@ -206,6 +206,45 @@ public sealed class WorkspaceCatalogTests
     }
 
     [TestMethod]
+    public void RemovingARepositoryRemovesItsItemsButKeepsSessions()
+    {
+        var (catalog, removed) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs"));
+        (catalog, var kept) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Work", [
+            WorkspaceItem.ForRepository(removed.Id), WorkspaceItem.ForPullRequest(removed.Id, 3),
+            WorkspaceItem.ForIssue(removed.Id, 4), WorkspaceItem.ForSession("s1", removed.Id),
+            WorkspaceItem.ForRepository(kept.Id)]);
+        var other = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(kept.Id)]);
+        catalog = catalog.AddWorkspace(workspace).AddWorkspace(other);
+        CollectionAssert.AreEquivalent(new[] { "Work" }, catalog.WorkspacesUsing(removed.Id).Select(w => w.Name).ToArray());
+
+        var before = catalog;
+        catalog = catalog.RemoveRepository(removed.Id);
+        catalog.Validate();
+        using var directory = new TemporaryDirectory();
+        using (var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db")))
+        {
+            store.Load();
+            store.Save(before);
+            store.Save(catalog);
+        }
+
+        using (var reopened = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db")))
+        {
+            catalog = reopened.Load();
+        }
+
+        Assert.AreEqual(kept, catalog.Repositories.Single());
+        var items = catalog.Workspaces[0].Items;
+        Assert.HasCount(2, items);
+        Assert.AreEqual(WorkspaceItemKind.Session, items[0].Kind);
+        Assert.IsNull(items[0].RepositoryId);
+        Assert.AreEqual(kept.Id, items[1].RepositoryId);
+        Assert.IsEmpty(catalog.WorkspacesUsing(removed.Id));
+    }
+
+    [TestMethod]
     public void InvalidCatalogsAreNotSaved()
     {
         using var directory = new TemporaryDirectory();

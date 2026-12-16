@@ -872,15 +872,15 @@ public sealed class DocumentSurfaceTests
             await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs");
             StringAssert.Contains(window.FindControl<TextBlock>("RequestsHint")!.Text, "local checkout");
 
-            var settings = window.FindControl<ListBox>("SavedRepositories")!;
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
             settings.SelectedIndex = 1;
-            window.FindControl<TextBox>("RepositoryName")!.Text = "Documentation";
-            window.FindControl<Button>("RenameRepositoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            window.FindControl<TextBox>("WorkspaceName")!.Text = "Documentation";
+            window.FindControl<Button>("RenameWorkspaceButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => window.FindControl<TextBlock>("SettingsStatus")!.Text == "Renamed workspace to Documentation.");
             Assert.AreEqual("Documentation", Saved().Workspaces.Single(workspace => workspace.Id == docsId).Name);
 
             settings.SelectedIndex = 1;
-            window.FindControl<Button>("RemoveRepositoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => rail.ItemCount == 1);
             Assert.AreEqual(mainId, Saved().Workspaces.Single().Id);
             Assert.AreEqual(2, Saved().Repositories.Length, "Removing a workspace keeps its repositories in the catalog.");
@@ -940,6 +940,84 @@ public sealed class DocumentSurfaceTests
         }
 
         return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RepositoriesAreManagedIndependentlyOfWorkspaces() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Path.Combine(Path.GetTempPath(), "catalog-repos");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", Path.Combine(root, "main")));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var docsWorkspace = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]))
+            .AddWorkspace(new WorkspaceRecord(docsWorkspace, "Docs",
+                [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 7)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        // Each checkout's folder name says which remote it reviews: main, main-moved, docs, or other.
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) =>
+                Task.FromResult($"https://github.com/org/{Path.GetFileName(directory).Replace("-moved", "")}.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            await WaitFor(() => rail.ItemCount == 2 && rail.IsEnabled);
+            Assert.AreEqual(2, repositories.ItemCount);
+
+            await window.AddRepositoryAsync(Path.Combine(root, "docs"));
+            Assert.AreEqual(2, Saved().Repositories.Length, "A checkout of a remote-only repository fills in its path.");
+            Assert.AreEqual(Path.Combine(root, "docs"), Saved().FindRepository(docs.Id)!.LocalPath);
+
+            var wrong = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => window.LocateRepositoryAsync(main.Id, Path.Combine(root, "other")));
+            StringAssert.Contains(wrong.Message, "github.com/org/other, not github.com/org/main");
+            await window.LocateRepositoryAsync(main.Id, Path.Combine(root, "main-moved"));
+            Assert.AreEqual(Path.Combine(root, "main-moved"), Saved().FindRepository(main.Id)!.LocalPath);
+
+            repositories.SelectedItem = repositories.Items.OfType<RepositoryEntry>().Single(entry => entry.Id == docs.Id);
+            var remove = window.FindControl<Button>("RemoveRepositoryButton")!;
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.AreEqual("Confirm remove", remove.Content);
+            Assert.AreEqual(2, Saved().Repositories.Length, "Removing a repository in use asks first.");
+            var docsEntry = repositories.SelectedItem;
+            repositories.SelectedIndex = 0;
+            Assert.AreEqual("Remove", remove.Content, "Selecting another repository cancels the confirmation.");
+            Assert.AreEqual("", window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            repositories.SelectedItem = docsEntry;
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => repositories.ItemCount == 1 && rail.IsEnabled);
+            Assert.AreEqual("Remove", remove.Content);
+            Assert.IsEmpty(Saved().Workspaces.Single(workspace => workspace.Id == docsWorkspace).Items);
+            Assert.AreEqual("No repositories", rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == docsWorkspace).Detail);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        WorkspaceCatalog Saved()
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            return store.Load();
+        }
     }, TestContext.CancellationToken);
 
     private static async Task WaitFor(Func<bool> done)

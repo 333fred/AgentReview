@@ -37,7 +37,7 @@ public sealed partial class ReviewWindow : Window
         _reviews = reviews;
         _store = store;
         InitializeComponent();
-        RepositoryName.TextChanged += (_, _) => UpdateRepositoryActions();
+        WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Sessions.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Issues.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
@@ -65,6 +65,11 @@ public sealed partial class ReviewWindow : Window
         {
             _activeWorkspace = target;
             WorkspaceTitle.Text = target.Name;
+            if (target.Directory is null)
+            {
+                RepositoryLabel.Text = target.Detail;
+            }
+
             return;
         }
 
