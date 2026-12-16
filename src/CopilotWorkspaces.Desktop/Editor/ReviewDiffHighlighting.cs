@@ -49,7 +49,7 @@ internal static class ReviewDiffHighlighting
                 return [];
             }
 
-            var rows = block.Lines.Select((line, index) => (Index: index,
+            var rows = block.SourceLines.Select((line, index) => (Index: index,
                     Number: right ? line.RightNumber : line.LeftNumber, Text: right ? line.Right : line.Left))
                 .Where(row => row.Number.HasValue).ToArray();
             if (rows.Length == 0)

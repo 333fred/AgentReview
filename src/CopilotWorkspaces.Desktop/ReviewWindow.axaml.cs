@@ -355,7 +355,7 @@ public sealed partial class ReviewWindow : Window
         ReviewWorkspace workspace, ReviewDocument document, PullRequestDiff diff, CancellationToken token)
     {
         var blocks = document.Files.Select(file => file.Block).OfType<DiffBlock>()
-            .Where(block => block.Lines.Count > 0).ToArray();
+            .Where(block => block.SourceLines.Count > 0).ToArray();
         var expanded = new System.Collections.Concurrent.ConcurrentDictionary<DiffBlock, IReadOnlyList<ProjectedDiffLine>>();
         await Task.Run(() => Parallel.ForEachAsync(blocks,
             new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (block, cancel) =>
@@ -365,10 +365,10 @@ public sealed partial class ReviewWindow : Window
                     // Added and deleted files are already complete in the patch.
                     var head = ReviewDiffPaths.SidePath(block, right: true) is not { } path ? ""
                         : ReviewDiffPaths.SidePath(block, right: false) is null
-                            ? string.Concat(block.Lines.Where(line => line.RightNumber.HasValue).Select(line => line.Right + '\n'))
+                            ? string.Concat(block.SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right + '\n'))
                             : await _reviews.ReadPullRequestFileAsync(workspace, diff, path, cancel);
                     if (head.Length <= WorkspaceFiles.MaximumFileBytes && !head.Contains('\0')
-                        && DiffProjection.ExpandToFile(block.Lines, head, cancel) is { } lines)
+                        && DiffProjection.ExpandToFile(block.SourceLines, head, cancel) is { } lines)
                     {
                         expanded[block] = lines;
                     }

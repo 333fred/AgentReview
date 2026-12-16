@@ -50,6 +50,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         "Monaspace Neon NF,Monaspace Neon,Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"));
     private readonly Dictionary<SurfaceBlock, TextLayout> _proseLayouts = [];
     private readonly Dictionary<(int Block, int Row, int Side, int Start), TextLayout> _lineLayouts = [];
+    private readonly Dictionary<(int Block, int Row, int Side, int Start), TextLayout> _markerLayouts = [];
     private readonly Dictionary<DraftBlock, DraftControls> _drafts = [];
     private IReadOnlyList<SurfaceBlock> _roots = [];
     private IReadOnlyList<SurfaceBlock> _blocks = [];
@@ -69,6 +70,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private bool _pendingG;
     private bool _pendingZ;
     private bool _followTailOnMeasure;
+    private bool _showWhitespace;
+
+    /// <summary>The selection side of an inline diff row, which shows one text across the block.</summary>
+    private const int InlineSide = 2;
 
     public DocumentSurface()
     {
@@ -397,6 +402,12 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             _lineLayouts[key].Dispose();
             _lineLayouts.Remove(key);
         }
+
+        foreach (var key in _markerLayouts.Keys.Where(key => !used.Contains(key) || !_showWhitespace).ToArray())
+        {
+            _markerLayouts[key].Dispose();
+            _markerLayouts.Remove(key);
+        }
     }
 
     private void RenderBlock(DrawingContext context, int index,
@@ -516,6 +527,44 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                     }
 
                     var line = diff.Lines[row];
+                    if (diff.IsInline)
+                    {
+                        var kind = line.RightNumber.HasValue ? line.RightKind : line.LeftKind;
+                        if (kind is DiffKind.Added or DiffKind.Removed)
+                        {
+                            context.FillRectangle(kind == DiffKind.Added ? AddedBrush : RemovedBrush,
+                                new Rect(x + 1, rowY, width - 2, rowHeight));
+                        }
+
+                        if (IsSelected(index, row))
+                        {
+                            context.FillRectangle(SelectionBrush, new Rect(x + 1, rowY, width - 2, rowHeight));
+                        }
+
+                        if (line.LeftNumber is { } oldNumber)
+                        {
+                            DrawNumber(oldNumber, x, rowY);
+                        }
+
+                        if (line.RightNumber is { } newNumber)
+                        {
+                            DrawNumber(newNumber, x + Gutter, rowY);
+                        }
+
+                        var inlineText = DiffBlock.InlineText(line);
+                        var inlineSyntax = diff.Syntax(row, line.RightNumber.HasValue ? 1 : 0);
+                        var inlineY = rowY;
+                        foreach (var (start, length) in TextWrap.Segments(inlineText, DiffInlineColumns(diff, Viewport.Width)))
+                        {
+                            DrawLine(row, InlineSide, inlineText.Substring(start, length), x + 2 * Gutter, inlineY,
+                                new Rect(x + 2 * Gutter, inlineY, Math.Max(0, width - 2 * Gutter - 2), LineHeight), start,
+                                inlineText.Length, inlineSyntax);
+                            inlineY += LineHeight;
+                        }
+
+                        continue;
+                    }
+
                     DrawSide(line.Left, line.LeftNumber, line.LeftKind, 0, x);
                     DrawSide(line.Right, line.RightNumber, line.RightKind, 1, x + half);
                     context.DrawLine(BorderPen, new Point(x + half, rowY), new Point(x + half, rowY + rowHeight));
@@ -537,7 +586,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                             DrawNumber(number.Value, sideX, rowY);
                         }
 
-                        var syntax = (side == 0 ? diff.Highlight?.Left : diff.Highlight?.Right)?.GetValueOrDefault(row);
+                        var syntax = diff.Syntax(row, side);
                         var segmentY = rowY;
                         foreach (var (start, length) in TextWrap.Segments(text, sideColumns))
                         {
@@ -602,6 +651,16 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 }
 
                 layout.Draw(context, origin);
+                if (_showWhitespace && side >= 0 && text.AsSpan().ContainsAny(' ', '\t'))
+                {
+                    if (!_markerLayouts.TryGetValue(key, out var markers))
+                    {
+                        markers = CreateText(WhitespaceMarkers(text), MutedBrush);
+                        _markerLayouts.Add(key, markers);
+                    }
+
+                    markers.Draw(context, origin);
+                }
             }
         }
     }
@@ -610,6 +669,38 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     {
         ClearLayouts();
         InvalidateVisual();
+    }
+
+    /// <summary>Draws a muted marker over each space and tab in code and diff text.</summary>
+    public bool ShowWhitespace
+    {
+        get => _showWhitespace;
+        set
+        {
+            if (_showWhitespace != value)
+            {
+                _showWhitespace = value;
+                InvalidateVisual();
+            }
+        }
+    }
+
+    /// <summary>Text with the same display columns as <paramref name="text"/>, showing only whitespace markers.</summary>
+    private static string WhitespaceMarkers(string text)
+    {
+        var markers = new StringBuilder(text.Length);
+        foreach (var character in text)
+        {
+            markers.Append(character switch
+            {
+                ' ' => "·",
+                '\t' => "→   ",
+                _ when char.IsLowSurrogate(character) => "",
+                _ => " ",
+            });
+        }
+
+        return markers.ToString();
     }
 
     private List<ValueSpan<TextRunProperties>> SyntaxStyles(string text, int start, IReadOnlyList<SyntaxSpan> syntax)
@@ -678,7 +769,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             }
 
             var relativeY = y - DiffTops(diff)[position.Row] * LineHeight;
-            var columns = side.HasValue ? DiffColumns(diff, Viewport.Width) : DiffFullColumns(diff, Viewport.Width);
+            var columns = side == InlineSide ? DiffInlineColumns(diff, Viewport.Width)
+                : side.HasValue ? DiffColumns(diff, Viewport.Width) : DiffFullColumns(diff, Viewport.Width);
             var segments = TextWrap.Segments(text, columns);
             if (relativeY >= segments.Count * LineHeight)
             {
@@ -687,7 +779,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
             var visualLine = Math.Max(0, (int)Math.Floor(relativeY / LineHeight));
             var (start, length) = segments[visualLine];
-            var inset = side.HasValue ? Gutter + side.Value * section.Width / 2 : 12;
+            var inset = side == InlineSide ? 2 * Gutter : side.HasValue ? Gutter + side.Value * section.Width / 2 : 12;
             return HitLineColumn(position, side ?? -1, start, text.Substring(start, length), point.X - x - inset);
         }
 
@@ -745,7 +837,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             }
 
             var line = diff.Lines[position.Row];
-            return line.IsHeader ? null : side == 0
+            return line.IsHeader ? null : side == InlineSide ? DiffBlock.InlineText(line) : side == 0
                 ? (line.LeftNumber.HasValue ? line.Left : null)
                 : (line.RightNumber.HasValue ? line.Right : null);
         }
@@ -824,7 +916,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         else if (withinSection && IsTextBody(block) && headerY >= BodyOffset(block))
         {
             int? side = block is DiffBlock diff && diff.Lines.Count > 0 && !diff.Lines[hit.Row].IsHeader
-                ? (point.X < section.Center.X ? 0 : 1) : null;
+                ? diff.IsInline ? InlineSide : point.X < section.Center.X ? 0 : 1 : null;
             var extend = e.KeyModifiers.HasFlag(KeyModifiers.Shift) && _selectionMode == SelectionMode.Text
                 && _diffSelectionSide == side
                 && (block is not DiffBlock ? _blocks[_anchor.Block] is not DiffBlock
@@ -1115,8 +1207,12 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private int DiffFullColumns(SurfaceBlock block, double surfaceWidth) =>
         Math.Max(8, (int)((BlockWidth(block, surfaceWidth) - 16) / _characterWidth));
 
+    private int DiffInlineColumns(SurfaceBlock block, double surfaceWidth) =>
+        Math.Max(8, (int)((BlockWidth(block, surfaceWidth) - 2 * Gutter - 4) / _characterWidth));
+
     private int[] DiffTops(DiffBlock diff) =>
-        diff.RowTops(DiffColumns(diff, Viewport.Width), DiffFullColumns(diff, Viewport.Width));
+        diff.RowTops(DiffColumns(diff, Viewport.Width), DiffFullColumns(diff, Viewport.Width),
+            DiffInlineColumns(diff, Viewport.Width));
 
     private (Position Start, Position End) Selection() =>
         _anchor.CompareTo(_cursor) <= 0 ? (_anchor, _cursor) : (_cursor, _anchor);
@@ -1305,13 +1401,14 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     private void ClearLayouts()
     {
-        foreach (var layout in _proseLayouts.Values.Concat(_lineLayouts.Values))
+        foreach (var layout in _proseLayouts.Values.Concat(_lineLayouts.Values).Concat(_markerLayouts.Values))
         {
             layout.Dispose();
         }
 
         _proseLayouts.Clear();
         _lineLayouts.Clear();
+        _markerLayouts.Clear();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
