@@ -49,7 +49,7 @@ public sealed class ReviewBrowserItem
     public Thickness Indent => new(Depth * 14, 0, 0, 0);
     public double ChevronAngle => IsExpanded ? 90 : 0;
 
-    public string Marker => IsDirectory ? (IsExpanded ? "▾" : "▸") : Change switch
+    public string Marker => IsDirectory ? "" : Change switch
     {
         FileChange.Added => "A",
         FileChange.Deleted => "D",

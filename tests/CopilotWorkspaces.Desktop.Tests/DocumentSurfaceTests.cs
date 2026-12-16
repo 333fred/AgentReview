@@ -666,8 +666,10 @@ public sealed class DocumentSurfaceTests
             }
 
             CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src", "app.txt" }, Labels());
-            CollectionAssert.AreEqual(new[] { "", "▾", "M", "▾", "M", "▾", "M" },
+            CollectionAssert.AreEqual(new[] { "", "", "M", "", "M", "", "M" },
                 browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Marker).ToArray());
+            CollectionAssert.AreEqual(new[] { false, true, false, true, false, true, false },
+                browser.Items.Cast<ReviewBrowserItem>().Select(item => item.IsDirectory).ToArray());
             Open(5);
             CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src" }, Labels());
             Assert.AreEqual("src", ((ReviewBrowserItem)browser.SelectedItem!).Path);
@@ -677,6 +679,17 @@ public sealed class DocumentSurfaceTests
             Assert.IsTrue(file.IsWholeFile);
             CollectionAssert.AreEqual(new (string, int?, string, int?)[] { ("one", 1, "one", 1), ("old", 2, "new", 2), ("three", 3, "three", 3) },
                 file.Lines.Select(line => (line.Left, line.LeftNumber, line.Right, line.RightNumber)).ToArray());
+            var viewBar = window.FindControl<StackPanel>("DiffViewBar")!;
+            Assert.IsTrue(viewBar.IsVisible);
+            Toggle("InlineToggle");
+            Assert.IsTrue(file.IsInline);
+            Assert.AreSame(file, surface.Blocks.Single());
+            CollectionAssert.AreEqual(new (int?, int?)[] { (1, 1), (2, null), (null, 2), (3, 3) },
+                file.Lines.Select(line => (line.LeftNumber, line.RightNumber)).ToArray());
+            Toggle("WhitespaceToggle");
+            Assert.IsTrue(surface.ShowWhitespace);
+            Toggle("InlineToggle");
+            Assert.IsFalse(file.IsInline);
             search.Text = "DOCS/";
             Pump();
             CollectionAssert.AreEqual(new[] { "Overview", "docs", "logo.png" }, Labels());
@@ -691,7 +704,15 @@ public sealed class DocumentSurfaceTests
             Open(0);
             Assert.IsTrue(overview.IsVisible);
             Assert.IsFalse(window.FindControl<ScrollViewer>("DiffScroll")!.IsVisible);
+            Assert.IsFalse(viewBar.IsVisible);
             return true;
+
+            void Toggle(string name)
+            {
+                var toggle = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>(name)!;
+                toggle.IsChecked = !toggle.IsChecked;
+                toggle.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            }
 
             string[] Labels() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Label).ToArray();
             void Open(int index)
@@ -699,6 +720,61 @@ public sealed class DocumentSurfaceTests
                 browser.SelectedIndex = index;
                 browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
             }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public void ChangedOnlyFoldsUnchangedRunsButKeepsFilesWithoutChanges()
+    {
+        var unchanged = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
+        var lines = unchanged.ToList();
+        lines[9] = new("old", "new", 10, 10, DiffKind.Removed, DiffKind.Added);
+        var block = new DiffBlock("f.cs", lines);
+
+        block.SetView(new(ChangedOnly: true));
+
+        CollectionAssert.AreEqual(new[] { -1, 6, 7, 8, 9, 10, 11, 12, -1 },
+            Enumerable.Range(0, block.Lines.Count).Select(block.SourceRow).ToArray());
+        Assert.IsTrue(block.Lines[0].IsHeader);
+        StringAssert.Contains(block.Lines[0].Left, "6 unchanged lines");
+        StringAssert.Contains(block.Lines[^1].Left, "7 unchanged lines");
+        Assert.AreEqual(4, block.DisplayRow(9));
+
+        var renamed = new DiffBlock("r.cs", unchanged);
+        renamed.SetView(new(ChangedOnly: true));
+        Assert.HasCount(20, renamed.Lines);
+    }
+
+    [TestMethod]
+    public Task ChangingTheDiffViewKeepsTheTopSourceLine() => s_session.Dispatch(() =>
+    {
+        var lines = Enumerable.Range(1, 200).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
+        for (var i = 140; i < 200; i++)
+        {
+            lines[i] = new("old", "new", i + 1, i + 1, DiffKind.Removed, DiffKind.Added);
+        }
+
+        var block = new DiffBlock("f.cs", lines);
+        var surface = new DocumentSurface();
+        surface.SetBlocks([block]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            surface.Offset = new(0, surface.Offset.Y + 149 * 21);
+            Pump();
+            var before = surface.Offset.Y;
+
+            surface.SetDiffView(block, new(ChangedOnly: true));
+            Pump();
+
+            // The first 137 unchanged source lines fold into one gap row above the context before the change at 140.
+            Assert.AreEqual(1, block.DisplayRow(137));
+            Assert.AreEqual(136 * 21, before - surface.Offset.Y, 0.5);
         }
         finally
         {

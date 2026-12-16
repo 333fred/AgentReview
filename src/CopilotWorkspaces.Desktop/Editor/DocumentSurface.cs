@@ -30,6 +30,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private static readonly IBrush UserIslandBrush = Brush.Parse("#354252");
     private static readonly IBrush ForegroundBrush = Brush.Parse("#C0C5CE");
     private static readonly IBrush MutedBrush = Brush.Parse("#65737E");
+    private static readonly IBrush ChangedGutterBrush = Brush.Parse("#A3ADB7");
     private static readonly IBrush AccentBrush = Brush.Parse("#8FA1B3");
     private static readonly IBrush SelectionBrush = Brush.Parse("#3F5570");
     private static readonly IBrush AddedBrush = Brush.Parse("#304038");
@@ -234,6 +235,56 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             _cursor = _anchor = new(cursor.Block, Math.Clamp(cursor.Row, 0, LastRow(cursor.Block)));
             _selectionMode = SelectionMode.None;
             RevealCursor();
+        }
+    }
+
+    /// <summary>Reprojects a shown diff, keeping the top visible source line and the cursor's source line in place.</summary>
+    public void SetDiffView(DiffBlock block, DiffViewOptions view)
+    {
+        var index = IndexOf(block);
+        if (index < 0 || block.View == view)
+        {
+            block.SetView(view);
+            return;
+        }
+
+        var top = _heights.GetTop(index) + BodyOffset(block);
+        var line = (Offset.Y - top) / LineHeight;
+        var tops = DiffTops(block);
+        var topRow = line > 0 ? RowAtVisualLine(tops, (int)Math.Floor(line)) : -1;
+        var topSource = topRow >= 0 ? NearestSource(block, topRow) : -1;
+        var within = topRow >= 0 ? line - tops[topRow] : 0;
+        var cursorSource = _cursor.Block == index ? NearestSource(block, _cursor.Row) : -1;
+        var showCursor = _showKeyboardCursor;
+
+        block.SetView(view);
+        SetBlocks(_roots);
+        _showKeyboardCursor = showCursor;
+        if (cursorSource >= 0)
+        {
+            _cursor = _anchor = new(index, block.DisplayRow(cursorSource));
+        }
+
+        if (topSource >= 0)
+        {
+            tops = DiffTops(block);
+            var row = block.DisplayRow(topSource);
+            Offset = new(Offset.X, top + (tops[row] + Math.Min(within, tops[row + 1] - tops[row])) * LineHeight);
+        }
+
+        InvalidateVisual();
+
+        static int NearestSource(DiffBlock diff, int row)
+        {
+            for (var r = row; r < diff.Lines.Count; r++)
+            {
+                if (diff.SourceRow(r) is var source and >= 0)
+                {
+                    return source;
+                }
+            }
+
+            return -1;
         }
     }
 
@@ -543,12 +594,12 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
                         if (line.LeftNumber is { } oldNumber)
                         {
-                            DrawNumber(oldNumber, x, rowY);
+                            DrawNumber(oldNumber, x, rowY, kind is DiffKind.Added or DiffKind.Removed);
                         }
 
                         if (line.RightNumber is { } newNumber)
                         {
-                            DrawNumber(newNumber, x + Gutter, rowY);
+                            DrawNumber(newNumber, x + Gutter, rowY, kind is DiffKind.Added or DiffKind.Removed);
                         }
 
                         var inlineText = DiffBlock.InlineText(line);
@@ -583,7 +634,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
                         if (number.HasValue)
                         {
-                            DrawNumber(number.Value, sideX, rowY);
+                            DrawNumber(number.Value, sideX, rowY, kind is DiffKind.Added or DiffKind.Removed);
                         }
 
                         var syntax = diff.Syntax(row, side);
@@ -609,9 +660,9 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
-        void DrawNumber(int number, double x, double rowY)
+        void DrawNumber(int number, double x, double rowY, bool changed = false)
         {
-            using var layout = CreateText(number.ToString(System.Globalization.CultureInfo.InvariantCulture), MutedBrush);
+            using var layout = CreateText(number.ToString(System.Globalization.CultureInfo.InvariantCulture), changed ? ChangedGutterBrush : MutedBrush);
             layout.Draw(context, new Point(x + Gutter - layout.Width - 12, rowY));
         }
 
@@ -655,7 +706,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 {
                     if (!_markerLayouts.TryGetValue(key, out var markers))
                     {
-                        markers = CreateText(WhitespaceMarkers(text), MutedBrush);
+                        markers = CreateText(WhitespaceMarkers(text), ChangedGutterBrush);
                         _markerLayouts.Add(key, markers);
                     }
 

@@ -212,7 +212,7 @@ public sealed partial class ReviewWindow : Window
         IssuesHint.IsVisible = true;
         RemoteBadge.Text = "";
         ClearPullRequest();
-        UpdateRoslynButton();
+        UpdateHeaderControls();
         Diff.SetBlocks([]);
         DiffTitle.Text = "Diff";
         DiffHint.Text = "Open a pull request or Copilot session from the sidebar.";
@@ -293,7 +293,7 @@ public sealed partial class ReviewWindow : Window
     {
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
-        UpdateRoslynButton();
+        UpdateHeaderControls();
         DiffTitle.Text = title;
         DiffHint.Text = "Loading pull request...";
         DiffHint.IsVisible = true;
@@ -341,7 +341,7 @@ public sealed partial class ReviewWindow : Window
         document.Files = files;
         UpdateReviewFiles();
         _ = EnsureAllFilesAsync(document);
-        UpdateRoslynButton();
+        UpdateHeaderControls();
         if (DiffPane.IsVisible)
         {
             UpdateDiffStatus(document);
@@ -546,6 +546,7 @@ public sealed partial class ReviewWindow : Window
         CancelFileLoad();
         if (document.ActivePage.Block is { } block)
         {
+            block.SetView(_diffView);
             Diff.SetBlocks([block]);
         }
         else if (!document.ActivePage.IsOverview)
@@ -555,7 +556,7 @@ public sealed partial class ReviewWindow : Window
 
         UpdatePullRequestView();
         UpdateDiffStatus(document);
-        UpdateRoslynButton();
+        UpdateHeaderControls();
     }
 
     private void UpdatePullRequestView()
@@ -575,13 +576,16 @@ public sealed partial class ReviewWindow : Window
 
         document.EnableRoslyn = true;
         document.Highlighted = false;
-        UpdateRoslynButton();
+        UpdateHeaderControls();
         await LoadAsync("Highlighting diff with Roslyn...", _ => Task.FromResult(document), _ => { },
             afterDisplay: HighlightDiffAsync);
     }
 
-    private void UpdateRoslynButton() =>
+    private void UpdateHeaderControls()
+    {
         EnableRoslynButton.IsVisible = DiffPane.IsVisible && _shownReview is { CanEnableRoslyn: true };
+        UpdateDiffViewBar();
+    }
 
     private async Task HighlightDiffAsync(ReviewDocument document, CancellationToken token)
     {

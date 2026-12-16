@@ -90,7 +90,7 @@ public sealed partial class ReviewWindow
         var lab = PrototypeToggle.IsChecked == true;
         Prototype.IsVisible = lab;
         DiffPane.IsVisible = !lab && !_showingChat;
-        UpdateRoslynButton();
+        UpdateHeaderControls();
         ChatPane.IsVisible = !lab && _showingChat;
         DiffTitle.IsVisible = !_showingChat;
         ChatTitle.IsVisible = _showingChat;
