@@ -390,17 +390,28 @@ public sealed partial class ReviewWindow
 
     private async Task AddCheckoutAsync(string path)
     {
-        var repository = await ResolveCheckoutAsync(path);
-        if (_savedWorkspaces.FirstOrDefault(workspace =>
-                WorkspaceStore.PathComparer.Equals(workspace.Directory, repository.LocalPath))
-            is { } existing)
+        var repository = await IdentifyCheckoutAsync(path);
+        var (catalog, added) = _catalog.AddRepository(repository);
+
+        // Another checkout of a repository opens a workspace that already has it.
+        if ((_savedWorkspaces.FirstOrDefault(workspace => workspace.Repository?.Id == added.Id)
+            ?? _savedWorkspaces.FirstOrDefault(workspace => catalog.WorkspacesContaining(WorkspaceItemKind.Repository, added.Id)
+                .Any(record => record.Id == workspace.Id))) is { } existing)
         {
-            SetWorkspaceLists(_catalog, existing.Id, existing.Id);
-            SettingsStatus.Text = $"{existing.Name} is already saved.";
+            if (added != _catalog.FindRepository(added.Id))
+            {
+                await SaveCatalogAsync(catalog, existing.Id, existing.Id);
+                SettingsStatus.Text = $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}.";
+            }
+            else
+            {
+                SetWorkspaceLists(_catalog, existing.Id, existing.Id);
+                SettingsStatus.Text = $"{existing.Name} is already saved.";
+            }
+
             return;
         }
 
-        var (catalog, added) = _catalog.AddRepository(repository);
         var folder = Path.GetFileName(added.LocalPath);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), string.IsNullOrWhiteSpace(folder) ? added.LocalPath! : folder,
             [WorkspaceItem.ForRepository(added.Id)]);

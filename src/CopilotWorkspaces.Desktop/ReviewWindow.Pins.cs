@@ -242,7 +242,7 @@ public sealed partial class ReviewWindow
     }
     internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
     {
-        var menu = new List<Control>(LinkMenuEntries(item));
+        var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
         if (menu.Count > 0)
         {
             menu.Add(new Separator());

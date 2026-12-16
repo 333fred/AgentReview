@@ -1051,7 +1051,7 @@ public sealed class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task SecondCheckoutOfARemoteGetsItsOwnWorkspace() => s_session.Dispatch<bool>(async () =>
+    public Task SecondCheckoutOfARemoteJoinsItsRepository() => s_session.Dispatch<bool>(async () =>
     {
         var first = Path.Combine(Path.GetTempPath(), "catalog-first");
         var second = Path.Combine(Path.GetTempPath(), "catalog-second");
@@ -1078,11 +1078,26 @@ public sealed class DocumentSurfaceTests
         try
         {
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
-            await WaitFor(() => rail.ItemCount == 2 && rail.IsEnabled);
-            var added = (WorkspaceEntry)rail.SelectedItem!;
-            Assert.AreEqual("catalog-second", added.Name);
-            Assert.AreEqual(Path.GetFullPath(second), added.Directory);
-            Assert.IsNull(added.Repository!.Slug);
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            await WaitFor(() => rail.IsEnabled && repositories.Items.OfType<RepositoryEntry>().FirstOrDefault()?.Repository.OtherCheckouts.Length == 1);
+            Assert.AreEqual(1, rail.ItemCount, "The checkout opens the workspace that has its repository.");
+            var shown = (WorkspaceEntry)rail.SelectedItem!;
+            Assert.AreEqual("Main", shown.Name);
+            Assert.AreEqual(Path.GetFullPath(first), shown.Directory);
+            var entry = repositories.Items.OfType<RepositoryEntry>().Single();
+            CollectionAssert.AreEqual(new[] { Path.GetFullPath(second) }, entry.Repository.OtherCheckouts);
+            StringAssert.EndsWith(entry.Checkout, "· 1 more checkout");
+
+            var menu = window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry).OfType<MenuItem>().ToArray();
+            CollectionAssert.AreEqual(new[] { "Review from", "Forget checkout", "Add to workspace" },
+                menu.Select(item => (string)item.Header!).ToArray());
+            CollectionAssert.AreEqual(new[] { "catalog-second" }, menu[0].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+            CollectionAssert.AreEqual(new[] { "catalog-first", "catalog-second" },
+                menu[1].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+            await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(second), primary: true);
+            Assert.AreEqual(Path.GetFullPath(second), ((WorkspaceEntry)rail.SelectedItem!).Directory);
+            await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(first), primary: false);
+            Assert.IsEmpty(repositories.Items.OfType<RepositoryEntry>().Single().Repository.OtherCheckouts);
         }
         finally
         {

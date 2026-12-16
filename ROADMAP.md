@@ -60,7 +60,7 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 
 - [x] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
 - [x] Add a repositories view for adding, locating, and removing repositories independent of workspaces. Removing a repository that items still reference requires confirmation.
-- [ ] Let a repository hold several checkouts, such as worktrees of one remote. Until then, a second checkout of a remote that's already in the catalog is kept as a separate local-only repository.
+- [x] Let a repository hold several checkouts, such as worktrees of one remote. Adding or launching from another checkout of a known remote attaches it to that repository and opens a workspace that has it. Reviews run in the repository's primary checkout, chosen from its menu in Settings, and sessions are listed from every checkout.
 - [x] Make a workspace's sidebar sections come from its items. Pinned PRs, issues, and sessions lead their sections in workspace order, including closed PRs and issues and sessions that ran elsewhere. Query results (open PRs and issues, recent sessions) stay below them as unpinned suggestions. Pin with `p` or an item's context menu.
 
 ### Phase 3: composing workspaces

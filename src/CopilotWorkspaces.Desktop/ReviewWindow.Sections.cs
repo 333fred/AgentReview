@@ -221,7 +221,8 @@ public sealed partial class ReviewWindow
     /// <summary>The checkouts whose sessions the shown workspace lists.</summary>
     private string[] SessionRoots() =>
         [.. (_activeWorkspace?.Directory is { } directory ? [directory] : Array.Empty<string>())
-            .Concat(OtherRepositories().Select(repository => repository.LocalPath).OfType<string>())
+            .Concat(_activeWorkspace?.Repository?.OtherCheckouts ?? [])
+            .Concat(OtherRepositories().SelectMany(repository => repository.Checkouts))
             .Distinct(WorkspaceStore.PathComparer)];
 
     /// <summary>The repository whose checkout, or a worktree of it, a session ran in.</summary>

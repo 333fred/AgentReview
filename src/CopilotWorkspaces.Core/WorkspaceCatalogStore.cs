@@ -8,7 +8,7 @@ namespace CopilotWorkspaces.Core;
 /// </summary>
 public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePath = null) : IDisposable
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
 
     // Ids are 16-byte big-endian GUID blobs. Items are clustered by (workspace_id, position) so a load reads them in
     // order without sorting. Foreign keys are deferred so a save can replace rows in any order within its transaction.
@@ -50,7 +50,17 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
             ifnull(number, 0)) WHERE kind <> 3;
         CREATE UNIQUE INDEX workspace_items_session ON workspace_items (workspace_id, session_id) WHERE kind = 3;
         CREATE INDEX workspace_items_repository ON workspace_items (repository_id) WHERE repository_id IS NOT NULL;
-        PRAGMA user_version = 1;
+        """ + Checkouts;
+
+    // A repository's checkouts after its local_path. Path uniqueness across both is validated before saving.
+    private const string Checkouts = """
+        CREATE TABLE checkouts (
+            repository_id BLOB NOT NULL REFERENCES repositories (id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            PRIMARY KEY (repository_id, position)
+        ) WITHOUT ROWID;
+        PRAGMA user_version = 2;
         """;
 
     private readonly Lock _gate = new();
@@ -149,6 +159,11 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                     throw Unsynchronized();
                 }
 
+                if (_database.Scalar("PRAGMA user_version") == 1)
+                {
+                    _database.Exec(Checkouts);
+                }
+
                 var before = _database.TotalChanges;
                 Write(_saved, catalog);
                 changes = _database.TotalChanges - before;
@@ -216,11 +231,14 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         }
     }
 
-    /// <summary>Whether the database holds this build's schema. An empty database has none yet.</summary>
+    /// <summary>
+    /// Whether the database holds this build's schema. An empty database has none yet. Version 1, which predates extra
+    /// checkouts, is read as having none and upgraded by the next save.
+    /// </summary>
     private bool HasSchema()
     {
         var version = _database.Scalar("PRAGMA user_version");
-        if (version == SchemaVersion)
+        if (version is SchemaVersion or 1)
         {
             return true;
         }
@@ -240,9 +258,34 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
     {
         var db = _database;
         var repositories = new List<RepositoryRecord>();
+        var checkouts = new Dictionary<Guid, List<string>>();
+        if (db.Scalar("PRAGMA user_version") == SchemaVersion)
+        {
+            db.Query("SELECT repository_id, path FROM checkouts ORDER BY repository_id, position", statement =>
+            {
+                var repository = db.ReadId(statement, 0);
+                if (!checkouts.TryGetValue(repository, out var list))
+                {
+                    checkouts[repository] = list = [];
+                }
+
+                list.Add(db.ReadText(statement, 1)!);
+            });
+        }
+
         db.Query("SELECT id, host, owner, name, local_path FROM repositories ORDER BY position", statement =>
-            repositories.Add(new(db.ReadId(statement, 0), db.ReadText(statement, 1), db.ReadText(statement, 2),
-                db.ReadText(statement, 3), db.ReadText(statement, 4))));
+        {
+            var id = db.ReadId(statement, 0);
+            repositories.Add(new(id, db.ReadText(statement, 1), db.ReadText(statement, 2), db.ReadText(statement, 3),
+                db.ReadText(statement, 4))
+            {
+                OtherCheckouts = checkouts.Remove(id, out var others) ? [.. others] : [],
+            });
+        });
+        if (checkouts.Count != 0)
+        {
+            throw new InvalidDataException("Invalid workspace catalog: checkouts belong to a missing repository.");
+        }
 
         var items = new Dictionary<Guid, List<WorkspaceItem>>();
         db.Query("""
@@ -323,6 +366,11 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 _database.Run("""
                     INSERT INTO repositories (id, host, owner, name, local_path, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                     """, id, repository.Host, repository.Owner, repository.Name, repository.LocalPath, position);
+                for (var index = 0; index < repository.OtherCheckouts.Length; index++)
+                {
+                    _database.Run("INSERT INTO checkouts (repository_id, position, path) VALUES (?1, ?2, ?3)", id, index,
+                        repository.OtherCheckouts[index]);
+                }
             }
             else if (previous.position != position)
             {

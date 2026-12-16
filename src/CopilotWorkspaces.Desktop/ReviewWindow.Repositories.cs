@@ -35,18 +35,6 @@ public sealed partial class ReviewWindow
         return repository with { LocalPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository.LocalPath!)) };
     });
 
-    /// <summary>
-    /// Identifies a checkout to add. When another checkout of the same remote already owns that identity, the result
-    /// is local-only until repositories can hold several checkouts.
-    /// </summary>
-    private async Task<RepositoryRecord> ResolveCheckoutAsync(string path)
-    {
-        var repository = await IdentifyCheckoutAsync(path);
-        return repository.Slug is { } slug && _catalog.FindRepositoryBySlug(slug) is { LocalPath: { } other }
-            && !WorkspaceStore.PathComparer.Equals(other, repository.LocalPath)
-            ? repository with { Host = null, Owner = null, Name = null }
-            : repository;
-    }
     private async Task<string?> PickCheckoutAsync(string title)
     {
         var folders = await StorageProvider.OpenFolderPickerAsync(new() { Title = title });
@@ -71,7 +59,7 @@ public sealed partial class ReviewWindow
 
     internal async Task AddRepositoryAsync(string path)
     {
-        var repository = await ResolveCheckoutAsync(path);
+        var repository = await IdentifyCheckoutAsync(path);
         if (_catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing)
         {
             SelectRepository(existing.Id);
@@ -82,7 +70,8 @@ public sealed partial class ReviewWindow
         var (catalog, added) = _catalog.AddRepository(repository);
         await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         SelectRepository(added.Id);
-        SettingsStatus.Text = $"Added {RepositoryTitle(added)}.";
+        SettingsStatus.Text = added.Id == repository.Id ? $"Added {RepositoryTitle(added)}."
+            : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}.";
     }
 
     private async void LocateRepository(object? sender, RoutedEventArgs args)
@@ -122,6 +111,10 @@ public sealed partial class ReviewWindow
         var located = current.Slug is not null || found.Slug is null || _catalog.FindRepositoryBySlug(found.Slug) is not null
             ? current with { LocalPath = found.LocalPath }
             : current with { Host = found.Host, Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
+        located = located with
+        {
+            OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
+        };
         await SaveCatalogAsync(_catalog.ReplaceRepository(located), _activeWorkspace?.Id,
             (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         if (current.LocalPath is { } previous)
@@ -169,7 +162,10 @@ public sealed partial class ReviewWindow
 
     private void RepositorySelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
-        RepositoryDetails.Text = (RepositoryList.SelectedItem as RepositoryEntry)?.Repository.LocalPath;
+        RepositoryDetails.Text = (RepositoryList.SelectedItem as RepositoryEntry)?.Repository is { } repository
+            ? string.Join(Environment.NewLine, repository.Checkouts.Select((checkout, index) =>
+                index == 0 && repository.OtherCheckouts.Length > 0 ? $"{checkout} (reviews)" : checkout))
+            : null;
         UpdateSettingsActions();
     }
 
@@ -180,6 +176,53 @@ public sealed partial class ReviewWindow
             _confirmingRemoval = null;
             RemoveRepositoryButton.Content = "Remove";
             SettingsStatus.Text = "";
+        }
+    }
+
+    /// <summary>Menu entries that choose which of a repository's checkouts reviews run in, or forget one.</summary>
+    private IEnumerable<Control> CheckoutMenuEntries(object? item)
+    {
+        if (item is not RepositoryEntry { Repository: { OtherCheckouts.Length: > 0 } repository })
+        {
+            yield break;
+        }
+
+        yield return Submenu("Review from", repository.OtherCheckouts, checkout => ChangeCheckoutAsync(repository.Id, checkout, primary: true));
+        yield return Submenu("Forget checkout", repository.Checkouts, checkout => ChangeCheckoutAsync(repository.Id, checkout, primary: false));
+
+        // Checkouts are usually sibling folders, so the folder name tells them apart and the tooltip has the full path.
+        static MenuItem Submenu(string header, IEnumerable<string> checkouts, Func<string, Task> run)
+        {
+            var menu = new MenuItem { Header = header };
+            foreach (var checkout in checkouts)
+            {
+                var choice = MenuAction(Path.GetFileName(checkout) is { Length: > 0 } folder ? folder : checkout, () => run(checkout));
+                ToolTip.SetTip(choice, checkout);
+                menu.Items.Add(choice);
+            }
+
+            return menu;
+        }
+    }
+
+    internal async Task ChangeCheckoutAsync(Guid id, string checkout, bool primary)
+    {
+        if (await RunSettingsChangeAsync(async () =>
+        {
+            var current = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
+            var catalog = primary ? _catalog.SetPrimaryCheckout(id, checkout) : _catalog.RemoveCheckout(id, checkout);
+            await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            if (current.LocalPath is { } previous)
+            {
+                _reviewCache.Remove(previous);
+            }
+
+            SelectRepository(id);
+            SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
+                : $"Forgot {checkout} as a checkout of {RepositoryTitle(current)}. The folder was not changed.";
+        }))
+        {
+            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
         }
     }
 

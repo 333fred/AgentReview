@@ -14,7 +14,12 @@ public sealed record RepositoryEntry(RepositoryRecord Repository, string[] Works
 
     public string Icon => StringInfo.GetNextTextElement(Title).ToUpperInvariant();
 
-    public string Checkout => Repository.LocalPath ?? "No local checkout";
+    public string Checkout => Repository switch
+    {
+        { LocalPath: null } => "No local checkout",
+        { OtherCheckouts.Length: 0 } => Repository.LocalPath,
+        { OtherCheckouts.Length: var others } => $"{Repository.LocalPath} · {others} more checkout{(others == 1 ? "" : "s")}",
+    };
 
     public string Usage => $"{Repository.Host ?? "No remote"} · " + (Workspaces.Length == 0
         ? "not in a workspace"
