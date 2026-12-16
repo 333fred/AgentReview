@@ -754,6 +754,8 @@ public sealed class DocumentSurfaceTests
                 """),
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(Patch("app.txt", "zero", "three")),
+            ("gh", ["api", "--hostname", "github.com", var tree]) when tree.StartsWith("repos/org/main/git/trees/", StringComparison.Ordinal) =>
+                Task.FromResult("""{"tree":[{"path":"app.txt","type":"blob"},{"path":"other.txt","type":"blob"},{"path":"readme.md","type":"blob"}],"truncated":true}"""),
             ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var url]) =>
                 Task.FromResult(url[(url.LastIndexOf('/') + 1)..] switch
                 {
@@ -794,8 +796,17 @@ public sealed class DocumentSurfaceTests
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
             CollectionAssert.AreEqual(app.Blocks.ToArray(), window.FindControl<DocumentSurface>("Diff")!.Blocks.ToArray());
 
+            var hint = window.FindControl<TextBlock>("ReviewFilesHint")!;
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!,
+                () => hint.Text?.Contains("truncated", StringComparison.Ordinal) == true);
+            CollectionAssert.AreEqual(new[] { "M", "M", "" }, browser.Items.Cast<ReviewBrowserItem>()
+                .Where(item => !item.IsOverview).Select(item => item.Marker).ToArray());
+            Assert.AreSame(app, browser.SelectedItem);
+
             await Click(buttons[1], () => all.IsChecked == true);
-            CollectionAssert.AreEqual(new[] { "Overview", "app.txt" }, Files());
+            CollectionAssert.AreEqual(new[] { "Overview", "app.txt", "other.txt", "readme.md" }, Files());
+            CollectionAssert.AreEqual(new[] { "M", "", "" }, browser.Items.Cast<ReviewBrowserItem>()
+                .Where(item => !item.IsOverview).Select(item => item.Marker).ToArray());
             Assert.AreSame(whole, App());
             return true;
         }

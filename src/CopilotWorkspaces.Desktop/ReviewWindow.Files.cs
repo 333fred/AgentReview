@@ -33,7 +33,7 @@ public sealed partial class ReviewWindow
     {
         if (!document.ShowAllFiles || document.AllFiles is not null
             || document.AllFilesLoad is { IsCancellationRequested: false }
-            || document.Diff is not { } diff || _workspace is not { } workspace)
+            || document.Diff is not { } diff || document.Workspace is not { } workspace)
         {
             return;
         }
@@ -43,8 +43,9 @@ public sealed partial class ReviewWindow
         document.AllFilesLoad = load;
         try
         {
-            var (paths, _) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
+            var (paths, truncated) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
                 load.Token);
+            document.AllPathsTruncated = truncated;
             document.AllPaths = paths;
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
@@ -89,7 +90,7 @@ public sealed partial class ReviewWindow
         }
 
         Diff.SetBlocks([]);
-        if (document.Diff is not { } diff || _workspace is not { } workspace)
+        if (document.Diff is not { } diff || document.Workspace is not { } workspace)
         {
             return;
         }

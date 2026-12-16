@@ -505,7 +505,9 @@ public sealed partial class ReviewWindow : Window
             : document.ShowAllFiles && document.AllFiles is null
                 ? document.AllFilesFailed ? "Couldn't load repository files." : "Loading repository files..."
             : source.Length == 0 ? document.ShowAllFiles ? "No files." : "No changed files."
-            : files.Length == 0 ? "No matching files." : "";
+            : files.Length == 0 ? "No matching files."
+            : document.ShowAllFiles && document.AllPathsTruncated
+                ? "GitHub truncated this repository's file list, so some files are missing. Check out the pull request locally to see them all." : "";
         ReviewFilesHint.IsVisible = ReviewFilesHint.Text.Length != 0;
     }
 
@@ -866,6 +868,7 @@ public sealed partial class ReviewWindow : Window
         public ReviewBrowserItem[] Files => Current.Files;
         public bool ShowAllFiles { get; set; }
         public IReadOnlyList<string>? AllPaths { get; set; }
+        public bool AllPathsTruncated { get; set; }
         public ReviewBrowserItem[]? AllFiles => AllPaths is null ? null
             : Current.Loaded ? Current.AllFiles ??= AllFilesFor(AllPaths, Current.Files) : AllFilesFor(AllPaths, []);
         public CancellationTokenSource? AllFilesLoad { get; set; }
