@@ -88,6 +88,83 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
+    {
+        string Sha(char c) => new(c, 40);
+        var commands = new List<string>();
+        var service = new ReviewService((directory, program, args, _) =>
+        {
+            commands.Add(string.Join(' ', args));
+            return (program, args) switch
+            {
+                ("gh", ["pr", "view", ..]) => Task.FromResult($$"""
+                    {"baseRefOid":"{{Sha('0')}}","headRefOid":"{{Sha('c')}}","baseRefName":"main","headRefName":"f",
+                     "state":"OPEN","body":"","commits":[
+                       {"oid":"{{Sha('a')}}","messageHeadline":"First","authors":[{"login":"octo","name":"Octo"}]},
+                       {"oid":"{{Sha('b')}}","messageHeadline":"Second","authors":[{"name":"No Login"}]},
+                       {"oid":"{{Sha('c')}}","messageHeadline":"Third"}]}
+                    """),
+                ("git", ["diff", ..]) => throw new CommandException("missing objects"),
+                ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var path])
+                    when path.StartsWith("repos/org/main/compare/", StringComparison.Ordinal) =>
+                    Task.FromResult("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n"),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            };
+        });
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+
+        var details = await service.LoadPullRequestDetailsAsync(workspace, 7, TestContext.CancellationToken);
+        var iterations = PullRequestIterations.FromDetails(details);
+        Assert.AreEqual("1 First octo, 2 Second No Login, 3 Third ",
+            string.Join(", ", iterations.Select(i => $"{i.Number} {i.Title} {i.Author}")));
+
+        var ranges = PullRequestIterations.Ranges(iterations, [3, 1, 3], details.Base);
+        CollectionAssert.AreEqual(new[] { new IterationRange(1, 1, Sha('0'), Sha('a')),
+            new IterationRange(3, 3, Sha('b'), Sha('c')) }, ranges.ToArray());
+        Assert.AreEqual("1–3", PullRequestIterations.Label(PullRequestIterations.Ranges(iterations, [1, 2, 3], "base")));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => PullRequestIterations.Ranges(iterations, [4], "base"));
+
+        var rows = await service.LoadIterationDiffAsync(workspace, null, ranges[1], TestContext.CancellationToken);
+        Assert.AreEqual("+new", rows.Single(row => row.IsAdded).Text);
+        Assert.AreEqual($"api --hostname github.com -H Accept: application/vnd.github.diff repos/org/main/compare/{Sha('b')}...{Sha('c')}",
+            commands[^1]);
+    }
+
+    [TestMethod]
+    public async Task ReviewThreadsFollowPagesAndKeepFileLevelAndOutdatedAnchors()
+    {
+        var calls = new List<IReadOnlyList<string>>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            calls.Add(args);
+            var second = args.Contains("after=cursor1");
+            return Task.FromResult(second
+                ? """
+                  {"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},
+                   "nodes":[{"id":"T2","path":"README.md","isResolved":true,"isOutdated":true,"subjectType":"LINE",
+                     "diffSide":"LEFT","startLine":null,"line":null,"originalLine":4,"comments":{"nodes":[]}}]}}}}}
+                  """
+                : """
+                  {"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"cursor1"},
+                   "nodes":[{"id":"T1","path":"src/a.cs","isResolved":false,"isOutdated":false,"subjectType":"FILE",
+                     "diffSide":"RIGHT","startLine":null,"line":null,"originalLine":null,"comments":{"nodes":[
+                       {"databaseId":11,"author":null,"body":"Why?","createdAt":"2026-01-02T03:04:05Z"}]}}]}}}}}
+                  """);
+        });
+
+        var threads = await service.LoadReviewThreadsAsync(new("checkout", "origin", "github.com/org/main", [], []), 9,
+            TestContext.CancellationToken);
+
+        Assert.HasCount(2, calls);
+        CollectionAssert.Contains(calls[0].ToArray(), "number=9");
+        Assert.AreEqual(("T1", true, "[deleted]", "Why?"),
+            (threads[0].Id, threads[0].IsFileLevel, threads[0].Comments[0].Author, threads[0].Comments[0].Body));
+        Assert.AreEqual(("T2", true, true, true, (int?)null, (int?)4),
+            (threads[1].Id, threads[1].IsResolved, threads[1].IsOutdated, threads[1].IsLeftSide, threads[1].Line,
+                threads[1].OriginalLine));
+    }
+
+    [TestMethod]
     public async Task EmptyDiffHasNoRows()
     {
         var service = new ReviewService((_, _, _, _) => Task.FromResult(""));

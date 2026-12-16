@@ -135,7 +135,7 @@ public sealed class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup"],
+                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -236,6 +236,43 @@ public sealed class ReviewService(RunCommand run)
     private static bool IsObjectId(string? value) =>
         value is { Length: 40 or 64 } && value.All(char.IsAsciiHexDigit);
 
+    internal Task<IReadOnlyList<ReviewThread>> LoadReviewThreadsAsync(
+        ReviewWorkspace workspace, int number, CancellationToken cancellationToken) =>
+        ReviewThreads.LoadAsync(arguments => RunGitHubAsync(workspace.Directory, workspace.Repository, arguments,
+            cancellationToken), workspace.Repository, number);
+
+    /// <summary>
+    /// Diffs the commits of one contiguous run of iterations, from local objects when present and otherwise through
+    /// GitHub's compare API.
+    /// </summary>
+    internal async Task<IReadOnlyList<DiffRow>> LoadIterationDiffAsync(ReviewWorkspace workspace, string? worktree,
+        IterationRange range, CancellationToken cancellationToken)
+    {
+        if (!IsObjectId(range.From) || !IsObjectId(range.To))
+        {
+            throw new ArgumentException("Iteration ranges need full commit IDs.", nameof(range));
+        }
+
+        try
+        {
+            var patch = await run(worktree ?? workspace.Directory, "git",
+                ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
+                    "--src-prefix=a/", "--dst-prefix=b/", range.From, range.To, "--"],
+                cancellationToken).ConfigureAwait(false);
+            return DiffProjection.Parse(patch, cancellationToken);
+        }
+        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+
+        var slash = workspace.Repository.IndexOf('/');
+        var diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
+                $"repos/{workspace.Repository[(slash + 1)..]}/compare/{range.From}...{range.To}"],
+            cancellationToken).ConfigureAwait(false);
+        return DiffProjection.Parse(diff, cancellationToken);
+    }
+
     private static string? FindWorktree(string listing, string head)
     {
         foreach (var record in listing.Split("\0\0", StringSplitOptions.RemoveEmptyEntries))
@@ -265,7 +302,18 @@ internal sealed record PullRequestDetails(
     [property: JsonPropertyName("reviews")] GitHubReview[]? Reviews,
     [property: JsonPropertyName("latestReviews")] GitHubReview[]? LatestReviews,
     [property: JsonPropertyName("reviewDecision")] string? ReviewDecision,
-    [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks);
+    [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks,
+    [property: JsonPropertyName("commits")] GitHubCommit[]? Commits = null);
+
+internal sealed record GitHubCommit(
+    [property: JsonPropertyName("oid")] string Oid,
+    [property: JsonPropertyName("messageHeadline")] string? Headline,
+    [property: JsonPropertyName("committedDate")] DateTimeOffset? CommittedAt,
+    [property: JsonPropertyName("authors")] GitHubCommitAuthor[]? Authors);
+
+internal sealed record GitHubCommitAuthor(
+    [property: JsonPropertyName("login")] string? Login,
+    [property: JsonPropertyName("name")] string? Name);
 
 internal sealed record GitHubComment(
     [property: JsonPropertyName("author")] GitHubAuthor? Author,

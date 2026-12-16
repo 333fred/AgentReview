@@ -36,6 +36,7 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 ### Review comments
 
 - [ ] Allow comments anywhere in a file, including unchanged lines, using GitHub-native review comments. Verify how GitHub stores anchors outside diff hunks before choosing how to submit them.
+  - GitHub's REST API requires `line`/`start_line` to fall within the PR diff, and rejects lines outside hunks. The only native anchor elsewhere is a file-level comment (`subject_type: file`). Proposed: submit line comments inside hunks natively. For unchanged lines, submit a file-level comment whose body begins with a permalink to the line range at the PR head commit, and render it back on that line. Confirm the 422 behavior against a scratch repository before building submission.
 - [ ] Add review thread states beyond GitHub's resolved/unresolved distinction. Proposed mapping: 👀 for pending, 👍 for addressed, and GitHub's native thread resolution for resolved.
 
 ### Later
