@@ -380,7 +380,7 @@ public sealed class WorkspaceCatalogTests
     }
 }
 
-file sealed class TemporaryDirectory : IDisposable
+internal sealed class TemporaryDirectory : IDisposable
 {
     public string Root { get; } = Directory.CreateTempSubdirectory("workspace-catalog-").FullName;
 

@@ -53,30 +53,25 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         PRAGMA user_version = 1;
         """;
 
-    private static readonly Lock s_initialization = new();
-    private static bool s_initialized;
-
     private readonly Lock _gate = new();
-    private readonly Dictionary<string, sqlite3_stmt> _statements = [];
-    private sqlite3? _connection;
+    private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "workspace catalog");
     private WorkspaceCatalog _saved = WorkspaceCatalog.Empty;
     private long _dataVersion = -1;
     private bool _synchronized;
     private bool _disposed;
 
-    public string FilePath { get; } = Path.GetFullPath(filePath);
+    public string FilePath => _database.FilePath;
 
     public string? LegacyFilePath { get; } = legacyFilePath is null ? null : Path.GetFullPath(legacyFilePath);
 
     /// <summary>Rows written by the most recent save.</summary>
     internal int LastSaveChanges { get; private set; }
 
-    public static WorkspaceCatalogStore CreateDefault()
-    {
-        var directory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CopilotWorkspaces");
-        return new(Path.Combine(directory, "catalog.db"), Path.Combine(directory, "workspaces.json"));
-    }
+    public static string DefaultDirectory { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CopilotWorkspaces");
+
+    public static WorkspaceCatalogStore CreateDefault() =>
+        new(Path.Combine(DefaultDirectory, "catalog.db"), Path.Combine(DefaultDirectory, "workspaces.json"));
 
     /// <summary>
     /// Loads the catalog. Before the first save, legacy workspaces are imported in memory and the legacy file is left
@@ -87,31 +82,31 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_connection is null && !File.Exists(FilePath))
+            if (!_database.IsOpen && !File.Exists(FilePath))
             {
                 return LoadLegacy();
             }
 
-            var connection = Connect(create: false);
-            Exec(connection, "BEGIN");
+            _database.Connect(create: false);
+            _database.Exec("BEGIN");
             WorkspaceCatalog catalog;
             long dataVersion;
             try
             {
-                if (!HasSchema(connection))
+                if (!HasSchema())
                 {
-                    Exec(connection, "COMMIT");
+                    _database.Exec("COMMIT");
                     return LoadLegacy();
                 }
 
-                catalog = Read(connection);
+                catalog = Read();
                 catalog.Validate();
-                dataVersion = DataVersion(connection);
-                Check(raw.sqlite3_exec(connection, "COMMIT"), connection);
+                dataVersion = DataVersion();
+                _database.Exec("COMMIT");
             }
             catch
             {
-                raw.sqlite3_exec(connection, "ROLLBACK");
+                _database.Rollback();
                 throw;
             }
 
@@ -131,37 +126,37 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            var connection = Connect(create: true);
-            Exec(connection, "BEGIN IMMEDIATE");
+            _database.Connect(create: true);
+            _database.Exec("BEGIN IMMEDIATE");
             long dataVersion;
             int changes;
             try
             {
-                dataVersion = DataVersion(connection);
-                if (!HasSchema(connection))
+                dataVersion = DataVersion();
+                if (!HasSchema())
                 {
                     if (!_synchronized || _dataVersion >= 0)
                     {
                         throw Unsynchronized();
                     }
 
-                    Exec(connection, Schema);
+                    _database.Exec(Schema);
                 }
                 else if (_dataVersion >= 0 ? dataVersion != _dataVersion
-                    : !_synchronized || Scalar(connection,
+                    : !_synchronized || _database.Scalar(
                         "SELECT EXISTS (SELECT 1 FROM repositories) OR EXISTS (SELECT 1 FROM workspaces)") != 0)
                 {
                     throw Unsynchronized();
                 }
 
-                var before = raw.sqlite3_total_changes(connection);
-                Write(connection, _saved, catalog);
-                changes = raw.sqlite3_total_changes(connection) - before;
-                Check(raw.sqlite3_exec(connection, "COMMIT"), connection);
+                var before = _database.TotalChanges;
+                Write(_saved, catalog);
+                changes = _database.TotalChanges - before;
+                _database.Exec("COMMIT");
             }
             catch
             {
-                raw.sqlite3_exec(connection, "ROLLBACK");
+                _database.Rollback();
                 throw;
             }
 
@@ -207,14 +202,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         lock (_gate)
         {
             _disposed = true;
-            foreach (var statement in _statements.Values)
-            {
-                statement.Dispose();
-            }
-
-            _statements.Clear();
-            _connection?.Dispose();
-            _connection = null;
+            _database.Dispose();
         }
     }
 
@@ -223,57 +211,21 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
     {
         lock (_gate)
         {
-            Check(raw.sqlite3_exec(Connect(create: false), sql), _connection);
+            _database.Connect(create: false);
+            _database.Exec(sql);
         }
-    }
-
-    private sqlite3 Connect(bool create)
-    {
-        if (_connection is not null)
-        {
-            return _connection;
-        }
-
-        lock (s_initialization)
-        {
-            if (!s_initialized)
-            {
-                Batteries_V2.Init();
-                s_initialized = true;
-            }
-        }
-
-        var flags = raw.SQLITE_OPEN_READWRITE | raw.SQLITE_OPEN_NOMUTEX | (create ? raw.SQLITE_OPEN_CREATE : 0);
-        var rc = raw.sqlite3_open_v2(FilePath, out var connection, flags, null);
-        try
-        {
-            Check(rc, connection);
-            Check(raw.sqlite3_busy_timeout(connection, 2000), connection);
-            Exec(connection, "PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;");
-            if (create)
-            {
-                Exec(connection, "PRAGMA journal_mode = WAL");
-            }
-        }
-        catch
-        {
-            connection.Dispose();
-            throw;
-        }
-
-        return _connection = connection;
     }
 
     /// <summary>Whether the database holds this build's schema. An empty database has none yet.</summary>
-    private static bool HasSchema(sqlite3 connection)
+    private bool HasSchema()
     {
-        var version = Scalar(connection, "PRAGMA user_version");
+        var version = _database.Scalar("PRAGMA user_version");
         if (version == SchemaVersion)
         {
             return true;
         }
 
-        if (version == 0 && Scalar(connection, "SELECT count(*) FROM sqlite_schema") == 0)
+        if (version == 0 && _database.Scalar("SELECT count(*) FROM sqlite_schema") == 0)
         {
             return false;
         }
@@ -282,38 +234,41 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
             $"The workspace catalog uses schema version {version}; this build supports version {SchemaVersion}.");
     }
 
-    private WorkspaceCatalog Read(sqlite3 connection)
+    private long DataVersion() => _database.Scalar("PRAGMA data_version");
+
+    private WorkspaceCatalog Read()
     {
+        var db = _database;
         var repositories = new List<RepositoryRecord>();
-        Query(connection, "SELECT id, host, owner, name, local_path FROM repositories ORDER BY position", statement =>
-            repositories.Add(new(ReadId(statement, 0), ReadText(statement, 1), ReadText(statement, 2),
-                ReadText(statement, 3), ReadText(statement, 4))));
+        db.Query("SELECT id, host, owner, name, local_path FROM repositories ORDER BY position", statement =>
+            repositories.Add(new(db.ReadId(statement, 0), db.ReadText(statement, 1), db.ReadText(statement, 2),
+                db.ReadText(statement, 3), db.ReadText(statement, 4))));
 
         var items = new Dictionary<Guid, List<WorkspaceItem>>();
-        Query(connection, """
+        db.Query("""
             SELECT workspace_id, id, kind, repository_id, number, session_id FROM workspace_items
             ORDER BY workspace_id, position
             """, statement =>
         {
-            var workspace = ReadId(statement, 0);
+            var workspace = db.ReadId(statement, 0);
             if (!items.TryGetValue(workspace, out var list))
             {
                 items[workspace] = list = [];
             }
 
-            var number = IsNull(statement, 4) ? (long?)null : raw.sqlite3_column_int64(statement, 4);
-            list.Add(new(ReadId(statement, 1), (WorkspaceItemKind)raw.sqlite3_column_int(statement, 2),
-                IsNull(statement, 3) ? null : ReadId(statement, 3),
+            var number = db.IsNull(statement, 4) ? (long?)null : raw.sqlite3_column_int64(statement, 4);
+            list.Add(new(db.ReadId(statement, 1), (WorkspaceItemKind)raw.sqlite3_column_int(statement, 2),
+                db.IsNull(statement, 3) ? null : db.ReadId(statement, 3),
                 number is null ? null : number is > 0 and <= int.MaxValue ? (int)number
                     : throw new InvalidDataException("Invalid workspace catalog: item number out of range."),
-                ReadText(statement, 5)));
+                db.ReadText(statement, 5)));
         });
 
         var workspaces = new List<WorkspaceRecord>();
-        Query(connection, "SELECT id, name FROM workspaces ORDER BY position", statement =>
+        db.Query("SELECT id, name FROM workspaces ORDER BY position", statement =>
         {
-            var id = ReadId(statement, 0);
-            workspaces.Add(new(id, ReadText(statement, 1)!, items.Remove(id, out var list) ? [.. list] : []));
+            var id = db.ReadId(statement, 0);
+            workspaces.Add(new(id, db.ReadText(statement, 1)!, items.Remove(id, out var list) ? [.. list] : []));
         });
 
         if (items.Count != 0)
@@ -324,27 +279,11 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         return new([.. repositories], [.. workspaces]);
     }
 
-    private void Query(sqlite3 connection, string sql, Action<sqlite3_stmt> row)
-    {
-        var statement = Prepare(connection, sql);
-        try
-        {
-            while (Step(connection, statement))
-            {
-                row(statement);
-            }
-        }
-        finally
-        {
-            raw.sqlite3_reset(statement);
-        }
-    }
-
     /// <summary>
     /// Writes the difference between two catalogs. Changed repositories and item lists are deleted before anything is
     /// inserted, so moving a path or identity between records can't trip a uniqueness constraint mid-transaction.
     /// </summary>
-    private void Write(sqlite3 connection, WorkspaceCatalog before, WorkspaceCatalog after)
+    private void Write(WorkspaceCatalog before, WorkspaceCatalog after)
     {
         var oldRepositories = before.Repositories.Select((repository, position) => (repository, position))
             .ToDictionary(entry => entry.repository.Id);
@@ -359,12 +298,12 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         {
             if (!newWorkspaces.TryGetValue(id, out var current) || !current.workspace.Items.SequenceEqual(workspace.Items))
             {
-                Run(connection, "DELETE FROM workspace_items WHERE workspace_id = ?1", id);
+                _database.Run("DELETE FROM workspace_items WHERE workspace_id = ?1", id);
             }
 
             if (current.workspace is null)
             {
-                Run(connection, "DELETE FROM workspaces WHERE id = ?1", id);
+                _database.Run("DELETE FROM workspaces WHERE id = ?1", id);
             }
         }
 
@@ -372,7 +311,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         {
             if (!newRepositories.TryGetValue(id, out var current) || current.repository != repository)
             {
-                Run(connection, "DELETE FROM repositories WHERE id = ?1", id);
+                _database.Run("DELETE FROM repositories WHERE id = ?1", id);
             }
         }
 
@@ -381,13 +320,13 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
             var existed = oldRepositories.TryGetValue(id, out var previous);
             if (!existed || previous.repository != repository)
             {
-                Run(connection, """
+                _database.Run("""
                     INSERT INTO repositories (id, host, owner, name, local_path, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                     """, id, repository.Host, repository.Owner, repository.Name, repository.LocalPath, position);
             }
             else if (previous.position != position)
             {
-                Run(connection, "UPDATE repositories SET position = ?2 WHERE id = ?1", id, position);
+                _database.Run("UPDATE repositories SET position = ?2 WHERE id = ?1", id, position);
             }
         }
 
@@ -396,12 +335,12 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
             var existed = oldWorkspaces.TryGetValue(id, out var previous);
             if (!existed)
             {
-                Run(connection, "INSERT INTO workspaces (id, name, position) VALUES (?1, ?2, ?3)", id, workspace.Name,
+                _database.Run("INSERT INTO workspaces (id, name, position) VALUES (?1, ?2, ?3)", id, workspace.Name,
                     position);
             }
             else if (previous.workspace.Name != workspace.Name || previous.position != position)
             {
-                Run(connection, "UPDATE workspaces SET name = ?2, position = ?3 WHERE id = ?1", id, workspace.Name,
+                _database.Run("UPDATE workspaces SET name = ?2, position = ?3 WHERE id = ?1", id, workspace.Name,
                     position);
             }
 
@@ -410,111 +349,12 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 for (var index = 0; index < workspace.Items.Length; index++)
                 {
                     var item = workspace.Items[index];
-                    Run(connection, """
+                    _database.Run("""
                         INSERT INTO workspace_items (workspace_id, position, id, kind, repository_id, number, session_id)
                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                         """, id, index, item.Id, (int)item.Kind, item.RepositoryId, item.Number, item.SessionId);
                 }
             }
-        }
-    }
-
-    private sqlite3_stmt Prepare(sqlite3 connection, string sql)
-    {
-        if (!_statements.TryGetValue(sql, out var statement))
-        {
-            Check(raw.sqlite3_prepare_v3(connection, sql, raw.SQLITE_PREPARE_PERSISTENT, out statement), connection);
-            _statements[sql] = statement;
-        }
-        else
-        {
-            raw.sqlite3_reset(statement);
-            raw.sqlite3_clear_bindings(statement);
-        }
-
-        return statement;
-    }
-
-    private void Run(sqlite3 connection, string sql, params ReadOnlySpan<object?> values)
-    {
-        var statement = Prepare(connection, sql);
-        Span<byte> id = stackalloc byte[16];
-        for (var index = 0; index < values.Length; index++)
-        {
-            var parameter = index + 1;
-            var rc = values[index] switch
-            {
-                null => raw.sqlite3_bind_null(statement, parameter),
-                Guid guid => guid.TryWriteBytes(id, bigEndian: true, out _)
-                    ? raw.sqlite3_bind_blob(statement, parameter, id)
-                    : raw.SQLITE_ERROR,
-                int number => raw.sqlite3_bind_int64(statement, parameter, number),
-                string text => raw.sqlite3_bind_text(statement, parameter, text),
-                _ => throw new ArgumentException("Unsupported parameter type.", nameof(values)),
-            };
-            Check(rc, connection);
-        }
-
-        while (Step(connection, statement))
-        {
-        }
-
-        raw.sqlite3_reset(statement);
-    }
-
-    private static bool Step(sqlite3 connection, sqlite3_stmt statement)
-    {
-        var rc = raw.sqlite3_step(statement);
-        if (rc == raw.SQLITE_ROW)
-        {
-            return true;
-        }
-
-        if (rc != raw.SQLITE_DONE)
-        {
-            raw.sqlite3_reset(statement);
-            Check(rc, connection);
-        }
-
-        return false;
-    }
-
-    private static long Scalar(sqlite3 connection, string sql)
-    {
-        Check(raw.sqlite3_prepare_v2(connection, sql, out var statement), connection);
-        using (statement)
-        {
-            return Step(connection, statement) ? raw.sqlite3_column_int64(statement, 0) : 0;
-        }
-    }
-
-    private static long DataVersion(sqlite3 connection) => Scalar(connection, "PRAGMA data_version");
-
-    private static void Exec(sqlite3 connection, string sql) => Check(raw.sqlite3_exec(connection, sql), connection);
-
-    private static bool IsNull(sqlite3_stmt statement, int column) =>
-        raw.sqlite3_column_type(statement, column) == raw.SQLITE_NULL;
-
-    private static string? ReadText(sqlite3_stmt statement, int column) =>
-        IsNull(statement, column) ? null : raw.sqlite3_column_text(statement, column).utf8_to_string();
-
-    private static Guid ReadId(sqlite3_stmt statement, int column)
-    {
-        var bytes = raw.sqlite3_column_blob(statement, column);
-        return bytes.Length == 16
-            ? new Guid(bytes, bigEndian: true)
-            : throw new InvalidDataException("Invalid workspace catalog: malformed id.");
-    }
-
-    private static void Check(int rc, sqlite3? connection)
-    {
-        if (rc is not (raw.SQLITE_OK or raw.SQLITE_ROW or raw.SQLITE_DONE))
-        {
-            var message = connection is null ? raw.sqlite3_errstr(rc).utf8_to_string()
-                : raw.sqlite3_errmsg(connection).utf8_to_string();
-            throw rc is raw.SQLITE_CORRUPT or raw.SQLITE_NOTADB or raw.SQLITE_CONSTRAINT
-                ? new InvalidDataException($"Invalid workspace catalog: {message}")
-                : new IOException($"Workspace catalog storage failed: {message}");
         }
     }
 }
