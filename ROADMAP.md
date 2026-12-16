@@ -66,7 +66,7 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 ### Phase 3: composing workspaces
 
 - [x] Add and remove items from the sidebar and Settings ("Add to workspace"), including creating a new workspace from an item.
-- [ ] Offer "Add to workspace" from the PR overview and the session view.
+- [x] Offer "Add to workspace" from the PR overview and the session view.
 - [x] Give each repository in a workspace its own group in the pull request and issue sections, with its pinned items and open lists loaded from that repository's checkout or remote. Sessions come from every checkout.
 - [x] Allow empty workspaces.
 - [x] Allow workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.

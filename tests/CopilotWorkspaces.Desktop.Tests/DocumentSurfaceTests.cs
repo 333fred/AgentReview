@@ -1038,7 +1038,6 @@ public sealed class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
@@ -1053,16 +1052,13 @@ public sealed class DocumentSurfaceTests
                      {"number":9,"title":"Docs open","author":{"login":"c"},"isDraft":false}]
                     """),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
-            _ => Task.FromException<string>(new CommandException(
-                $"Not in this fixture: {Record(program, args)}")),
+            ("gh", ["pr", "view", "8", "--repo", "github.com/org/docs", "--json", ..]) => Task.FromResult("""
+                {"baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                 "baseRefName":"main","headRefName":"topic","state":"OPEN","body":""}
+                """),
+            ("gh", ["pr", "diff", "8", "--repo", "github.com/org/docs", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-
-        string Record(string program, IReadOnlyList<string> args)
-        {
-            var command = $"{program} {string.Join(' ', args)}";
-            commands.Enqueue(command);
-            return command;
-        }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         window.Show();
@@ -1088,7 +1084,10 @@ public sealed class DocumentSurfaceTests
             requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
             Assert.AreEqual(8, (requests.SelectedItem as PullRequest)?.Number, "j skips the heading between repositories.");
             requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
-            await WaitFor(() => commands.Any(command => command.StartsWith("gh pr view 8 --repo github.com/org/docs", StringComparison.Ordinal)));
+            var itemMenu = window.FindControl<Button>("ItemMenuButton")!;
+            await WaitFor(() => itemMenu.IsVisible);
+            Assert.AreEqual("github.com/org/docs", window.FindControl<ReviewOverviewView>("ReviewOverview")!
+                .FindControl<SelectableTextBlock>("RepositoryText")!.Text, "The pull request opens against its own repository.");
 
             var nine = window.DescribeItem(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9))!;
             Assert.AreEqual(docs.Id, nine.Repository);

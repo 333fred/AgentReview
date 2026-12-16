@@ -437,7 +437,7 @@
 
         <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
           <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
-            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" Margin="8,7" ColumnSpacing="8">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="8,7" ColumnSpacing="8">
               <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
                             ToolTip.Tip="Toggle sidebar (Ctrl+B)" AutomationProperties.Name="Toggle sidebar">
                 <PathIcon Width="16" Height="16">
@@ -467,7 +467,10 @@
               <Button x:Name="EnableRoslynButton" Grid.Column="3" IsVisible="False"
                       Content="Trust checkout for C# highlighting" Click="EnableRoslyn"
                       ToolTip.Tip="Roslyn loads local projects, which can run code. Enable only for a trusted checkout." />
-              <ToggleButton x:Name="PrototypeToggle" Grid.Column="4" Content="Editor lab"
+              <Button x:Name="ItemMenuButton" Grid.Column="4" Classes="ghost" Content="Workspace ▾" IsVisible="False"
+                      Click="OpenItemMenu" ToolTip.Tip="Pin this item or add it to another workspace"
+                      AutomationProperties.Name="Workspace membership" />
+              <ToggleButton x:Name="PrototypeToggle" Grid.Column="5" Content="Editor lab"
                             Click="ToggleEditorPrototype" ToolTip.Tip="Open the native composition prototype" />
             </Grid>
           </Border>

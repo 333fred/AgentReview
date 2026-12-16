@@ -106,6 +106,7 @@ public sealed partial class ReviewWindow : Window
         CancelTranscript();
         Chat.SetBlocks([]);
         _showingChat = false;
+        _shownSession = null;
         UpdateDocumentPane();
         _activeWorkspace = target;
         WorkspacePage.IsVisible = target is not null;
@@ -578,6 +579,7 @@ public sealed partial class ReviewWindow : Window
             document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request");
         UpdateReviewFiles();
         DisplayReviewPage(document);
+        UpdateItemMenuButton();
     }
 
     private void ReviewFileSearchChanged(object? sender, TextChangedEventArgs args) => UpdateReviewFiles();
@@ -748,6 +750,7 @@ public sealed partial class ReviewWindow : Window
     private void UpdateHeaderControls()
     {
         EnableRoslynButton.IsVisible = DiffPane.IsVisible && _shownReview is { CanEnableRoslyn: true };
+        UpdateItemMenuButton();
         UpdateDiffViewBar();
         UpdateIterationBar();
     }

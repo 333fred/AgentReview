@@ -12,6 +12,7 @@ public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _transcriptLoad;
     private bool _showingChat;
+    private CopilotSession? _shownSession;
 
     private async void SessionTapped(object? sender, TappedEventArgs args)
     {
@@ -32,6 +33,7 @@ public sealed partial class ReviewWindow
         CancelTranscript();
         using var load = new CancellationTokenSource();
         _transcriptLoad = load;
+        _shownSession = session;
         ChatTitle.Text = $"Chat / {session.Title}";
         Chat.SetBlocks([]);
         ChatHint.Text = "Loading transcript...";
@@ -95,5 +97,28 @@ public sealed partial class ReviewWindow
         DiffTitle.IsVisible = !_showingChat;
         ChatTitle.IsVisible = _showingChat;
         UpdatePullRequestView();
+    }
+
+    /// <summary>The pull request or session the document pane shows, if any.</summary>
+    private object? ShownItem => PrototypeToggle.IsChecked == true ? null
+        : _showingChat ? _shownSession
+        : _shownReview?.Request;
+
+    private void UpdateItemMenuButton() => ItemMenuButton.IsVisible = ShownItem is { } item && DescribeItem(item) is not null;
+
+    private void OpenItemMenu(object? sender, Avalonia.Interactivity.RoutedEventArgs args)
+    {
+        if (ShownItem is not { } item || DescribeItem(item) is not { } target)
+        {
+            return;
+        }
+
+        var menu = new ContextMenu { Placement = PlacementMode.BottomEdgeAlignedRight };
+        foreach (var entry in BuildItemMenu(target, pinnable: true))
+        {
+            menu.Items.Add(entry);
+        }
+
+        menu.Open(ItemMenuButton);
     }
 }
