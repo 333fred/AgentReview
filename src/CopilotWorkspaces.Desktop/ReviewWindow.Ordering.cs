@@ -8,7 +8,7 @@ namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
 /// Pinned items keep the order they have in the workspace. They move with Shift+J/K or by dragging, within their
-/// repository's group.
+/// repository's group. Workspaces reorder by dragging them in the rail.
 /// </summary>
 public sealed partial class ReviewWindow
 {
@@ -26,6 +26,45 @@ public sealed partial class ReviewWindow
 
     private static bool IsPinned(object? item) => item is PullRequest { IsPinned: true } or Issue { IsPinned: true }
         or CopilotSession { IsPinned: true };
+
+    private static bool IsDraggable(object? item) => IsPinned(item) || item is WorkspaceEntry;
+
+    private bool CanDropOn(object item, object target) => !ReferenceEquals(target, item) &&
+        (item is WorkspaceEntry ? target is WorkspaceEntry : IsPinned(target) && SameGroup(item, target));
+
+    /// <summary>Moves a workspace to just before or after another in the rail.</summary>
+    internal async Task MoveWorkspaceAsync(WorkspaceEntry workspace, WorkspaceEntry target, bool after)
+    {
+        if (_changingSettings)
+        {
+            return;
+        }
+
+        var moved = false;
+        if (!await RunSettingsChangeAsync(async () =>
+            {
+                if (workspace.Id == target.Id || _catalog.Workspaces.All(existing => existing.Id != workspace.Id)
+                    || _catalog.Workspaces.All(existing => existing.Id != target.Id))
+                {
+                    return;
+                }
+
+                moved = true;
+                await SaveCatalogAsync(_catalog.MoveWorkspace(workspace.Id, target.Id, after), _activeWorkspace?.Id,
+                    (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            }))
+        {
+            Status.Text = $"Couldn't move {workspace.Name}: {SettingsStatus.Text}";
+            return;
+        }
+
+        if (moved)
+        {
+            var active = _activeWorkspace?.Id;
+            _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
+            Status.Text = $"Moved {workspace.Name} {(after ? "after" : "before")} {target.Name}.";
+        }
+    }
 
     private void RegisterItemDrag(ListBox list)
     {
@@ -49,7 +88,8 @@ public sealed partial class ReviewWindow
     /// <summary>Moves a pinned item to just before or after another pinned item of the shown workspace.</summary>
     internal async Task MoveItemAsync(object item, object target, bool after)
     {
-        if (ShownWorkspaceRecord is not { } shown || DescribeItem(item) is not { } moving
+        // A move made while a save is running is dropped rather than reported, since key repeat outpaces saves.
+        if (_changingSettings || ShownWorkspaceRecord is not { } shown || DescribeItem(item) is not { } moving
             || DescribeItem(target) is not { } anchor)
         {
             return;
@@ -92,8 +132,15 @@ public sealed partial class ReviewWindow
     {
         EndItemDrag();
         if (sender is ListBox list && args.GetCurrentPoint(list).Properties.IsLeftButtonPressed
-            && RowAt(list, args) is { DataContext: { } item } && IsPinned(item))
+            && RowAt(list, args) is { DataContext: { } item } && IsDraggable(item))
         {
+            if (list == WorkspaceRail)
+            {
+                // Selecting a workspace switches to it, so the rail selects on release, once it's clear this isn't a drag.
+                args.Handled = true;
+                args.Pointer.Capture(list);
+            }
+
             _drag = new ItemDrag(list, item, args.GetPosition(list));
         }
     }
@@ -102,6 +149,12 @@ public sealed partial class ReviewWindow
     {
         if (_drag is not { } drag || sender != drag.List)
         {
+            return;
+        }
+
+        if (!args.GetCurrentPoint(drag.List).Properties.IsLeftButtonPressed)
+        {
+            EndItemDrag();
             return;
         }
 
@@ -119,8 +172,7 @@ public sealed partial class ReviewWindow
         }
 
         var row = RowAt(drag.List, args);
-        var valid = row is { DataContext: { } target } && !ReferenceEquals(target, drag.Item) && IsPinned(target)
-            && SameGroup(drag.Item, target);
+        var valid = row is { DataContext: { } target } && CanDropOn(drag.Item, target);
         var after = valid && args.GetPosition(row!).Y > row!.Bounds.Height / 2;
         if (drag.Target != row || drag.After != after)
         {
@@ -137,7 +189,24 @@ public sealed partial class ReviewWindow
     {
         if (_drag is not { Active: true } drag)
         {
+            var pressed = _drag;
             _drag = null;
+            if (pressed is { Item: WorkspaceEntry chosen } && sender == WorkspaceRail)
+            {
+                args.Handled = true;
+                if (RowAt(WorkspaceRail, args)?.DataContext == chosen)
+                {
+                    if (WorkspaceRail.SelectedItem == chosen)
+                    {
+                        ShowSettings(false);
+                    }
+                    else
+                    {
+                        WorkspaceRail.SelectedItem = chosen;
+                    }
+                }
+            }
+
             return;
         }
 
@@ -145,7 +214,11 @@ public sealed partial class ReviewWindow
         var after = drag.After;
         EndItemDrag();
         args.Handled = true;
-        if (target is not null)
+        if (drag.Item is WorkspaceEntry workspace && target is WorkspaceEntry anchor)
+        {
+            await MoveWorkspaceAsync(workspace, anchor, after);
+        }
+        else if (target is not null)
         {
             await MoveItemAsync(drag.Item, target, after);
         }

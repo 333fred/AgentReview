@@ -1117,8 +1117,8 @@ public sealed class DocumentSurfaceTests
             var from = Center(4);
             var to = Center(3);
             window.MouseDown(from, MouseButton.Left);
-            window.MouseMove(from + new Point(0, -8));
-            window.MouseMove(to);
+            window.MouseMove(from + new Point(0, -8), RawInputModifiers.LeftMouseButton);
+            window.MouseMove(to, RawInputModifiers.LeftMouseButton);
             window.MouseUp(to, MouseButton.Left);
             await WaitFor(() => Order() == "1,8,9");
             using var reordered = new WorkspaceCatalogStore(database);
@@ -1242,6 +1242,30 @@ public sealed class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { WorkspaceItemKind.Repository, WorkspaceItemKind.PullRequest },
                 workspaces[1].Items.Select(item => item.Kind).ToArray(), "Adding a pull request brings its repository along.");
             CollectionAssert.AreEqual(new int?[] { null, 3 }, workspaces[2].Items.Select(item => item.Number).ToArray());
+
+            Point RailPoint(int index, double fraction)
+            {
+                var badge = rail.ContainerFromIndex(index)!;
+                return badge.TranslatePoint(new Point(20, badge.Bounds.Height * fraction), window)!.Value;
+            }
+
+            window.UpdateLayout();
+            var active = ((WorkspaceEntry)rail.SelectedItem!).Name;
+            var dragged = RailPoint(2, 0.5);
+            window.MouseDown(dragged, MouseButton.Left);
+            window.MouseMove(dragged + new Point(0, -8), RawInputModifiers.LeftMouseButton);
+            window.MouseMove(RailPoint(0, 0.25), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(RailPoint(0, 0.25), MouseButton.Left);
+            await WaitFor(() => ((WorkspaceEntry)rail.Items[0]!).Name == "Three");
+            Assert.AreEqual(active, ((WorkspaceEntry)rail.SelectedItem!).Name, "Dragging a workspace doesn't switch to it.");
+            using var moved = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new[] { "Three", "Main", "New workspace", "New workspace 2" },
+                moved.Load().Workspaces.Select(w => w.Name).ToArray(), "Dragging a workspace in the rail saves its new position.");
+
+            window.UpdateLayout();
+            window.MouseDown(RailPoint(1, 0.5), MouseButton.Left);
+            window.MouseUp(RailPoint(1, 0.5), MouseButton.Left);
+            Assert.AreEqual("Main", ((WorkspaceEntry)rail.SelectedItem!).Name, "Clicking a workspace still switches to it.");
         }
         finally
         {

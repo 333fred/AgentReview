@@ -71,7 +71,7 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Allow empty workspaces.
 - [x] Allow workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
 - [x] Order pinned items within their group by dragging or with Shift+J/K, and persist the order.
-- [ ] Reorder workspaces in the rail by dragging. The catalog already supports moving a workspace.
+- [x] Reorder workspaces in the rail by dragging. A press on the rail selects on release, so dragging a workspace doesn't switch to it.
 - [x] Show where else an item appears ("also in: …") so shared items stay discoverable.
 
 ### Phase 4: item state

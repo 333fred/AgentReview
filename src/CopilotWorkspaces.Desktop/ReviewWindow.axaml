@@ -86,6 +86,14 @@
       <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
       <Setter Property="BorderThickness" Value="0,0,0,2" />
     </Style>
+    <Style Selector="ListBox.rail ListBoxItem.dropBefore">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,2,0,0" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem.dropAfter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
     <Style Selector="TextBlock.repositoryHeading">
       <Setter Property="Foreground" Value="{StaticResource Cyan}" />
       <Setter Property="FontSize" Value="11.5" />
@@ -560,7 +568,7 @@
           </Panel>
 
           <Border Grid.Row="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
-            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+            <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="10">
               <Border Background="{StaticResource Accent}" Padding="10,3">
                 <TextBlock x:Name="RemoteBadge" Foreground="{StaticResource Rail}" FontWeight="Bold" FontSize="11.5"
                            VerticalAlignment="Center" />
@@ -569,6 +577,7 @@
                          VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                          AutomationProperties.LiveSetting="Polite" />
               <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
+                         HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
                          Text="j/k move · gg/G jump · za fold · p pin · J/K reorder · C-h/C-l pane · C-b sidebar" />
             </Grid>
           </Border>

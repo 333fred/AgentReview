@@ -52,10 +52,12 @@ public sealed partial class ReviewWindow : Window
             list.ContainerPrepared += (_, args) => args.Container.IsEnabled = list.Items[args.Index] is not RepositoryHeading;
         }
 
-        foreach (var list in (ListBox[])[Requests, Issues, Sessions])
+        foreach (var list in (ListBox[])[Requests, Issues, Sessions, WorkspaceRail])
         {
             RegisterItemDrag(list);
         }
+
+        Deactivated += (_, _) => EndItemDrag();
 
         Diff.StatusChanged += message => Status.Text = message;
         Chat.StatusChanged += message => Status.Text = message;
