@@ -6,4 +6,7 @@
     <InternalsVisibleTo Include="CopilotWorkspaces.Core.Tests" />
     <InternalsVisibleTo Include="CopilotWorkspaces.Desktop" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
+  </ItemGroup>
 </Project>

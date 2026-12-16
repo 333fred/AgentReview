@@ -54,6 +54,23 @@ public sealed class ReviewService(RunCommand run)
 
     public async Task<ReviewWorkspace> OpenAsync(string directory, CancellationToken cancellationToken)
     {
+        var (root, remote, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        var pullRequests = ListPullRequestsAsync(root, repository, cancellationToken);
+        var issues = ListIssuesAsync(root, repository, cancellationToken);
+        await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
+        return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
+    }
+
+    public async Task<RepositoryRecord> IdentifyRepositoryAsync(string directory, CancellationToken cancellationToken)
+    {
+        var (root, _, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        var parts = repository.Split('/');
+        return new(Guid.NewGuid(), parts[0], parts[1], parts[2], Path.GetFullPath(root));
+    }
+
+    private async Task<(string Root, string Remote, string Repository)> ResolveRemoteAsync(
+        string directory, CancellationToken cancellationToken)
+    {
         var root = await FindCheckoutAsync(directory, cancellationToken).ConfigureAwait(false);
         var remotes = await run(root, "git", ["remote"], cancellationToken).ConfigureAwait(false);
         var names = remotes.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
@@ -62,11 +79,7 @@ public sealed class ReviewService(RunCommand run)
             : throw new CommandException("This checkout has neither an 'upstream' nor an 'origin' remote.");
         var url = (await run(root, "git", ["remote", "get-url", remote], cancellationToken)
             .ConfigureAwait(false)).TrimEnd('\r', '\n');
-        var repository = GitHubRepository.ParseRemote(remote, url);
-        var pullRequests = ListPullRequestsAsync(root, repository, cancellationToken);
-        var issues = ListIssuesAsync(root, repository, cancellationToken);
-        await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
-        return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
+        return (root, remote, GitHubRepository.ParseRemote(remote, url));
     }
 
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(

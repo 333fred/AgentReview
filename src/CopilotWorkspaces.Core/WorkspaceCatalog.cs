@@ -1,0 +1,203 @@
+namespace CopilotWorkspaces.Core;
+
+/// <summary>Item kinds. The numeric values are stored in the catalog database and must not change.</summary>
+public enum WorkspaceItemKind
+{
+    Repository = 0,
+    PullRequest = 1,
+    Issue = 2,
+    Session = 3,
+}
+
+public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owner = null, string? Name = null,
+    string? LocalPath = null)
+{
+    public string? Slug => Host is null || Owner is null || Name is null ? null : $"{Host}/{Owner}/{Name}";
+
+    internal bool HasValidIdentity =>
+        Host is null && Owner is null && Name is null ||
+        Slug is not null && System.Text.Ascii.IsValid(Host) && Uri.CheckHostName(Host) == UriHostNameType.Dns &&
+        IsComponent(Owner!) && IsComponent(Name!);
+
+    internal static string NormalizePath(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    private static bool IsComponent(string value) => value.Length > 0 && value is not ("." or "..") &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+}
+
+public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? RepositoryId = null,
+    int? Number = null, string? SessionId = null)
+{
+    public static WorkspaceItem ForRepository(Guid repository) =>
+        new(Guid.NewGuid(), WorkspaceItemKind.Repository, repository);
+
+    public static WorkspaceItem ForPullRequest(Guid repository, int number) =>
+        new(Guid.NewGuid(), WorkspaceItemKind.PullRequest, repository, number);
+
+    public static WorkspaceItem ForIssue(Guid repository, int number) =>
+        new(Guid.NewGuid(), WorkspaceItemKind.Issue, repository, number);
+
+    public static WorkspaceItem ForSession(string sessionId, Guid? repository = null) =>
+        new(Guid.NewGuid(), WorkspaceItemKind.Session, repository, SessionId: sessionId);
+}
+
+public sealed record WorkspaceRecord(Guid Id, string Name, WorkspaceItem[] Items);
+
+public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, WorkspaceRecord[] Workspaces)
+{
+    public static WorkspaceCatalog Empty { get; } = new([], []);
+
+    /// <summary>A copy that shares no arrays with this catalog.</summary>
+    public WorkspaceCatalog Copy() => new([.. Repositories],
+        [.. Workspaces.Select(workspace => workspace with { Items = [.. workspace.Items] })]);
+
+    public RepositoryRecord? FindRepository(Guid id) => Repositories.FirstOrDefault(repository => repository.Id == id);
+
+    public RepositoryRecord? FindRepositoryByPath(string path) => Repositories.FirstOrDefault(repository =>
+        repository.LocalPath is { } local &&
+        WorkspaceStore.PathComparer.Equals(local, RepositoryRecord.NormalizePath(path)));
+
+    public RepositoryRecord? FindRepositoryBySlug(string slug) => Repositories.FirstOrDefault(repository =>
+        string.Equals(repository.Slug, slug, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Adds a repository, or returns the existing record with the same checkout or remote identity. A checkout already
+    /// known as a different remote, or matching a separate remote-only record, is a conflict the caller must resolve.
+    /// </summary>
+    public (WorkspaceCatalog Catalog, RepositoryRecord Repository) AddRepository(RepositoryRecord repository)
+    {
+        if (repository.LocalPath is { } local)
+        {
+            repository = repository with { LocalPath = RepositoryRecord.NormalizePath(local) };
+        }
+
+        if (repository.LocalPath is null && repository.Slug is null || !repository.HasValidIdentity)
+        {
+            throw new ArgumentException("A repository needs a local path or a complete host, owner, and name.",
+                nameof(repository));
+        }
+
+        var byPath = repository.LocalPath is { } path ? FindRepositoryByPath(path) : null;
+        var bySlug = repository.Slug is { } slug ? FindRepositoryBySlug(slug) : null;
+        if (byPath is not null && bySlug is not null && byPath.Id != bySlug.Id ||
+            byPath?.Slug is { } known && repository.Slug is { } incoming &&
+            !string.Equals(known, incoming, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"{repository.LocalPath ?? repository.Slug} conflicts with a repository already in the catalog.");
+        }
+
+        if ((byPath ?? bySlug) is { } existing)
+        {
+            var merged = existing.Slug is null && repository.Slug is not null
+                ? existing with { Host = repository.Host, Owner = repository.Owner, Name = repository.Name }
+                : existing;
+            merged = merged with { LocalPath = merged.LocalPath ?? repository.LocalPath };
+            return (this with { Repositories = [.. Repositories.Select(r => r.Id == existing.Id ? merged : r)] }, merged);
+        }
+
+        return (this with { Repositories = [.. Repositories, repository] }, repository);
+    }
+
+    public WorkspaceCatalog AddWorkspace(WorkspaceRecord workspace) =>
+        this with { Workspaces = [.. Workspaces, workspace] };
+
+    public WorkspaceCatalog UpdateWorkspace(Guid id, Func<WorkspaceRecord, WorkspaceRecord> update) =>
+        this with { Workspaces = [.. Workspaces.Select(workspace => workspace.Id == id ? update(workspace) : workspace)] };
+
+    public WorkspaceCatalog AddItem(Guid workspace, WorkspaceItem item) => UpdateWorkspace(workspace, record =>
+        record.Items.Any(existing => SameTarget(existing, item)) ? record : record with { Items = [.. record.Items, item] });
+
+    public WorkspaceCatalog RemoveItem(Guid workspace, Guid item) => UpdateWorkspace(workspace, record =>
+        record with { Items = [.. record.Items.Where(existing => existing.Id != item)] });
+
+    public WorkspaceCatalog RemoveWorkspace(Guid id) =>
+        this with { Workspaces = [.. Workspaces.Where(workspace => workspace.Id != id)] };
+
+    public IEnumerable<WorkspaceRecord> WorkspacesContaining(WorkspaceItemKind kind, Guid? repository,
+        int? number = null, string? session = null) =>
+        Workspaces.Where(workspace => workspace.Items.Any(item => SameTarget(item,
+            new WorkspaceItem(Guid.Empty, kind, repository, number, session))));
+
+    /// <summary>Sessions are identified by session ID alone; their repository is context, not identity.</summary>
+    internal static bool SameTarget(WorkspaceItem left, WorkspaceItem right) =>
+        left.Kind == right.Kind && (left.Kind == WorkspaceItemKind.Session
+            ? string.Equals(left.SessionId, right.SessionId, StringComparison.Ordinal)
+            : left.RepositoryId == right.RepositoryId && left.Number == right.Number);
+
+    internal void Validate()
+    {
+        if (Repositories is null || Workspaces is null ||
+            Repositories.Any(repository => repository is null) || Workspaces.Any(workspace => workspace is null))
+        {
+            throw Invalid("missing entries");
+        }
+
+        var ids = new HashSet<Guid>();
+        foreach (var repository in Repositories)
+        {
+            if (repository.Id == Guid.Empty || !ids.Add(repository.Id))
+            {
+                throw Invalid("duplicate repository id");
+            }
+
+            if (repository.LocalPath is null && repository.Slug is null || !repository.HasValidIdentity ||
+                HasNul(repository.LocalPath) ||
+                repository.LocalPath is { } path && (!Path.IsPathFullyQualified(path) ||
+                    path != RepositoryRecord.NormalizePath(path)))
+            {
+                throw Invalid("repository needs a full local path or a valid host, owner, and name");
+            }
+        }
+
+        if (Repositories.Where(r => r.LocalPath is not null).Select(r => r.LocalPath!).Distinct(WorkspaceStore.PathComparer)
+                .Count() != Repositories.Count(r => r.LocalPath is not null) ||
+            Repositories.Where(r => r.Slug is not null).Select(r => r.Slug!).Distinct(StringComparer.OrdinalIgnoreCase)
+                .Count() != Repositories.Count(r => r.Slug is not null))
+        {
+            throw Invalid("duplicate repository");
+        }
+
+        var workspaceIds = new HashSet<Guid>();
+        var itemIds = new HashSet<Guid>();
+        foreach (var workspace in Workspaces)
+        {
+            if (workspace.Id == Guid.Empty || !workspaceIds.Add(workspace.Id) || string.IsNullOrWhiteSpace(workspace.Name) ||
+                HasNul(workspace.Name) || workspace.Items is null || workspace.Items.Any(item => item is null))
+            {
+                throw Invalid("invalid workspace");
+            }
+
+            foreach (var item in workspace.Items)
+            {
+                var repositoryKnown = item.RepositoryId is { } repository && ids.Contains(repository);
+                var valid = item.Kind switch
+                {
+                    WorkspaceItemKind.Repository => repositoryKnown && item.Number is null && item.SessionId is null,
+                    WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue =>
+                        repositoryKnown && item.Number > 0 && item.SessionId is null,
+                    WorkspaceItemKind.Session => !string.IsNullOrWhiteSpace(item.SessionId) && !HasNul(item.SessionId) &&
+                        item.Number is null && (item.RepositoryId is null || repositoryKnown),
+                    _ => false,
+                };
+                // Item ids are unique across the catalog, so copying an item to another workspace needs a new id.
+                if (!valid || item.Id == Guid.Empty || !itemIds.Add(item.Id))
+                {
+                    throw Invalid($"invalid {item.Kind} item in {workspace.Name}");
+                }
+            }
+
+            if (workspace.Items.DistinctBy(item => item.Kind == WorkspaceItemKind.Session
+                    ? (item.Kind, null, null, item.SessionId)
+                    : (item.Kind, item.RepositoryId, item.Number, (string?)null)).Count() != workspace.Items.Length)
+            {
+                throw Invalid($"duplicate item in {workspace.Name}");
+            }
+        }
+    }
+
+    // SQLite's text binding stops at an embedded NUL, so such strings can't round-trip.
+    private static bool HasNul(string? value) => value?.Contains('\0') == true;
+
+    private static InvalidDataException Invalid(string reason) => new($"Invalid workspace catalog: {reason}.");
+}

@@ -69,6 +69,25 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task RepositoryIdentityComesFromTheReviewRemote()
+    {
+        var root = Path.GetFullPath("checkout");
+        var service = new ReviewService((_, program, args, _) =>
+            (program, args) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(root + "\n"),
+                ("git", ["remote"]) => Task.FromResult("origin\nupstream\n"),
+                ("git", ["remote", "get-url", "upstream"]) => Task.FromResult("git@ssh.github.com:dotnet/roslyn.git\n"),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            });
+
+        var repository = await service.IdentifyRepositoryAsync("checkout/src", TestContext.CancellationToken);
+
+        Assert.AreEqual(("github.com", "dotnet", "roslyn", root),
+            (repository.Host, repository.Owner, repository.Name, repository.LocalPath));
+    }
+
+    [TestMethod]
     public async Task EmptyDiffHasNoRows()
     {
         var service = new ReviewService((_, _, _, _) => Task.FromResult(""));

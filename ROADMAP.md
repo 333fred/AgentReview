@@ -41,3 +41,42 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 ### Later
 
 - [ ] Natively read and write the thread metadata CodeFlow puts into GitHub PRs.
+
+## Workspace restructure
+
+The app knows a set of repositories. A workspace is a named, composable collection of zero or more items: repositories, pull requests, issues, and Copilot sessions. One item can belong to multiple workspaces. Review each phase before starting the next.
+
+### Phase 1: catalog persistence
+
+- [x] Model repositories, workspaces, and items in Core, with validation. Import legacy `workspaces.json` workspaces as one repository item each.
+- [x] Store the catalog in SQLite through SQLitePCLRaw directly. Use one long-lived connection, WAL, BLOB GUID keys, items clustered by workspace and position, and incremental saves that refuse to overwrite another process's changes. Against Microsoft.Data.Sqlite with whole-catalog saves, NativeAOT measurements (100 repositories, 50 workspaces, 2,000 items) showed:
+  - warm loads drop from 5.4 ms to 1.5 ms
+  - cold in-process loads drop from 9.5 ms to 7.1 ms
+  - typical edits save in 0.6–1.8 ms instead of 55 ms
+- [ ] Resolve repository identity (host/owner/name) from a checkout's review remote (`upstream`, else `origin`) when it's added or imported, so remote-only items and local checkouts share one repository record. Conflicting identities are rejected rather than merged.
+
+### Phase 2: switch the app to the catalog
+
+- [ ] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
+- [ ] Add a repositories view for adding, locating, and removing repositories independent of workspaces. Removing a repository that items still reference requires confirmation.
+- [ ] Make a workspace's sidebar sections come from its items: one section per repository, with pinned PRs, issues, and sessions under it. Query results (open PRs, recent sessions) stay available as unpinned suggestions.
+
+### Phase 3: composing workspaces
+
+- [ ] Add and remove items from the sidebar, the PR overview, and the session view ("Add to workspace…"), including the option to create a new workspace.
+- [ ] Allow empty workspaces and workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
+- [ ] Order items by drag and drop, and persist the order.
+- [ ] Show where else an item appears ("also in: …") so shared items stay discoverable.
+
+### Phase 4: item state
+
+- [ ] Persist per-item review state: last-viewed iteration, file viewed markers, and local thread states. Store each in its own table with targeted statements, not through whole-catalog saves.
+- [ ] Cache PR and issue metadata per repository for fast startup, and refresh it in the background.
+- [ ] Link sessions to the PRs and issues they touch when the session's metadata identifies them.
+
+### Open questions
+
+- Whether a workspace should own a default checkout, or always derive it from its first repository item.
+- Whether sessions without a repository (chat-only) belong in workspaces.
+- Whether workspaces sync across machines. If they do, the catalog needs stable remote identities and must not persist local paths in shared data.
+- Whether a fork checkout should also record its `origin` fork as a second repository, for PRs opened from the fork.

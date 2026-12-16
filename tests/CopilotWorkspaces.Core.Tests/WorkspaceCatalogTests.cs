@@ -1,0 +1,301 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Core.Tests;
+
+[TestClass]
+public sealed class WorkspaceCatalogTests
+{
+    [TestMethod]
+    public async Task LegacyWorkspacesImportAsRepositoriesUntilTheFirstSave()
+    {
+        using var directory = new TemporaryDirectory();
+        var legacy = Path.Combine(directory.Root, "workspaces.json");
+        var checkout = Path.Combine(directory.Root, "checkout");
+        await new WorkspaceStore(legacy).SaveAsync([new SavedWorkspace(checkout, "Parser")]);
+
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"), legacy);
+        var catalog = store.Load();
+
+        var repository = catalog.Repositories.Single();
+        Assert.AreEqual(checkout, repository.LocalPath);
+        var workspace = catalog.Workspaces.Single();
+        Assert.AreEqual("Parser", workspace.Name);
+        Assert.AreEqual(new WorkspaceItem(workspace.Items[0].Id, WorkspaceItemKind.Repository, repository.Id),
+            workspace.Items.Single());
+        Assert.IsFalse(File.Exists(store.FilePath));
+
+        store.Save(catalog);
+        using var reopened = new WorkspaceCatalogStore(store.FilePath, legacy);
+        Assert.AreEqual(workspace.Id, reopened.Load().Workspaces.Single().Id);
+        Assert.IsTrue(File.Exists(legacy));
+    }
+
+    [TestMethod]
+    public void LegacyPathAliasesShareOneRepository()
+    {
+        using var directory = new TemporaryDirectory();
+        var checkout = Path.Combine(directory.Root, "checkout");
+        var catalog = WorkspaceCatalogStore.Import([new SavedWorkspace(checkout, "One"),
+            new SavedWorkspace(checkout + Path.DirectorySeparatorChar, "Two")]);
+
+        Assert.AreEqual(checkout, catalog.Repositories.Single().LocalPath);
+        CollectionAssert.AreEqual(new[] { "One", "Two" }, catalog.Workspaces.Select(w => w.Name).ToArray());
+        Assert.AreEqual(1, catalog.Workspaces.SelectMany(w => w.Items).Select(i => i.RepositoryId).Distinct().Count());
+    }
+
+    [TestMethod]
+    public void ComposedWorkspacesRoundTripAndShareRepositories()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "nested", "catalog.db"));
+        store.Load();
+        var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser"));
+        (catalog, var local) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "EXAMPLE",
+            "Parser", Path.Combine(directory.Root, "parser")));
+        Assert.AreEqual(parser.Id, local.Id);
+        Assert.AreEqual(Path.Combine(directory.Root, "parser"), local.LocalPath);
+
+        var review = new WorkspaceRecord(Guid.NewGuid(), "Review", []);
+        var empty = new WorkspaceRecord(Guid.NewGuid(), "Scratch", []);
+        catalog = catalog.AddWorkspace(review).AddWorkspace(empty)
+            .AddItem(review.Id, WorkspaceItem.ForPullRequest(parser.Id, 42))
+            .AddItem(review.Id, WorkspaceItem.ForPullRequest(parser.Id, 42))
+            .AddItem(review.Id, WorkspaceItem.ForIssue(parser.Id, 7))
+            .AddItem(review.Id, WorkspaceItem.ForSession("session-1"));
+        Assert.HasCount(3, catalog.Workspaces[0].Items);
+
+        store.Save(catalog);
+        using var reopened = new WorkspaceCatalogStore(store.FilePath);
+        var reloaded = reopened.Load();
+
+        CollectionAssert.AreEqual(catalog.Repositories, reloaded.Repositories);
+        CollectionAssert.AreEqual(new[] { "Review", "Scratch" }, reloaded.Workspaces.Select(w => w.Name).ToArray());
+        Assert.IsEmpty(reloaded.Workspaces[1].Items);
+        CollectionAssert.AreEqual(catalog.Workspaces[0].Items, reloaded.Workspaces[0].Items);
+        Assert.AreEqual("Review", reloaded.WorkspacesContaining(WorkspaceItemKind.PullRequest, parser.Id, 42).Single().Name);
+
+        var removed = reloaded.RemoveItem(review.Id, reloaded.Workspaces[0].Items[0].Id);
+        Assert.IsEmpty(removed.WorkspacesContaining(WorkspaceItemKind.PullRequest, parser.Id, 42));
+    }
+
+    [TestMethod]
+    public void SavesWriteOnlyTheRowsThatChanged()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"));
+        var catalog = store.Load();
+        for (var i = 0; i < 20; i++)
+        {
+            (catalog, var repository) = catalog.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "example", $"repo{i}"));
+            catalog = catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), $"W{i}",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 1)]));
+        }
+
+        store.Save(catalog);
+        Assert.AreEqual(80, store.LastSaveChanges);
+
+        var renamed = catalog.UpdateWorkspace(catalog.Workspaces[3].Id, w => w with { Name = "Renamed" });
+        store.Save(renamed);
+        Assert.AreEqual(1, store.LastSaveChanges);
+
+        var reordered = renamed.UpdateWorkspace(renamed.Workspaces[5].Id, w => w with { Items = [.. w.Items.Reverse()] });
+        store.Save(reordered);
+        Assert.AreEqual(4, store.LastSaveChanges);
+
+        store.Save(reordered);
+        Assert.AreEqual(0, store.LastSaveChanges);
+
+        using var reopened = new WorkspaceCatalogStore(store.FilePath);
+        var reloaded = reopened.Load();
+        Assert.AreEqual("Renamed", reloaded.Workspaces[3].Name);
+        CollectionAssert.AreEqual(reordered.Workspaces[5].Items, reloaded.Workspaces[5].Items);
+    }
+
+    [TestMethod]
+    public void IdentitiesCanMoveBetweenRepositoriesInOneSave()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"));
+        store.Load();
+        var first = new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.Combine(directory.Root, "a"));
+        var second = new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.Combine(directory.Root, "b"));
+        var catalog = new WorkspaceCatalog([first, second], []);
+        store.Save(catalog);
+
+        var swapped = new WorkspaceCatalog([first with { LocalPath = second.LocalPath },
+            second with { LocalPath = first.LocalPath }], []);
+        store.Save(swapped);
+
+        using var reopened = new WorkspaceCatalogStore(store.FilePath);
+        CollectionAssert.AreEqual(swapped.Repositories, reopened.Load().Repositories);
+    }
+
+    [TestMethod]
+    public void SavesDoNotOverwriteChangesFromAnotherStore()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "catalog.db");
+        using var first = new WorkspaceCatalogStore(path);
+        first.Load();
+        first.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "One", [])));
+
+        using var second = new WorkspaceCatalogStore(path);
+        var catalog = second.Load();
+        second.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Two", [])));
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => first.Save(WorkspaceCatalog.Empty));
+        using var unloaded = new WorkspaceCatalogStore(path);
+        Assert.ThrowsExactly<InvalidOperationException>(() => unloaded.Save(WorkspaceCatalog.Empty));
+
+        using var reopened = new WorkspaceCatalogStore(path);
+        Assert.HasCount(2, reopened.Load().Workspaces);
+    }
+
+    [TestMethod]
+    public void ConflictingRepositoryIdentitiesAreRejected()
+    {
+        var path = Path.GetFullPath("parser");
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "old", path));
+        Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "new", path)));
+
+        (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: path));
+        (catalog, _) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser"));
+        Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", path)));
+
+        Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", null, Path.GetFullPath("other"))));
+        Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "a/b", "c")));
+    }
+
+    [TestMethod]
+    public void SessionsAreIdentifiedBySessionIdAlone()
+    {
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Work", []);
+        catalog = catalog.AddWorkspace(workspace)
+            .AddItem(workspace.Id, WorkspaceItem.ForSession("s1"))
+            .AddItem(workspace.Id, WorkspaceItem.ForSession("s1", repository.Id));
+
+        Assert.HasCount(1, catalog.Workspaces[0].Items);
+        Assert.AreEqual("Work",
+            catalog.WorkspacesContaining(WorkspaceItemKind.Session, repository.Id, session: "s1").Single().Name);
+    }
+
+    [TestMethod]
+    public void InvalidCatalogsAreNotSaved()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"));
+        store.Load();
+        var catalog = WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Broken",
+            [WorkspaceItem.ForPullRequest(Guid.NewGuid(), 1)]));
+        var (withRepository, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser"));
+        var shared = WorkspaceItem.ForIssue(repository.Id, 1);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => store.Save(catalog));
+        Assert.ThrowsExactly<InvalidDataException>(() => store.Save(WorkspaceCatalog.Empty.AddWorkspace(
+            new WorkspaceRecord(Guid.NewGuid(), "Nul\0name", []))));
+        Assert.ThrowsExactly<InvalidDataException>(() => store.Save(withRepository
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "One", [shared]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Two", [shared]))));
+        Assert.ThrowsExactly<ArgumentException>(() => WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "bücher.example", "o", "n")));
+        Assert.IsFalse(File.Exists(store.FilePath));
+    }
+
+    [TestMethod]
+    public void InPlaceEditsOfALoadedCatalogAreSaved()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = Seeded(directory.Root);
+        var catalog = store.Load();
+        catalog.Workspaces[0] = catalog.Workspaces[0] with { Name = "Edited" };
+        store.Save(catalog);
+        catalog.Workspaces[0] = catalog.Workspaces[0] with { Name = "Edited again" };
+        store.Save(catalog);
+
+        Assert.AreEqual(1, store.LastSaveChanges);
+        using var reopened = new WorkspaceCatalogStore(store.FilePath);
+        Assert.AreEqual("Edited again", reopened.Load().Workspaces[0].Name);
+        store.Dispose();
+        Assert.ThrowsExactly<ObjectDisposedException>(() => store.Load());
+    }
+
+    [TestMethod]
+    public async Task AnEmptyDatabaseStillImportsTheLegacyCatalog()
+    {
+        using var directory = new TemporaryDirectory();
+        var legacy = Path.Combine(directory.Root, "workspaces.json");
+        await new WorkspaceStore(legacy).SaveAsync([new SavedWorkspace(Path.Combine(directory.Root, "c"), "Legacy")]);
+        var path = Path.Combine(directory.Root, "catalog.db");
+        await File.WriteAllBytesAsync(path, [], TestContext.CancellationToken);
+
+        using var store = new WorkspaceCatalogStore(path, legacy);
+        var catalog = store.Load();
+        Assert.AreEqual("Legacy", catalog.Workspaces.Single().Name);
+        store.Save(catalog);
+
+        using var reopened = new WorkspaceCatalogStore(path, legacy);
+        Assert.AreEqual(catalog.Workspaces[0].Id, reopened.Load().Workspaces.Single().Id);
+    }
+
+    public TestContext TestContext { get; set; } = null!;
+
+    [TestMethod]
+    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 1, randomblob(16), 1, NULL)")]
+    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 7, NULL, NULL, 's')")]
+    [DataRow("INSERT INTO workspace_items SELECT workspace_id, 9, randomblob(16), kind, repository_id, number, NULL FROM workspace_items")]
+    [DataRow("INSERT INTO repositories VALUES (randomblob(16), 'GITHUB.COM', 'Example', 'Parser', NULL, 1)")]
+    public void TheSchemaRejectsRowsThatBypassValidation(string sql)
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = Seeded(directory.Root);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => store.ExecuteForTesting(sql));
+    }
+
+    [TestMethod]
+    [DataRow("UPDATE repositories SET local_path = 'relative'")]
+    [DataRow("UPDATE workspaces SET id = randomblob(15)")]
+    [DataRow("PRAGMA user_version = 2")]
+    [DataRow("INSERT INTO workspace_items VALUES (randomblob(16), 0, randomblob(16), 3, NULL, NULL, 's')")]
+    [DataRow("UPDATE workspace_items SET number = 5000000000")]
+    [DataRow("CREATE TABLE stray (x); PRAGMA user_version = 0")]
+    public void CorruptOrNewerCatalogsAreNotLoaded(string sql)
+    {
+        using var directory = new TemporaryDirectory();
+        using (var store = Seeded(directory.Root))
+        {
+            store.ExecuteForTesting("PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF; " + sql);
+        }
+
+        using var reopened = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"));
+        Assert.ThrowsExactly<InvalidDataException>(() => reopened.Load());
+    }
+
+    private static WorkspaceCatalogStore Seeded(string root)
+    {
+        var store = new WorkspaceCatalogStore(Path.Combine(root, "catalog.db"));
+        store.Load();
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", Path.Combine(root, "p")));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForIssue(repository.Id, 3)]);
+        store.Save(catalog.AddWorkspace(workspace));
+        return store;
+    }
+}
+
+file sealed class TemporaryDirectory : IDisposable
+{
+    public string Root { get; } = Directory.CreateTempSubdirectory("workspace-catalog-").FullName;
+
+    public void Dispose() => Directory.Delete(Root, recursive: true);
+}
