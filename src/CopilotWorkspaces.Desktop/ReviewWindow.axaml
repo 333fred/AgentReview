@@ -288,10 +288,19 @@
                   </ListBox.ItemsPanel>
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="core:Issue">
-                      <StackPanel Spacing="1" ToolTip.Tip="{Binding Title}">
-                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
-                      </StackPanel>
+                      <Grid ColumnDefinitions="Auto,*" Background="Transparent">
+                        <Grid.ContextMenu>
+                          <ContextMenu>
+                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                          </ContextMenu>
+                        </Grid.ContextMenu>
+                        <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
+                                ToolTip.Tip="Pinned to this workspace" />
+                        <StackPanel Grid.Column="1" Spacing="1" ToolTip.Tip="{Binding Title}">
+                          <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </Grid>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
@@ -325,10 +334,19 @@
                   </ListBox.ItemsPanel>
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="core:PullRequest">
-                      <StackPanel Spacing="1" ToolTip.Tip="{Binding Title}">
-                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
-                      </StackPanel>
+                      <Grid ColumnDefinitions="Auto,*" Background="Transparent">
+                        <Grid.ContextMenu>
+                          <ContextMenu>
+                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                          </ContextMenu>
+                        </Grid.ContextMenu>
+                        <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
+                                ToolTip.Tip="Pinned to this workspace" />
+                        <StackPanel Grid.Column="1" Spacing="1" ToolTip.Tip="{Binding Title}">
+                          <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding Summary}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </Grid>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
@@ -362,12 +380,19 @@
                   </ListBox.ItemsPanel>
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="core:CopilotSession">
-                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" ToolTip.Tip="{Binding Directory}">
-                        <StackPanel Spacing="1">
+                      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="0" Background="Transparent" ToolTip.Tip="{Binding Directory}">
+                        <Grid.ContextMenu>
+                          <ContextMenu>
+                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                          </ContextMenu>
+                        </Grid.ContextMenu>
+                        <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
+                                ToolTip.Tip="Pinned to this workspace" />
+                        <StackPanel Grid.Column="1" Spacing="1">
                           <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
                           <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
                         </StackPanel>
-                        <Ellipse Grid.Column="1" Width="7" Height="7" Margin="0,6,0,0" VerticalAlignment="Top"
+                        <Ellipse Grid.Column="2" Width="7" Height="7" Margin="8,6,0,0" VerticalAlignment="Top"
                                  Fill="{StaticResource Green}" IsVisible="{Binding IsActive}" ToolTip.Tip="Running" />
                       </Grid>
                     </DataTemplate>
@@ -518,7 +543,7 @@
                          VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                          AutomationProperties.LiveSetting="Polite" />
               <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
-                         Text="j/k move · gg/G jump · za fold · C-h/C-l pane · C-b sidebar" />
+                         Text="j/k move · gg/G jump · za fold · p pin · C-h/C-l pane · C-b sidebar" />
             </Grid>
           </Border>
         </Grid>

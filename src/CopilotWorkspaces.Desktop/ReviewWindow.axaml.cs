@@ -77,7 +77,7 @@ public sealed partial class ReviewWindow : Window
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
-                _workspace, Requests.SelectedIndex, _shownReview is { Diff: not null } review ? review : null,
+                _workspace, (Requests.SelectedItem as PullRequest)?.Number, _shownReview is { Diff: not null } review ? review : null,
                 Diff.CursorPosition, ++_accessOrder);
             if (_reviewCache.Count > 4)
             {
@@ -120,7 +120,8 @@ public sealed partial class ReviewWindow : Window
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
             DisplayReview(cached.Workspace);
-            Requests.SelectedIndex = cached.RequestIndex;
+            Requests.SelectedItem = Requests.Items.OfType<PullRequest>()
+                .FirstOrDefault(request => request.Number == cached.RequestNumber);
             if (cached.Document is { } document)
             {
                 DisplayPullRequest(document);
@@ -148,20 +149,27 @@ public sealed partial class ReviewWindow : Window
         const string hint = "Add a repository with a local checkout to this workspace to list its items.";
         RemoteBadge.Text = "";
         RequestsHint.Text = IssuesHint.Text = SessionsHint.Text = hint;
+        _listedSessions = [];
         Sessions.ItemsSource = null;
         SessionsCount.Text = "–";
         SessionsHint.IsVisible = true;
     }
 
-    private async void RefreshRequests(object? sender, RoutedEventArgs args) =>
+    private async void RefreshRequests(object? sender, RoutedEventArgs args)
+    {
+        ForgetPinnedDetails(WorkspaceItemKind.PullRequest);
         await RefreshListAsync(_requestsRefresh, RequestsCount, "pull requests",
             (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
             (workspace, items) => workspace with { PullRequests = items }, DisplayRequests);
+    }
 
-    private async void RefreshIssues(object? sender, RoutedEventArgs args) =>
+    private async void RefreshIssues(object? sender, RoutedEventArgs args)
+    {
+        ForgetPinnedDetails(WorkspaceItemKind.Issue);
         await RefreshListAsync(_issuesRefresh, IssuesCount, "issues",
             (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
             (workspace, items) => workspace with { Issues = items }, DisplayIssues);
+    }
 
     /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
     private async Task RefreshListAsync<T>(ListRefresh refresh, TextBlock count, string noun,
@@ -274,21 +282,23 @@ public sealed partial class ReviewWindow : Window
     private void DisplayRequests(ReviewWorkspace workspace)
     {
         var selected = (Requests.SelectedItem as PullRequest)?.Number;
-        Requests.ItemsSource = workspace.PullRequests;
-        Requests.SelectedItem = workspace.PullRequests.FirstOrDefault(request => request.Number == selected);
-        RequestsCount.Text = CountText(workspace.PullRequests.Count);
+        var requests = ComposeRequests(workspace);
+        Requests.ItemsSource = requests;
+        Requests.SelectedItem = requests.FirstOrDefault(request => request.Number == selected);
+        RequestsCount.Text = CountText(requests.Count);
         RequestsHint.Text = "No open pull requests.";
-        RequestsHint.IsVisible = workspace.PullRequests.Count == 0;
+        RequestsHint.IsVisible = requests.Count == 0;
     }
 
     private void DisplayIssues(ReviewWorkspace workspace)
     {
         var selected = (Issues.SelectedItem as Issue)?.Number;
-        Issues.ItemsSource = workspace.Issues;
-        Issues.SelectedItem = workspace.Issues.FirstOrDefault(issue => issue.Number == selected);
-        IssuesCount.Text = CountText(workspace.Issues.Count);
+        var issues = ComposeIssues(workspace);
+        Issues.ItemsSource = issues;
+        Issues.SelectedItem = issues.FirstOrDefault(issue => issue.Number == selected);
+        IssuesCount.Text = CountText(issues.Count);
         IssuesHint.Text = "No open issues.";
-        IssuesHint.IsVisible = workspace.Issues.Count == 0;
+        IssuesHint.IsVisible = issues.Count == 0;
     }
 
     private void UpdateReviewStatus()
@@ -845,6 +855,12 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        if (args.Key == Key.P && args.KeyModifiers == KeyModifiers.None && TogglePinnedFromKey(list))
+        {
+            args.Handled = true;
+            return;
+        }
+
         var last = list.ItemCount - 1;
         if (last < 0)
         {
@@ -940,7 +956,7 @@ public sealed partial class ReviewWindow : Window
         public string? HighlightNotice { get; set; }
     }
 
-    private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int RequestIndex, ReviewDocument? Document,
+    private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int? RequestNumber, ReviewDocument? Document,
         (int Block, int Row) Cursor, long AccessOrder);
 
     private sealed class ListRefresh

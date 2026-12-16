@@ -56,6 +56,11 @@ public sealed class SessionCatalogTests
             Assert.IsTrue(sessions[0].IsActive);
             Assert.IsFalse(sessions[1].IsActive);
             Assert.AreEqual("main", sessions[2].Branch);
+
+            var pinned = await catalog.ListAsync(["/repo"], TestContext.CancellationToken, new HashSet<string> { "sibling" });
+            CollectionAssert.Contains(pinned.Select(session => session.Id).ToArray(), "sibling",
+                "Pinned sessions are listed wherever they ran.");
+            CollectionAssert.DoesNotContain(pinned.Select(session => session.Id).ToArray(), "tree");
         }
         finally
         {

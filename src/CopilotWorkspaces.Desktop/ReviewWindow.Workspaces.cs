@@ -204,8 +204,10 @@ public sealed partial class ReviewWindow
     {
         var previous = _sessionLoad;
         previous?.Cancel();
+        var pinned = PinnedSessionIds().ToHashSet(StringComparer.Ordinal);
         using var load = new CancellationTokenSource();
         _sessionLoad = load;
+        _listedSessions = [];
         Sessions.ItemsSource = null;
         SessionsCount.Text = "–";
         SessionsHint.Text = "Loading sessions...";
@@ -224,17 +226,16 @@ public sealed partial class ReviewWindow
                     roots = [directory];
                 }
 
-                return await _sessionCatalog.ListAsync(roots, load.Token);
+                return await _sessionCatalog.ListAsync(roots, load.Token, pinned);
             }, load.Token);
             if (_sessionLoad != load)
             {
                 return;
             }
 
-            Sessions.ItemsSource = sessions;
-            SessionsCount.Text = sessions.Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
-            SessionsHint.Text = "No Copilot sessions have run in this workspace yet.";
-            SessionsHint.IsVisible = sessions.Count == 0;
+            _listedSessions = sessions;
+            DisplaySessions();
+
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {

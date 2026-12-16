@@ -1020,6 +1020,71 @@ public sealed class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task PinnedItemsLeadTheirSidebarSections() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspaceId = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(workspaceId, "Main", [
+            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5), WorkspaceItem.ForIssue(main.Id, 4)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"One","author":{"login":"a"},"isDraft":false},
+                 {"number":2,"title":"Two","author":{"login":"b"},"isDraft":false}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""
+                [{"number":3,"title":"Three","author":{"login":"c"},"labels":[]},
+                 {"number":4,"title":"Four","author":{"login":"d"},"labels":[]}]
+                """),
+            ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
+                """{"number":5,"title":"Old fix","author":{"login":"e"},"isDraft":false,"state":"MERGED"}"""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("Requests")!;
+            var issues = window.FindControl<ListBox>("Issues")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix");
+            CollectionAssert.AreEqual(new[] { 5, 1, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+            CollectionAssert.AreEqual(new[] { true, false, false }, requests.Items.OfType<PullRequest>().Select(pr => pr.IsPinned).ToArray());
+            StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
+            CollectionAssert.AreEqual(new[] { 4, 3 }, issues.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
+
+            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2));
+            CollectionAssert.AreEqual(new[] { 5, 2, 1 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+            Assert.AreEqual("Pinned pull request #2 to Main.", window.FindControl<TextBlock>("Status")!.Text);
+
+            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 5));
+            CollectionAssert.AreEqual(new[] { 2, 1 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray(),
+                "An unpinned pull request that isn't open leaves the list.");
+
+            using var store = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new int?[] { null, 4, 2 },
+                store.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     private static async Task WaitFor(Func<bool> done)
     {
         for (var wait = 0; !done(); wait++)

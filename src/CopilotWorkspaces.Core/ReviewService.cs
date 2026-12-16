@@ -4,16 +4,25 @@ using System.Text.Json.Serialization;
 
 namespace CopilotWorkspaces.Core;
 
-public sealed record PullRequest(int Number, string Title, string Author, bool IsDraft)
+/// <param name="State">GitHub's state when the pull request isn't open, such as <c>MERGED</c> or <c>CLOSED</c>.</param>
+public sealed record PullRequest(int Number, string Title, string Author, bool IsDraft, string? State = null)
 {
-    public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}";
+    /// <summary>Whether the shown workspace pins this pull request rather than listing it as an open suggestion.</summary>
+    public bool IsPinned { get; init; }
+
+    public string Summary => $"#{Number} · {Author}{(IsDraft ? " · Draft" : "")}{StateSuffix(State)}";
+
+    internal static string StateSuffix(string? state) => state is null or "" or "OPEN" ? ""
+        : $" · {char.ToUpperInvariant(state[0])}{state[1..].ToLowerInvariant()}";
 }
 
-public sealed record Issue(int Number, string Title, string Author, IReadOnlyList<string> Labels)
+public sealed record Issue(int Number, string Title, string Author, IReadOnlyList<string> Labels, string? State = null)
 {
-    public string Summary => Labels.Count == 0
+    public bool IsPinned { get; init; }
+
+    public string Summary => (Labels.Count == 0
         ? $"#{Number} · {Author}"
-        : $"#{Number} · {Author} · {string.Join(", ", Labels)}";
+        : $"#{Number} · {Author} · {string.Join(", ", Labels)}") + PullRequest.StateSuffix(State);
 }
 
 public sealed record ReviewWorkspace(
@@ -104,6 +113,33 @@ public sealed class ReviewService(RunCommand run)
             ?? throw new JsonException("GitHub CLI returned no issue list.");
         return issues.Select(issue => new Issue(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
             issue.Labels?.Select(label => label.Name).ToArray() ?? [])).ToArray();
+    }
+
+    /// <summary>Loads one pull request in any state, for pinned items that the open list doesn't include.</summary>
+    public async Task<PullRequest> LoadPullRequestAsync(
+        string directory, string repository, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(directory, repository,
+            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
+                "number,title,author,isDraft,state"],
+            cancellationToken).ConfigureAwait(false);
+        var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
+            ?? throw new JsonException("GitHub CLI returned no pull request.");
+        return new(pr.Number, pr.Title, pr.Author?.Login ?? "[deleted]", pr.IsDraft, pr.State);
+    }
+
+    /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>
+    public async Task<Issue> LoadIssueAsync(
+        string directory, string repository, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(directory, repository,
+            ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
+                "number,title,author,labels,state"],
+            cancellationToken).ConfigureAwait(false);
+        var issue = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
+            ?? throw new JsonException("GitHub CLI returned no issue.");
+        return new(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
+            issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State);
     }
 
     private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
@@ -339,7 +375,8 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("number")] int Number,
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
-    [property: JsonPropertyName("isDraft")] bool IsDraft);
+    [property: JsonPropertyName("isDraft")] bool IsDraft,
+    [property: JsonPropertyName("state")] string? State = null);
 
 internal sealed record GitHubAuthor([property: JsonPropertyName("login")] string? Login);
 
@@ -347,7 +384,8 @@ internal sealed record GitHubIssue(
     [property: JsonPropertyName("number")] int Number,
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
-    [property: JsonPropertyName("labels")] GitHubLabel[]? Labels);
+    [property: JsonPropertyName("labels")] GitHubLabel[]? Labels,
+    [property: JsonPropertyName("state")] string? State = null);
 
 internal sealed record GitHubLabel([property: JsonPropertyName("name")] string Name);
 
@@ -360,6 +398,8 @@ internal sealed record GitHubTreeEntry(
     [property: JsonPropertyName("type")] string Type);
 
 [JsonSerializable(typeof(GitHubPullRequest[]))]
+[JsonSerializable(typeof(GitHubPullRequest))]
+[JsonSerializable(typeof(GitHubIssue))]
 [JsonSerializable(typeof(GitHubIssue[]))]
 [JsonSerializable(typeof(PullRequestDetails))]
 [JsonSerializable(typeof(GitHubTree))]

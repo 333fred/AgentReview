@@ -61,11 +61,12 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
 - [x] Add a repositories view for adding, locating, and removing repositories independent of workspaces. Removing a repository that items still reference requires confirmation.
 - [ ] Let a repository hold several checkouts, such as worktrees of one remote. Until then, a second checkout of a remote that's already in the catalog is kept as a separate local-only repository.
-- [ ] Make a workspace's sidebar sections come from its items: one section per repository, with pinned PRs, issues, and sessions under it. Query results (open PRs, recent sessions) stay available as unpinned suggestions.
+- [x] Make a workspace's sidebar sections come from its items. Pinned PRs, issues, and sessions lead their sections in workspace order, including closed PRs and issues and sessions that ran elsewhere. Query results (open PRs and issues, recent sessions) stay below them as unpinned suggestions. Pin with `p` or an item's context menu.
 
 ### Phase 3: composing workspaces
 
 - [ ] Add and remove items from the sidebar, the PR overview, and the session view ("Add to workspace…"), including the option to create a new workspace.
+- [ ] Give each repository in a workspace its own sidebar section, with its pinned items and open lists loaded from that repository's checkout or remote. Today the sections show the primary repository.
 - [ ] Allow empty workspaces and workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
 - [ ] Order items by drag and drop, and persist the order.
 - [ ] Show where else an item appears ("also in: …") so shared items stay discoverable.

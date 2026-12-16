@@ -7,6 +7,9 @@ namespace CopilotWorkspaces.Core;
 public sealed record CopilotSession(
     string Id, string Title, string Directory, string? Branch, DateTimeOffset UpdatedAt, bool IsActive)
 {
+    /// <summary>Whether the shown workspace pins this session rather than listing it as a recent one.</summary>
+    public bool IsPinned { get; init; }
+
     public string Detail => Branch is null ? RelativeTime : $"{Branch} · {RelativeTime}";
 
     public string RelativeTime
@@ -40,8 +43,9 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".copilot", "session-state"));
 
     /// <param name="roots">The workspace checkout and any linked worktrees.</param>
+    /// <param name="pinned">Session IDs to include wherever they ran.</param>
     public async Task<IReadOnlyList<CopilotSession>> ListAsync(
-        IReadOnlyCollection<string> roots, CancellationToken cancellationToken)
+        IReadOnlyCollection<string> roots, CancellationToken cancellationToken, IReadOnlySet<string>? pinned = null)
     {
         string[] directories;
         try
@@ -71,7 +75,8 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
 
             var values = ParseTopLevel(text);
             if (!values.TryGetValue("id", out var id) || !values.TryGetValue("cwd", out var cwd)
-                || !roots.Any(root => IsWithin(values.GetValueOrDefault("git_root") ?? cwd, root)))
+                || !(pinned?.Contains(id) == true
+                    || roots.Any(root => IsWithin(values.GetValueOrDefault("git_root") ?? cwd, root))))
             {
                 continue;
             }
