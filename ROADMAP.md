@@ -65,11 +65,13 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 
 ### Phase 3: composing workspaces
 
-- [ ] Add and remove items from the sidebar, the PR overview, and the session view ("Add to workspace…"), including the option to create a new workspace.
+- [x] Add and remove items from the sidebar and Settings ("Add to workspace"), including creating a new workspace from an item.
+- [ ] Offer "Add to workspace" from the PR overview and the session view.
 - [ ] Give each repository in a workspace its own sidebar section, with its pinned items and open lists loaded from that repository's checkout or remote. Today the sections show the primary repository.
-- [ ] Allow empty workspaces and workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
+- [x] Allow empty workspaces.
+- [ ] Allow workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
 - [ ] Order items by drag and drop, and persist the order.
-- [ ] Show where else an item appears ("also in: …") so shared items stay discoverable.
+- [x] Show where else an item appears ("also in: …") so shared items stay discoverable.
 
 ### Phase 4: item state
 

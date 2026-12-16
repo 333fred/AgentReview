@@ -1073,9 +1073,60 @@ public sealed class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { 2, 1 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray(),
                 "An unpinned pull request that isn't open leaves the list.");
 
-            using var store = new WorkspaceCatalogStore(database);
-            CollectionAssert.AreEqual(new int?[] { null, 4, 2 },
-                store.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                CollectionAssert.AreEqual(new int?[] { null, 4, 2 },
+                    store.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+            }
+
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("RequestsExpander")!,
+                () => requests.ContainerFromIndex(0) is not null);
+            var row = requests.ContainerFromIndex(0)!.GetVisualDescendants().OfType<Control>()
+                .First(control => control.ContextMenu is not null);
+            row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
+            CollectionAssert.AreEqual(new[] { "Unpin from workspace", "Add to workspace" },
+                row.ContextMenu!.Items.OfType<MenuItem>().Select(item => item.Header).ToArray(),
+                "Right-clicking a row builds its menu from the row's item.");
+            row.ContextMenu.Close();
+
+            var one = window.DescribeItem(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1))!;
+            var menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
+            CollectionAssert.AreEqual(new[] { "Pin to workspace", "Add to workspace" }, menu.Select(item => item.Header).ToArray());
+            CollectionAssert.AreEqual(new[] { "New workspace from this item…" },
+                menu[1].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await window.CreateWorkspaceAsync(null);
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+            StringAssert.Contains(window.FindControl<TextBlock>("RequestsHint")!.Text, "This workspace is empty.");
+            var created = ((WorkspaceEntry)rail.SelectedItem!).Id;
+            rail.SelectedIndex = 0;
+            await WaitFor(() => requests.ItemCount == 2);
+
+            await window.SetWorkspaceItemAsync(created, one, include: true);
+            Assert.AreEqual("Added pull request #1 to New workspace.", window.FindControl<TextBlock>("Status")!.Text);
+            menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
+            Assert.AreEqual("Also in New workspace", menu[^1].Header);
+            Assert.IsTrue(menu[1].Items.OfType<MenuItem>().First().IsChecked);
+
+            await window.CreateWorkspaceAsync(window.DescribeItem(issues.Items.OfType<Issue>().Single(issue => issue.Number == 3)));
+            Assert.AreEqual("Three", ((WorkspaceEntry)rail.SelectedItem!).Name);
+
+            await window.CreateWorkspaceAsync(null);
+            var empty = ((WorkspaceEntry)rail.SelectedItem!).Id;
+            var repository = window.DescribeItem(window.FindControl<ListBox>("RepositoryList")!.Items.OfType<RepositoryEntry>().Single())!;
+            await window.SetWorkspaceItemAsync(empty, repository, include: true);
+            await WaitFor(() => requests.ItemCount == 2);
+            await window.SetWorkspaceItemAsync(empty, repository, include: false);
+            await WaitFor(() => window.FindControl<TextBlock>("RequestsHint")!.Text?.Contains("This workspace is empty.") == true);
+            Assert.AreEqual(0, requests.ItemCount, "Removing the shown workspace's checkout stops listing its pull requests.");
+
+            using var saved = new WorkspaceCatalogStore(database);
+            var workspaces = saved.Load().Workspaces;
+            CollectionAssert.AreEqual(new[] { "Main", "New workspace", "Three", "New workspace 2" }, workspaces.Select(w => w.Name).ToArray());
+            CollectionAssert.AreEqual(new[] { WorkspaceItemKind.Repository, WorkspaceItemKind.PullRequest },
+                workspaces[1].Items.Select(item => item.Kind).ToArray(), "Adding a pull request brings its repository along.");
+            CollectionAssert.AreEqual(new int?[] { null, 3 }, workspaces[2].Items.Select(item => item.Number).ToArray());
         }
         finally
         {

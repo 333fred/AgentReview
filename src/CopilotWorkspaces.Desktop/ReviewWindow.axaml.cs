@@ -42,6 +42,11 @@ public sealed partial class ReviewWindow : Window
         Sessions.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         Issues.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         ReviewFiles.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
+        foreach (var list in (ListBox[])[Requests, Issues, Sessions, RepositoryList])
+        {
+            list.AddHandler(ContextRequestedEvent, PrepareItemMenu, RoutingStrategies.Tunnel | RoutingStrategies.Bubble,
+                handledEventsToo: true);
+        }
         Diff.StatusChanged += message => Status.Text = message;
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
@@ -146,7 +151,9 @@ public sealed partial class ReviewWindow : Window
     /// <summary>Shows a workspace whose repositories have no local checkout, which has nothing to list yet.</summary>
     private void ShowWithoutCheckout()
     {
-        const string hint = "Add a repository with a local checkout to this workspace to list its items.";
+        var hint = _activeWorkspace?.Repository is null
+            ? "This workspace is empty. Add a repository from Settings, or add items from another workspace's sidebar."
+            : "Add a repository with a local checkout to this workspace to list its items.";
         RemoteBadge.Text = "";
         RequestsHint.Text = IssuesHint.Text = SessionsHint.Text = hint;
         _listedSessions = [];

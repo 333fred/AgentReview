@@ -1,6 +1,7 @@
 using Avalonia.Controls;
-using Avalonia.Data.Converters;
+using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
 
 namespace CopilotWorkspaces.Desktop;
@@ -11,9 +12,6 @@ namespace CopilotWorkspaces.Desktop;
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    public static FuncValueConverter<bool, string> PinActionText { get; } =
-        new(pinned => pinned ? "Unpin from workspace" : "Pin to workspace");
-
     private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object> _pinnedDetails = [];
     private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
@@ -148,67 +146,241 @@ public sealed partial class ReviewWindow
         SessionsHint.IsVisible = sessions.Length == 0;
     }
 
-    private async void TogglePinned(object? sender, RoutedEventArgs args)
+    /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
+    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName);
+
+    internal ItemTarget? DescribeItem(object item)
     {
-        if (sender is MenuItem { DataContext: { } item })
+        var repository = _activeWorkspace?.Repository?.Id;
+        return item switch
         {
-            await TogglePinnedAsync(item);
+            PullRequest request when repository is { } id => new(WorkspaceItem.ForPullRequest(id, request.Number), id,
+                $"pull request #{request.Number}", request.Title),
+            Issue issue when repository is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
+                $"issue #{issue.Number}", issue.Title),
+            CopilotSession session => new(WorkspaceItem.ForSession(session.Id, repository), repository, session.Title,
+                session.Title),
+            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title),
+            _ => null,
+        };
+    }
+
+    private static bool Contains(WorkspaceRecord workspace, WorkspaceItem item) =>
+        workspace.Items.Any(candidate => WorkspaceCatalog.SameTarget(candidate, item));
+
+    /// <summary>
+    /// Builds an item's menu as it opens, since workspace membership changes while the menu is closed. The menu has
+    /// no data context of its own before its first open, so the item comes from the control that was clicked.
+    /// </summary>
+    private void PrepareItemMenu(object? sender, ContextRequestedEventArgs args)
+    {
+        if ((args.Source as Avalonia.Visual)?.FindAncestorOfType<Control>(includeSelf: true) is not { } source)
+        {
+            return;
+        }
+
+        var owner = source.GetSelfAndVisualAncestors().OfType<Control>().FirstOrDefault(control => control.ContextMenu is not null);
+        if (owner is not { ContextMenu: { } menu, DataContext: { } item } || DescribeItem(item) is not { } target)
+        {
+            return;
+        }
+
+        menu.Items.Clear();
+        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry))
+        {
+            menu.Items.Add(entry);
+        }
+    }
+    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable)
+    {
+        var menu = new List<Control>();
+        var shown = ShownWorkspaceRecord;
+        if (pinnable && shown is not null)
+        {
+            menu.Add(Action(Contains(shown, target.Item) ? "Unpin from workspace" : "Pin to workspace",
+                () => TogglePinnedAsync(target)));
+        }
+
+        var others = _catalog.Workspaces.Where(workspace => !pinnable || workspace.Id != shown?.Id).ToArray();
+        var add = new MenuItem { Header = "Add to workspace" };
+        foreach (var choice in (List<Control>)
+        [
+            .. others.Select(workspace =>
+            {
+                var contained = Contains(workspace, target.Item);
+                var choice = Action(workspace.Name, () => SetWorkspaceItemAsync(workspace.Id, target, !contained));
+                choice.ToggleType = MenuItemToggleType.CheckBox;
+                choice.IsChecked = contained;
+                return (Control)choice;
+            }),
+            .. others.Length > 0 ? (Control[])[new Separator()] : [],
+            Action("New workspace from this item…", () => CreateWorkspaceAsync(target)),
+        ])
+        {
+            add.Items.Add(choice);
+        }
+
+        menu.Add(add);
+
+        var alsoIn = _catalog.Workspaces.Where(workspace => workspace.Id != shown?.Id && Contains(workspace, target.Item))
+            .Select(workspace => workspace.Name).ToArray();
+        if (alsoIn.Length > 0)
+        {
+            menu.Add(new Separator());
+            menu.Add(new MenuItem { Header = $"Also in {string.Join(", ", alsoIn)}", IsEnabled = false });
+        }
+
+        return menu;
+
+        static MenuItem Action(string header, Func<Task> run)
+        {
+            var item = new MenuItem { Header = header };
+            item.Click += async (_, _) => await run();
+            return item;
         }
     }
 
-    internal async Task TogglePinnedAsync(object item)
-    {
-        if (ShownWorkspaceRecord is not { } workspace)
-        {
-            return;
-        }
+    internal Task TogglePinnedAsync(object item) =>
+        DescribeItem(item) is { } target ? TogglePinnedAsync(target) : Task.CompletedTask;
 
-        var repository = _activeWorkspace?.Repository?.Id;
-        var (target, label) = item switch
-        {
-            PullRequest request when repository is { } id => (WorkspaceItem.ForPullRequest(id, request.Number),
-                $"pull request #{request.Number}"),
-            Issue issue when repository is { } id => (WorkspaceItem.ForIssue(id, issue.Number), $"issue #{issue.Number}"),
-            CopilotSession session => (WorkspaceItem.ForSession(session.Id, repository), session.Title),
-            _ => (null, ""),
-        };
-        if (target is null)
-        {
-            return;
-        }
+    private Task TogglePinnedAsync(ItemTarget target) => ShownWorkspaceRecord is { } shown
+        ? SetWorkspaceItemAsync(shown.Id, target, !Contains(shown, target.Item), pin: true)
+        : Task.CompletedTask;
+
+    /// <summary>
+    /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
+    /// when the workspace doesn't have it, so the item has a section to appear in.
+    /// </summary>
+    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false)
+    {
+        var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
+        var changed = false;
+        WorkspaceEntry? previouslyShown = null;
 
         // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
-        var pinned = false;
         if (!await RunSettingsChangeAsync(async () =>
             {
-                var current = _catalog.Workspaces.FirstOrDefault(candidate => candidate.Id == workspace.Id)
-                    ?? throw new InvalidOperationException($"{workspace.Name} was removed.");
-                var existing = current.Items.FirstOrDefault(candidate => WorkspaceCatalog.SameTarget(candidate, target));
-                pinned = existing is null;
-                var catalog = pinned ? _catalog.AddItem(workspace.Id, target) : _catalog.RemoveItem(workspace.Id, existing!.Id);
+                var current = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
+                    ?? throw new InvalidOperationException($"{name} was removed.");
+                var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target.Item));
+                var catalog = _catalog;
+                if (include && existing is null)
+                {
+                    if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repository
+                        && !current.Items.Any(item => item.Kind == WorkspaceItemKind.Repository && item.RepositoryId == repository))
+                    {
+                        catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repository));
+                    }
+
+                    catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
+                }
+                else if (!include && existing is not null)
+                {
+                    catalog = catalog.RemoveItem(workspaceId, existing.Id);
+                }
+                else
+                {
+                    return;
+                }
+
+                changed = true;
+                previouslyShown = _activeWorkspace;
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }))
         {
-            Status.Text = $"Couldn't update {workspace.Name}: {SettingsStatus.Text}";
+            Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
             return;
         }
 
-        var shown = _activeWorkspace?.Id;
-        _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == shown);
-        if (shown == workspace.Id)
+        if (!changed)
         {
-            if (_workspace is { } review)
-            {
-                DisplayRequests(review);
-                DisplayIssues(review);
-            }
-
-            DisplaySessions();
+            return;
         }
 
-        Status.Text = pinned ? $"Pinned {label} to {workspace.Name}." : $"Unpinned {label} from {workspace.Name}.";
+        var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
+        if (updated is not null && updated.Id == workspaceId
+            && !WorkspaceStore.PathComparer.Equals(previouslyShown!.Directory, updated.Directory))
+        {
+            // The previous entry stays active until the switch, so the switch sees the checkout change and reloads.
+            _activeWorkspace = previouslyShown;
+            await SwitchWorkspaceAsync(updated);
+        }
+        else
+        {
+            _activeWorkspace = updated;
+            if (updated?.Id == workspaceId)
+            {
+                RefreshShownItems();
+            }
+        }
+
+        Status.Text = SettingsStatus.Text = (include, pin) switch
+        {
+            (true, true) => $"Pinned {target.Label} to {name}.",
+            (false, true) => $"Unpinned {target.Label} from {name}.",
+            (true, false) => $"Added {target.Label} to {name}.",
+            (false, false) => $"Removed {target.Label} from {name}.",
+        };
     }
 
+    private void RefreshShownItems()
+    {
+        if (_workspace is { } review)
+        {
+            DisplayRequests(review);
+            DisplayIssues(review);
+        }
+
+        DisplaySessions();
+    }
+
+    /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
+    internal async Task CreateWorkspaceAsync(ItemTarget? target)
+    {
+        Guid? created = null;
+        if (!await RunSettingsChangeAsync(async () =>
+            {
+                var name = UniqueWorkspaceName(target?.WorkspaceName is { Length: > 0 } title
+                    ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
+                    : "New workspace");
+                WorkspaceItem[] items = target is null ? []
+                    : target.Item.Kind == WorkspaceItemKind.Repository || target.Repository is not { } repository
+                        ? [target.Item with { Id = Guid.NewGuid() }]
+                        : [WorkspaceItem.ForRepository(repository), target.Item with { Id = Guid.NewGuid() }];
+                var workspace = new WorkspaceRecord(Guid.NewGuid(), name, items);
+                await SaveCatalogAsync(_catalog.AddWorkspace(workspace), workspace.Id, workspace.Id);
+                created = workspace.Id;
+                SettingsStatus.Text = Status.Text = $"Created {name}.";
+            }))
+        {
+            Status.Text = $"Couldn't create a workspace: {SettingsStatus.Text}";
+            return;
+        }
+
+        if (created is not null)
+        {
+            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+        }
+    }
+
+    private string UniqueWorkspaceName(string name)
+    {
+        var names = _catalog.Workspaces.Select(workspace => workspace.Name).ToHashSet(StringComparer.CurrentCultureIgnoreCase);
+        var unique = name;
+        for (var i = 2; names.Contains(unique); i++)
+        {
+            unique = $"{name} {i}";
+        }
+
+        return unique;
+    }
+
+    private async void NewWorkspace(object? sender, RoutedEventArgs args)
+    {
+        await CreateWorkspaceAsync(null);
+        WorkspaceName.Focus();
+        WorkspaceName.SelectAll();
+    }
     private bool TogglePinnedFromKey(ListBox list)
     {
         if (list != Requests && list != Issues && list != Sessions || list.SelectedItem is not { } item)

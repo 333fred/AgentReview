@@ -517,7 +517,7 @@ public sealed partial class ReviewWindow
         var canChange = _settingsReady && !_changingSettings;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
-        AddCheckoutButton.IsEnabled = canChange;
+        AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;
         WorkspaceName.IsEnabled = RemoveWorkspaceButton.IsEnabled;
         RenameWorkspaceButton.IsEnabled = WorkspaceName.IsEnabled

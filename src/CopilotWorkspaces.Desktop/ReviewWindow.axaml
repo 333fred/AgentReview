@@ -291,7 +291,7 @@
                       <Grid ColumnDefinitions="Auto,*" Background="Transparent">
                         <Grid.ContextMenu>
                           <ContextMenu>
-                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                            <MenuItem Header="Pin to workspace" />
                           </ContextMenu>
                         </Grid.ContextMenu>
                         <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
@@ -337,7 +337,7 @@
                       <Grid ColumnDefinitions="Auto,*" Background="Transparent">
                         <Grid.ContextMenu>
                           <ContextMenu>
-                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                            <MenuItem Header="Pin to workspace" />
                           </ContextMenu>
                         </Grid.ContextMenu>
                         <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
@@ -383,7 +383,7 @@
                       <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="0" Background="Transparent" ToolTip.Tip="{Binding Directory}">
                         <Grid.ContextMenu>
                           <ContextMenu>
-                            <MenuItem Header="{Binding IsPinned, Converter={x:Static desktop:ReviewWindow.PinActionText}}" Click="TogglePinned" />
+                            <MenuItem Header="Pin to workspace" />
                           </ContextMenu>
                         </Grid.ContextMenu>
                         <Border Width="2" CornerRadius="1" Margin="-7,2,5,2" Background="{StaticResource Blue}" IsVisible="{Binding IsPinned}"
@@ -564,8 +564,12 @@
             <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
               <Grid ColumnDefinitions="*,Auto">
                 <TextBlock Text="Workspaces" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
-                <Button x:Name="AddCheckoutButton" Grid.Column="1" Content="New from checkout..." Classes="accent" Click="AddCheckout"
-                        ToolTip.Tip="Create a workspace for a local Git checkout" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="NewWorkspaceButton" Content="New workspace" Click="NewWorkspace"
+                          ToolTip.Tip="Create an empty workspace" />
+                  <Button x:Name="AddCheckoutButton" Content="New from checkout..." Classes="accent" Click="AddCheckout"
+                          ToolTip.Tip="Create a workspace for a local Git checkout" />
+                </StackPanel>
               </Grid>
               <ListBox x:Name="SavedWorkspaces" Classes="side" Grid.Row="1" SelectionChanged="SavedWorkspaceSelectionChanged"
                        AutomationProperties.Name="Workspaces">
@@ -603,7 +607,12 @@
                        AutomationProperties.Name="Repositories">
                 <ListBox.ItemTemplate>
                   <DataTemplate x:DataType="desktop:RepositoryEntry">
-                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" Background="Transparent">
+                      <Grid.ContextMenu>
+                        <ContextMenu>
+                          <MenuItem Header="Add to workspace" />
+                        </ContextMenu>
+                      </Grid.ContextMenu>
                       <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
                       <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
