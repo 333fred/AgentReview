@@ -77,6 +77,14 @@ public sealed partial class ReviewWindow
     {
         ReviewWorkspace? review = null;
         string? failure = null;
+        if (await ReadCacheAsync(repository.LocalPath, repository.Slug) is { } cached && !token.IsCancellationRequested
+            && OtherRepositories().Contains(repository) && !_otherReviews.ContainsKey(repository.Id))
+        {
+            _otherReviews[repository.Id] = cached.Workspace;
+            DisplayRequests(_workspace);
+            DisplayIssues(_workspace);
+        }
+
         try
         {
             review = await Task.Run(() => repository.LocalPath is { } local ? _reviews.OpenAsync(local, token)
@@ -105,6 +113,7 @@ public sealed partial class ReviewWindow
         if (!OtherRepositories().Contains(repository))
         {
             // The repository left the workspace or changed while it was listed.
+            _otherReviews.Remove(repository.Id);
             LoadOtherRepositories();
             return;
         }
@@ -115,6 +124,7 @@ public sealed partial class ReviewWindow
             _otherReviews[repository.Id] = review;
             _otherFailures.Remove(repository.Id);
             ClearAuthExpired(review.Repository);
+            CacheListing(repository.LocalPath, review);
         }
         else
         {
@@ -151,9 +161,9 @@ public sealed partial class ReviewWindow
         foreach (var repository in others)
         {
             _otherReviews.TryGetValue(repository.Id, out var review);
-            rows.Add(Heading(repository, review is not null ? null
-                : _otherFailures.TryGetValue(repository.Id, out var failure) ? $"Couldn't load: {failure}"
-                : "Loading…"));
+            var failed = _otherFailures.TryGetValue(repository.Id, out var failure);
+            rows.Add(Heading(repository, review is not null ? failed ? $"Showing cached items: {failure}" : null
+                : failed ? $"Couldn't load: {failure}" : "Loading…"));
             if (review is not null)
             {
                 rows.AddRange(compose(review, repository.Id));

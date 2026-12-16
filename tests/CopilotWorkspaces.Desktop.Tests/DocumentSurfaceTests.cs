@@ -824,8 +824,8 @@ public sealed class DocumentSurfaceTests
     public Task ViewedFilesAndNewIterationsPersistAcrossVisits() => s_session.Dispatch<bool>(async () =>
     {
         string Sha(char c) => new(c, 40);
-        string Patch(string path, string old, string @new) =>
-            $"diff --git a/{path} b/{path}\nindex {old}..{@new} 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
+        string Patch(string path, string old, string @new, int line = 1) =>
+            $"diff --git a/{path} b/{path}\nindex {old}..{@new} 100644\n--- a/{path}\n+++ b/{path}\n@@ -{line} +{line} @@\n-{old}\n+{@new}\n";
         var head = '2';
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
@@ -836,7 +836,7 @@ public sealed class DocumentSurfaceTests
                 """),
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(
-                Patch("app.txt", "zero", head == '2' ? "two" : "three") + Patch("src/b.txt", "x", "y")),
+                Patch("app.txt", "zero", head == '2' ? "two" : "three") + Patch("src/b.txt", "x", "y", head == '2' ? 1 : 7)),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
@@ -874,7 +874,7 @@ public sealed class DocumentSurfaceTests
             await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
             await WaitFor(() => count.Text == "✓ 1/2");
             Assert.IsFalse(Row("app.txt").IsViewed, "A file whose change differs since it was viewed needs another look.");
-            Assert.IsTrue(Row("b.txt").IsViewed);
+            Assert.IsTrue(Row("b.txt").IsViewed, "Lines shifting above an unchanged hunk keep its file viewed.");
             var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children;
             CollectionAssert.AreEqual(new[] { false, false, true },
                 buttons.Select(button => button.Classes.Contains("newIteration")).ToArray());
@@ -894,6 +894,68 @@ public sealed class DocumentSurfaceTests
             browser.SelectedItem = row;
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.V, Source = browser });
         }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(docs.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var cachePath = Path.ChangeExtension(database, ".cache.db");
+        using (var cache = new MetadataCacheStore(cachePath))
+        {
+            cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/docs",
+                [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [], HasCheckout: false),
+                DateTimeOffset.UtcNow.AddHours(-3));
+        }
+
+        var online = false;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) when online => Task.FromResult("""[{"number":6,"title":"Fresh guide","author":{"login":"hubot"},"isDraft":false}]"""),
+            ("gh", ["issue", "list", ..]) when online => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException("offline")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var requests = window.FindControl<ListBox>("Requests")!;
+        var status = window.FindControl<TextBlock>("Status")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => status.Text?.StartsWith("Couldn't refresh", StringComparison.Ordinal) == true);
+            Assert.AreEqual("Cached guide", requests.Items.OfType<PullRequest>().Single().Title);
+            StringAssert.Contains(status.Text, "offline. Showing the lists from 3 hours ago.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        online = true;
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        requests = window.FindControl<ListBox>("Requests")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(request => request.Number == 6));
+            Assert.AreEqual(1, requests.Items.OfType<PullRequest>().Count());
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using var refreshed = new MetadataCacheStore(cachePath);
+        Assert.AreEqual("Fresh guide", refreshed.Load(null, "github.com/org/docs")!.Workspace.PullRequests.Single().Title);
+        return true;
     }, TestContext.CancellationToken);
 
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)

@@ -145,6 +145,8 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             }
             catch
             {
+                // A rolled-back write also undoes a schema it created.
+                _hasSchema = false;
                 _database.Rollback();
                 throw;
             }

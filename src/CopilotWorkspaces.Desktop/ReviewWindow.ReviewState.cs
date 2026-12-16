@@ -13,7 +13,7 @@ namespace CopilotWorkspaces.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
-    private Task _reviewStateWrites = Task.CompletedTask;
+    private Task _backgroundWrites = Task.CompletedTask;
 
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
@@ -38,6 +38,14 @@ public sealed partial class ReviewWindow
             foreach (var line in block.SourceLines)
             {
                 hash.AppendData([(byte)line.LeftKind, (byte)line.RightKind]);
+                if (line.IsHeader && line.Left.StartsWith("@@", StringComparison.Ordinal))
+                {
+                    // Hunk ranges shift when the base changes above the hunk; only its context label identifies it.
+                    var end = line.Left.IndexOf("@@", 2, StringComparison.Ordinal);
+                    Append(end < 0 ? "" : line.Left[(end + 2)..]);
+                    continue;
+                }
+
                 Append(line.Left);
                 Append(line.Right);
             }
@@ -65,7 +73,7 @@ public sealed partial class ReviewWindow
         PullRequestReviewState state;
         try
         {
-            await _reviewStateWrites;
+            await _backgroundWrites;
             state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -79,8 +87,9 @@ public sealed partial class ReviewWindow
         }
 
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
-        var head = document.Iterations.Count > 0 ? document.Iterations[^1].Commit : null;
-        if (state.SeenHead is { } seen && head is not null && seen != head)
+        // gh lists at most 100 commits, so the head comes from the pull request itself.
+        var head = document.Details.Head;
+        if (state.SeenHead is { } seen && seen != head)
         {
             var last = document.Iterations.ToList().FindIndex(iteration => iteration.Commit == seen);
             document.NewIterations = last < 0 ? [] : [.. document.Iterations.Skip(last + 1).Select(i => i.Number)];
@@ -88,7 +97,7 @@ public sealed partial class ReviewWindow
                 : $"{document.NewIterations.Count} new {(document.NewIterations.Count == 1 ? "iteration" : "iterations")} since your last visit";
         }
 
-        if (head is not null && head != state.SeenHead)
+        if (head != state.SeenHead)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
@@ -167,19 +176,23 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Runs review state writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueReviewStateWrite(Action<ReviewStateStore> write)
+    private void QueueReviewStateWrite(Action<ReviewStateStore> write) =>
+        QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
+
+    /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
+    private void QueueBackgroundWrite(Action write, string failure)
     {
-        var previous = _reviewStateWrites;
-        _reviewStateWrites = Task.Run(async () =>
+        var previous = _backgroundWrites;
+        _backgroundWrites = Task.Run(async () =>
         {
             await previous;
             try
             {
-                write(_reviewState);
+                write();
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Dispatcher.UIThread.Post(() => Status.Text = $"Couldn't save review state: {OneLine(error.Message)}");
+                Dispatcher.UIThread.Post(() => Status.Text = $"{failure}: {OneLine(error.Message)}");
             }
         });
     }

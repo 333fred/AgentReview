@@ -78,7 +78,8 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 
 - [x] Persist per-pull-request review state in a separate SQLite database keyed by the PR's GitHub identity, with targeted upserts. It records the head of the last visit, so iterations pushed since then are highlighted, and files marked viewed with `v`. A file stays viewed until its whole-PR patch changes, ignoring blob ids and line numbers so merging the base branch doesn't reset it.
 - [ ] Persist local review thread states alongside, once threads render (see the comments work above).
-- [ ] Cache PR and issue metadata per repository for fast startup, and refresh it in the background.
+- [x] Cache each repository's open PR and issue lists in a disposable SQLite database, and show them at startup while fresh lists load. A checkout is cached by path along with the remote it was listed from, so pull requests open from the cached list. A failed refresh keeps the cached lists and says how old they are.
+- [ ] Cache pinned items' details (closed PRs and issues) too, so pinned items don't each wait on `gh` at startup.
 - [ ] Link sessions to the PRs and issues they touch when the session's metadata identifies them.
 
 ### Open questions

@@ -29,16 +29,18 @@ public sealed partial class ReviewWindow : Window
     }
 
     public ReviewWindow(string? checkout)
-        : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault())
+        : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
+            MetadataCacheStore.CreateDefault())
     {
     }
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
-        ReviewStateStore? reviewState = null)
+        ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null)
     {
         _reviews = reviews;
         _store = store;
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
+        _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         InitializeComponent();
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
@@ -74,9 +76,10 @@ public sealed partial class ReviewWindow : Window
             CancelTranscript();
             _ = Task.Run(_store.Dispose);
 
-            // Viewed markers are saved in the background; give pending writes a moment to land.
-            _reviewStateWrites.Wait(TimeSpan.FromSeconds(2));
+            // Viewed markers and the cache are saved in the background; give pending writes a moment to land.
+            _backgroundWrites.Wait(TimeSpan.FromSeconds(2));
             _ = Task.Run(_reviewState.Dispose);
+            _ = Task.Run(_metadataCache.Dispose);
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
         AddHandler(KeyDownEvent, OnWindowKey, RoutingStrategies.Tunnel);
@@ -255,6 +258,7 @@ public sealed partial class ReviewWindow : Window
             {
                 _workspace = update(current, items);
                 display(_workspace);
+                CacheListing(_activeWorkspace?.Directory, _workspace);
                 UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
             }
@@ -294,6 +298,7 @@ public sealed partial class ReviewWindow : Window
     private void ResetReview()
     {
         CancelListRefreshes();
+        CancelPrimaryRefresh();
         ResetOtherRepositories();
         _primaryFailure = null;
         _workspace = null;
@@ -312,29 +317,6 @@ public sealed partial class ReviewWindow : Window
         DiffTitle.Text = "Diff";
         DiffHint.Text = "Open a pull request or Copilot session from the sidebar.";
         DiffHint.IsVisible = true;
-    }
-
-    /// <summary>Lists the repository a workspace opens, from its checkout or, without one, from GitHub.</summary>
-    private Task LoadPrimaryAsync(WorkspaceEntry target)
-    {
-        ResetReview();
-        var directory = target.Directory;
-        var slug = target.Repository?.Slug;
-        if (directory is null && slug is null)
-        {
-            ShowWithoutCheckout();
-            return Task.CompletedTask;
-        }
-
-        return LoadAsync("Loading pull requests and issues...",
-            token => directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token),
-            DisplayReview, () =>
-            {
-                _primaryFailure = Status.Text;
-                RequestsHint.Text = "Couldn't load pull requests.";
-                IssuesHint.Text = "Couldn't load issues.";
-                LoadOtherRepositories();
-            });
     }
 
     private void DisplayReview(ReviewWorkspace workspace)
