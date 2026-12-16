@@ -238,38 +238,58 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
     }
 
-    /// <summary>Reprojects a shown diff, keeping the top visible source line and the cursor's source line in place.</summary>
-    public void SetDiffView(DiffBlock block, DiffViewOptions view)
+    /// <summary>Reprojects shown diffs, keeping the top visible source line and the cursor's source line in place.</summary>
+    public void SetDiffView(IReadOnlyList<DiffBlock> blocks, DiffViewOptions view)
     {
-        var index = IndexOf(block);
-        if (index < 0 || block.View == view)
+        if (!blocks.Any(block => block.View != view && IndexOf(block) >= 0))
         {
-            block.SetView(view);
+            foreach (var block in blocks)
+            {
+                block.SetView(view);
+            }
+
             return;
         }
 
-        var top = _heights.GetTop(index) + BodyOffset(block);
-        var line = (Offset.Y - top) / LineHeight;
-        var tops = DiffTops(block);
-        var topRow = line > 0 ? RowAtVisualLine(tops, (int)Math.Floor(line)) : -1;
-        var topSource = topRow >= 0 ? NearestSource(block, topRow) : -1;
-        var within = topRow >= 0 ? line - tops[topRow] : 0;
-        var cursorSource = _cursor.Block == index ? NearestSource(block, _cursor.Row) : -1;
+        var anchorIndex = _heights.FindBlock(Offset.Y);
+        var anchor = anchorIndex >= 0 && _blocks[anchorIndex] is DiffBlock top && blocks.Contains(top) ? top : null;
+        var withinBlock = anchor is null ? 0 : Offset.Y - _heights.GetTop(anchorIndex);
+        var line = anchor is null ? 0 : (withinBlock - BodyOffset(anchor)) / LineHeight;
+        int[] tops = anchor is null ? [] : DiffTops(anchor);
+        var topRow = anchor is not null && line > 0 ? RowAtVisualLine(tops, (int)Math.Floor(line)) : -1;
+        var topSource = topRow >= 0 ? NearestSource(anchor!, topRow) : -1;
+        var withinRow = topRow >= 0 ? line - tops[topRow] : 0;
+        var cursorBlock = _cursor.Block < _blocks.Count && _blocks[_cursor.Block] is DiffBlock current
+            && blocks.Contains(current) ? current : null;
+        var cursorSource = cursorBlock is null ? -1 : NearestSource(cursorBlock, _cursor.Row);
         var showCursor = _showKeyboardCursor;
 
-        block.SetView(view);
-        SetBlocks(_roots);
-        _showKeyboardCursor = showCursor;
-        if (cursorSource >= 0)
+        foreach (var block in blocks)
         {
-            _cursor = _anchor = new(index, block.DisplayRow(cursorSource));
+            block.SetView(view);
         }
 
-        if (topSource >= 0)
+        SetBlocks(_roots);
+        _showKeyboardCursor = showCursor;
+        if (cursorBlock is not null && cursorSource >= 0)
         {
-            tops = DiffTops(block);
-            var row = block.DisplayRow(topSource);
-            Offset = new(Offset.X, top + (tops[row] + Math.Min(within, tops[row + 1] - tops[row])) * LineHeight);
+            _cursor = _anchor = new(IndexOf(cursorBlock), cursorBlock.DisplayRow(cursorSource));
+        }
+
+        if (anchor is not null && IndexOf(anchor) is var index and >= 0)
+        {
+            var blockTop = _heights.GetTop(index);
+            if (topSource >= 0)
+            {
+                tops = DiffTops(anchor);
+                var row = anchor.DisplayRow(topSource);
+                Offset = new(Offset.X, blockTop + BodyOffset(anchor)
+                    + (tops[row] + Math.Min(withinRow, tops[row + 1] - tops[row])) * LineHeight);
+            }
+            else
+            {
+                Offset = new(Offset.X, blockTop + Math.Min(withinBlock, _heights[index] - 1));
+            }
         }
 
         InvalidateVisual();

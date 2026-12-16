@@ -111,10 +111,14 @@ public sealed partial class ReviewWindow : Window
             {
                 DisplayPullRequest(document);
                 Diff.RestoreCursor(cached.Cursor);
-                if (!document.Highlighted)
+                if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
                     await LoadAsync("Highlighting diff...", _ => Task.FromResult(document), _ => { },
-                        afterDisplay: HighlightDiffAsync);
+                        afterDisplay: (document, token) => FinishFileSetAsync(document, document.Current, token));
+                }
+                else if (!document.Current.Loaded && document.Diff is not null)
+                {
+                    await SelectIterationsAsync(document);
                 }
             }
         }
@@ -303,7 +307,7 @@ public sealed partial class ReviewWindow : Window
         await LoadAsync($"Loading pull request #{request.Number}...", async token =>
         {
             var details = await _reviews.LoadPullRequestDetailsAsync(workspace, request.Number, token);
-            return new ReviewDocument(title, request, details);
+            return new ReviewDocument(title, request, details) { Workspace = workspace };
         }, document =>
         {
             DisplayPullRequest(document);
@@ -319,14 +323,15 @@ public sealed partial class ReviewWindow : Window
             }
             else if (_shownReview.Diff is null)
             {
-                _shownReview.FileLoadFailed = true;
+                _shownReview.FileSets[""].Failed = true;
                 UpdateReviewFiles();
             }
         }, (document, token) => LoadReviewFilesAsync(workspace, request.Number, document, token));
     }
 
     private async Task LoadReviewFilesAsync(
-        ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token)
+        ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
+        (string? Path, bool Reopen) reopen = default)
     {
         var (diff, files) = await Task.Run(async () =>
         {
@@ -337,9 +342,27 @@ public sealed partial class ReviewWindow : Window
             return (diff, files);
         }, token);
         token.ThrowIfCancellationRequested();
+        document.Workspace = workspace;
         document.Diff = diff;
-        document.Files = files;
-        UpdateReviewFiles();
+        var whole = document.FileSets[""];
+        whole.Files = files;
+        whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
+        whole.Loaded = true;
+        UpdateIterationBar();
+        if (document.Current != whole)
+        {
+            return;
+        }
+
+        if (reopen.Reopen)
+        {
+            ShowFileSet(document, reopen.Path);
+        }
+        else
+        {
+            UpdateReviewFiles();
+        }
+
         _ = EnsureAllFilesAsync(document);
         UpdateHeaderControls();
         if (DiffPane.IsVisible)
@@ -347,19 +370,38 @@ public sealed partial class ReviewWindow : Window
             UpdateDiffStatus(document);
         }
 
-        await ExpandReviewFilesAsync(workspace, document, diff, token);
-        await HighlightDiffAsync(document, token);
+        await FinishFileSetAsync(document, whole, token);
+    }
+
+    /// <summary>Expands and then highlights a file set's diffs, resuming whichever step an earlier load didn't finish.</summary>
+    private async Task FinishFileSetAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token)
+    {
+        if (!set.Loaded)
+        {
+            return;
+        }
+
+        if (!set.Expanded && document.Workspace is { } workspace)
+        {
+            await ExpandReviewFilesAsync(workspace, document, set, token);
+        }
+
+        if (!set.Highlighted)
+        {
+            await HighlightDiffAsync(document, set, token);
+        }
     }
 
     private async Task ExpandReviewFilesAsync(
-        ReviewWorkspace workspace, ReviewDocument document, PullRequestDiff diff, CancellationToken token)
+        ReviewWorkspace workspace, ReviewDocument document, ReviewFileSet set, CancellationToken token)
     {
-        var blocks = document.Files.Select(file => file.Block).OfType<DiffBlock>()
-            .Where(block => block.SourceLines.Count > 0).ToArray();
+        var blocks = set.Runs.SelectMany(run => run.Blocks.Where(block => block.SourceLines.Count > 0)
+            .Select(block => (Block: block, run.Diff))).ToArray();
         var expanded = new System.Collections.Concurrent.ConcurrentDictionary<DiffBlock, IReadOnlyList<ProjectedDiffLine>>();
         await Task.Run(() => Parallel.ForEachAsync(blocks,
-            new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (block, cancel) =>
+            new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (target, cancel) =>
             {
+                var (block, diff) = target;
                 try
                 {
                     // Added and deleted files are already complete in the patch.
@@ -384,14 +426,17 @@ public sealed partial class ReviewWindow : Window
         }
 
         var partial = blocks.Length - expanded.Count;
-        document.ExpandNotice = partial == 0 ? null
+        set.Expanded = true;
+        set.Highlighted &= expanded.IsEmpty;
+        set.ExpandNotice = partial == 0 ? null
             : $"{partial:N0} {(partial == 1 ? "file shows" : "files show")} changed lines only.";
-        if (_shownReview == document && document.ActivePage.Block is { } active && expanded.ContainsKey(active))
+        if (_shownReview == document && document.Current == set
+            && document.ActivePage.Blocks.Any(expanded.ContainsKey))
         {
-            Diff.SetBlocks([active]);
+            Diff.SetBlocks(document.ActivePage.Blocks);
         }
 
-        if (DiffPane.IsVisible)
+        if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
         {
             UpdateDiffStatus(document);
         }
@@ -456,7 +501,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         ReviewFilesHint.Text = document.FileLoadFailed ? "Couldn't load changed files."
-            : document.Diff is null ? "Loading changed files..."
+            : document.Diff is null || !document.Current.Loaded ? "Loading changed files..."
             : document.ShowAllFiles && document.AllFiles is null
                 ? document.AllFilesFailed ? "Couldn't load repository files." : "Loading repository files..."
             : source.Length == 0 ? document.ShowAllFiles ? "No files." : "No changed files."
@@ -544,10 +589,14 @@ public sealed partial class ReviewWindow : Window
     private void DisplayReviewPage(ReviewDocument document)
     {
         CancelFileLoad();
-        if (document.ActivePage.Block is { } block)
+        if (document.ActivePage.Blocks is { Count: > 0 } blocks)
         {
-            block.SetView(_diffView);
-            Diff.SetBlocks([block]);
+            foreach (var block in blocks)
+            {
+                block.SetView(_diffView);
+            }
+
+            Diff.SetBlocks(blocks);
         }
         else if (!document.ActivePage.IsOverview)
         {
@@ -575,37 +624,47 @@ public sealed partial class ReviewWindow : Window
         }
 
         document.EnableRoslyn = true;
-        document.Highlighted = false;
+        foreach (var set in document.FileSets.Values)
+        {
+            set.Highlighted = false;
+        }
+
         UpdateHeaderControls();
         await LoadAsync("Highlighting diff with Roslyn...", _ => Task.FromResult(document), _ => { },
-            afterDisplay: HighlightDiffAsync);
+            afterDisplay: (document, token) => FinishFileSetAsync(document, document.Current, token));
     }
 
     private void UpdateHeaderControls()
     {
         EnableRoslynButton.IsVisible = DiffPane.IsVisible && _shownReview is { CanEnableRoslyn: true };
         UpdateDiffViewBar();
+        UpdateIterationBar();
     }
 
-    private async Task HighlightDiffAsync(ReviewDocument document, CancellationToken token)
+    private async Task HighlightDiffAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token)
     {
-        if (document.Diff is not { } diff)
+        var enableRoslyn = document.EnableRoslyn;
+        string? notice = null;
+        foreach (var (diff, blocks) in set.Runs)
+        {
+            var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(
+                _reviews, diff, blocks, enableRoslyn, token), token);
+            token.ThrowIfCancellationRequested();
+            foreach (var (block, spans) in highlight.Files)
+            {
+                block.Highlight = spans;
+            }
+
+            notice ??= highlight.Notice;
+        }
+
+        set.Highlighted = true;
+        set.HighlightNotice = notice;
+        if (_shownReview != document || document.Current != set)
         {
             return;
         }
 
-        var enableRoslyn = document.EnableRoslyn;
-        var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(
-            _reviews, diff, document.Files.Select(file => file.Block).OfType<DiffBlock>().ToArray(),
-            enableRoslyn, token), token);
-        token.ThrowIfCancellationRequested();
-        foreach (var (block, spans) in highlight.Files)
-        {
-            block.Highlight = spans;
-        }
-
-        document.Highlighted = true;
-        document.HighlightNotice = highlight.Notice;
         Diff.RefreshSyntaxHighlighting();
         if (DiffPane.IsVisible)
         {
@@ -621,8 +680,9 @@ public sealed partial class ReviewWindow : Window
         }
 
         var origin = diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
+        var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
-        Status.Text = string.Join(" · ", new[] { origin, location, diff.Notice, document.ExpandNotice, document.HighlightNotice }
+        Status.Text = string.Join(" · ", new[] { origin, iterations, location, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
 
@@ -795,21 +855,60 @@ public sealed partial class ReviewWindow : Window
     {
         public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
-        public ReviewBrowserItem[] Files { get; set; } = [];
+        public ReviewWorkspace? Workspace { get; set; }
+        public IReadOnlyList<PullRequestIteration> Iterations { get; } = PullRequestIterations.FromDetails(Details);
+
+        /// <summary>The selected iteration numbers; empty selects the whole pull request.</summary>
+        public SortedSet<int> SelectedIterations { get; } = [];
+        public Dictionary<string, ReviewFileSet> FileSets { get; } = new(StringComparer.Ordinal) { [""] = new("", []) };
+        public ReviewFileSet Current { get => _current ??= FileSets[""]; set => _current = value; }
+        private ReviewFileSet? _current;
+        public ReviewBrowserItem[] Files => Current.Files;
         public bool ShowAllFiles { get; set; }
-        public ReviewBrowserItem[]? AllFiles { get; set; }
+        public IReadOnlyList<string>? AllPaths { get; set; }
+        public ReviewBrowserItem[]? AllFiles => AllPaths is null ? null
+            : Current.Loaded ? Current.AllFiles ??= AllFilesFor(AllPaths, Current.Files) : AllFilesFor(AllPaths, []);
         public CancellationTokenSource? AllFilesLoad { get; set; }
         public bool AllFilesFailed { get; set; }
         public Dictionary<string, SurfaceBlock> FileContents { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The whole pull request's diff, which also locates its head for unchanged files.</summary>
         public PullRequestDiff? Diff { get; set; }
         public string Filter { get; set; } = "";
-        public bool FileLoadFailed { get; set; }
-        public bool Highlighted { get; set; }
-        public string? HighlightNotice { get; set; }
-        public string? ExpandNotice { get; set; }
+        public bool FileLoadFailed => Current.Failed;
+        public bool Highlighted => Current.Highlighted;
+        public string? HighlightNotice => Current.HighlightNotice;
+        public string? ExpandNotice => Current.ExpandNotice;
         public bool EnableRoslyn { get; set; }
         public bool CanEnableRoslyn => !EnableRoslyn && Diff?.Worktree is not null
             && Files.Any(file => file.Block is { } block && ReviewDiffHighlighting.HasCSharpHead(block));
+
+        private static ReviewBrowserItem[] AllFilesFor(IReadOnlyList<string> paths, ReviewBrowserItem[] files)
+        {
+            // A type change can split one path into a deletion and an addition; the head side wins.
+            var changed = files.Where(file => file.Change != FileChange.Deleted)
+                .GroupBy(file => file.Path, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            return paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
+                .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+        }
+    }
+
+    /// <summary>The changed files of one iteration selection, each run diffed against its own revisions.</summary>
+    private sealed class ReviewFileSet(string label, IReadOnlyList<IterationRange> ranges)
+    {
+        /// <summary>The selection's iteration label, such as "2, 4–5", or empty for the whole pull request.</summary>
+        public string Label { get; } = label;
+        public IReadOnlyList<IterationRange> Ranges { get; } = ranges;
+        public ReviewBrowserItem[] Files { get; set; } = [];
+        public IReadOnlyList<(PullRequestDiff Diff, IReadOnlyList<DiffBlock> Blocks)> Runs { get; set; } = [];
+        public ReviewBrowserItem[]? AllFiles { get; set; }
+        public bool Loaded { get; set; }
+        public bool Failed { get; set; }
+        public bool Expanded { get; set; }
+        public bool Highlighted { get; set; }
+        public string? ExpandNotice { get; set; }
+        public string? HighlightNotice { get; set; }
     }
 
     private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int RequestIndex, ReviewDocument? Document,

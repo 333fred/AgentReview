@@ -26,8 +26,14 @@ public sealed class ReviewBrowserItem
 
     public static ReviewBrowserItem Overview { get; } = new("Overview", "", null, null, false);
 
-    public static ReviewBrowserItem ForChange(DiffBlock block, string path) => new(
-        path, path, block, ReviewDiffPaths.Change(block), false, ReviewDiffPaths.OriginalPath(block));
+    public static ReviewBrowserItem ForChange(DiffBlock block, string path) => ForChanges([block], path);
+
+    /// <summary>A file changed in several separately diffed iteration runs, shown as one stacked block per run.</summary>
+    public static ReviewBrowserItem ForChanges(IReadOnlyList<DiffBlock> blocks, string path) => new(
+        path, path, blocks[0], ReviewDiffPaths.Change(blocks[0]), false, ReviewDiffPaths.OriginalPath(blocks[0]))
+    {
+        Blocks = blocks,
+    };
 
     public static ReviewBrowserItem ForFile(string path) => new(path, path, null, null, false);
 
@@ -38,6 +44,9 @@ public sealed class ReviewBrowserItem
     public string Label { get; private set; }
     public string Path { get; }
     public DiffBlock? Block { get; }
+
+    /// <summary>The diff blocks shown for this file: one per iteration run, or none.</summary>
+    public IReadOnlyList<DiffBlock> Blocks { get; private init; } = [];
 
     /// <summary>The kind of change, or null for the overview, directories, and unchanged files.</summary>
     public FileChange? Change { get; }

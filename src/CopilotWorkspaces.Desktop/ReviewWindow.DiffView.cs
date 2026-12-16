@@ -11,9 +11,9 @@ public partial class ReviewWindow
     {
         _diffView = new(ChangedOnlyToggle.IsChecked == true, InlineToggle.IsChecked == true);
         Diff.ShowWhitespace = WhitespaceToggle.IsChecked == true;
-        if (_shownReview?.ActivePage.Block is { } block && block.View != _diffView)
+        if (_shownReview?.ActivePage.Blocks is { Count: > 0 } blocks)
         {
-            Diff.SetDiffView(block, _diffView);
+            Diff.SetDiffView(blocks, _diffView);
         }
     }
 

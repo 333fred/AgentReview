@@ -23,7 +23,7 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 
 ### Iterations and file views
 
-- [ ] Show numbered iterations across the top. Support selecting a single iteration or an arbitrary set, including nonadjacent iterations, and use that selection to drive the diff and changed-file list.
+- [x] Show numbered iterations across the top. Support selecting a single iteration or an arbitrary set, including nonadjacent iterations, and use that selection to drive the diff and changed-file list.
 - [x] Show the whole file by default, with word-wrapped side-by-side rows and without patch metadata.
 - [x] Add a toggle to show only changed lines.
 - [x] Add a toggle between side-by-side and inline diffs.

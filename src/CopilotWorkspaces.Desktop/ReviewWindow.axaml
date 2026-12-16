@@ -434,8 +434,20 @@
 
           <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
           <Panel Grid.Row="2">
-            <Grid x:Name="DiffPane" ColumnDefinitions="Auto,*">
-              <Border x:Name="ReviewBrowser" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
+            <Grid x:Name="DiffPane" ColumnDefinitions="Auto,*" RowDefinitions="Auto,*">
+              <Border x:Name="IterationBar" Grid.ColumnSpan="2" IsVisible="False" Background="{StaticResource Base00}"
+                      BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="10,4">
+                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="6">
+                  <TextBlock Classes="eyebrow" Text="ITERATIONS" VerticalAlignment="Center" Margin="0,0,4,0" />
+                  <ToggleButton x:Name="AllIterationsToggle" Grid.Column="1" Classes="ghost view" Content="All"
+                                Click="AllIterationsToggled" ToolTip.Tip="Review every commit in the pull request"
+                                AutomationProperties.Name="All iterations" />
+                  <ScrollViewer Grid.Column="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="IterationButtons" Orientation="Horizontal" Spacing="2" />
+                  </ScrollViewer>
+                </Grid>
+              </Border>
+              <Border x:Name="ReviewBrowser" Grid.Row="1" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
                       BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
                 <Grid Margin="8" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="6">
                   <Grid ColumnDefinitions="*,Auto">
@@ -474,9 +486,9 @@
                              TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                 </Grid>
               </Border>
-              <Thumb x:Name="ReviewBrowserSplitter" Classes="splitter" DragDelta="ResizeReviewBrowser" IsVisible="False"
+              <Thumb x:Name="ReviewBrowserSplitter" Grid.Row="1" Classes="splitter" DragDelta="ResizeReviewBrowser" IsVisible="False"
                      ToolTip.Tip="Drag to resize the file browser" />
-              <Panel Grid.Column="1">
+              <Panel Grid.Row="1" Grid.Column="1">
                 <editor:ReviewOverviewView x:Name="ReviewOverview" />
                 <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
                               IsVisible="False">

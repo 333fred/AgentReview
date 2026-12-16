@@ -126,6 +126,7 @@ public sealed class ReviewServiceTests
 
         var rows = await service.LoadIterationDiffAsync(workspace, null, ranges[1], TestContext.CancellationToken);
         Assert.AreEqual("+new", rows.Single(row => row.IsAdded).Text);
+        StringAssert.EndsWith(commands[^2], $"{Sha('b')}...{Sha('c')} --");
         Assert.AreEqual($"api --hostname github.com -H Accept: application/vnd.github.diff repos/org/main/compare/{Sha('b')}...{Sha('c')}",
             commands[^1]);
     }

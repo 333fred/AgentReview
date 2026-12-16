@@ -738,6 +738,89 @@ public sealed class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string path, string old, string @new) =>
+            $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[
+                   {"oid":"{{Sha('1')}}","messageHeadline":"One"},
+                   {"oid":"{{Sha('2')}}","messageHeadline":"Two"},
+                   {"oid":"{{Sha('3')}}","messageHeadline":"Three"}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(Patch("app.txt", "zero", "three")),
+            ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var url]) =>
+                Task.FromResult(url[(url.LastIndexOf('/') + 1)..] switch
+                {
+                    var range when range == $"{Sha('a')}...{Sha('1')}" => Patch("app.txt", "zero", "one"),
+                    var range when range == $"{Sha('2')}...{Sha('3')}" =>
+                        Patch("app.txt", "two", "three") + Patch("other.txt", "x", "y"),
+                    var range => throw new AssertFailedException($"Unexpected range {range}"),
+                }),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.json")));
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
+                .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
+            var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+            Assert.IsTrue(window.FindControl<Border>("IterationBar")!.IsVisible);
+            CollectionAssert.AreEqual(new[] { "1", "2", "3" }, buttons.Select(button => button.Content).ToArray());
+            Assert.IsTrue(all.IsChecked);
+
+            var whole = App();
+            await Click(buttons[0], () => App() is { } item && item != whole);
+            var first = App();
+            await Click(buttons[2], () => Files().Contains("other.txt"));
+            Assert.IsFalse(all.IsChecked);
+            Assert.IsTrue(buttons[0].IsChecked == true && buttons[1].IsChecked != true && buttons[2].IsChecked == true);
+            var app = App()!;
+            Assert.AreNotSame(first, app);
+            CollectionAssert.AreEqual(new[] { "app.txt · iteration 1", "app.txt · iteration 3" },
+                app.Blocks.Select(block => block.Title).ToArray());
+            CollectionAssert.AreEqual(new[] { "one", "three" },
+                app.Blocks.Select(block => block.Lines.First(line => line.RightKind == DiffKind.Added).Right).ToArray());
+
+            browser.SelectedItem = app;
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            CollectionAssert.AreEqual(app.Blocks.ToArray(), window.FindControl<DocumentSurface>("Diff")!.Blocks.ToArray());
+
+            await Click(buttons[1], () => all.IsChecked == true);
+            CollectionAssert.AreEqual(new[] { "Overview", "app.txt" }, Files());
+            Assert.AreSame(whole, App());
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        ReviewBrowserItem? App() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == "app.txt");
+
+        string[] Files() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Path.Length == 0 ? item.Label : item.Path).ToArray();
+    }, TestContext.CancellationToken);
+
+    private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
+    {
+        button.IsChecked = button.IsChecked != true;
+        button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        for (var wait = 0; !done(); wait++)
+        {
+            Assert.IsLessThan(500, wait, "Timed out waiting for the iteration selection.");
+            await Task.Delay(10);
+        }
+    }
+
+    [TestMethod]
     public void ChangedOnlyFoldsUnchangedRunsButKeepsFilesWithoutChanges()
     {
         var unchanged = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
@@ -779,7 +862,7 @@ public sealed class DocumentSurfaceTests
             Pump();
             var before = surface.Offset.Y;
 
-            surface.SetDiffView(block, new(ChangedOnly: true));
+            surface.SetDiffView([block], new(ChangedOnly: true));
             Pump();
 
             // The first 137 unchanged source lines fold into one gap row above the context before the change at 140.

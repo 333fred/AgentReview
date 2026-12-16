@@ -1,0 +1,228 @@
+using System.Globalization;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+
+namespace CopilotWorkspaces.Desktop;
+
+public partial class ReviewWindow
+{
+    private void UpdateIterationBar()
+    {
+        var document = DiffPane.IsVisible ? _shownReview : null;
+        IterationBar.IsVisible = document is { Iterations.Count: > 1 };
+        if (document is null || !IterationBar.IsVisible)
+        {
+            return;
+        }
+
+        // Iteration runs reuse the whole pull request's worktree, so wait for it before allowing a selection.
+        IterationBar.IsEnabled = document.FileSets[""].Loaded;
+
+        if (!ReferenceEquals(IterationButtons.Tag, document))
+        {
+            IterationButtons.Children.Clear();
+            foreach (var iteration in document.Iterations)
+            {
+                var button = new ToggleButton
+                {
+                    Name = $"Iteration{iteration.Number}",
+                    Content = iteration.Number.ToString(CultureInfo.InvariantCulture),
+                    Tag = iteration.Number,
+                    MinWidth = 28,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                };
+                button.Classes.Add("ghost");
+                button.Classes.Add("view");
+                ToolTip.SetTip(button, Describe(iteration));
+                AutomationProperties.SetName(button, $"Iteration {iteration.Number}: {iteration.Title}");
+                button.Click += IterationToggled;
+                IterationButtons.Children.Add(button);
+            }
+
+            IterationButtons.Tag = document;
+        }
+
+        AllIterationsToggle.IsChecked = document.SelectedIterations.Count == 0;
+        foreach (var button in IterationButtons.Children.OfType<ToggleButton>())
+        {
+            button.IsChecked = button.Tag is int number && document.SelectedIterations.Contains(number);
+        }
+
+        static string Describe(PullRequestIteration iteration) => string.Join(Environment.NewLine,
+            new[]
+            {
+                $"{iteration.Number}. {iteration.Title}",
+                string.Join(" · ", new[]
+                {
+                    iteration.Author, iteration.Commit[..Math.Min(7, iteration.Commit.Length)],
+                    iteration.CommittedAt?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
+                }.OfType<string>()),
+                "Click to add or remove this iteration from the selection.",
+            });
+    }
+
+    private async void AllIterationsToggled(object? sender, RoutedEventArgs args)
+    {
+        if (_shownReview is { } document)
+        {
+            document.SelectedIterations.Clear();
+            await SelectIterationsAsync(document);
+        }
+    }
+
+    private async void IterationToggled(object? sender, RoutedEventArgs args)
+    {
+        if (_shownReview is not { } document || sender is not ToggleButton { Tag: int number })
+        {
+            return;
+        }
+
+        if (!document.SelectedIterations.Remove(number))
+        {
+            document.SelectedIterations.Add(number);
+        }
+
+        // Every iteration together is the whole pull request, which is already loaded.
+        if (document.SelectedIterations.Count == document.Iterations.Count)
+        {
+            document.SelectedIterations.Clear();
+        }
+
+        await SelectIterationsAsync(document);
+    }
+
+    /// <summary>Shows the files changed in the selected iterations, loading each contiguous run's diff the first time.</summary>
+    private async Task SelectIterationsAsync(ReviewDocument document)
+    {
+        IReadOnlyList<IterationRange> ranges = document.SelectedIterations.Count == 0 ? []
+            : PullRequestIterations.Ranges(document.Iterations, document.SelectedIterations, document.Details.Base);
+        var label = PullRequestIterations.Label(ranges);
+        if (!document.FileSets.TryGetValue(label, out var set))
+        {
+            document.FileSets[label] = set = new(label, ranges);
+        }
+
+        var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
+        document.Current = set;
+        UpdateIterationBar();
+        if (set.Loaded)
+        {
+            ShowFileSet(document, path);
+            if (!set.Expanded || !set.Highlighted)
+            {
+                await LoadAsync("Highlighting diff...", _ => Task.FromResult(set), _ => { },
+                    afterDisplay: (set, token) => FinishFileSetAsync(document, set, token));
+            }
+
+            return;
+        }
+
+        if (document.Workspace is not { } workspace)
+        {
+            return;
+        }
+
+        set.Failed = false;
+        UpdateReviewFiles();
+        if (path is not null)
+        {
+            Diff.SetBlocks([]);
+        }
+
+        if (ranges.Count == 0)
+        {
+            await LoadAsync("Loading changed files...", _ => Task.FromResult(document), _ => { },
+                () => FailFileSet(document, set),
+                (document, token) => LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true)));
+            return;
+        }
+
+        var worktree = document.Diff?.Worktree;
+        var head = document.Details.Head;
+        await LoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async token =>
+        {
+            var runs = await Task.WhenAll(ranges.Select(async range =>
+            {
+                var rows = await _reviews.LoadIterationDiffAsync(workspace, worktree, range, token);
+
+                // Only the head run matches the checkout, which Roslyn highlighting needs.
+                var checkout = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase) ? worktree : null;
+                return (Diff: new PullRequestDiff(rows, range.To, checkout, false, null),
+                    Blocks: DocumentComposition.Review(rows, token));
+            }));
+            return runs;
+        }, runs =>
+        {
+            set.Runs = runs.Select(run => (run.Diff, run.Blocks)).ToArray();
+            set.Files = ComposeIterationFiles(set);
+            set.Loaded = true;
+            if (_shownReview == document && document.Current == set)
+            {
+                ShowFileSet(document, path);
+            }
+        }, () => FailFileSet(document, set), (_, token) => FinishFileSetAsync(document, set, token));
+    }
+
+    private void FailFileSet(ReviewDocument document, ReviewFileSet set)
+    {
+        set.Failed = true;
+        if (_shownReview == document && document.Current == set)
+        {
+            UpdateReviewFiles();
+        }
+    }
+
+    /// <summary>Opens the same file in the new selection when it changed there, and the overview otherwise.</summary>
+    private void ShowFileSet(ReviewDocument document, string? path)
+    {
+        if (_shownReview != document)
+        {
+            return;
+        }
+
+        document.ActivePage = path is null ? ReviewBrowserItem.Overview
+            : document.Files.FirstOrDefault(file => file.Path == path)
+                ?? (document.ShowAllFiles ? document.AllFiles?.FirstOrDefault(file => file.Path == path) : null)
+                ?? ReviewBrowserItem.Overview;
+        UpdateReviewFiles();
+        DisplayReviewPage(document);
+    }
+
+    /// <summary>Groups each run's files by path; a file changed in several runs stacks one titled block per run.</summary>
+    private static ReviewBrowserItem[] ComposeIterationFiles(ReviewFileSet set)
+    {
+        var files = new Dictionary<string, List<DiffBlock>>(StringComparer.Ordinal);
+        for (var run = 0; run < set.Runs.Count; run++)
+        {
+            foreach (var block in set.Runs[run].Blocks)
+            {
+                var path = OneLine(ReviewDiffPaths.DisplayPath(block));
+                if (set.Runs.Count > 1)
+                {
+                    var range = set.Ranges[run];
+                    block.Title = $"{block.Title} · {(range.First == range.Last ? "iteration" : "iterations")} "
+                        + PullRequestIterations.Label([range]);
+                }
+
+                if (!files.TryGetValue(path, out var blocks))
+                {
+                    files[path] = blocks = [];
+                }
+
+                blocks.Add(block);
+            }
+        }
+
+        return files.Select(file => ReviewBrowserItem.ForChanges(file.Value, file.Key))
+            .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+    }
+
+    private static string IterationsLabel(ReviewFileSet set) =>
+        set.Ranges is [{ First: var first, Last: var last }] && first == last
+            ? $"Iteration {first}" : $"Iterations {set.Label}";
+}

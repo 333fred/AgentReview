@@ -45,13 +45,7 @@ public sealed partial class ReviewWindow
         {
             var (paths, _) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
                 load.Token);
-
-            // A type change can split one path into a deletion and an addition; the head side wins.
-            var changed = document.Files.Where(file => file.Change != FileChange.Deleted)
-                .GroupBy(file => file.Path, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
-            document.AllFiles = paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
-                .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+            document.AllPaths = paths;
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {

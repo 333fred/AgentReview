@@ -243,7 +243,7 @@ public sealed class ReviewService(RunCommand run)
 
     /// <summary>
     /// Diffs the commits of one contiguous run of iterations, from local objects when present and otherwise through
-    /// GitHub's compare API.
+    /// GitHub's compare API. Both diff from the merge base, so a first run can start at the PR's base branch head.
     /// </summary>
     internal async Task<IReadOnlyList<DiffRow>> LoadIterationDiffAsync(ReviewWorkspace workspace, string? worktree,
         IterationRange range, CancellationToken cancellationToken)
@@ -257,7 +257,7 @@ public sealed class ReviewService(RunCommand run)
         {
             var patch = await run(worktree ?? workspace.Directory, "git",
                 ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
-                    "--src-prefix=a/", "--dst-prefix=b/", range.From, range.To, "--"],
+                    "--src-prefix=a/", "--dst-prefix=b/", $"{range.From}...{range.To}", "--"],
                 cancellationToken).ConfigureAwait(false);
             return DiffProjection.Parse(patch, cancellationToken);
         }

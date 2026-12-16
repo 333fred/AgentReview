@@ -9,7 +9,7 @@ internal sealed record TranscriptAppearance(
 
 public abstract class SurfaceBlock(string title)
 {
-    public string Title { get; } = title;
+    public string Title { get; internal set; } = title;
     public bool IsCollapsed { get; set; }
     internal TranscriptAppearance? Transcript { get; set; }
     public abstract int RowCount { get; }
