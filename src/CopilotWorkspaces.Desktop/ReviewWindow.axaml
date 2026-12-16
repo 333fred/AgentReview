@@ -402,14 +402,35 @@
               <Border x:Name="ReviewBrowser" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
                       BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
                 <Grid Margin="8" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="6">
-                  <TextBlock Classes="eyebrow" Text="CHANGED FILES" Margin="4,2" />
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock x:Name="ReviewBrowserHeading" Classes="eyebrow" Text="CHANGED FILES" Margin="4,2"
+                               VerticalAlignment="Center" />
+                    <ToggleButton x:Name="AllFilesToggle" Grid.Column="1" Classes="ghost" Content="All files"
+                                  FontSize="11.5" Padding="6,2" Click="AllFilesToggled"
+                                  ToolTip.Tip="Show every file at the pull request head"
+                                  AutomationProperties.Name="Show all repository files" />
+                  </Grid>
                   <TextBox x:Name="ReviewFileSearch" Grid.Row="1" PlaceholderText="Search by path"
-                           AutomationProperties.Name="Search changed files" TextChanged="ReviewFileSearchChanged" />
+                           AutomationProperties.Name="Search files" TextChanged="ReviewFileSearchChanged" />
                   <ListBox x:Name="ReviewFiles" Classes="side" Grid.Row="2" Tapped="ReviewFileTapped"
                            AutomationProperties.Name="Pull request overview and changed files">
                     <ListBox.ItemTemplate>
                       <DataTemplate x:DataType="desktop:ReviewBrowserItem">
-                        <TextBlock Text="{Binding Label}" ToolTip.Tip="{Binding Label}" TextTrimming="CharacterEllipsis" />
+                        <Grid ColumnDefinitions="14,*" ColumnSpacing="6" Margin="{Binding Indent}"
+                              ToolTip.Tip="{Binding ToolTip}" AutomationProperties.Name="{Binding ToolTip}">
+                          <TextBlock Text="{Binding Marker}" Foreground="{Binding MarkerBrush}" FontSize="11.5"
+                                     FontWeight="Bold" FontFamily="{StaticResource CodeFont}" IsVisible="{Binding !IsDirectory}"
+                                     HorizontalAlignment="Center" VerticalAlignment="Center" />
+                          <Path Data="M 2,0 L 6,4 L 2,8" Stroke="{StaticResource Base04}" StrokeThickness="1.5"
+                                Width="8" Height="8" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                IsVisible="{Binding IsDirectory}">
+                            <Path.RenderTransform>
+                              <RotateTransform Angle="{Binding ChevronAngle}" />
+                            </Path.RenderTransform>
+                          </Path>
+                          <TextBlock Grid.Column="1" Text="{Binding Label}" Opacity="{Binding LabelOpacity}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </Grid>
                       </DataTemplate>
                     </ListBox.ItemTemplate>
                   </ListBox>

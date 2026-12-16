@@ -1,0 +1,151 @@
+using System.Text.Json;
+using Avalonia.Interactivity;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+
+namespace CopilotWorkspaces.Desktop;
+
+public sealed partial class ReviewWindow
+{
+    private CancellationTokenSource? _fileLoad;
+
+    private async void AllFilesToggled(object? sender, RoutedEventArgs args)
+    {
+        if (_shownReview is not { } document)
+        {
+            return;
+        }
+
+        document.ShowAllFiles = AllFilesToggle.IsChecked == true;
+        UpdateReviewBrowserHeading(document);
+        UpdateReviewFiles();
+        await EnsureAllFilesAsync(document);
+    }
+
+    private void UpdateReviewBrowserHeading(ReviewDocument document)
+    {
+        AllFilesToggle.IsChecked = document.ShowAllFiles;
+        ReviewBrowserHeading.Text = document.ShowAllFiles ? "ALL FILES" : "CHANGED FILES";
+    }
+
+    /// <summary>Loads the file list at the pull request head the first time the all-files view needs it.</summary>
+    private async Task EnsureAllFilesAsync(ReviewDocument document)
+    {
+        if (!document.ShowAllFiles || document.AllFiles is not null
+            || document.AllFilesLoad is { IsCancellationRequested: false }
+            || document.Diff is not { } diff || _workspace is not { } workspace)
+        {
+            return;
+        }
+
+        document.AllFilesFailed = false;
+        using var load = new CancellationTokenSource();
+        document.AllFilesLoad = load;
+        try
+        {
+            var (paths, _) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
+                load.Token);
+
+            // A type change can split one path into a deletion and an addition; the head side wins.
+            var changed = document.Files.Where(file => file.Change != FileChange.Deleted)
+                .GroupBy(file => file.Path, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            document.AllFiles = paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
+                .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+        }
+        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
+        {
+            document.AllFilesFailed = true;
+            if (_shownReview == document)
+            {
+                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
+                    : $"Couldn't list repository files: {OneLine(error.Message)}";
+                if (error is GitHubAuthException auth)
+                {
+                    ShowAuthExpired(auth.Host);
+                }
+            }
+        }
+        finally
+        {
+            if (document.AllFilesLoad == load)
+            {
+                document.AllFilesLoad = null;
+            }
+        }
+
+        if (_shownReview == document)
+        {
+            UpdateReviewFiles();
+            UpdateDiffStatus(document);
+        }
+    }
+
+    /// <summary>Shows a file the pull request doesn't change, read at the pull request head.</summary>
+    private async Task ShowUnchangedFileAsync(ReviewDocument document, ReviewBrowserItem page)
+    {
+        if (document.FileContents.TryGetValue(page.Path, out var cached))
+        {
+            Diff.SetBlocks([cached]);
+            return;
+        }
+
+        Diff.SetBlocks([]);
+        if (document.Diff is not { } diff || _workspace is not { } workspace)
+        {
+            return;
+        }
+
+        using var load = new CancellationTokenSource();
+        _fileLoad = load;
+        Status.Text = $"Loading {page.Path}...";
+        try
+        {
+            var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(workspace, diff, page.Path, load.Token),
+                load.Token);
+            SurfaceBlock block = text.Contains('\0') ? new ProseBlock(page.Path, "Binary file.")
+                : text.Length > WorkspaceFiles.MaximumFileBytes ? new ProseBlock(page.Path, "This file is too large to show.")
+                : new CodeBlock(page.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'));
+            document.FileContents[page.Path] = block;
+            if (_shownReview == document && document.ActivePage == page)
+            {
+                Diff.SetBlocks([block]);
+                UpdateDiffStatus(document);
+            }
+        }
+        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
+        {
+            if (_shownReview == document && document.ActivePage == page)
+            {
+                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
+                    : $"Couldn't load {page.Path}: {OneLine(error.Message)}";
+                if (error is GitHubAuthException auth)
+                {
+                    ShowAuthExpired(auth.Host);
+                }
+            }
+        }
+        finally
+        {
+            if (_fileLoad == load)
+            {
+                _fileLoad = null;
+            }
+        }
+    }
+
+    /// <summary>Stops loading an unchanged file's source when the reviewer navigates elsewhere.</summary>
+    private void CancelFileLoad()
+    {
+        var previous = _fileLoad;
+        _fileLoad = null;
+        previous?.Cancel();
+    }
+}

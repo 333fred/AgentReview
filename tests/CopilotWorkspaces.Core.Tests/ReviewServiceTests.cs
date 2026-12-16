@@ -138,5 +138,23 @@ public sealed class ReviewServiceTests
         CollectionAssert.AreEqual(new[] { new SyntaxSpan(1, 3, SyntaxKind.Type) }, spans[3]);
     }
 
+    [TestMethod]
+    public async Task RepositoryFilesFallBackToTheGitHubTreeWithoutLocalObjects()
+    {
+        const string head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["ls-tree", "-r", "--name-only", "-z", head]) => throw new CommandException("fatal: not a tree object"),
+            ("gh", ["api", "--hostname", "github.com", $"repos/org/main/git/trees/{head}?recursive=1"]) => Task.FromResult(
+                """{"tree":[{"path":"src","type":"tree"},{"path":"src/a.cs","type":"blob"},{"path":"lib","type":"commit"}],"truncated":true}"""),
+            _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
+        });
+
+        var (files, truncated) = await service.ListPullRequestFilesAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            new([], head, null, false, null), TestContext.CancellationToken);
+        CollectionAssert.AreEqual(new[] { "src/a.cs" }, files.ToArray());
+        Assert.IsTrue(truncated);
+    }
+
     public TestContext TestContext { get; set; } = null!;
 }

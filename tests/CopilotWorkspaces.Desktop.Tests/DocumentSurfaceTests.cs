@@ -624,7 +624,7 @@ public sealed class DocumentSurfaceTests
                 "repos/org/main/contents/src/app.txt?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) => "one\nnew\nthree\n",
             _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
         }));
-        var window = new ReviewWindow(null, service);
+        var window = new ReviewWindow(null, service, new WorkspaceStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.json")));
         try
         {
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
@@ -665,16 +665,22 @@ public sealed class DocumentSurfaceTests
                 return true;
             }
 
-            CollectionAssert.AreEqual(new[] { "Overview", "build/tool", "docs/logo.png", "src/app.txt" }, Labels());
-            Open(3);
+            CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src", "app.txt" }, Labels());
+            CollectionAssert.AreEqual(new[] { "", "▾", "M", "▾", "M", "▾", "M" },
+                browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Marker).ToArray());
+            Open(5);
+            CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src" }, Labels());
+            Assert.AreEqual("src", ((ReviewBrowserItem)browser.SelectedItem!).Path);
+            Open(5);
+            Open(6);
             var file = (DiffBlock)surface.Blocks.Single();
             Assert.IsTrue(file.IsWholeFile);
             CollectionAssert.AreEqual(new (string, int?, string, int?)[] { ("one", 1, "one", 1), ("old", 2, "new", 2), ("three", 3, "three", 3) },
                 file.Lines.Select(line => (line.Left, line.LeftNumber, line.Right, line.RightNumber)).ToArray());
             search.Text = "DOCS/";
             Pump();
-            CollectionAssert.AreEqual(new[] { "Overview", "docs/logo.png" }, Labels());
-            Open(1);
+            CollectionAssert.AreEqual(new[] { "Overview", "docs", "logo.png" }, Labels());
+            Open(2);
             Assert.AreEqual("docs/logo.png", surface.Blocks.Single().Title);
             Assert.AreEqual("Binary file changed.", surface.Blocks.Single().GetRow(0));
 

@@ -2,6 +2,8 @@ using System.Text;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
+public enum FileChange { Modified, Added, Deleted, Renamed, Copied }
+
 internal static class ReviewDiffPaths
 {
     public static string DisplayPath(DiffBlock block) => DisplayPath(block.Metadata) ?? block.Title;
@@ -40,6 +42,17 @@ internal static class ReviewDiffPaths
 
     public static string? SidePath(IReadOnlyList<string> metadata, bool right) =>
         StripSide(HeaderValue(metadata, right ? "+++ " : "--- "), right ? "b/" : "a/");
+
+    public static FileChange Change(DiffBlock block) =>
+        block.Metadata.Any(line => line.StartsWith("new file mode ", StringComparison.Ordinal)) ? FileChange.Added
+        : block.Metadata.Any(line => line.StartsWith("deleted file mode ", StringComparison.Ordinal)) ? FileChange.Deleted
+        : block.Metadata.Any(line => line.StartsWith("rename from ", StringComparison.Ordinal)) ? FileChange.Renamed
+        : block.Metadata.Any(line => line.StartsWith("copy from ", StringComparison.Ordinal)) ? FileChange.Copied
+        : FileChange.Modified;
+
+    /// <summary>The source path of a rename or copy.</summary>
+    public static string? OriginalPath(DiffBlock block) =>
+        HeaderValue(block.Metadata, "rename from ") ?? HeaderValue(block.Metadata, "copy from ");
 
     /// <summary>Describes a file change that has no text hunks to show.</summary>
     public static string EmptyChange(IReadOnlyList<string> metadata) =>

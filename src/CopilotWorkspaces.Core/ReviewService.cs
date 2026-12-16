@@ -153,7 +153,7 @@ public sealed class ReviewService(RunCommand run)
                 }
 
                 var patch = await run(worktree, "git",
-                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames",
+                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
                         "--src-prefix=a/", "--dst-prefix=b/", mergeBase, details.Head, "--"],
                     cancellationToken).ConfigureAwait(false);
                 return new(DiffProjection.Parse(patch, cancellationToken), details.Head, worktree, true, null);
@@ -194,6 +194,30 @@ public sealed class ReviewService(RunCommand run)
             ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.raw",
                 $"repos/{workspace.Repository[(slash + 1)..]}/contents/{encoded}?ref={diff.Head}"],
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Lists every file at the pull request head, from local objects when present and otherwise from GitHub.</summary>
+    internal async Task<(IReadOnlyList<string> Files, bool Truncated)> ListPullRequestFilesAsync(
+        ReviewWorkspace workspace, PullRequestDiff diff, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var listing = await run(diff.Worktree ?? workspace.Directory, "git",
+                ["ls-tree", "-r", "--name-only", "-z", diff.Head], cancellationToken).ConfigureAwait(false);
+            return (listing.Split('\0', StringSplitOptions.RemoveEmptyEntries), false);
+        }
+        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
+        {
+        }
+
+        var slash = workspace.Repository.IndexOf('/');
+        var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["api", "--hostname", workspace.Repository[..slash],
+                $"repos/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
+            cancellationToken).ConfigureAwait(false);
+        var tree = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree)
+            ?? throw new JsonException("GitHub returned no file tree.");
+        return (tree.Entries.Where(entry => entry.Type == "blob").Select(entry => entry.Path).ToArray(), tree.Truncated);
     }
 
     private static bool IsObjectId(string? value) =>
@@ -266,7 +290,16 @@ internal sealed record GitHubIssue(
 
 internal sealed record GitHubLabel([property: JsonPropertyName("name")] string Name);
 
+internal sealed record GitHubTree(
+    [property: JsonPropertyName("tree")] GitHubTreeEntry[] Entries,
+    [property: JsonPropertyName("truncated")] bool Truncated);
+
+internal sealed record GitHubTreeEntry(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("type")] string Type);
+
 [JsonSerializable(typeof(GitHubPullRequest[]))]
 [JsonSerializable(typeof(GitHubIssue[]))]
 [JsonSerializable(typeof(PullRequestDetails))]
+[JsonSerializable(typeof(GitHubTree))]
 internal sealed partial class GitHubJsonContext : JsonSerializerContext;

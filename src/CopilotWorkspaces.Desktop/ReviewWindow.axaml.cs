@@ -28,13 +28,14 @@ public sealed partial class ReviewWindow : Window
     {
     }
 
-    public ReviewWindow(string? checkout) : this(checkout, new ReviewService())
+    public ReviewWindow(string? checkout) : this(checkout, new ReviewService(), WorkspaceStore.CreateDefault())
     {
     }
 
-    internal ReviewWindow(string? checkout, ReviewService reviews)
+    internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceStore store)
     {
         _reviews = reviews;
+        _store = store;
         InitializeComponent();
         RepositoryName.TextChanged += (_, _) => UpdateRepositoryActions();
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
@@ -331,14 +332,15 @@ public sealed partial class ReviewWindow : Window
         {
             var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token);
             var files = DocumentComposition.Review(diff.Rows, token)
-                .Select(block => new ReviewBrowserItem(OneLine(ReviewDiffPaths.DisplayPath(block)), block))
-                .OrderBy(file => file.Label, StringComparer.Ordinal).ToArray();
+                .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
+                .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
             return (diff, files);
         }, token);
         token.ThrowIfCancellationRequested();
         document.Diff = diff;
         document.Files = files;
         UpdateReviewFiles();
+        _ = EnsureAllFilesAsync(document);
         UpdateRoslynButton();
         if (DiffPane.IsVisible)
         {
@@ -397,6 +399,8 @@ public sealed partial class ReviewWindow : Window
 
     private void ClearPullRequest()
     {
+        CancelFileLoad();
+        _shownReview?.AllFilesLoad?.Cancel();
         _shownReview = null;
         _showDiffHint = true;
         ReviewFiles.ItemsSource = null;
@@ -414,6 +418,8 @@ public sealed partial class ReviewWindow : Window
         DiffHint.IsVisible = false;
         ReviewBrowser.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
+        UpdateReviewBrowserHeading(document);
+        _ = EnsureAllFilesAsync(document);
         ReviewOverview.Display(document.Request, document.Details,
             _workspace?.Repository ?? "Pull request");
         UpdateReviewFiles();
@@ -422,7 +428,7 @@ public sealed partial class ReviewWindow : Window
 
     private void ReviewFileSearchChanged(object? sender, TextChangedEventArgs args) => UpdateReviewFiles();
 
-    private void UpdateReviewFiles()
+    private void UpdateReviewFiles(string? selectDirectory = null)
     {
         if (_shownReview is not { } document)
         {
@@ -431,11 +437,19 @@ public sealed partial class ReviewWindow : Window
 
         document.Filter = ReviewFileSearch.Text ?? "";
         var query = document.Filter.Trim();
-        var files = document.Files.Where(file => file.Label.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var source = document.ShowAllFiles ? document.AllFiles ?? [] : document.Files;
+        var files = source.Where(file => file.Path.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var rows = PathTree.Flatten(files.Select(file => file.Path).ToArray(), document.Collapsed,
+            expandAll: query.Length > 0);
+        var items = rows.Select(row => row.IsDirectory
+            ? ReviewBrowserItem.ForDirectory(row.Path, row.Name, row.Depth, row.IsExpanded)
+            : files[row.Item].InTree(row.Name, row.Depth));
         var hadFocus = ReviewFiles.IsKeyboardFocusWithin;
-        ReviewFiles.ItemsSource = new[] { ReviewDocument.Root }.Concat(files).ToArray();
-        ReviewFiles.SelectedItem = document.ActivePage.Block is null || files.Contains(document.ActivePage)
-            ? document.ActivePage : null;
+        var shown = new[] { ReviewBrowserItem.Overview }.Concat(items).ToArray();
+        ReviewFiles.ItemsSource = shown;
+        ReviewFiles.SelectedItem = selectDirectory is not null
+            ? shown.FirstOrDefault(item => item.IsDirectory && item.Path == selectDirectory)
+            : document.ActivePage.IsOverview || files.Contains(document.ActivePage) ? document.ActivePage : null;
         if (hadFocus)
         {
             FocusList(ReviewFiles);
@@ -443,7 +457,9 @@ public sealed partial class ReviewWindow : Window
 
         ReviewFilesHint.Text = document.FileLoadFailed ? "Couldn't load changed files."
             : document.Diff is null ? "Loading changed files..."
-            : document.Files.Length == 0 ? "No changed files."
+            : document.ShowAllFiles && document.AllFiles is null
+                ? document.AllFilesFailed ? "Couldn't load repository files." : "Loading repository files..."
+            : source.Length == 0 ? document.ShowAllFiles ? "No files." : "No changed files."
             : files.Length == 0 ? "No matching files." : "";
         ReviewFilesHint.IsVisible = ReviewFilesHint.Text.Length != 0;
     }
@@ -459,19 +475,82 @@ public sealed partial class ReviewWindow : Window
 
     private void OpenSelectedReviewPage()
     {
-        if (_shownReview is { } document && ReviewFiles.SelectedItem is ReviewBrowserItem page
-            && document.ActivePage != page)
+        if (_shownReview is not { } document || ReviewFiles.SelectedItem is not ReviewBrowserItem page)
+        {
+            return;
+        }
+
+        if (page.IsDirectory)
+        {
+            SetDirectoryExpanded(document, page, !page.IsExpanded);
+        }
+        else if (document.ActivePage != page)
         {
             document.ActivePage = page;
             DisplayReviewPage(document);
         }
     }
 
+    private void SetDirectoryExpanded(ReviewDocument document, ReviewBrowserItem directory, bool expanded)
+    {
+        // Filtering shows every match, so folding only applies to the unfiltered tree.
+        if (directory.IsExpanded == expanded || document.Filter.Trim().Length > 0)
+        {
+            return;
+        }
+
+        if (expanded)
+        {
+            document.Collapsed.Remove(directory.Path);
+        }
+        else
+        {
+            document.Collapsed.Add(directory.Path);
+        }
+
+        UpdateReviewFiles(selectDirectory: directory.Path);
+    }
+
+    /// <summary>Handles h/l in the file tree: collapse a directory or move to its parent, and expand a directory.</summary>
+    private bool MoveInReviewTree(bool expand)
+    {
+        if (_shownReview is not { } document || ReviewFiles.SelectedItem is not ReviewBrowserItem item
+            || item.IsOverview)
+        {
+            return false;
+        }
+
+        if (item.IsDirectory && item.IsExpanded != expand && document.Filter.Trim().Length == 0)
+        {
+            SetDirectoryExpanded(document, item, expand);
+            return true;
+        }
+
+        if (!expand && item.Depth > 0)
+        {
+            var items = ReviewFiles.Items.Cast<ReviewBrowserItem>().ToList();
+            var parent = items.Take(items.IndexOf(item)).LastOrDefault(row => row.IsDirectory && row.Depth == item.Depth - 1);
+            if (parent is not null)
+            {
+                ReviewFiles.SelectedItem = parent;
+                ReviewFiles.ScrollIntoView(parent);
+                FocusList(ReviewFiles);
+            }
+        }
+
+        return true;
+    }
+
     private void DisplayReviewPage(ReviewDocument document)
     {
+        CancelFileLoad();
         if (document.ActivePage.Block is { } block)
         {
             Diff.SetBlocks([block]);
+        }
+        else if (!document.ActivePage.IsOverview)
+        {
+            _ = ShowUnchangedFileAsync(document, document.ActivePage);
         }
 
         UpdatePullRequestView();
@@ -481,9 +560,9 @@ public sealed partial class ReviewWindow : Window
 
     private void UpdatePullRequestView()
     {
-        var showingOverview = DiffPane.IsVisible && _shownReview is { ActivePage.Block: null };
+        var showingOverview = DiffPane.IsVisible && _shownReview is { ActivePage.IsOverview: true };
         ReviewOverview.IsVisible = showingOverview;
-        DiffScroll.IsVisible = DiffPane.IsVisible && _shownReview is not { ActivePage.Block: null };
+        DiffScroll.IsVisible = DiffPane.IsVisible && _shownReview is not { ActivePage.IsOverview: true };
         DiffHint.IsVisible = DiffPane.IsVisible && _shownReview is null && _showDiffHint;
     }
 
@@ -538,7 +617,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         var origin = diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
-        var location = document.ActivePage.Block is null ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Label;
+        var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
         Status.Text = string.Join(" · ", new[] { origin, location, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
@@ -633,6 +712,30 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        if (list == ReviewFiles && args.KeyModifiers == KeyModifiers.None
+            && (args.Key is Key.H or Key.L
+                || (pendingZ && args.Key == Key.A && ReviewFiles.SelectedItem is ReviewBrowserItem { IsDirectory: true })))
+        {
+            if (args.Key == Key.A)
+            {
+                OpenSelectedReviewPage();
+                args.Handled = true;
+            }
+            else
+            {
+                args.Handled = MoveInReviewTree(expand: args.Key == Key.L);
+            }
+
+            return;
+        }
+
+        if (list == ReviewFiles && args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None)
+        {
+            _pendingZ = list;
+            args.Handled = true;
+            return;
+        }
+
         if (args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None && SectionExpander(list) is not null)
         {
             _pendingZ = list;
@@ -686,9 +789,14 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
     {
-        public static ReviewBrowserItem Root { get; } = new("Overview", null);
-        public ReviewBrowserItem ActivePage { get; set; } = Root;
+        public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
+        public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewBrowserItem[] Files { get; set; } = [];
+        public bool ShowAllFiles { get; set; }
+        public ReviewBrowserItem[]? AllFiles { get; set; }
+        public CancellationTokenSource? AllFilesLoad { get; set; }
+        public bool AllFilesFailed { get; set; }
+        public Dictionary<string, SurfaceBlock> FileContents { get; } = new(StringComparer.Ordinal);
         public PullRequestDiff? Diff { get; set; }
         public string Filter { get; set; } = "";
         public bool FileLoadFailed { get; set; }
@@ -708,5 +816,3 @@ public sealed partial class ReviewWindow : Window
         public CancellationTokenSource? Load { get; set; }
     }
 }
-
-public sealed record ReviewBrowserItem(string Label, DiffBlock? Block);

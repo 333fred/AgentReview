@@ -11,7 +11,7 @@ namespace CopilotWorkspaces.Desktop;
 
 public sealed partial class ReviewWindow
 {
-    private readonly WorkspaceStore _store = WorkspaceStore.CreateDefault();
+    private readonly WorkspaceStore _store;
     private readonly SessionCatalog _sessionCatalog = SessionCatalog.CreateDefault();
     private CancellationTokenSource? _sessionLoad;
     private ToggleButton? _pendingZExpander;
