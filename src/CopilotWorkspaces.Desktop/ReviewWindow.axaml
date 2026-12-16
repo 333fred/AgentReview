@@ -157,8 +157,26 @@
     </Style>
     <Style Selector="ToggleButton.view:checked /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="{StaticResource Base01}" />
-      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
       <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
+
+    <Style Selector="Thumb.splitter">
+      <Setter Property="Width" Value="6" />
+      <Setter Property="HorizontalAlignment" Value="Right" />
+      <Setter Property="Margin" Value="0,0,-3,0" />
+      <Setter Property="ZIndex" Value="1" />
+      <Setter Property="Cursor" Value="SizeWestEast" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="Transparent">
+            <Border x:Name="PART_Line" Width="2" HorizontalAlignment="Center" Background="Transparent" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Thumb.splitter:pointerover /template/ Border#PART_Line">
+      <Setter Property="Background" Value="{StaticResource Blue}" />
     </Style>
 
     <Style Selector="ProgressBar.loading">
@@ -363,6 +381,9 @@
         </Grid>
       </Border>
 
+      <Thumb x:Name="SidebarSplitter" Classes="splitter" Grid.Column="1" DragDelta="ResizeSidebar" IsVisible="False"
+             ToolTip.Tip="Drag to resize the sidebar" />
+
       <!-- Main content -->
       <Grid Grid.Column="2" x:Name="ReviewPage">
         <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
@@ -453,6 +474,8 @@
                              TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                 </Grid>
               </Border>
+              <Thumb x:Name="ReviewBrowserSplitter" Classes="splitter" DragDelta="ResizeReviewBrowser" IsVisible="False"
+                     ToolTip.Tip="Drag to resize the file browser" />
               <Panel Grid.Column="1">
                 <editor:ReviewOverviewView x:Name="ReviewOverview" />
                 <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"

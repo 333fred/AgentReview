@@ -690,6 +690,16 @@ public sealed class DocumentSurfaceTests
             Assert.IsTrue(surface.ShowWhitespace);
             Toggle("InlineToggle");
             Assert.IsFalse(file.IsInline);
+            var browserPane = window.FindControl<Border>("ReviewBrowser")!;
+            var splitter = window.FindControl<Avalonia.Controls.Primitives.Thumb>("ReviewBrowserSplitter")!;
+            Assert.IsTrue(splitter.IsVisible);
+            var width = browserPane.Width;
+            splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Avalonia.Controls.Primitives.Thumb.DragDeltaEvent, Vector = new(40, 0) });
+            Assert.AreEqual(width + 40, browserPane.Width);
+            splitter.RaiseEvent(new VectorEventArgs { RoutedEvent = Avalonia.Controls.Primitives.Thumb.DragDeltaEvent, Vector = new(-10_000, 0) });
+            Assert.AreEqual(ReviewWindow.MinimumPaneWidth, browserPane.Width);
+            Assert.AreEqual(600, ReviewWindow.ClampPaneWidth(500, 10_000, 1200, 0.5));
+            Assert.AreEqual(ReviewWindow.MinimumPaneWidth, ReviewWindow.ClampPaneWidth(200, 0, 200, 0.5));
             search.Text = "DOCS/";
             Pump();
             CollectionAssert.AreEqual(new[] { "Overview", "docs", "logo.png" }, Labels());

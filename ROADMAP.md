@@ -31,7 +31,7 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 
 ### Window layout
 
-- [ ] Support resizable windows.
+- [x] Support resizable windows. Drag the right edge of the workspace sidebar or file browser to resize it.
 
 ### Review comments
 

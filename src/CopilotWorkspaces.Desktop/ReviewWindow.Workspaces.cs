@@ -108,7 +108,7 @@ public sealed partial class ReviewWindow
     private void ToggleSidebar(object? sender, RoutedEventArgs args) => UpdateSidebarVisibility();
 
     private void UpdateSidebarVisibility() =>
-        Sidebar.IsVisible = !SettingsPage.IsVisible && _activeWorkspace is not null && SidebarToggle.IsChecked == true;
+        Sidebar.IsVisible = SidebarSplitter.IsVisible = !SettingsPage.IsVisible && _activeWorkspace is not null && SidebarToggle.IsChecked == true;
 
     private void SectionToggled(object? sender, RoutedEventArgs args) => UpdateSections();
 

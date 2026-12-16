@@ -405,7 +405,7 @@ public sealed partial class ReviewWindow : Window
         _showDiffHint = true;
         ReviewFiles.ItemsSource = null;
         ReviewFileSearch.Text = "";
-        ReviewBrowser.IsVisible = false;
+        ReviewBrowser.IsVisible = ReviewBrowserSplitter.IsVisible = false;
         ReviewOverview.IsVisible = false;
         DiffScroll.IsVisible = true;
     }
@@ -416,7 +416,7 @@ public sealed partial class ReviewWindow : Window
         _showDiffHint = false;
         DiffTitle.Text = document.Title;
         DiffHint.IsVisible = false;
-        ReviewBrowser.IsVisible = true;
+        ReviewBrowser.IsVisible = ReviewBrowserSplitter.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
         UpdateReviewBrowserHeading(document);
         _ = EnsureAllFilesAsync(document);

@@ -30,7 +30,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private static readonly IBrush UserIslandBrush = Brush.Parse("#354252");
     private static readonly IBrush ForegroundBrush = Brush.Parse("#C0C5CE");
     private static readonly IBrush MutedBrush = Brush.Parse("#65737E");
-    private static readonly IBrush ChangedGutterBrush = Brush.Parse("#A3ADB7");
+    private static readonly IBrush ChangedGutterBrush = Brush.Parse("#A7ADBA");
     private static readonly IBrush AccentBrush = Brush.Parse("#8FA1B3");
     private static readonly IBrush SelectionBrush = Brush.Parse("#3F5570");
     private static readonly IBrush AddedBrush = Brush.Parse("#304038");
