@@ -140,14 +140,14 @@ public sealed partial class ReviewWindow
 
     private void ReloadAfterSignIn()
     {
-        if (_activeWorkspace is not { Directory: { } directory })
+        if (_activeWorkspace is not { } shown)
         {
             return;
         }
 
         if (_workspace is null)
         {
-            _ = LoadCheckoutAsync(directory);
+            _ = LoadPrimaryAsync(shown);
         }
         else
         {

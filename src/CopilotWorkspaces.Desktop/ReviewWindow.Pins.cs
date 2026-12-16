@@ -19,8 +19,8 @@ public sealed partial class ReviewWindow
     private WorkspaceRecord? ShownWorkspaceRecord =>
         _activeWorkspace is { } shown ? _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id) : null;
 
-    private int[] PinnedNumbers(WorkspaceItemKind kind) =>
-        ShownWorkspaceRecord is { } workspace && _activeWorkspace?.Repository?.Id is { } repository
+    private int[] PinnedNumbers(WorkspaceItemKind kind, Guid repository) =>
+        ShownWorkspaceRecord is { } workspace
             ? [.. workspace.Items.Where(item => item.Kind == kind && item.RepositoryId == repository)
                 .Select(item => item.Number!.Value)]
             : [];
@@ -29,31 +29,35 @@ public sealed partial class ReviewWindow
         ? [.. workspace.Items.Where(item => item.Kind == WorkspaceItemKind.Session).Select(item => item.SessionId!)]
         : [];
 
-    private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace) =>
-        ComposePinned(workspace, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
+    private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
+        ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
             request => request with { IsPinned = true },
-            number => new PullRequest(number, $"Loading pull request #{number}...", "…", false) { IsPinned = true },
-            number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false) { IsPinned = true },
+            number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
+                { IsPinned = true, Repository = workspace.Repository },
+            number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)
+                { IsPinned = true, Repository = workspace.Repository },
             (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token));
 
-    private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace) =>
-        ComposePinned(workspace, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
+    private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, Guid? repository) =>
+        ComposePinned(workspace, repository, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
             issue => issue with { IsPinned = true },
-            number => new Issue(number, $"Loading issue #{number}...", "…", []) { IsPinned = true },
-            number => new Issue(number, $"Couldn't load issue #{number}", "…", []) { IsPinned = true },
+            number => new Issue(number, $"Loading issue #{number}...", "…", [])
+                { IsPinned = true, Repository = workspace.Repository },
+            number => new Issue(number, $"Couldn't load issue #{number}", "…", [])
+                { IsPinned = true, Repository = workspace.Repository },
             (review, number, token) => _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token));
 
-    /// <summary>Lists pinned items in workspace order, then the listed items that aren't pinned.</summary>
-    private List<T> ComposePinned<T>(ReviewWorkspace workspace, IReadOnlyList<T> listed, WorkspaceItemKind kind,
-        Func<T, int> number, Func<T, T> pin, Func<int, T> loading, Func<int, T> failed,
+    /// <summary>Lists a repository's pinned items in workspace order, then its listed items that aren't pinned.</summary>
+    private List<T> ComposePinned<T>(ReviewWorkspace workspace, Guid? repositoryId, IReadOnlyList<T> listed,
+        WorkspaceItemKind kind, Func<T, int> number, Func<T, T> pin, Func<int, T> loading, Func<int, T> failed,
         Func<ReviewWorkspace, int, CancellationToken, Task<T>> load) where T : class
     {
-        if (_activeWorkspace?.Repository?.Id is not { } repository)
+        if (repositoryId is not { } repository)
         {
             return [.. listed];
         }
 
-        var pinned = PinnedNumbers(kind);
+        var pinned = PinnedNumbers(kind, repository);
         var byNumber = listed.ToDictionary(number);
         var missing = new List<int>();
         var items = new List<T>(listed.Count + pinned.Length);
@@ -107,15 +111,15 @@ public sealed partial class ReviewWindow
             _pinnedDetails[(repository, kind, number)] = item;
         }
 
-        if (_workspace is { } current && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory))
+        if (_activeWorkspace?.Repository?.Id == repository || _otherReviews.ContainsKey(repository))
         {
             if (kind == WorkspaceItemKind.PullRequest)
             {
-                DisplayRequests(current);
+                DisplayRequests(_workspace);
             }
             else
             {
-                DisplayIssues(current);
+                DisplayIssues(_workspace);
             }
         }
     }
@@ -151,15 +155,14 @@ public sealed partial class ReviewWindow
 
     internal ItemTarget? DescribeItem(object item)
     {
-        var repository = _activeWorkspace?.Repository?.Id;
         return item switch
         {
-            PullRequest request when repository is { } id => new(WorkspaceItem.ForPullRequest(id, request.Number), id,
-                $"pull request #{request.Number}", request.Title),
-            Issue issue when repository is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
+            PullRequest request when RepositoryIdFor(request.Repository) is { } id => new(
+                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
+            Issue issue when RepositoryIdFor(issue.Repository) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
                 $"issue #{issue.Number}", issue.Title),
-            CopilotSession session => new(WorkspaceItem.ForSession(session.Id, repository), repository, session.Title,
-                session.Title),
+            CopilotSession session when SessionRepository(session) is var repository => new(
+                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),
             RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title),
             _ => null,
         };
@@ -299,9 +302,10 @@ public sealed partial class ReviewWindow
 
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
         if (updated is not null && updated.Id == workspaceId
-            && !WorkspaceStore.PathComparer.Equals(previouslyShown!.Directory, updated.Directory))
+            && (previouslyShown!.Repository?.Id != updated.Repository?.Id
+                || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
         {
-            // The previous entry stays active until the switch, so the switch sees the checkout change and reloads.
+            // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
             _activeWorkspace = previouslyShown;
             await SwitchWorkspaceAsync(updated);
         }
@@ -325,13 +329,19 @@ public sealed partial class ReviewWindow
 
     private void RefreshShownItems()
     {
-        if (_workspace is { } review)
+        if (_activeWorkspace?.Repository is null)
         {
-            DisplayRequests(review);
-            DisplayIssues(review);
+            return;
         }
 
+        LoadOtherRepositories();
+        DisplayRequests(_workspace);
+        DisplayIssues(_workspace);
         DisplaySessions();
+        if (_activeWorkspace is not null && !SessionRoots().SequenceEqual(_sessionRoots, WorkspaceStore.PathComparer))
+        {
+            _ = LoadSessionsAsync(SessionRoots());
+        }
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>

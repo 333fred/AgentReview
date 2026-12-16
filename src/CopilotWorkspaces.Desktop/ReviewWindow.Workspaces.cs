@@ -158,7 +158,7 @@ public sealed partial class ReviewWindow
     {
         if (list.SelectedIndex < 0 && list.ItemCount > 0)
         {
-            list.SelectedIndex = 0;
+            list.SelectedIndex = SelectableIndex(list, 0, 1);
         }
 
         if (list.SelectedIndex >= 0)
@@ -194,16 +194,18 @@ public sealed partial class ReviewWindow
 
     private async void RefreshSessions(object? sender, RoutedEventArgs args)
     {
-        if (_activeWorkspace?.Directory is { } directory)
+        if (_activeWorkspace is not null)
         {
-            await LoadSessionsAsync(directory);
+            await LoadSessionsAsync(SessionRoots());
         }
     }
 
-    private async Task LoadSessionsAsync(string directory)
+    /// <summary>Lists the sessions that ran in the given checkouts or their worktrees, and the pinned sessions.</summary>
+    private async Task LoadSessionsAsync(IReadOnlyList<string> directories)
     {
         var previous = _sessionLoad;
         previous?.Cancel();
+        _sessionRoots = directories;
         var pinned = PinnedSessionIds().ToHashSet(StringComparer.Ordinal);
         using var load = new CancellationTokenSource();
         _sessionLoad = load;
@@ -214,23 +216,40 @@ public sealed partial class ReviewWindow
         SessionsHint.IsVisible = true;
         try
         {
-            var sessions = await Task.Run(async () =>
+            var repositories = directories.ToDictionary(directory => directory,
+                directory => _catalog.FindRepositoryByPath(directory)?.Id, WorkspaceStore.PathComparer);
+            var (sessions, rootRepositories) = await Task.Run(async () =>
             {
-                IReadOnlyCollection<string> roots;
-                try
+                var roots = new Dictionary<string, Guid?>(WorkspaceStore.PathComparer);
+                foreach (var directory in directories)
                 {
-                    roots = [directory, .. await _reviews.ListWorktreesAsync(directory, load.Token)];
-                }
-                catch (CommandException)
-                {
-                    roots = [directory];
+                    roots[directory] = repositories[directory];
+                    try
+                    {
+                        foreach (var worktree in await _reviews.ListWorktreesAsync(directory, load.Token))
+                        {
+                            roots.TryAdd(worktree, repositories[directory]);
+                        }
+                    }
+                    catch (CommandException)
+                    {
+                    }
                 }
 
-                return await _sessionCatalog.ListAsync(roots, load.Token, pinned);
+                return (await _sessionCatalog.ListAsync(roots.Keys, load.Token, pinned), roots);
             }, load.Token);
             if (_sessionLoad != load)
             {
                 return;
+            }
+
+            _sessionRootRepositories.Clear();
+            foreach (var (root, repository) in rootRepositories)
+            {
+                if (repository is { } id)
+                {
+                    _sessionRootRepositories[root] = id;
+                }
             }
 
             _listedSessions = sessions;

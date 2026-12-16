@@ -869,8 +869,10 @@ public sealed class DocumentSurfaceTests
             Assert.AreEqual("github.com/org/main", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
 
             rail.SelectedIndex = 1;
-            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs");
-            StringAssert.Contains(window.FindControl<TextBlock>("RequestsHint")!.Text, "local checkout");
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs · no local checkout");
+            Assert.AreEqual("GITHUB", window.FindControl<TextBlock>("RemoteBadge")!.Text,
+                "A repository without a checkout is listed from GitHub.");
+            Assert.AreEqual("No open pull requests.", window.FindControl<TextBlock>("RequestsHint")!.Text);
 
             var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
             settings.SelectedIndex = 1;
@@ -1018,6 +1020,88 @@ public sealed class DocumentSurfaceTests
             using var store = new WorkspaceCatalogStore(database);
             return store.Load();
         }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task EachRepositoryInAWorkspaceGetsItsOwnGroup() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-groups");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both", [
+            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["worktree", ..]) => Task.FromResult(""),
+            ("gh", ["pr", "list", "--repo", "github.com/org/main", ..]) =>
+                Task.FromResult("""[{"number":1,"title":"Main one","author":{"login":"a"},"isDraft":false}]"""),
+            ("gh", ["pr", "list", "--repo", "github.com/org/docs", ..]) =>
+                Task.FromResult("""
+                    [{"number":8,"title":"Docs pinned","author":{"login":"b"},"isDraft":false},
+                     {"number":9,"title":"Docs open","author":{"login":"c"},"isDraft":false}]
+                    """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException(
+                $"Not in this fixture: {Record(program, args)}")),
+        });
+
+        string Record(string program, IReadOnlyList<string> args)
+        {
+            var command = $"{program} {string.Join(' ', args)}";
+            commands.Enqueue(command);
+            return command;
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("Requests")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Count() == 3);
+            CollectionAssert.AreEqual(new[] { "org/main", "#1", "org/docs", "#8", "#9" },
+                requests.Items.Cast<object>().Select(row => row switch
+                {
+                    RepositoryHeading heading => heading.Title,
+                    PullRequest request => $"#{request.Number}",
+                    _ => "?",
+                }).ToArray());
+            Assert.IsTrue(requests.Items.OfType<PullRequest>().Single(request => request.Number == 8).IsPinned,
+                "Pins match the repository they were made in.");
+            Assert.AreEqual("3", window.FindControl<TextBlock>("RequestsCount")!.Text);
+
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("RequestsExpander")!,
+                () => requests.ContainerFromIndex(0) is not null);
+            Assert.IsFalse(requests.ContainerFromIndex(0)!.IsEnabled, "Headings can't be selected.");
+            requests.SelectedIndex = 1;
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
+            Assert.AreEqual(8, (requests.SelectedItem as PullRequest)?.Number, "j skips the heading between repositories.");
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
+            await WaitFor(() => commands.Any(command => command.StartsWith("gh pr view 8 --repo github.com/org/docs", StringComparison.Ordinal)));
+
+            var nine = window.DescribeItem(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9))!;
+            Assert.AreEqual(docs.Id, nine.Repository);
+            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9));
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(docs.Id, saved.Load().Workspaces.Single().Items[^1].RepositoryId);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
     }, TestContext.CancellationToken);
 
     [TestMethod]

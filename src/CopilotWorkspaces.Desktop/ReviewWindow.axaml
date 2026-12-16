@@ -75,6 +75,15 @@
       <Setter Property="Margin" Value="0,1" />
       <Setter Property="CornerRadius" Value="6" />
     </Style>
+    <Style Selector="ListBox.side ListBoxItem:disabled">
+      <Setter Property="Padding" Value="10,8,10,2" />
+    </Style>
+    <Style Selector="TextBlock.repositoryHeading">
+      <Setter Property="Foreground" Value="{StaticResource Cyan}" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
     <Style Selector="ListBox.side ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="{StaticResource CursorLine}" />
     </Style>
@@ -286,7 +295,10 @@
                   <ListBox.ItemsPanel>
                     <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
-                  <ListBox.ItemTemplate>
+                  <ListBox.DataTemplates>
+                    <DataTemplate x:DataType="desktop:RepositoryHeading">
+                      <TextBlock Text="{Binding Title}" Classes="repositoryHeading" ToolTip.Tip="{Binding Detail}" />
+                    </DataTemplate>
                     <DataTemplate x:DataType="core:Issue">
                       <Grid ColumnDefinitions="Auto,*" Background="Transparent">
                         <Grid.ContextMenu>
@@ -302,7 +314,7 @@
                         </StackPanel>
                       </Grid>
                     </DataTemplate>
-                  </ListBox.ItemTemplate>
+                  </ListBox.DataTemplates>
                 </ListBox>
                 <TextBlock x:Name="IssuesHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
                            Margin="12,4" IsHitTestVisible="False" Text="Loading issues..." />
@@ -332,7 +344,10 @@
                   <ListBox.ItemsPanel>
                     <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
-                  <ListBox.ItemTemplate>
+                  <ListBox.DataTemplates>
+                    <DataTemplate x:DataType="desktop:RepositoryHeading">
+                      <TextBlock Text="{Binding Title}" Classes="repositoryHeading" ToolTip.Tip="{Binding Detail}" />
+                    </DataTemplate>
                     <DataTemplate x:DataType="core:PullRequest">
                       <Grid ColumnDefinitions="Auto,*" Background="Transparent">
                         <Grid.ContextMenu>
@@ -348,7 +363,7 @@
                         </StackPanel>
                       </Grid>
                     </DataTemplate>
-                  </ListBox.ItemTemplate>
+                  </ListBox.DataTemplates>
                 </ListBox>
                 <TextBlock x:Name="RequestsHint" Classes="muted" FontSize="12" TextWrapping="Wrap"
                            Margin="12,4" IsHitTestVisible="False" Text="Loading pull requests..." />
