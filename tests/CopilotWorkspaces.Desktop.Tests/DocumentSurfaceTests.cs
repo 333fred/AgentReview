@@ -1094,6 +1094,38 @@ public sealed class DocumentSurfaceTests
             await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9));
             using var saved = new WorkspaceCatalogStore(database);
             Assert.AreEqual(docs.Id, saved.Load().Workspaces.Single().Items[^1].RepositoryId);
+
+            requests.SelectedItem = requests.Items.OfType<PullRequest>().Single(request => request.Number == 9);
+            requests.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Shift, Source = requests,
+            });
+            await WaitFor(() => Order() == "1,9,8");
+            Assert.AreEqual(9, (requests.SelectedItem as PullRequest)?.Number, "The moved item stays selected.");
+            requests.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Shift, Source = requests,
+            });
+            Assert.AreEqual("1,9,8", Order(), "Pinned items don't move past their repository's heading.");
+
+            Point Center(int index)
+            {
+                var row = requests.ContainerFromIndex(index)!;
+                return row.TranslatePoint(new Point(20, row.Bounds.Height / 4), window)!.Value;
+            }
+
+            var from = Center(4);
+            var to = Center(3);
+            window.MouseDown(from, MouseButton.Left);
+            window.MouseMove(from + new Point(0, -8));
+            window.MouseMove(to);
+            window.MouseUp(to, MouseButton.Left);
+            await WaitFor(() => Order() == "1,8,9");
+            using var reordered = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new int?[] { null, null, 8, 9 },
+                reordered.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+
+            string Order() => string.Join(',', requests.Items.OfType<PullRequest>().Select(request => request.Number));
         }
         finally
         {

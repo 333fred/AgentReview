@@ -174,6 +174,22 @@ public sealed partial class ReviewWindow
         list.Focus(NavigationMethod.Directional);
     }
 
+    /// <summary>Puts keyboard focus back on a list whose items were replaced, without changing its selection.</summary>
+    private static void RestoreFocus(ListBox list)
+    {
+        if (list.SelectedIndex >= 0)
+        {
+            list.ScrollIntoView(list.SelectedIndex);
+            if (list.ContainerFromIndex(list.SelectedIndex) is { } container)
+            {
+                container.Focus(NavigationMethod.Directional);
+                return;
+            }
+        }
+
+        list.Focus(NavigationMethod.Directional);
+    }
+
     private void FocusSidebar()
     {
         SidebarToggle.IsChecked = true;

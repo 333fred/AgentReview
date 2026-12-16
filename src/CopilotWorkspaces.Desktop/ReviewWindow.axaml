@@ -78,6 +78,14 @@
     <Style Selector="ListBox.side ListBoxItem:disabled">
       <Setter Property="Padding" Value="10,8,10,2" />
     </Style>
+    <Style Selector="ListBox.side ListBoxItem.dropBefore">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,2,0,0" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem.dropAfter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
     <Style Selector="TextBlock.repositoryHeading">
       <Setter Property="Foreground" Value="{StaticResource Cyan}" />
       <Setter Property="FontSize" Value="11.5" />
@@ -293,7 +301,7 @@
               <Panel x:Name="IssuesBody" Grid.Row="1" IsVisible="False">
                 <ListBox x:Name="Issues" Classes="side" AutomationProperties.Name="Open issues">
                   <ListBox.ItemsPanel>
-                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                    <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
                   <ListBox.DataTemplates>
                     <DataTemplate x:DataType="desktop:RepositoryHeading">
@@ -342,7 +350,7 @@
                 <ListBox x:Name="Requests" Classes="side" Tapped="RequestTapped"
                          AutomationProperties.Name="Open pull requests">
                   <ListBox.ItemsPanel>
-                    <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+                    <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
                   <ListBox.DataTemplates>
                     <DataTemplate x:DataType="desktop:RepositoryHeading">
@@ -561,7 +569,7 @@
                          VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                          AutomationProperties.LiveSetting="Polite" />
               <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
-                         Text="j/k move · gg/G jump · za fold · p pin · C-h/C-l pane · C-b sidebar" />
+                         Text="j/k move · gg/G jump · za fold · p pin · J/K reorder · C-h/C-l pane · C-b sidebar" />
             </Grid>
           </Border>
         </Grid>

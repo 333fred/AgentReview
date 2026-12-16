@@ -70,7 +70,8 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Give each repository in a workspace its own group in the pull request and issue sections, with its pinned items and open lists loaded from that repository's checkout or remote. Sessions come from every checkout.
 - [x] Allow empty workspaces.
 - [x] Allow workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
-- [ ] Order items by drag and drop, and persist the order.
+- [x] Order pinned items within their group by dragging or with Shift+J/K, and persist the order.
+- [ ] Reorder workspaces in the rail by dragging. The catalog already supports moving a workspace.
 - [x] Show where else an item appears ("also in: …") so shared items stay discoverable.
 
 ### Phase 4: item state

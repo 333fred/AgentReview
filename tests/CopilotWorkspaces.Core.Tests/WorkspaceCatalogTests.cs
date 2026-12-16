@@ -206,6 +206,37 @@ public sealed class WorkspaceCatalogTests
     }
 
     [TestMethod]
+    public void MovedItemsAndWorkspacesKeepTheirOrderAcrossSaves()
+    {
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs"));
+        var one = WorkspaceItem.ForPullRequest(repository.Id, 1);
+        var two = WorkspaceItem.ForPullRequest(repository.Id, 2);
+        var three = WorkspaceItem.ForPullRequest(repository.Id, 3);
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", [WorkspaceItem.ForRepository(repository.Id), one, two, three]);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        catalog = catalog.AddWorkspace(first).AddWorkspace(second);
+        var before = catalog;
+        catalog = catalog.MoveItem(first.Id, three.Id, one.Id, after: false).MoveItem(first.Id, one.Id, two.Id, after: true)
+            .MoveWorkspace(second.Id, first.Id, after: false);
+
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "catalog.db");
+        using (var store = new WorkspaceCatalogStore(path))
+        {
+            store.Load();
+            store.Save(before);
+            store.Save(catalog);
+        }
+
+        using var reopened = new WorkspaceCatalogStore(path);
+        var loaded = reopened.Load();
+        CollectionAssert.AreEqual(new[] { "Second", "First" }, loaded.Workspaces.Select(workspace => workspace.Name).ToArray());
+        CollectionAssert.AreEqual(new int?[] { null, 3, 2, 1 }, loaded.Workspaces[1].Items.Select(item => item.Number).ToArray());
+        Assert.ThrowsExactly<ArgumentException>(() => catalog.MoveItem(first.Id, one.Id, one.Id, after: true));
+    }
+
+    [TestMethod]
     public void RemovingARepositoryRemovesItsItemsButKeepsSessions()
     {
         var (catalog, removed) = WorkspaceCatalog.Empty.AddRepository(

@@ -52,6 +52,11 @@ public sealed partial class ReviewWindow : Window
             list.ContainerPrepared += (_, args) => args.Container.IsEnabled = list.Items[args.Index] is not RepositoryHeading;
         }
 
+        foreach (var list in (ListBox[])[Requests, Issues, Sessions])
+        {
+            RegisterItemDrag(list);
+        }
+
         Diff.StatusChanged += message => Status.Text = message;
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
@@ -341,11 +346,16 @@ public sealed partial class ReviewWindow : Window
     private void DisplayRequests(ReviewWorkspace? workspace)
     {
         var selected = Requests.SelectedItem as PullRequest;
+        var focused = Requests.IsKeyboardFocusWithin;
         var rows = ComposeSections(workspace, ComposeRequests);
         var count = rows.Count(row => row is PullRequest);
         Requests.ItemsSource = rows;
         Requests.SelectedItem = rows.OfType<PullRequest>().FirstOrDefault(request =>
             request.Number == selected?.Number && request.Repository == selected.Repository);
+        if (focused)
+        {
+            RestoreFocus(Requests);
+        }
         RequestsCount.Text = CountText(count);
         if (workspace is not null)
         {
@@ -358,11 +368,16 @@ public sealed partial class ReviewWindow : Window
     private void DisplayIssues(ReviewWorkspace? workspace)
     {
         var selected = Issues.SelectedItem as Issue;
+        var focused = Issues.IsKeyboardFocusWithin;
         var rows = ComposeSections(workspace, ComposeIssues);
         var count = rows.Count(row => row is Issue);
         Issues.ItemsSource = rows;
         Issues.SelectedItem = rows.OfType<Issue>().FirstOrDefault(issue =>
             issue.Number == selected?.Number && issue.Repository == selected.Repository);
+        if (focused)
+        {
+            RestoreFocus(Issues);
+        }
         IssuesCount.Text = CountText(count);
         if (workspace is not null)
         {
@@ -934,6 +949,14 @@ public sealed partial class ReviewWindow : Window
         if (args.Key == Key.P && args.KeyModifiers == KeyModifiers.None && TogglePinnedFromKey(list))
         {
             args.Handled = true;
+            return;
+        }
+
+        if ((args.Key is Key.J or Key.K) && args.KeyModifiers == KeyModifiers.Shift && SectionExpander(list) is not null
+            && IsPinned(list.SelectedItem))
+        {
+            args.Handled = true;
+            await MovePinnedAsync(list, list.SelectedItem!, args.Key == Key.J ? 1 : -1);
             return;
         }
 

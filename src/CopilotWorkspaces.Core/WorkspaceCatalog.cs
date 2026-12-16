@@ -140,6 +140,37 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog RemoveItem(Guid workspace, Guid item) => UpdateWorkspace(workspace, record =>
         record with { Items = [.. record.Items.Where(existing => existing.Id != item)] });
 
+    /// <summary>Moves an item to just before or after another item of the same workspace.</summary>
+    public WorkspaceCatalog MoveItem(Guid workspace, Guid item, Guid target, bool after) => UpdateWorkspace(workspace, record =>
+    {
+        var moving = record.Items.FirstOrDefault(existing => existing.Id == item)
+            ?? throw new ArgumentException("The item isn't in the workspace.", nameof(item));
+        var rest = record.Items.Where(existing => existing.Id != item).ToList();
+        var index = rest.FindIndex(existing => existing.Id == target);
+        if (index < 0)
+        {
+            throw new ArgumentException("The target isn't another item of the workspace.", nameof(target));
+        }
+
+        rest.Insert(after ? index + 1 : index, moving);
+        return record with { Items = [.. rest] };
+    });
+
+    public WorkspaceCatalog MoveWorkspace(Guid workspace, Guid target, bool after)
+    {
+        var moving = Workspaces.FirstOrDefault(existing => existing.Id == workspace)
+            ?? throw new ArgumentException("The workspace isn't in the catalog.", nameof(workspace));
+        var rest = Workspaces.Where(existing => existing.Id != workspace).ToList();
+        var index = rest.FindIndex(existing => existing.Id == target);
+        if (index < 0)
+        {
+            throw new ArgumentException("The target isn't another workspace.", nameof(target));
+        }
+
+        rest.Insert(after ? index + 1 : index, moving);
+        return this with { Workspaces = [.. rest] };
+    }
+
     public WorkspaceCatalog RemoveWorkspace(Guid id) =>
         this with { Workspaces = [.. Workspaces.Where(workspace => workspace.Id != id)] };
 

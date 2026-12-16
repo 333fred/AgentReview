@@ -136,6 +136,7 @@ public sealed partial class ReviewWindow
     private void DisplaySessions()
     {
         var selected = (Sessions.SelectedItem as CopilotSession)?.Id;
+        var focused = Sessions.IsKeyboardFocusWithin;
         var pinned = PinnedSessionIds();
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
         CopilotSession[] sessions =
@@ -145,6 +146,10 @@ public sealed partial class ReviewWindow
         ];
         Sessions.ItemsSource = sessions;
         Sessions.SelectedItem = sessions.FirstOrDefault(session => session.Id == selected);
+        if (focused)
+        {
+            RestoreFocus(Sessions);
+        }
         SessionsCount.Text = sessions.Length.ToString(System.Globalization.CultureInfo.CurrentCulture);
         SessionsHint.Text = "No Copilot sessions have run in this workspace yet.";
         SessionsHint.IsVisible = sessions.Length == 0;
