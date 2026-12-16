@@ -76,7 +76,8 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 
 ### Phase 4: item state
 
-- [ ] Persist per-item review state: last-viewed iteration, file viewed markers, and local thread states. Store each in its own table with targeted statements, not through whole-catalog saves.
+- [x] Persist per-pull-request review state in a separate SQLite database keyed by the PR's GitHub identity, with targeted upserts. It records the head of the last visit, so iterations pushed since then are highlighted, and files marked viewed with `v`. A file stays viewed until its whole-PR patch changes, ignoring blob ids and line numbers so merging the base branch doesn't reset it.
+- [ ] Persist local review thread states alongside, once threads render (see the comments work above).
 - [ ] Cache PR and issue metadata per repository for fast startup, and refresh it in the background.
 - [ ] Link sessions to the PRs and issues they touch when the session's metadata identifies them.
 

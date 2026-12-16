@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Media;
 using CopilotWorkspaces.Desktop.Editor;
@@ -5,8 +6,10 @@ using CopilotWorkspaces.Desktop.Editor;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>A row in the review browser: the overview, a directory, or a file.</summary>
-public sealed class ReviewBrowserItem
+public sealed class ReviewBrowserItem : INotifyPropertyChanged
 {
+    private bool _isViewed;
+
     private static readonly IBrush AddedBrush = Brush.Parse("#A3BE8C");
     private static readonly IBrush DeletedBrush = Brush.Parse("#BF616A");
     private static readonly IBrush ModifiedBrush = Brush.Parse("#EBCB8B");
@@ -78,7 +81,24 @@ public sealed class ReviewBrowserItem
     };
 
     public bool IsDimmed => Change is null && !IsDirectory && !IsOverview;
-    public double LabelOpacity => IsDimmed ? 0.75 : 1;
+    public double LabelOpacity => IsViewed ? 0.55 : IsDimmed ? 0.75 : 1;
+
+    /// <summary>Whether the reviewer marked this file viewed, or every changed file under this directory.</summary>
+    public bool IsViewed
+    {
+        get => _isViewed;
+        set
+        {
+            if (_isViewed != value)
+            {
+                _isViewed = value;
+                PropertyChanged?.Invoke(this, new(nameof(IsViewed)));
+                PropertyChanged?.Invoke(this, new(nameof(LabelOpacity)));
+            }
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
 
     public string ToolTip => IsDirectory ? Path + "/" : Change switch
     {

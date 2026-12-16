@@ -28,14 +28,17 @@ public sealed partial class ReviewWindow : Window
     {
     }
 
-    public ReviewWindow(string? checkout) : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault())
+    public ReviewWindow(string? checkout)
+        : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault())
     {
     }
 
-    internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store)
+    internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
+        ReviewStateStore? reviewState = null)
     {
         _reviews = reviews;
         _store = store;
+        _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         InitializeComponent();
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
@@ -70,6 +73,10 @@ public sealed partial class ReviewWindow : Window
             _sessionLoad?.Cancel();
             CancelTranscript();
             _ = Task.Run(_store.Dispose);
+
+            // Viewed markers are saved in the background; give pending writes a moment to land.
+            _reviewStateWrites.Wait(TimeSpan.FromSeconds(2));
+            _ = Task.Run(_reviewState.Dispose);
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
         AddHandler(KeyDownEvent, OnWindowKey, RoutingStrategies.Tunnel);
@@ -438,6 +445,7 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
+            _ = LoadReviewStateAsync(document);
             if (DiffPane.IsVisible)
             {
                 FocusList(ReviewFiles);
@@ -460,17 +468,18 @@ public sealed partial class ReviewWindow : Window
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
         (string? Path, bool Reopen) reopen = default)
     {
-        var (diff, files) = await Task.Run(async () =>
+        var (diff, files, fingerprints) = await Task.Run(async () =>
         {
             var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
-            return (diff, files);
+            return (diff, files, Fingerprints(files));
         }, token);
         token.ThrowIfCancellationRequested();
         document.Workspace = workspace;
         document.Diff = diff;
+        document.Fingerprints = fingerprints;
         var whole = document.FileSets[""];
         whole.Files = files;
         whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
@@ -619,6 +628,7 @@ public sealed partial class ReviewWindow : Window
             : files[row.Item].InTree(row.Name, row.Depth));
         var hadFocus = ReviewFiles.IsKeyboardFocusWithin;
         var shown = new[] { ReviewBrowserItem.Overview }.Concat(items).ToArray();
+        ShowViewedState(document, shown);
         ReviewFiles.ItemsSource = shown;
         ReviewFiles.SelectedItem = selectDirectory is not null
             ? shown.FirstOrDefault(item => item.IsDirectory && item.Path == selectDirectory)
@@ -813,7 +823,7 @@ public sealed partial class ReviewWindow : Window
         var origin = diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
-        Status.Text = string.Join(" · ", new[] { origin, iterations, location, diff.Notice, document.ExpandNotice, document.HighlightNotice }
+        Status.Text = string.Join(" · ", new[] { origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
 
@@ -924,6 +934,12 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        if (list == ReviewFiles && args.Key == Key.V && args.KeyModifiers == KeyModifiers.None)
+        {
+            args.Handled = ToggleViewedFromKey();
+            return;
+        }
+
         if (list == ReviewFiles && args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None)
         {
             _pendingZ = list;
@@ -1017,6 +1033,15 @@ public sealed partial class ReviewWindow : Window
         public CancellationTokenSource? AllFilesLoad { get; set; }
         public bool AllFilesFailed { get; set; }
         public Dictionary<string, SurfaceBlock> FileContents { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Each changed file's whole-pull-request change fingerprint, by path.</summary>
+        public Dictionary<string, string> Fingerprints { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
+        public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
+        public bool StateLoaded { get; set; }
+        public HashSet<int> NewIterations { get; set; } = [];
+        public string? VisitNotice { get; set; }
 
         /// <summary>The whole pull request's diff, which also locates its head for unchanged files.</summary>
         public PullRequestDiff? Diff { get; set; }

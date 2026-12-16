@@ -181,6 +181,10 @@
       <Setter Property="Foreground" Value="{StaticResource Accent}" />
       <Setter Property="Background" Value="{StaticResource Base01}" />
     </Style>
+    <Style Selector="ToggleButton.newIteration /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Foreground" Value="{StaticResource Yellow}" />
+      <Setter Property="FontWeight" Value="Bold" />
+    </Style>
     <Style Selector="ToggleButton.view:checked /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
       <Setter Property="BorderThickness" Value="0,0,0,2" />
@@ -509,10 +513,13 @@
               <Border x:Name="ReviewBrowser" Grid.Row="1" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
                       BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
                 <Grid Margin="8" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="6">
-                  <Grid ColumnDefinitions="*,Auto">
+                  <Grid ColumnDefinitions="Auto,*,Auto">
                     <TextBlock x:Name="ReviewBrowserHeading" Classes="eyebrow" Text="CHANGED FILES" Margin="4,2"
                                VerticalAlignment="Center" />
-                    <ToggleButton x:Name="AllFilesToggle" Grid.Column="1" Classes="ghost" Content="All files"
+                    <TextBlock x:Name="ViewedCount" Grid.Column="1" Classes="muted" FontSize="11.5" Margin="2,0"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="Files you marked viewed. Press v to mark the selected file or folder." />
+                    <ToggleButton x:Name="AllFilesToggle" Grid.Column="2" Classes="ghost" Content="All files"
                                   FontSize="11.5" Padding="6,2" Click="AllFilesToggled"
                                   ToolTip.Tip="Show every file at the pull request head"
                                   AutomationProperties.Name="Show all repository files" />
@@ -523,7 +530,7 @@
                            AutomationProperties.Name="Pull request overview and changed files">
                     <ListBox.ItemTemplate>
                       <DataTemplate x:DataType="desktop:ReviewBrowserItem">
-                        <Grid ColumnDefinitions="14,*" ColumnSpacing="6" Margin="{Binding Indent}"
+                        <Grid ColumnDefinitions="14,*,Auto" ColumnSpacing="6" Margin="{Binding Indent}"
                               ToolTip.Tip="{Binding ToolTip}" AutomationProperties.Name="{Binding ToolTip}">
                           <TextBlock Text="{Binding Marker}" Foreground="{Binding MarkerBrush}" FontSize="11.5"
                                      FontWeight="Bold" FontFamily="{StaticResource CodeFont}" IsVisible="{Binding !IsDirectory}"
@@ -537,6 +544,9 @@
                           </Path>
                           <TextBlock Grid.Column="1" Text="{Binding Label}" Opacity="{Binding LabelOpacity}"
                                      TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="2" Text="✓" Foreground="{StaticResource Green}" FontSize="11.5"
+                                     VerticalAlignment="Center" IsVisible="{Binding IsViewed}"
+                                     AutomationProperties.Name="Viewed" />
                         </Grid>
                       </DataTemplate>
                     </ListBox.ItemTemplate>

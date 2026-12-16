@@ -820,6 +820,82 @@ public sealed class DocumentSurfaceTests
         string[] Files() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Path.Length == 0 ? item.Label : item.Path).ToArray();
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task ViewedFilesAndNewIterationsPersistAcrossVisits() => s_session.Dispatch<bool>(async () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string path, string old, string @new) =>
+            $"diff --git a/{path} b/{path}\nindex {old}..{@new} 100644\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
+        var head = '2';
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[{{string.Join(',', Enumerable.Range('1', head - '0')
+                    .Select(c => $$"""{"oid":"{{Sha((char)c)}}","messageHeadline":"Commit {{(char)c}}"}"""))}}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(
+                Patch("app.txt", "zero", head == '2' ? "two" : "three") + Patch("src/b.txt", "x", "y")),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        var count = window.FindControl<TextBlock>("ViewedCount")!;
+        try
+        {
+            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await WaitFor(() => count.Text == "✓ 0/2");
+            Press(Row("app.txt"));
+            Assert.AreEqual("✓ 1/2", count.Text);
+            Assert.IsTrue(Row("app.txt").IsViewed);
+            Assert.IsFalse(Row("src").IsViewed);
+            Press(Row("src"));
+            Assert.AreEqual("✓ 2/2", count.Text);
+            Assert.IsTrue(Row("src").IsViewed, "A folder shows viewed once every changed file in it is.");
+            Assert.AreEqual("Marked 1 file in src viewed.", window.FindControl<TextBlock>("Status")!.Text);
+            Assert.IsFalse(window.FindControl<StackPanel>("IterationButtons")!.Children
+                .Any(button => button.Classes.Contains("newIteration")), "A first visit has nothing new.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        head = '3';
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        browser = window.FindControl<ListBox>("ReviewFiles")!;
+        count = window.FindControl<TextBlock>("ViewedCount")!;
+        try
+        {
+            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await WaitFor(() => count.Text == "✓ 1/2");
+            Assert.IsFalse(Row("app.txt").IsViewed, "A file whose change differs since it was viewed needs another look.");
+            Assert.IsTrue(Row("b.txt").IsViewed);
+            var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children;
+            CollectionAssert.AreEqual(new[] { false, false, true },
+                buttons.Select(button => button.Classes.Contains("newIteration")).ToArray());
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "1 new iteration since your last visit");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        ReviewBrowserItem Row(string label) => browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Label == label);
+
+        void Press(ReviewBrowserItem row)
+        {
+            browser.SelectedItem = row;
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.V, Source = browser });
+        }
+    }, TestContext.CancellationToken);
+
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
     {
         button.IsChecked = button.IsChecked != true;

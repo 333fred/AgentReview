@@ -38,7 +38,6 @@ public partial class ReviewWindow
                 };
                 button.Classes.Add("ghost");
                 button.Classes.Add("view");
-                ToolTip.SetTip(button, Describe(iteration));
                 AutomationProperties.SetName(button, $"Iteration {iteration.Number}: {iteration.Title}");
                 button.Click += IterationToggled;
                 IterationButtons.Children.Add(button);
@@ -51,9 +50,15 @@ public partial class ReviewWindow
         foreach (var button in IterationButtons.Children.OfType<ToggleButton>())
         {
             button.IsChecked = button.Tag is int number && document.SelectedIterations.Contains(number);
+            if (button.Tag is int shown && shown <= document.Iterations.Count)
+            {
+                var isNew = document.NewIterations.Contains(shown);
+                button.Classes.Set("newIteration", isNew);
+                ToolTip.SetTip(button, Describe(document.Iterations[shown - 1], isNew));
+            }
         }
 
-        static string Describe(PullRequestIteration iteration) => string.Join(Environment.NewLine,
+        static string Describe(PullRequestIteration iteration, bool isNew) => string.Join(Environment.NewLine,
             new[]
             {
                 $"{iteration.Number}. {iteration.Title}",
@@ -62,8 +67,9 @@ public partial class ReviewWindow
                     iteration.Author, iteration.Commit[..Math.Min(7, iteration.Commit.Length)],
                     iteration.CommittedAt?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
                 }.OfType<string>()),
+                isNew ? "New since your last visit." : null,
                 "Click to add or remove this iteration from the selection.",
-            });
+            }.OfType<string>());
     }
 
     private async void AllIterationsToggled(object? sender, RoutedEventArgs args)

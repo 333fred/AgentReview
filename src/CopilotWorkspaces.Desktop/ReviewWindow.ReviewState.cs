@@ -1,0 +1,186 @@
+using System.Security.Cryptography;
+using System.Text;
+using Avalonia.Threading;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+
+namespace CopilotWorkspaces.Desktop;
+
+/// <summary>
+/// Remembers what the reviewer has seen of each pull request: files marked viewed, which stay viewed until their change
+/// differs, and the head of the last visit, so iterations pushed since then stand out.
+/// </summary>
+public sealed partial class ReviewWindow
+{
+    private readonly ReviewStateStore _reviewState;
+    private Task _reviewStateWrites = Task.CompletedTask;
+
+    /// <summary>
+    /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
+    /// base branch keeps a file viewed while any change to its diff clears it.
+    /// </summary>
+    private static string Fingerprint(IEnumerable<DiffBlock> blocks)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        void Append(string text)
+        {
+            hash.AppendData(Encoding.UTF8.GetBytes(text));
+            hash.AppendData("\n"u8);
+        }
+
+        foreach (var block in blocks)
+        {
+            foreach (var line in block.Metadata.Where(line => !line.StartsWith("index ", StringComparison.Ordinal)))
+            {
+                Append(line);
+            }
+
+            foreach (var line in block.SourceLines)
+            {
+                hash.AppendData([(byte)line.LeftKind, (byte)line.RightKind]);
+                Append(line.Left);
+                Append(line.Right);
+            }
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset(), 0, 16);
+    }
+
+    private static Dictionary<string, string> Fingerprints(IEnumerable<ReviewBrowserItem> files) => files
+        .Where(file => file.Block is not null)
+        .GroupBy(file => file.Path, StringComparer.Ordinal)
+        .ToDictionary(group => group.Key, group => Fingerprint(group.Select(file => file.Block!)), StringComparer.Ordinal);
+
+    private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
+
+    /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
+    private async Task LoadReviewStateAsync(ReviewDocument document)
+    {
+        if (document.StateLoaded || StateKey(document) is not { } key)
+        {
+            return;
+        }
+
+        document.StateLoaded = true;
+        PullRequestReviewState state;
+        try
+        {
+            await _reviewStateWrites;
+            state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            if (_shownReview == document)
+            {
+                Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+            }
+
+            return;
+        }
+
+        document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
+        var head = document.Iterations.Count > 0 ? document.Iterations[^1].Commit : null;
+        if (state.SeenHead is { } seen && head is not null && seen != head)
+        {
+            var last = document.Iterations.ToList().FindIndex(iteration => iteration.Commit == seen);
+            document.NewIterations = last < 0 ? [] : [.. document.Iterations.Skip(last + 1).Select(i => i.Number)];
+            document.VisitNotice = last < 0 ? "Rewritten since your last visit"
+                : $"{document.NewIterations.Count} new {(document.NewIterations.Count == 1 ? "iteration" : "iterations")} since your last visit";
+        }
+
+        if (head is not null && head != state.SeenHead)
+        {
+            QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
+        }
+
+        if (_shownReview == document)
+        {
+            UpdateReviewFiles();
+            UpdateIterationBar();
+            if (DiffPane.IsVisible)
+            {
+                UpdateDiffStatus(document);
+            }
+        }
+    }
+
+    private static bool IsViewed(ReviewDocument document, string path) =>
+        document.Fingerprints.TryGetValue(path, out var current)
+        && document.Viewed.TryGetValue(path, out var viewed) && current == viewed;
+
+    /// <summary>Marks the browser's rows and counts the viewed changed files.</summary>
+    private void ShowViewedState(ReviewDocument document, IReadOnlyList<ReviewBrowserItem> rows)
+    {
+        foreach (var row in rows)
+        {
+            row.IsViewed = row.IsDirectory
+                ? document.Fingerprints.Keys.Where(path => path.StartsWith(row.Path + "/", StringComparison.Ordinal))
+                    .DefaultIfEmpty().All(path => path is not null && IsViewed(document, path))
+                : row.Change is not null && IsViewed(document, row.Path);
+        }
+
+        var viewed = document.Fingerprints.Keys.Count(path => IsViewed(document, path));
+        ViewedCount.Text = document.Fingerprints.Count == 0 || !document.StateLoaded ? ""
+            : $"✓ {viewed}/{document.Fingerprints.Count}";
+    }
+
+    /// <summary>Toggles the selected file, or every changed file under the selected folder.</summary>
+    private bool ToggleViewedFromKey()
+    {
+        if (_shownReview is not { } document || ReviewFiles.SelectedItem is not ReviewBrowserItem selected
+            || selected.IsOverview || StateKey(document) is not { } key)
+        {
+            return false;
+        }
+
+        var paths = (selected.IsDirectory
+                ? document.Files.Where(file => file.Path.StartsWith(selected.Path + "/", StringComparison.Ordinal))
+                : document.Files.Where(file => file.Path == selected.Path))
+            .Select(file => file.Path).Where(document.Fingerprints.ContainsKey).Distinct(StringComparer.Ordinal).ToArray();
+        if (paths.Length == 0)
+        {
+            Status.Text = selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
+                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.";
+            return true;
+        }
+
+        var view = !paths.All(path => IsViewed(document, path));
+        var changes = paths.Select(path => (path, view ? document.Fingerprints[path] : null)).ToArray();
+        foreach (var (path, fingerprint) in changes)
+        {
+            if (fingerprint is null)
+            {
+                document.Viewed.Remove(path);
+            }
+            else
+            {
+                document.Viewed[path] = fingerprint;
+            }
+        }
+
+        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
+        ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
+        var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
+            : selected.Path;
+        Status.Text = $"Marked {subject} {(view ? "viewed" : "not viewed")}.";
+        return true;
+    }
+
+    /// <summary>Runs review state writes in order off the UI thread, reporting failures in the status bar.</summary>
+    private void QueueReviewStateWrite(Action<ReviewStateStore> write)
+    {
+        var previous = _reviewStateWrites;
+        _reviewStateWrites = Task.Run(async () =>
+        {
+            await previous;
+            try
+            {
+                write(_reviewState);
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                Dispatcher.UIThread.Post(() => Status.Text = $"Couldn't save review state: {OneLine(error.Message)}");
+            }
+        });
+    }
+}
