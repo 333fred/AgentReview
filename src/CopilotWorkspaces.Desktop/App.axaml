@@ -19,7 +19,10 @@
     <SolidColorBrush x:Key="Cyan">#96B5B4</SolidColorBrush>
     <SolidColorBrush x:Key="Blue">#8FA1B3</SolidColorBrush>
     <SolidColorBrush x:Key="Magenta">#B48EAD</SolidColorBrush>
-    <SolidColorBrush x:Key="Accent">#518CC7</SolidColorBrush>
+    <SolidColorBrush x:Key="Accent">#8FA1B3</SolidColorBrush>
+    <SolidColorBrush x:Key="AccentButtonForeground">#2B303B</SolidColorBrush>
+    <SolidColorBrush x:Key="AccentButtonForegroundPointerOver">#2B303B</SolidColorBrush>
+    <SolidColorBrush x:Key="AccentButtonForegroundPressed">#2B303B</SolidColorBrush>
 
     <SolidColorBrush x:Key="Rail">#1D2027</SolidColorBrush>
     <SolidColorBrush x:Key="Sidebar">#21252D</SolidColorBrush>
@@ -36,7 +39,7 @@
     <FluentTheme>
       <FluentTheme.Palettes>
         <ColorPaletteResources x:Key="Dark"
-                               Accent="#518CC7"
+                               Accent="#8FA1B3"
                                RegionColor="#2B303B"
                                ErrorText="#BF616A"
                                AltHigh="#2B303B" AltLow="#2B303B" AltMedium="#2B303B"

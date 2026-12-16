@@ -154,9 +154,9 @@
     </Style>
     <Style Selector="ToggleButton.ghost:checked /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Foreground" Value="{StaticResource Accent}" />
+      <Setter Property="Background" Value="{StaticResource Base01}" />
     </Style>
     <Style Selector="ToggleButton.view:checked /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="{StaticResource Base01}" />
       <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
       <Setter Property="BorderThickness" Value="0,0,0,2" />
     </Style>
