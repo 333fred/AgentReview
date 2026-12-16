@@ -391,7 +391,11 @@ public sealed partial class ReviewWindow
     private async Task AddCheckoutAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
-        var (catalog, added) = _catalog.AddRepository(repository);
+
+        // A checkout already in the catalog keeps its record, which may be local-only if an earlier build added it.
+        var (catalog, added) = _catalog.FindRepositoryByPath(repository.LocalPath!) is { } known
+            ? (_catalog, known)
+            : _catalog.AddRepository(repository);
 
         // Another checkout of a repository opens a workspace that already has it.
         if ((_savedWorkspaces.FirstOrDefault(workspace => workspace.Repository?.Id == added.Id)

@@ -159,7 +159,8 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                     throw Unsynchronized();
                 }
 
-                if (_database.Scalar("PRAGMA user_version") == 1)
+                // Version 1 stays readable by older builds until a repository needs extra checkouts.
+                if (_database.Scalar("PRAGMA user_version") == 1 && catalog.Repositories.Any(r => r.OtherCheckouts.Length > 0))
                 {
                     _database.Exec(Checkouts);
                 }
@@ -233,7 +234,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
 
     /// <summary>
     /// Whether the database holds this build's schema. An empty database has none yet. Version 1, which predates extra
-    /// checkouts, is read as having none and upgraded by the next save.
+    /// checkouts, is read as having none and upgraded by the first save that has some.
     /// </summary>
     private bool HasSchema()
     {

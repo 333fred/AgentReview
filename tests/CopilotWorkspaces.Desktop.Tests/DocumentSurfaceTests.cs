@@ -1059,6 +1059,9 @@ public sealed class DocumentSurfaceTests
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
             new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        var legacy = Path.Combine(Path.GetTempPath(), "catalog-legacy");
+        (seed, var local) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: legacy));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Legacy tree", [WorkspaceItem.ForRepository(local.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1080,11 +1083,11 @@ public sealed class DocumentSurfaceTests
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
             await WaitFor(() => rail.IsEnabled && repositories.Items.OfType<RepositoryEntry>().FirstOrDefault()?.Repository.OtherCheckouts.Length == 1);
-            Assert.AreEqual(1, rail.ItemCount, "The checkout opens the workspace that has its repository.");
+            Assert.AreEqual(2, rail.ItemCount, "The checkout opens the workspace that has its repository.");
             var shown = (WorkspaceEntry)rail.SelectedItem!;
             Assert.AreEqual("Main", shown.Name);
             Assert.AreEqual(Path.GetFullPath(first), shown.Directory);
-            var entry = repositories.Items.OfType<RepositoryEntry>().Single();
+            var entry = repositories.Items.OfType<RepositoryEntry>().First();
             CollectionAssert.AreEqual(new[] { Path.GetFullPath(second) }, entry.Repository.OtherCheckouts);
             StringAssert.EndsWith(entry.Checkout, "· 1 more checkout");
 
@@ -1097,7 +1100,22 @@ public sealed class DocumentSurfaceTests
             await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(second), primary: true);
             Assert.AreEqual(Path.GetFullPath(second), ((WorkspaceEntry)rail.SelectedItem!).Directory);
             await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(first), primary: false);
-            Assert.IsEmpty(repositories.Items.OfType<RepositoryEntry>().Single().Repository.OtherCheckouts);
+            Assert.IsEmpty(repositories.Items.OfType<RepositoryEntry>().First().Repository.OtherCheckouts);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.IsEnabled && rail.SelectedItem is not null);
+            Assert.AreEqual("Legacy tree", ((WorkspaceEntry)rail.SelectedItem!).Name,
+                "A checkout an earlier build saved as local-only still opens its workspace.");
+            Assert.AreEqual(2, rail.ItemCount);
         }
         finally
         {

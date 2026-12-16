@@ -244,7 +244,9 @@ public sealed class WorkspaceCatalogTests
         {
             catalog = store.Load();
             Assert.AreEqual(main, catalog.Repositories.Single().LocalPath);
-            store.Save(catalog.AddRepository(parser with { Id = Guid.NewGuid(), LocalPath = main + "-tree" }).Catalog);
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Parser", [WorkspaceItem.ForRepository(parser.Id)])));
+            store.ExecuteForTesting("CREATE TABLE checkouts (x); DROP TABLE checkouts");
+            store.Save(store.Load().AddRepository(parser with { Id = Guid.NewGuid(), LocalPath = main + "-tree" }).Catalog);
         }
 
         using var upgraded = new WorkspaceCatalogStore(path);
