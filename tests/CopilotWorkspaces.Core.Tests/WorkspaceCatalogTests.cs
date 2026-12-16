@@ -189,6 +189,23 @@ public sealed class WorkspaceCatalogTests
     }
 
     [TestMethod]
+    public void WorkspacesOpenTheirFirstRepositoryWithACheckout()
+    {
+        var (catalog, remote) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs"));
+        (catalog, var local) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.GetFullPath("parser")));
+        var mixed = new WorkspaceRecord(Guid.NewGuid(), "Mixed", [
+            WorkspaceItem.ForPullRequest(remote.Id, 1), WorkspaceItem.ForRepository(remote.Id),
+            WorkspaceItem.ForRepository(local.Id)]);
+        var remoteOnly = new WorkspaceRecord(Guid.NewGuid(), "Remote", [WorkspaceItem.ForRepository(remote.Id)]);
+        catalog = catalog.AddWorkspace(mixed).AddWorkspace(remoteOnly);
+
+        Assert.AreEqual(local, catalog.PrimaryRepository(mixed));
+        Assert.AreEqual(remote, catalog.PrimaryRepository(remoteOnly));
+        Assert.IsNull(catalog.PrimaryRepository(new WorkspaceRecord(Guid.NewGuid(), "Empty", [])));
+    }
+
+    [TestMethod]
     public void InvalidCatalogsAreNotSaved()
     {
         using var directory = new TemporaryDirectory();

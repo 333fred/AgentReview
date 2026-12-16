@@ -54,12 +54,13 @@ The app knows a set of repositories. A workspace is a named, composable collecti
   - warm loads drop from 5.4 ms to 1.5 ms
   - cold in-process loads drop from 9.5 ms to 7.1 ms
   - typical edits save in 0.6–1.8 ms instead of 55 ms
-- [ ] Resolve repository identity (host/owner/name) from a checkout's review remote (`upstream`, else `origin`) when it's added or imported, so remote-only items and local checkouts share one repository record. Conflicting identities are rejected rather than merged.
+- [x] Resolve repository identity (host/owner/name) from a checkout's review remote (`upstream`, else `origin`) when it's added or imported, so remote-only items and local checkouts share one repository record. Conflicting identities are rejected rather than merged. Imported checkouts gain their identity the first time their review loads.
 
 ### Phase 2: switch the app to the catalog
 
-- [ ] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
+- [x] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
 - [ ] Add a repositories view for adding, locating, and removing repositories independent of workspaces. Removing a repository that items still reference requires confirmation.
+- [ ] Let a repository hold several checkouts, such as worktrees of one remote. Until then, a second checkout of a remote that's already in the catalog is kept as a separate local-only repository.
 - [ ] Make a workspace's sidebar sections come from its items: one section per repository, with pinned PRs, issues, and sessions under it. Query results (open PRs, recent sessions) stay available as unpinned suggestions.
 
 ### Phase 3: composing workspaces

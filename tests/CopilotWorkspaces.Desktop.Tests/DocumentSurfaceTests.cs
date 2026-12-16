@@ -624,7 +624,7 @@ public sealed class DocumentSurfaceTests
                 "repos/org/main/contents/src/app.txt?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) => "one\nnew\nthree\n",
             _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
         }));
-        var window = new ReviewWindow(null, service, new WorkspaceStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.json")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
         try
         {
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
@@ -766,7 +766,7 @@ public sealed class DocumentSurfaceTests
                 }),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.json")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
         {
@@ -827,6 +827,126 @@ public sealed class DocumentSurfaceTests
         for (var wait = 0; !done(); wait++)
         {
             Assert.IsLessThan(500, wait, "Timed out waiting for the iteration selection.");
+            await Task.Delay(10);
+        }
+    }
+
+    [TestMethod]
+    public Task SettingsReadAndWriteTheWorkspaceCatalog() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-checkout");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var seed = WorkspaceCatalog.Empty;
+        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: checkout));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var mainId = Guid.NewGuid();
+        var docsId = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(mainId, "Main", [WorkspaceItem.ForRepository(main.Id)]))
+            .AddWorkspace(new WorkspaceRecord(docsId, "Docs", [WorkspaceItem.ForRepository(docs.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.Items.OfType<WorkspaceEntry>().FirstOrDefault()?.Repository?.Slug == "github.com/org/main");
+            Assert.AreEqual("github.com/org/main", Saved().FindRepository(main.Id)?.Slug);
+            await WaitFor(() => rail.IsEnabled);
+            Assert.AreEqual(2, rail.ItemCount);
+            Assert.AreEqual("github.com/org/main", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs");
+            StringAssert.Contains(window.FindControl<TextBlock>("RequestsHint")!.Text, "local checkout");
+
+            var settings = window.FindControl<ListBox>("SavedRepositories")!;
+            settings.SelectedIndex = 1;
+            window.FindControl<TextBox>("RepositoryName")!.Text = "Documentation";
+            window.FindControl<Button>("RenameRepositoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("SettingsStatus")!.Text == "Renamed workspace to Documentation.");
+            Assert.AreEqual("Documentation", Saved().Workspaces.Single(workspace => workspace.Id == docsId).Name);
+
+            settings.SelectedIndex = 1;
+            window.FindControl<Button>("RemoveRepositoryButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => rail.ItemCount == 1);
+            Assert.AreEqual(mainId, Saved().Workspaces.Single().Id);
+            Assert.AreEqual(2, Saved().Repositories.Length, "Removing a workspace keeps its repositories in the catalog.");
+
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        WorkspaceCatalog Saved()
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            return store.Load();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SecondCheckoutOfARemoteGetsItsOwnWorkspace() => s_session.Dispatch<bool>(async () =>
+    {
+        var first = Path.Combine(Path.GetTempPath(), "catalog-first");
+        var second = Path.Combine(Path.GetTempPath(), "catalog-second");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(second, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.ItemCount == 2 && rail.IsEnabled);
+            var added = (WorkspaceEntry)rail.SelectedItem!;
+            Assert.AreEqual("catalog-second", added.Name);
+            Assert.AreEqual(Path.GetFullPath(second), added.Directory);
+            Assert.IsNull(added.Repository!.Slug);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    private static async Task WaitFor(Func<bool> done)
+    {
+        for (var wait = 0; !done(); wait++)
+        {
+            Assert.IsLessThan(500, wait, "Timed out waiting for the window.");
             await Task.Delay(10);
         }
     }

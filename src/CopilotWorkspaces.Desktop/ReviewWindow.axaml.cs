@@ -28,11 +28,11 @@ public sealed partial class ReviewWindow : Window
     {
     }
 
-    public ReviewWindow(string? checkout) : this(checkout, new ReviewService(), WorkspaceStore.CreateDefault())
+    public ReviewWindow(string? checkout) : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault())
     {
     }
 
-    internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceStore store)
+    internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store)
     {
         _reviews = reviews;
         _store = store;
@@ -52,24 +52,26 @@ public sealed partial class ReviewWindow : Window
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
             CancelTranscript();
+            _ = Task.Run(_store.Dispose);
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
         AddHandler(KeyDownEvent, OnWindowKey, RoutingStrategies.Tunnel);
     }
 
-    private async Task SwitchWorkspaceAsync(SavedWorkspace? target)
+    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)
     {
-        if (target is not null && WorkspaceStore.PathComparer.Equals(_activeWorkspace?.Directory, target.Directory))
+        if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
+            && WorkspaceStore.PathComparer.Equals(shown.Directory, target.Directory))
         {
             _activeWorkspace = target;
             WorkspaceTitle.Text = target.Name;
             return;
         }
 
-        if (_workspace is not null && _activeWorkspace is { } current &&
-            _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, current.Directory)))
+        if (_workspace is not null && _activeWorkspace is { Directory: { } currentDirectory } &&
+            _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
-            _reviewCache[current.Directory] = new(
+            _reviewCache[currentDirectory] = new(
                 _workspace, Requests.SelectedIndex, _shownReview is { Diff: not null } review ? review : null,
                 Diff.CursorPosition, ++_accessOrder);
             if (_reviewCache.Count > 4)
@@ -96,14 +98,21 @@ public sealed partial class ReviewWindow : Window
         }
 
         WorkspaceTitle.Text = target.Name;
-        RepositoryLabel.Text = target.Directory;
-        if (Prototype.IsVisible)
+        RepositoryLabel.Text = target.Detail;
+        if (target.Directory is not { } directory)
         {
-            _ = Prototype.OpenWorkspaceAsync(target.Directory);
+            _sessionLoad?.Cancel();
+            ShowWithoutCheckout();
+            return;
         }
 
-        _ = LoadSessionsAsync(target);
-        if (_reviewCache.TryGetValue(target.Directory, out var cached))
+        if (Prototype.IsVisible)
+        {
+            _ = Prototype.OpenWorkspaceAsync(directory);
+        }
+
+        _ = LoadSessionsAsync(directory);
+        if (_reviewCache.TryGetValue(directory, out var cached))
         {
             DisplayReview(cached.Workspace);
             Requests.SelectedIndex = cached.RequestIndex;
@@ -124,8 +133,19 @@ public sealed partial class ReviewWindow : Window
         }
         else
         {
-            await LoadCheckoutAsync(target.Directory);
+            await LoadCheckoutAsync(directory);
         }
+    }
+
+    /// <summary>Shows a workspace whose repositories have no local checkout, which has nothing to list yet.</summary>
+    private void ShowWithoutCheckout()
+    {
+        const string hint = "Add a repository with a local checkout to this workspace to list its items.";
+        RemoteBadge.Text = "";
+        RequestsHint.Text = IssuesHint.Text = SessionsHint.Text = hint;
+        Sessions.ItemsSource = null;
+        SessionsCount.Text = "–";
+        SessionsHint.IsVisible = true;
     }
 
     private async void RefreshRequests(object? sender, RoutedEventArgs args) =>
@@ -145,9 +165,9 @@ public sealed partial class ReviewWindow : Window
     {
         if (_workspace is not { } workspace)
         {
-            if (_activeWorkspace is { } active)
+            if (_activeWorkspace?.Directory is { } directory)
             {
-                await LoadCheckoutAsync(active.Directory);
+                await LoadCheckoutAsync(directory);
             }
 
             return;
@@ -243,6 +263,7 @@ public sealed partial class ReviewWindow : Window
         RemoteBadge.Text = workspace.Remote.ToUpperInvariant();
         UpdateReviewStatus();
         ClearAuthExpired(workspace.Repository);
+        _ = RecordRepositoryIdentityAsync(workspace);
     }
 
     private void DisplayRequests(ReviewWorkspace workspace)

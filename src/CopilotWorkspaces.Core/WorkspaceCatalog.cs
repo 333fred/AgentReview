@@ -53,6 +53,14 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
 
     public RepositoryRecord? FindRepository(Guid id) => Repositories.FirstOrDefault(repository => repository.Id == id);
 
+    /// <summary>The repository a workspace opens by default: its first repository item with a checkout, else its first.</summary>
+    public RepositoryRecord? PrimaryRepository(WorkspaceRecord workspace)
+    {
+        var repositories = workspace.Items.Where(item => item.Kind == WorkspaceItemKind.Repository)
+            .Select(item => FindRepository(item.RepositoryId!.Value)).OfType<RepositoryRecord>().ToArray();
+        return repositories.FirstOrDefault(repository => repository.LocalPath is not null) ?? repositories.FirstOrDefault();
+    }
+
     public RepositoryRecord? FindRepositoryByPath(string path) => Repositories.FirstOrDefault(repository =>
         repository.LocalPath is { } local &&
         WorkspaceStore.PathComparer.Equals(local, RepositoryRecord.NormalizePath(path)));

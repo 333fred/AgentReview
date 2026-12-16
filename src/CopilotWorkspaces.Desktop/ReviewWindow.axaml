@@ -226,7 +226,7 @@
                    Tapped="WorkspaceTapped"
                    ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
             <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="core:SavedWorkspace">
+              <DataTemplate x:DataType="desktop:WorkspaceEntry">
                 <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
                         AutomationProperties.Name="{Binding Name}">
                   <TextBlock Text="{Binding Icon}" />
@@ -543,12 +543,12 @@
             <ListBox x:Name="SavedRepositories" Classes="side" Grid.Row="1" SelectionChanged="SavedRepositorySelectionChanged"
                      AutomationProperties.Name="Saved repositories">
               <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="core:SavedWorkspace">
+                <DataTemplate x:DataType="desktop:WorkspaceEntry">
                   <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
                     <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
                     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                       <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Text="{Binding Directory}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Detail}" Classes="muted" FontSize="12" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
                   </Grid>
                 </DataTemplate>
