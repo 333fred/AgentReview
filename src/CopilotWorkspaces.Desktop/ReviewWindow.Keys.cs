@@ -41,6 +41,7 @@ public sealed partial class ReviewWindow
         KeyMap.Map<ReviewWindow>("global", "\\J", "Next file", (window, request) => window.MoveReviewFile(request.Count));
         KeyMap.Map<ReviewWindow>("global", "\\K", "Previous file", (window, request) => window.MoveReviewFile(-request.Count));
         MapGoToKeys();
+        MapNeovimKeys();
     }
 
     private enum Pane

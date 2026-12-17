@@ -122,7 +122,7 @@ Bindings follow the user's Neovim configuration:
   - Add one command registry with keymaps per mode and context, prefix timeouts, and which-key-style hints generated from the registry (`,?` lists everything).
   - Add undo transactions to `VersionedDocument` so an Insert session, `.`, a counted operator, and app edits such as inserting a suggestion each undo as one step and restore the cursor. Undo stays linear.
   - Move window keys that collide with Vim (`v`, `c`, `p`, `Shift+J`/`K`) to their `\` groups.
-- [ ] Engine core over a surface abstraction (positions across blocks, display lines, read-only spans, edits through the rope):
+- [x] Engine core over a surface abstraction (positions across blocks, display lines, read-only spans, edits through the rope):
   - Counts, motions, operators, text objects, registers including `+`, `.`, visual modes, `/` search, and folds.
   - Grapheme-aware motions with Vim's keyword rules.
   - A checked-in list of supported behavior, tested against expectations recorded from `nvim --clean` so CI doesn't need Neovim.
@@ -137,7 +137,7 @@ Bindings follow the user's Neovim configuration:
   - Results on the left and a preview of the selected one on the right, like Snacks pickers: file contents at the matching line, rendered issues and pull requests, and the code around a symbol.
   - Follow-ups: symbols for languages beyond C#, syntax colors in code previews, recent files first in `,,`, and editable files once local editing lands.
 - [x] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
-- [ ] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
+- [x] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
 - [ ] Performance gate for every step: p99 time from keystroke to rendered frame under 4 ms on a 10k-line file and a 50k-line diff, with no steady-state allocation per motion, measured under NativeAOT.
 - [ ] Revisit a Neovim-backed adapter for editable buffers only if dogfooding shows recurring editing gaps the engine can't close cheaply. Measure the interactive path first: `nvim_input` through the buffer event, with conversion and rope updates, under UI load.
 

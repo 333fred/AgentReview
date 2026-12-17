@@ -68,6 +68,10 @@ folded block's title. A split diff reads one side at a time; `Ctrl+W h` and `Ctr
 side switches to it. Yanks and `Ctrl+C` copy to the system clipboard, as with `clipboard=unnamedplus`. Editing keys
 report that the text is read-only. Space, `za`, and Enter keep their fold and draft meanings.
 
+`,n` opens the file under the cursor in Neovim, in a new terminal tab at the cursor's line. It works for files from a
+local checkout: a checkout file, or a pull request's file when the repository is checked out, preferring the PR's
+worktree.
+
 ## Comment composers
 
 Composers open in Insert mode. Ctrl+Enter, Ctrl+S, or `:w` submits, Ctrl+G inserts a suggested change, and Esc in

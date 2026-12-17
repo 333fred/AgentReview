@@ -90,6 +90,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
             Assert.IsFalse(palette.IsOpen);
             Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            KeyInput.Send(diff, "j");
+            Assert.AreEqual((checkout, "docs/readme.md", 2), window.CurrentLocalFile(), ",n opens the checkout file at the cursor's line.");
         }
         finally
         {
