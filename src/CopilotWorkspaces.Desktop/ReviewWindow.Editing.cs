@@ -128,7 +128,7 @@ public sealed partial class ReviewWindow
         try
         {
             // The checkout may have moved to another commit since the diff loaded, when its files aren't this diff's.
-            if (!await _reviews.IsCheckedOutAsync(worktree, diff.Head, CancellationToken.None))
+            if (!await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, CancellationToken.None))
             {
                 if (block.File is not null)
                     Detach();

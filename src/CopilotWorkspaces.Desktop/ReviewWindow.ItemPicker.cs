@@ -308,6 +308,8 @@ public sealed partial class ReviewWindow
                 throw new IOException($"The worktree destination already exists: {path}");
             await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, lifetime.Token));
             chatDirectory = path;
+            if (isPr)
+                QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
             if (!await RunSettingsChangeAsync(async () =>
             {
                 var entry = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");

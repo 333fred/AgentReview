@@ -232,6 +232,7 @@ public partial class ReviewWindow
         var worktree = document.Diff?.Worktree;
         var head = document.Details.Head;
         var clean = document.Diff is { IsWorkingTree: true, HasLocalChanges: false };
+        var localCheckout = document.Diff?.Checkout;
         await LoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async token =>
         {
             var runs = await Task.WhenAll(ranges.Select(async range =>
@@ -243,7 +244,11 @@ public partial class ReviewWindow
                 var atHead = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase);
                 var checkout = local || atHead ? worktree : null;
                 // A clean checkout at the head is the latest iteration's right side, so it stays editable.
-                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null) { IsWorkingTree = local || (atHead && clean) },
+                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null)
+                    {
+                        IsWorkingTree = local || (atHead && clean),
+                        Checkout = checkout is null ? null : localCheckout,
+                    },
                     Blocks: DocumentComposition.Review(rows, token));
             }));
             return runs;

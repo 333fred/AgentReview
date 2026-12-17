@@ -161,13 +161,13 @@ Checkouts change underneath the app: pull requests get new commits, bases move, 
 - The service serves a directory from any recursive watch that covers it, and a new recursive watch absorbs the narrower ones beneath it. A directory that doesn't exist yet is watched from its nearest existing ancestor. Overflows tell consumers to rescan.
 
 - [x] Shared file watch service, with language servers' watched-file registrations served from it. Verified against the Roslyn daemon: its registrations shared the app's watchers, and it saw a file created on disk.
-- [ ] Find a pull request's checkout by association, not only by an exact head match:
-  - Remember the checkout a pull request uses, starting with the one "Checkout in worktree" creates. Otherwise, use a worktree at the head or on the head branch.
+- [x] Find a pull request's checkout by association, not only by an exact head match:
+  - Remember the checkout a pull request uses, starting with the one "Checkout in worktree" creates. Otherwise, use a worktree at the head or on the head branch. A fork's branch name isn't matched, since it doesn't identify a local branch.
   - Show the checkout's state: at the head, ahead with local commits, behind, or elsewhere. A checkout ahead of the head stays local and editable; one that's behind or elsewhere falls back to the GitHub patch and says why.
   - Fetch the base when it isn't present locally, instead of falling back to the GitHub patch.
-  - Offer "Update checkout", which fetches the head and moves a clean or detached checkout to it.
+  - Offer "Update checkout", which fetches the head and checks it out in a detached checkout or fast-forwards a branch. It refuses when the checkout moved since loading or has commits the head doesn't.
 - [ ] Keep a pull request current:
-  - Reloading its details reloads its diff, iterations, and threads together when the head moved, keeping the open file and position, so threads never sit on another revision's lines.
+  - [x] Reloading its details reloads its diff and iterations together when the head or base moved, keeping the open file, so threads never sit on another revision's lines.
   - Watch each open checkout's files and Git state. When its head or dirty state changes, reload the diff and iteration bar, re-check what's editable, and reload unedited buffers whose files changed on disk. Changes the app saved itself don't count as external.
   - Files the pull request doesn't change, and All Files, read the current working tree rather than a snapshot.
 

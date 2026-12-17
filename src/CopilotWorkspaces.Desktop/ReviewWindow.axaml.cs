@@ -167,7 +167,11 @@ public sealed partial class ReviewWindow : Window
                 DisplayPullRequest(document);
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
-                if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
+                if (document.FilesStale)
+                {
+                    await RefreshReviewFilesAsync(document);
+                }
+                else if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
                     await LoadAsync("Highlighting diff...", _ => Task.FromResult(document), _ => { },
                         afterDisplay: (document, token) => FinishFileSetAsync(document, document.Current, token));
@@ -368,18 +372,23 @@ public sealed partial class ReviewWindow : Window
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
         (string? Path, bool Reopen) reopen = default)
     {
-        var (diff, files, fingerprints) = await Task.Run(async () =>
+        var key = StateKey(document) ?? workspace.Repository;
+        var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
-            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token);
+            var remembered = RememberedCheckout(key, number);
+            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token, remembered);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
             // Viewed marks track the pull request's changes, which uncommitted edits shouldn't reset.
             var reviewed = diff.HeadRows is null ? files : DocumentComposition.Review(diff.HeadRows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))));
-            return (diff, files, Fingerprints(reviewed));
+            return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
+        if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && key is not null
+            && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
+            QueueReviewStateWrite(store => store.SetCheckout(key, number, found.Path));
         document.Workspace = workspace;
         document.Diff = diff;
         document.Fingerprints = fingerprints;
@@ -760,6 +769,11 @@ public sealed partial class ReviewWindow : Window
     private void UpdateHeaderControls()
     {
         EnableRoslynButton.IsVisible = DiffPane.IsVisible && _shownReview is { CanEnableRoslyn: true };
+        UpdateCheckoutButton.IsVisible = DiffPane.IsVisible && _shownReview is { Diff.Checkout.State: CheckoutState.Behind };
+        if (_shownReview is { Diff.Checkout: { State: CheckoutState.Behind } checkout } shown)
+            ToolTip.SetTip(UpdateCheckoutButton, checkout.Branch is null
+                ? $"Check out head {shown.Details.Head[..12]} in {checkout.Path}"
+                : $"Fast-forward {checkout.Branch} to head {shown.Details.Head[..12]} in {checkout.Path}");
         UpdateItemMenuButton();
         UpdateDiffViewBar();
         UpdateIterationBar();
@@ -808,7 +822,8 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        var origin = diff.HasLocalChanges ? $"Working tree with uncommitted changes · head {diff.Head[..12]}"
+        var origin = diff is { IsWorkingTree: true, Checkout.State: CheckoutState.Ahead } ? $"Working tree ahead of head {diff.Head[..12]}"
+            : diff.HasLocalChanges ? $"Working tree with uncommitted changes · head {diff.Head[..12]}"
             : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
@@ -881,7 +896,18 @@ public sealed partial class ReviewWindow : Window
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
     {
         /// <summary>The latest details; replaced when a write refreshes the conversation.</summary>
-        public PullRequestDetails Details { get; set; } = Details;
+        public PullRequestDetails Details
+        {
+            get => _details;
+            set
+            {
+                _details = value;
+                _iterations = null;
+                _withWorkingTree = null;
+            }
+        }
+
+        private PullRequestDetails _details = Details;
         public PullRequestConversation? Conversation { get; set; }
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }
@@ -889,7 +915,8 @@ public sealed partial class ReviewWindow : Window
         public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewWorkspace? Workspace { get; set; }
-        public IReadOnlyList<PullRequestIteration> Iterations { get; } = PullRequestIterations.FromDetails(Details);
+        public IReadOnlyList<PullRequestIteration> Iterations => _iterations ??= PullRequestIterations.FromDetails(Details);
+        private IReadOnlyList<PullRequestIteration>? _iterations;
 
         /// <summary>The iterations the bar offers, ending with uncommitted changes when the worktree has some.</summary>
         public IReadOnlyList<PullRequestIteration> RangeIterations => Diff is { HasLocalChanges: true }
@@ -917,6 +944,9 @@ public sealed partial class ReviewWindow : Window
         /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public bool StateLoaded { get; set; }
+
+        /// <summary>Whether the head moved while another item was shown, so the files need reloading when it's back.</summary>
+        public bool FilesStale { get; set; }
         public HashSet<int> NewIterations { get; set; } = [];
         public int? IterationAnchor { get; set; }
         public HashSet<int> ReviewIterations { get; set; } = [];
@@ -924,7 +954,17 @@ public sealed partial class ReviewWindow : Window
         public string? VisitNotice { get; set; }
 
         /// <summary>The whole pull request's diff, which also locates its head for unchanged files.</summary>
-        public PullRequestDiff? Diff { get; set; }
+        public PullRequestDiff? Diff
+        {
+            get => _diff;
+            set
+            {
+                _diff = value;
+                _withWorkingTree = null;
+            }
+        }
+
+        private PullRequestDiff? _diff;
         public string Filter { get; set; } = "";
         public bool FileLoadFailed => Current.Failed;
         public bool Highlighted => Current.Highlighted;

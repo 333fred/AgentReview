@@ -309,6 +309,10 @@ public sealed class ReviewServiceTests
                     Task.FromResult($$"""{"baseRefOid":"{{target}}","headRefOid":"{{head}}"}"""),
                 ("checkout", "git", ["worktree", "list", "--porcelain", "-z"]) =>
                     Task.FromResult($"worktree checkout\0HEAD {target}\0\0worktree {worktree}\0HEAD {(exactHead ? head : target)}\0detached\0\0"),
+                ("checkout", "git", ["rev-parse", "-q", "--verify", "refs/copilot-workspaces/pull/42^{commit}"]) =>
+                    throw new CommandException("No fetched pull request"),
+                (worktree, "git", ["cat-file", "-e", var commit]) when exactHead && commit == target + "^{commit}" =>
+                    Task.FromResult(""),
                 (worktree, "git", ["merge-base", var a, var b]) when exactHead && a == target && b == head =>
                     hasMergeBase ? Task.FromResult(mergeBase + "\n") : throw new CommandException("Missing merge base"),
                 (worktree, "git", ["diff", "--no-ext-diff", "--no-textconv", .., var a, var b, "--"])
@@ -420,6 +424,96 @@ public sealed class ReviewServiceTests
             var uncommitted = await service.LoadIterationDiffAsync(workspace, root, ranges.Single(), token);
             CollectionAssert.AreEqual(new[] { "+three", "+hi" }, uncommitted.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
             Assert.AreEqual("2–uncommitted", PullRequestIterations.Label(PullRequestIterations.Ranges(iterations, [2, 3], baseCommit)));
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task CheckoutsBehindUpdateAndCheckoutsAheadStayLocalWithTheirCommits()
+    {
+        var token = TestContext.CancellationToken;
+        var root = Path.Combine(Path.GetTempPath(), "cw-checkout-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var local = Path.Combine(root, "local");
+        var worktree = Path.Combine(root, "pr-1");
+        Directory.CreateDirectory(origin);
+        try
+        {
+            async Task<string> Git(string directory, params string[] args) => (await CommandRunner.RunAsync(directory, "git",
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                    "-c", "core.autocrlf=false", .. args], token)).Trim();
+            async Task<string> Commit(string directory, string file, string text)
+            {
+                await File.WriteAllTextAsync(Path.Combine(directory, file), text, token);
+                await Git(directory, "add", file);
+                await Git(directory, "commit", "-q", "-m", file);
+                return await Git(directory, "rev-parse", "HEAD");
+            }
+
+            await Git(origin, "init", "-q", "-b", "main");
+            var start = await Commit(origin, "a.txt", "one\n");
+            await Git(origin, "checkout", "-q", "-b", "feature");
+            var first = await Commit(origin, "a.txt", "one\ntwo\n");
+            await Git(root, "clone", "-q", "-c", "core.autocrlf=false", "-b", "main", origin, local);
+            await Git(local, "worktree", "add", "-q", "--detach", worktree, first);
+
+            // The pull request moved on and its base branch did too, neither of which this clone has fetched.
+            var head = await Commit(origin, "a.txt", "one\ntwo\nthree\n");
+            await Git(origin, "update-ref", "refs/pull/1/head", head);
+            await Git(origin, "checkout", "-q", "main");
+            var baseTip = await Commit(origin, "b.txt", "base\n");
+
+            var service = new ReviewService((directory, program, args, cancellationToken) => program == "gh"
+                ? Task.FromResult("@@ -0,0 +1 @@\n+remote\n")
+                : CommandRunner.RunAsync(directory, program, args, cancellationToken));
+            var workspace = new ReviewWorkspace(local, "origin", "github.com/org/main", [], []);
+            var details = new PullRequestDetails(baseTip, head, "main", "feature", "OPEN", "", null, null, null, null, null, null);
+
+            var behind = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);
+            Assert.AreEqual(CheckoutState.Behind, behind.Checkout!.State);
+            Assert.AreEqual(first, behind.LocalHead);
+            Assert.IsFalse(behind.IsLocalPatch);
+            Assert.IsNull(behind.Worktree, "A checkout that's behind isn't the reviewed side, so nothing edits it.");
+            StringAssert.Contains(behind.Notice!, "behind");
+
+            var fork = details with { HeadBranch = "main", IsCrossRepository = true };
+            Assert.IsNull((await service.LoadPullRequestDiffAsync(workspace, 1, fork, token)).Checkout,
+                "A fork's branch named main isn't the user's main.");
+            Assert.AreEqual(CheckoutState.Behind,
+                (await service.LoadPullRequestDiffAsync(workspace, 1, fork with { IsCrossRepository = false }, token)).Checkout?.State);
+
+            await Assert.ThrowsExactlyAsync<CommandException>(() => service.UpdatePullRequestCheckoutAsync(workspace, 1, details,
+                behind.Checkout with { LocalHead = start }, token), "A checkout that moved since it loaded isn't updated.");
+            Assert.AreEqual(first, await Git(worktree, "rev-parse", "HEAD"));
+            await service.UpdatePullRequestCheckoutAsync(workspace, 1, details, behind.Checkout, token);
+            var atHead = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);
+            Assert.AreEqual(CheckoutState.AtHead, atHead.Checkout!.State);
+            Assert.IsTrue(atHead.IsLocalPatch, atHead.Notice);
+            Assert.AreEqual(worktree, atHead.Worktree);
+            CollectionAssert.AreEqual(new[] { "+two", "+three" }, atHead.Rows.Where(row => row.IsAdded).Select(row => row.Text).ToArray(),
+                "The base was fetched, so the diff starts at the merge base rather than the base tip.");
+
+            var mine = await Commit(worktree, "c.txt", "mine\n");
+            var ahead = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);
+            Assert.AreEqual(CheckoutState.Ahead, ahead.Checkout!.State);
+            Assert.AreEqual(mine, ahead.LocalHead);
+            Assert.AreEqual(head, ahead.Head, "Comments still anchor to the pull request head.");
+            Assert.IsTrue(ahead.HasLocalChanges);
+            CollectionAssert.AreEqual(new[] { "+two", "+three", "+mine" }, ahead.Rows.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
+            CollectionAssert.AreEqual(new[] { "+two", "+three" }, ahead.HeadRows!.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
+            Assert.IsTrue(await service.IsCheckedOutAsync(worktree, ahead.LocalHead!, token));
+
+            await Git(worktree, "checkout", "-q", "--detach", baseTip);
+            var elsewhere = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);
+            Assert.AreEqual(CheckoutState.Elsewhere, elsewhere.Checkout!.State);
+            Assert.AreEqual("+remote", elsewhere.Rows.Single(row => row.IsAdded).Text);
+            await Assert.ThrowsExactlyAsync<CommandException>(() =>
+                service.UpdatePullRequestCheckoutAsync(workspace, 1, details, elsewhere.Checkout, token));
         }
         finally
         {

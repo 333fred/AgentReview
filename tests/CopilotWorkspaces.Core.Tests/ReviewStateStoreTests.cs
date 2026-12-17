@@ -34,6 +34,37 @@ public sealed class ReviewStateStoreTests
     }
 
     [TestMethod]
+    public void CheckoutsAreRememberedAndVersionOneDatabasesUpgradeOnRead()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "review-state.db");
+        using (var database = new SqliteDatabase(path, "review state"))
+        {
+            database.Connect(create: true);
+            database.Exec("""
+                CREATE TABLE pull_requests (id INTEGER PRIMARY KEY, repository TEXT NOT NULL, number INTEGER NOT NULL,
+                    seen_head TEXT, UNIQUE (repository, number));
+                CREATE TABLE viewed_files (pull_request INTEGER NOT NULL REFERENCES pull_requests (id) ON DELETE CASCADE,
+                    path TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (pull_request, path));
+                INSERT INTO pull_requests (repository, number, seen_head) VALUES ('github.com/example/parser', 7, 'old');
+                PRAGMA user_version = 1;
+                """);
+        }
+
+        using var store = new ReviewStateStore(path);
+        var upgraded = store.Load("github.com/example/parser", 7);
+        Assert.AreEqual("old", upgraded.SeenHead);
+        Assert.IsNull(upgraded.Checkout);
+
+        store.SetCheckout("github.com/example/parser", 7, @"D:\src\pr-7");
+        store.SetCheckout("github.com/example/parser", 8, @"D:\src\pr-8");
+        Assert.AreEqual(@"D:\src\pr-7", store.Load("github.com/example/parser", 7).Checkout);
+        Assert.AreEqual("old", store.Load("github.com/example/parser", 7).SeenHead, "Remembering a checkout keeps the visit.");
+        store.SetCheckout("github.com/example/parser", 8, null);
+        Assert.IsNull(store.Load("github.com/example/parser", 8).Checkout);
+    }
+
+    [TestMethod]
     public void ConcurrentStoresShareTheLatestWrites()
     {
         using var directory = new TemporaryDirectory();

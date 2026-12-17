@@ -73,6 +73,12 @@ public sealed record PullRequestDiff(
     public IReadOnlyList<DiffRow>? HeadRows { get; init; }
 
     public bool HasLocalChanges => HeadRows is not null;
+
+    /// <summary>The checkout found for the pull request, local or not, and where it stood when the diff loaded.</summary>
+    public PullRequestCheckout? Checkout { get; init; }
+
+    /// <summary>The commit the working tree was at when the diff loaded; edits are safe only while it still is.</summary>
+    public string? LocalHead => Checkout?.LocalHead;
 }
 
 public enum DiffKind { Context, Header, Added, Removed }
@@ -302,7 +308,7 @@ public sealed partial class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
+                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -313,43 +319,39 @@ public sealed partial class ReviewService(RunCommand run)
         return details;
     }
 
+    /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
     internal async Task<PullRequestDiff> LoadPullRequestDiffAsync(
-        ReviewWorkspace workspace, int number, PullRequestDetails details, CancellationToken cancellationToken)
+        ReviewWorkspace workspace, int number, PullRequestDetails details, CancellationToken cancellationToken,
+        string? remembered = null)
     {
         string? notice = null;
-        string? worktree = null;
         if (!workspace.HasCheckout)
         {
             return new(await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false),
                 details.Head, null, false, null);
         }
 
+        PullRequestCheckout? checkout = null;
         try
         {
-            var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], cancellationToken)
+            checkout = await FindPullRequestCheckoutAsync(workspace, number, details, remembered, cancellationToken)
                 .ConfigureAwait(false);
-            worktree = FindWorktree(listing, details.Head);
-            if (worktree is not null)
+            if (checkout is { IsLocal: true, Path: var worktree })
             {
-                var mergeBase = (await run(worktree, "git", ["merge-base", details.Base, details.Head], cancellationToken)
-                    .ConfigureAwait(false)).TrimEnd('\r', '\n');
-                if (!IsObjectId(mergeBase))
-                {
-                    throw new CommandException("Git did not return a valid merge base.");
-                }
-
+                var mergeBase = await PullRequestMergeBaseAsync(workspace, worktree, details, cancellationToken).ConfigureAwait(false);
                 var patch = await run(worktree, "git", [.. DiffArguments, mergeBase, details.Head, "--"], cancellationToken)
                     .ConfigureAwait(false);
                 var headRows = DiffProjection.Parse(patch, cancellationToken);
                 var status = await run(worktree, "git", ["status", "--porcelain", "-z", "--untracked-files=all"],
                     cancellationToken).ConfigureAwait(false);
-                if (status.Length == 0)
+                if (status.Length == 0 && checkout.State == CheckoutState.AtHead)
                 {
-                    return new(headRows, details.Head, worktree, true, null) { IsWorkingTree = true };
+                    return new(headRows, details.Head, worktree, true, null) { IsWorkingTree = true, Checkout = checkout };
                 }
 
+                // Local commits and uncommitted changes both show; comments still anchor to the pull request head.
                 var local = await WorkingTreeRowsAsync(worktree, mergeBase, cancellationToken).ConfigureAwait(false);
-                return new(local, details.Head, worktree, true, null) { IsWorkingTree = true, HeadRows = headRows };
+                return new(local, details.Head, worktree, true, null) { IsWorkingTree = true, HeadRows = headRows, Checkout = checkout };
             }
         }
         catch (CommandException error)
@@ -358,9 +360,12 @@ public sealed partial class ReviewService(RunCommand run)
         }
 
         var rows = await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false);
-        return new(rows, details.Head, worktree, false, notice);
+        return new(rows, details.Head, checkout is { IsLocal: true } ? checkout.Path : null, false,
+            notice ?? (checkout is { IsLocal: false } ? $"{checkout.Describe(details.Head)} ({checkout.Path})" : null))
+        {
+            Checkout = checkout,
+        };
     }
-
     internal async Task<bool> IsCheckedOutAsync(string worktree, string commit, CancellationToken token) =>
         string.Equals((await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).TrimEnd('\r', '\n'),
             commit, StringComparison.OrdinalIgnoreCase);
@@ -552,22 +557,6 @@ public sealed partial class ReviewService(RunCommand run)
         var file = await LocalTextFile.LoadAsync(worktree, path, WorkspaceFiles.MaximumFileBytes, cancellationToken).ConfigureAwait(false);
         return file.HasFinalNewLine ? file.Text + "\n" : file.Text;
     }
-
-    private static string? FindWorktree(string listing, string head)
-    {
-        foreach (var record in listing.Split("\0\0", StringSplitOptions.RemoveEmptyEntries))
-        {
-            var fields = record.TrimStart('\0').Split('\0', StringSplitOptions.RemoveEmptyEntries);
-            if (fields.Length > 1 && fields[0].StartsWith("worktree ", StringComparison.Ordinal)
-                && fields[1].Equals($"HEAD {head}", StringComparison.OrdinalIgnoreCase)
-                && !fields.Any(field => field == "prunable" || field.StartsWith("prunable ", StringComparison.Ordinal)))
-            {
-                return fields[0]["worktree ".Length..];
-            }
-        }
-
-        return null;
-    }
 }
 
 internal sealed record PullRequestDetails(
@@ -585,7 +574,12 @@ internal sealed record PullRequestDetails(
     [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks,
     [property: JsonPropertyName("commits")] GitHubCommit[]? Commits = null,
     [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? LinkedIssues = null,
-    [property: JsonPropertyName("id")] string? Id = null);
+    [property: JsonPropertyName("id")] string? Id = null)
+{
+    /// <summary>Whether the head branch is in a fork, where its name doesn't identify a local branch.</summary>
+    [JsonPropertyName("isCrossRepository")]
+    public bool IsCrossRepository { get; init; }
+}
 
 internal sealed record GitHubCommit(
     [property: JsonPropertyName("oid")] string Oid,

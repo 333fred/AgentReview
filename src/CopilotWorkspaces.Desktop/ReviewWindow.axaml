@@ -408,9 +408,13 @@
                               ToolTip.Tip="Show review threads for this file and comment on the selected lines (c)"
                               AutomationProperties.Name="Review comments" />
               </StackPanel>
-              <Button x:Name="EnableRoslynButton" Grid.Column="3" IsVisible="False"
-                      Content="Trust checkout for C# highlighting" Click="EnableRoslyn"
-                      ToolTip.Tip="Roslyn loads local projects, which can run code. Enable only for a trusted checkout." />
+              <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6">
+                <Button x:Name="UpdateCheckoutButton" IsVisible="False" Content="Update checkout" Click="UpdateCheckout"
+                        AutomationProperties.Name="Update checkout" />
+                <Button x:Name="EnableRoslynButton" IsVisible="False"
+                        Content="Trust checkout for C# highlighting" Click="EnableRoslyn"
+                        ToolTip.Tip="Roslyn loads local projects, which can run code. Enable only for a trusted checkout." />
+              </StackPanel>
               <Button x:Name="ItemMenuButton" Grid.Column="4" Classes="ghost" Content="Workspace ▾" IsVisible="False"
                       Click="OpenItemMenu" ToolTip.Tip="Pin this item or add it to another workspace"
                       AutomationProperties.Name="Workspace membership" />

@@ -59,6 +59,21 @@ public sealed partial class ReviewWindow
         .GroupBy(file => file.Path, StringComparer.Ordinal)
         .ToDictionary(group => group.Key, group => Fingerprint(group.Select(file => file.Block!)), StringComparer.Ordinal);
 
+    /// <summary>The worktree this pull request was last reviewed in, if review state can be read.</summary>
+    private string? RememberedCheckout(string? key, int number)
+    {
+        if (key is null)
+            return null;
+        try
+        {
+            return _reviewState.Load(key, number).Checkout;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>

@@ -56,7 +56,7 @@ internal static class ReviewDiffHighlighting
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 try
                 {
-                    if (!await reviews.IsCheckedOutAsync(worktree, review.Head, timeout.Token).ConfigureAwait(false))
+                    if (!await reviews.IsCheckedOutAsync(worktree, review.LocalHead ?? review.Head, timeout.Token).ConfigureAwait(false))
                         throw new CommandException("The worktree is no longer at the pull request revision.");
 
                     // The right side is the file's buffer when it's attached, else the file on disk or at the head, in

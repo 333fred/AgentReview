@@ -4,6 +4,9 @@ namespace CopilotWorkspaces.Core;
 /// <param name="ViewedFiles">Viewed paths, each with the fingerprint of the change the user viewed.</param>
 public sealed record PullRequestReviewState(string? SeenHead, IReadOnlyDictionary<string, string> ViewedFiles)
 {
+    /// <summary>The worktree the pull request was last reviewed in, which is machine-local.</summary>
+    public string? Checkout { get; init; }
+
     public static PullRequestReviewState Empty { get; } = new(null, new Dictionary<string, string>());
 }
 
@@ -13,7 +16,7 @@ public sealed record PullRequestReviewState(string? SeenHead, IReadOnlyDictionar
 /// </summary>
 public sealed class ReviewStateStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 1;
+    private const int SchemaVersion = 2;
 
     private const string Schema = """
         CREATE TABLE pull_requests (
@@ -21,6 +24,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             repository TEXT NOT NULL,
             number INTEGER NOT NULL CHECK (number > 0),
             seen_head TEXT,
+            checkout TEXT,
             UNIQUE (repository, number)
         );
 
@@ -30,7 +34,12 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             fingerprint TEXT NOT NULL,
             PRIMARY KEY (pull_request, path)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
+        """;
+
+    private const string Upgrade1 = """
+        ALTER TABLE pull_requests ADD COLUMN checkout TEXT;
+        PRAGMA user_version = 2;
         """;
 
     private readonly Lock _gate = new();
@@ -56,21 +65,23 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             }
 
             string? head = null;
+            string? checkout = null;
             var viewed = new Dictionary<string, string>(StringComparer.Ordinal);
             var db = _database;
             db.Query("""
-                SELECT p.seen_head, v.path, v.fingerprint FROM pull_requests p
+                SELECT p.seen_head, p.checkout, v.path, v.fingerprint FROM pull_requests p
                 LEFT JOIN viewed_files v ON v.pull_request = p.id
                 WHERE p.repository = ?1 AND p.number = ?2
                 """, statement =>
             {
                 head = db.ReadText(statement, 0);
-                if (db.ReadText(statement, 1) is { } path)
+                checkout = db.ReadText(statement, 1);
+                if (db.ReadText(statement, 2) is { } path)
                 {
-                    viewed[path] = db.ReadText(statement, 2)!;
+                    viewed[path] = db.ReadText(statement, 3)!;
                 }
             }, key, number);
-            return new(head, viewed);
+            return new(head, viewed) { Checkout = checkout };
         }
     }
 
@@ -82,6 +93,16 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             INSERT INTO pull_requests (repository, number, seen_head) VALUES (?1, ?2, ?3)
             ON CONFLICT (repository, number) DO UPDATE SET seen_head = excluded.seen_head
             """, key, number, head));
+    }
+
+    /// <summary>Remembers the worktree the pull request is reviewed in, or forgets it when null.</summary>
+    public void SetCheckout(string repository, int number, string? checkout)
+    {
+        var key = Key(repository, number);
+        Change(() => _database.Run("""
+            INSERT INTO pull_requests (repository, number, checkout) VALUES (?1, ?2, ?3)
+            ON CONFLICT (repository, number) DO UPDATE SET checkout = excluded.checkout
+            """, key, number, checkout));
     }
 
     /// <summary>Marks files viewed at the given fingerprints, or clears them where the fingerprint is null.</summary>
@@ -171,6 +192,32 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             }
 
             _database.Exec(Schema);
+            version = SchemaVersion;
+        }
+
+        if (version == 1)
+        {
+            if (create)
+            {
+                // Writes already hold the write lock.
+                _database.Exec(Upgrade1);
+            }
+            else
+            {
+                _database.Exec("BEGIN IMMEDIATE");
+                try
+                {
+                    if (_database.Scalar("PRAGMA user_version") == 1)
+                        _database.Exec(Upgrade1);
+                    _database.Exec("COMMIT");
+                }
+                catch
+                {
+                    _database.Rollback();
+                    throw;
+                }
+            }
+
             version = SchemaVersion;
         }
 

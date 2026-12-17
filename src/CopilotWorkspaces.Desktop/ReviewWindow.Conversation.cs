@@ -111,8 +111,16 @@ public sealed partial class ReviewWindow
             if (_conversationLoad != load)
                 return;
 
+            var moved = details.Head != document.Details.Head || details.Base != document.Details.Base;
             document.Details = details;
             document.Conversation = conversation;
+            // Threads anchor to the new head, so the diff they're placed on has to be the new head's too.
+            if (moved)
+            {
+                document.FilesStale = true;
+                if (_shownReview == document)
+                    _ = RefreshReviewFilesAsync(document);
+            }
             document.ConversationError = conversation.Viewer is null || conversation.Threads is null || !conversation.PendingKnown
                 ? "Some review state couldn't be loaded from GitHub. Refresh to try again." : null;
         }
