@@ -228,6 +228,35 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     internal (int Block, int Row) CursorPosition => (_cursor.Block, _cursor.Row);
 
+    /// <summary>
+    /// The diff block under the cursor and the selected display rows inside it, with the side the selection was
+    /// started on (0 left, 1 right, 2 inline) when it was made with the mouse.
+    /// </summary>
+    internal (DiffBlock Block, int StartRow, int EndRow, int? Side)? DiffSelection
+    {
+        get
+        {
+            if (_cursor.Block >= _blocks.Count || _blocks[_cursor.Block] is not DiffBlock diff)
+                return null;
+
+            var (start, end) = _selectionMode == SelectionMode.None ? (_cursor, _cursor) : Selection();
+            var first = start.Block == _cursor.Block ? start.Row : 0;
+            var last = end.Block == _cursor.Block ? end.Row : LastRow(_cursor.Block);
+            return (diff, first, last, _diffSelectionSide);
+        }
+    }
+
+    internal void RevealRow(SurfaceBlock block, int row)
+    {
+        var index = IndexOf(block);
+        if (index < 0)
+            return;
+
+        _showKeyboardCursor = true;
+        RestoreCursor((index, row));
+        InvalidateVisual();
+    }
+
     internal void RestoreCursor((int Block, int Row) cursor)
     {
         if (cursor.Block >= 0 && cursor.Block < _blocks.Count)

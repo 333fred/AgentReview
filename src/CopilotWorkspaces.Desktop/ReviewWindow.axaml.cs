@@ -57,12 +57,14 @@ public sealed partial class ReviewWindow : Window
         Deactivated += (_, _) => EndItemDrag();
 
         Diff.StatusChanged += message => Status.Text = message;
+        Diff.KeyDown += OnDiffKeyDown;
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
         Closed += (_, _) =>
         {
             CancelLoad();
             _viewerReviewLoad?.Cancel();
+            _conversationLoad?.Cancel();
             CancelListRefreshes();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
@@ -504,9 +506,8 @@ public sealed partial class ReviewWindow : Window
         ReviewFileSearch.Text = document.Filter;
         UpdateReviewBrowserHeading(document);
         _ = EnsureAllFilesAsync(document);
-        var repository = document.Workspace?.Repository ?? _workspace?.Repository;
-        ReviewOverview.Display(document.Request, document.Details, repository ?? "Pull request",
-            href => repository is null ? null : IssueLink(href, repository));
+        ShowOverview(document);
+        _ = LoadConversationAsync(document);
         UpdateReviewFiles();
         DisplayReviewPage(document);
         UpdateItemMenuButton();
@@ -894,6 +895,12 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
     {
+        /// <summary>The latest details; replaced when a write refreshes the conversation.</summary>
+        public PullRequestDetails Details { get; set; } = Details;
+        public PullRequestConversation? Conversation { get; set; }
+        public string? ConversationError { get; set; }
+        public NewReviewComment? NewComment { get; set; }
+        public HashSet<string> OpenReplies { get; } = new(StringComparer.Ordinal);
         public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewWorkspace? Workspace { get; set; }

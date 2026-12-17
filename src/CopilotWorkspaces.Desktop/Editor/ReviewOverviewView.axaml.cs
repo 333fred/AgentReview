@@ -1,9 +1,16 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
 
 namespace CopilotWorkspaces.Desktop.Editor;
+
+/// <summary>What the overview can do once the viewer's review state and reactions have loaded.</summary>
+internal sealed record OverviewActions(IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions,
+    PendingReview? Pending, bool ViewerIsAuthor, Func<string, Task> Comment, Func<ReviewEvent, string, Task> Submit,
+    Func<Task>? Discard, string? Notice = null);
 
 public sealed partial class ReviewOverviewView : UserControl
 {
@@ -12,9 +19,10 @@ public sealed partial class ReviewOverviewView : UserControl
         InitializeComponent();
     }
 
-    internal void Display(PullRequest request, PullRequestDetails details, string repository,
-        Func<string, Func<Task>?>? resolveLink = null)
+    internal void Display(PullRequest request, PullRequestDetails details, string repository, CommentSurface surface,
+        OverviewActions? actions)
     {
+        var resolveLink = surface.ResolveLink;
         var state = request.IsDraft ? "Draft" : FormatState(details.State);
         StateText.Text = state;
         StatePill.Background = Brush.Parse(details.State == "CLOSED" ? "#BF616A"
@@ -34,6 +42,12 @@ public sealed partial class ReviewOverviewView : UserControl
                 description.Children.Add(button);
             }
         }
+
+        if (details.Id is { } subject && surface.React is not null)
+        {
+            description.Children.Add(surface.Reactions(subject, ReviewWindow.ReactionsFor(actions?.Reactions, subject, null)));
+        }
+
         DescriptionBody.Content = description;
 
         var checks = details.Checks ?? [];
@@ -123,47 +137,130 @@ public sealed partial class ReviewOverviewView : UserControl
         }
 
         ActivityItems.Children.Clear();
-        var activity = (details.Comments ?? []).Where(comment => !comment.IsMinimized)
-            .Select(comment => (Author: Author(comment.Author), State: (string?)null, comment.Body, Date: (DateTimeOffset?)comment.CreatedAt))
-            .Concat(reviews.Where(review => review.SubmittedAt.HasValue)
-                .Select(review => (Author: Author(review.Author), State: (string?)FormatState(review.State),
-                    review.Body, Date: review.SubmittedAt)))
-            .Where(entry => !string.IsNullOrWhiteSpace(entry.Body))
-            .OrderByDescending(entry => entry.Date)
+        var entries = (details.Comments ?? []).Where(comment => !comment.IsMinimized)
+            .Select(comment => (Date: (DateTimeOffset?)comment.CreatedAt, Card: new CommentCardModel(
+                ReviewWindow.PostHeading(comment.Author?.Login, "commented", comment.CreatedAt, comment.AuthorAssociation, comment.Edited),
+                comment.Body, comment.Id, ReviewWindow.ReactionsFor(actions?.Reactions, comment.Id, comment.Reactions),
+                comment.ViewerDidAuthor ? comment.Id : null)))
+            .Concat(reviews.Where(review => review.SubmittedAt.HasValue && !string.IsNullOrWhiteSpace(review.Body))
+                .Select(review => (Date: review.SubmittedAt, Card: new CommentCardModel(
+                    ReviewWindow.PostHeading(review.Author?.Login, "reviewed", review.SubmittedAt, null, false),
+                    review.Body, review.Id, ReviewWindow.ReactionsFor(actions?.Reactions, review.Id, null),
+                    Badge: FormatReviewState(review.State)))))
+            .OrderBy(entry => entry.Date)
             .ToArray();
-        if (activity.Length == 0)
+        if (entries.Length == 0)
         {
             ActivityItems.Children.Add(Muted("No comments or reviews yet."));
         }
-        else
+
+        foreach (var entry in entries)
         {
-            foreach (var entry in activity)
-            {
-                var heading = entry.State is null ? entry.Author : $"{entry.Author} · {entry.State}";
-                var item = new StackPanel();
-                item.Children.Add(new Border
-                {
-                    Classes = { "comment-header" },
-                    Child = new SelectableTextBlock
-                    {
-                        Text = $"{heading} · {entry.Date?.ToLocalTime():g}",
-                        FontSize = 12,
-                        FontWeight = FontWeight.SemiBold,
-                        Foreground = Brush.Parse("#A7ADBA"),
-                        TextWrapping = Avalonia.Media.TextWrapping.Wrap,
-                    },
-                });
-                var body = MarkdownContent.Render(entry.Body!, resolveLink);
-                body.Margin = new Thickness(14, 12);
-                item.Children.Add(body);
-                ActivityItems.Children.Add(new Border
-                {
-                    Classes = { "card", "comment" },
-                    Child = item,
-                });
-            }
+            ActivityItems.Children.Add(surface.Card(entry.Card));
         }
+
+        if (actions is null)
+        {
+            ActivityItems.Children.Add(Muted("Loading comment and review actions…"));
+            return;
+        }
+
+        if (actions.Notice is { } notice)
+        {
+            ActivityItems.Children.Add(Muted(notice));
+        }
+
+        if (details.Id is null)
+        {
+            return;
+        }
+
+        ActivityItems.Children.Add(new Border
+        {
+            Classes = { "composer-card" },
+            Child = surface.Composer($"pr:{repository}#{request.Number}", "Leave a comment (Markdown)",
+                [new("Comment", actions.Comment, Accent: true, Tip: "Post this comment to the conversation (Ctrl+Enter)")]),
+        });
+        ActivityItems.Children.Add(ReviewCard(surface, actions, $"review:{repository}#{request.Number}"));
     }
+
+    /// <summary>Scrolls to the review card's summary and focuses it, once the overview has been laid out.</summary>
+    public void FocusReviewSummary() => Dispatcher.UIThread.Post(() =>
+    {
+        if (ActivityItems.GetVisualDescendants().OfType<TextBox>()
+            .FirstOrDefault(box => box.Tag is string key && key.StartsWith("review:", StringComparison.Ordinal)) is { } box)
+        {
+            var card = box.GetVisualAncestors().OfType<Border>().FirstOrDefault(border => border.Classes.Contains("composer-card"));
+            (card ?? (Control)box).BringIntoView();
+            box.Focus();
+        }
+    }, DispatcherPriority.Loaded);
+
+    private static Border ReviewCard(CommentSurface surface, OverviewActions actions, string key)
+    {
+        var pending = actions.Pending;
+        var hasComments = pending is { CommentCount: > 0 };
+        var title = new TextBlock
+        {
+            Text = pending is null ? "Review" : "Finish your review",
+            FontSize = 15,
+            FontWeight = FontWeight.SemiBold,
+        };
+        var summary = CommentSurface.Muted(pending switch
+        {
+            null => "Submit a review with a summary. Add line comments from the diff's Comments pane (c).",
+            { CommentCount: 0 } => "You have a pending review with no comments yet.",
+            { CommentCount: 1 } => "Your pending review has 1 comment. Submitting it publishes the comment.",
+            _ => $"Your pending review has {pending.CommentCount} comments. Submitting it publishes them.",
+        }, 12.5);
+        List<ComposerAction> buttons =
+        [
+            new("Submit review", text => actions.Submit(ReviewEvent.Comment, text),
+                Accent: true, AllowEmpty: hasComments,
+                Tip: hasComments ? "Publish the review without approving or requesting changes"
+                    : "Publish the summary as a review without approving or requesting changes"),
+        ];
+        if (!actions.ViewerIsAuthor)
+        {
+            buttons.Add(new("Approve", text => actions.Submit(ReviewEvent.Approve, text), AllowEmpty: true,
+                Tip: "Publish the review and approve the pull request"));
+            buttons.Add(new("Request changes", text => actions.Submit(ReviewEvent.RequestChanges, text),
+                AllowEmpty: hasComments, Tip: "Publish the review and request changes before merging"));
+        }
+
+        var composer = surface.Composer(key,
+            actions.ViewerIsAuthor ? "Review summary (Markdown)" : "Review summary (Markdown, optional when approving)", buttons);
+        var panel = new StackPanel { Spacing = 8, Children = { title, summary, composer } };
+        if (pending is not null && actions.Discard is { } discard)
+        {
+            var button = new Button { Classes = { "ghost", "danger" }, Content = "Discard pending review" };
+            ToolTip.SetTip(button, "Delete your pending review and its unpublished comments");
+            button.Click += async (_, _) =>
+            {
+                // Discarding deletes unpublished comments, so the first click only arms it.
+                if (button.Tag is null)
+                {
+                    button.Tag = true;
+                    button.Content = $"Confirm: delete {pending.CommentCount} pending comment{(pending.CommentCount == 1 ? "" : "s")}";
+                    return;
+                }
+
+                await surface.Run(button, discard);
+            };
+            panel.Children.Add(button);
+        }
+
+        return new Border { Classes = { "composer-card" }, Child = panel };
+    }
+
+    private static string FormatReviewState(string state) => state switch
+    {
+        "APPROVED" => "Approved",
+        "CHANGES_REQUESTED" => "Changes requested",
+        "COMMENTED" => "Commented",
+        "DISMISSED" => "Dismissed",
+        _ => FormatState(state),
+    };
 
     private static TextBlock Muted(string text) => new()
     {
@@ -171,9 +268,6 @@ public sealed partial class ReviewOverviewView : UserControl
         Classes = { "muted" },
         TextWrapping = Avalonia.Media.TextWrapping.Wrap,
     };
-
-    private static string Author(GitHubAuthor? author) =>
-        string.IsNullOrWhiteSpace(author?.Login) ? "[deleted]" : author.Login;
 
     private static string CheckName(GitHubCheck check) => check.Context ??
         (string.IsNullOrEmpty(check.Workflow) ? check.Name ?? "Unnamed check" : $"{check.Workflow} / {check.Name}");

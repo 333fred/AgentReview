@@ -1,0 +1,291 @@
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    /// <summary>A GraphQL call made through the fake GitHub CLI, with its body file read before it's deleted.</summary>
+    private sealed record GraphQLCall(string Query, Dictionary<string, string> Variables, string? Body)
+    {
+        public static GraphQLCall? From(IReadOnlyList<string> args)
+        {
+            if (args is not ["api", "graphql", ..])
+                return null;
+
+            string query = "";
+            string? body = null;
+            var variables = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (var i = 4; i + 1 < args.Count; i += 2)
+            {
+                var (name, value) = (args[i + 1][..args[i + 1].IndexOf('=')], args[i + 1][(args[i + 1].IndexOf('=') + 1)..]);
+                if (name == "query")
+                    query = value;
+                else if (name == "body" && value.StartsWith('@'))
+                    body = File.ReadAllText(value[1..]);
+                else
+                    variables[name] = value;
+            }
+
+            return new(query, variables, body);
+        }
+
+        public bool Is(string mutation) => Query.Contains($"{mutation}(", StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public Task IssueCommentsReactionsEditsAndCloseWriteToGitHub() => s_session.Dispatch<bool>(async () =>
+    {
+        var writes = new List<GraphQLCall>();
+        var comments = new List<string> { """{"id":"IC_1","viewerDidAuthor":true,"author":{"login":"dev"},"body":"Mine","createdAt":"2026-12-15T00:00:00Z"}""" };
+        var failNextComment = true;
+        var failState = false;
+        var state = "OPEN";
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            if (program == "gh" && args is ["issue", "view", "7", ..])
+            {
+                return Task.FromResult($$"""
+                    {"number":7,"id":"I_7","title":"Rendering bug","author":{"login":"reporter"},"state":"{{state}}",
+                     "body":"Broken.","comments":[{{string.Join(',', comments)}}]}
+                    """);
+            }
+
+            if (GraphQLCall.From(args) is not { } call)
+                return Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}"));
+
+            if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                return Task.FromResult("""{"data":{"nodes":[{"id":"I_7","reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":true,"reactors":{"totalCount":1}}]}]}}""");
+
+            if (call.Is("addComment") && failNextComment)
+            {
+                failNextComment = false;
+                return Task.FromException<string>(new CommandException("GraphQL: Something went wrong\nmore detail"));
+            }
+
+            if (call.Is("reopenIssue") && failState)
+                return Task.FromException<string>(new CommandException("GraphQL: Could not reopen"));
+
+            writes.Add(call);
+            if (call.Is("closeIssue"))
+                state = "CLOSED";
+            if (call.Is("addComment"))
+            {
+                comments.Add($$"""{"id":"IC_{{comments.Count + 1}}","author":{"login":"dev"},"body":"{{call.Body}}","createdAt":"2026-12-16T00:00:00Z"}""");
+                return Task.FromResult("""{"data":{"addComment":{"commentEdge":{"node":{"id":"IC_2"}}}}}""");
+            }
+
+            return Task.FromResult("""{"data":{"closeIssue":{"issue":{"id":"I_7"}}}}""");
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        try
+        {
+            await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", []) { Repository = "github.com/org/docs" });
+            var content = window.FindControl<StackPanel>("IssueContent")!;
+            var composer = await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)");
+            composer.Text = "Thanks";
+            Click(await FindButton(content, "Comment"));
+            var error = await Find<SelectableTextBlock>(content, block => block.Classes.Contains("composer-error") && block.IsVisible);
+            Assert.AreEqual("GraphQL: Something went wrong", error.Text);
+            Assert.AreEqual("Thanks", composer.Text, "A failed write keeps the draft.");
+
+            Click(await FindButton(content, "Comment"));
+            await WaitFor(() => content.GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == "Thanks"));
+            var posted = writes.Single(call => call.Is("addComment"));
+            Assert.AreEqual("I_7", posted.Variables["subject"]);
+            Assert.AreEqual("Thanks", posted.Body);
+            Assert.AreEqual("", (await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)")).Text);
+
+            var reaction = await Find<ToggleButton>(content, button => Equals(button.Content, "👍 1"));
+            Assert.IsTrue(reaction.IsChecked);
+            Click(reaction);
+            await WaitFor(() => writes.Any(call => call.Is("removeReaction")));
+            var removed = writes.Single(call => call.Is("removeReaction"));
+            Assert.AreEqual(("I_7", "THUMBS_UP"), (removed.Variables["subject"], removed.Variables["content"]));
+
+            Click(await FindButton(content, "Edit"));
+            var edit = await Find<TextBox>(content, box => box.PlaceholderText == "Edit comment");
+            Assert.AreEqual("Mine", edit.Text);
+            edit.Text = "Mine, edited";
+            Click(await FindButton(content, "Save"));
+            await WaitFor(() => writes.Any(call => call.Is("updateIssueComment")));
+            var updated = writes.Single(call => call.Is("updateIssueComment"));
+            Assert.AreEqual(("IC_1", "Mine, edited"), (updated.Variables["id"], updated.Body));
+
+            var delete = await FindButton(content, "Delete");
+            Click(delete);
+            Assert.AreEqual("Confirm delete", delete.Content, "Deleting asks for confirmation first.");
+            Assert.IsFalse(writes.Any(call => call.Is("deleteIssueComment")));
+            Click(delete);
+            await WaitFor(() => writes.Any(call => call.Is("deleteIssueComment")));
+
+            Click(await FindButton(content, "Close as completed"));
+            await WaitFor(() => writes.Any(call => call.Is("closeIssue")));
+            var closed = writes.Single(call => call.Is("closeIssue"));
+            Assert.AreEqual(("I_7", "COMPLETED"), (closed.Variables["issue"], closed.Variables["reason"]));
+            Assert.AreEqual(1, writes.Count(call => call.Is("addComment")), "Closing without text posts no comment.");
+
+            failState = true;
+            var reopen = await FindButton(content, "Reopen");
+            composer = await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)");
+            composer.Text = "Reopening note";
+            Click(reopen);
+            Click(reopen);
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text?.StartsWith("Your comment was posted", StringComparison.Ordinal) == true);
+            Assert.AreEqual(1, writes.Count(call => call.Is("addComment") && call.Body == "Reopening note"),
+                "A second click while writing, or a failed state change, doesn't post the comment again.");
+            Assert.AreEqual("", (await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)")).Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiffCommentStartsReviewAndOverviewSubmitsIt() => s_session.Dispatch<bool>(async () =>
+    {
+        var head = new string('b', 40);
+        var writes = new List<GraphQLCall>();
+        var pending = "";
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[""" + pending + "]}}}}}");
+                if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""");
+                if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"nodes":[]}}""");
+
+                writes.Add(call);
+                if (call.Is("addPullRequestReview"))
+                {
+                    pending = """{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":0}}""";
+                    return Task.FromResult("""{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""");
+                }
+
+                if (call.Is("addPullRequestReviewThread"))
+                {
+                    pending = """{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":1}}""";
+                    return Task.FromResult("""{"data":{"addPullRequestReviewThread":{"thread":{"id":"PRRT_1"}}}}""");
+                }
+
+                return Task.FromResult("""{"data":{"submitPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""");
+            }
+
+            return (program, args) switch
+            {
+                ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                    {"id":"PR_42","baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{head}}","baseRefName":"main",
+                     "headRefName":"topic","state":"OPEN","body":"Fix."}
+                    """),
+                ("gh", ["pr", "diff", "42", ..]) => Task.FromResult("""
+                    diff --git a/src/app.txt b/src/app.txt
+                    index 1111111..2222222 100644
+                    --- a/src/app.txt
+                    +++ b/src/app.txt
+                    @@ -1,3 +1,3 @@
+                     one
+                    -old
+                    +new
+                     three
+                    """),
+                ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("dev"),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        try
+        {
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Fix the build", "author", false));
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("ActivityItems")!;
+            await FindButton(overview, "Approve");
+            var browser = window.FindControl<ListBox>("ReviewFiles")!;
+            browser.SelectedIndex = browser.Items.Cast<ReviewBrowserItem>().ToList().FindIndex(item => item.Path == "src/app.txt");
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => diff.Blocks.SingleOrDefault() is DiffBlock);
+            var block = (DiffBlock)diff.Blocks.Single();
+            var row = block.Lines.ToList().FindIndex(line => line.RightNumber == 2);
+            diff.RestoreCursor((0, row));
+            diff.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.C, Source = diff });
+
+            var pane = window.FindControl<StackPanel>("CommentsContent")!;
+            Assert.IsTrue(window.FindControl<Border>("CommentsPane")!.IsVisible);
+            Assert.IsTrue(pane.GetVisualDescendants().OfType<SelectableTextBlock>().Any(text => text.Text == "Comment on src/app.txt, line 2"));
+            (await Find<TextBox>(pane, box => box.PlaceholderText == "Write a review comment (Markdown)")).Text = "Why?";
+            Click(await FindButton(pane, "Start a review"));
+            await WaitFor(() => writes.Any(call => call.Is("addPullRequestReviewThread")));
+            var start = writes.Single(call => call.Is("addPullRequestReview"));
+            Assert.AreEqual(("PR_42", head), (start.Variables["pr"], start.Variables["commit"]));
+            var thread = writes.Single(call => call.Is("addPullRequestReviewThread"));
+            Assert.AreEqual(("PRR_9", "src/app.txt", "2", "Why?"),
+                (thread.Variables["review"], thread.Variables["path"], thread.Variables["line"], thread.Body));
+            StringAssert.Contains(thread.Query, "side: RIGHT");
+            await FindButton(pane, "Finish review");
+
+            browser.SelectedIndex = 0;
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            Assert.IsTrue(overview.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.Text == "Your pending review has 1 comment. Submitting it publishes the comment."));
+            (await Find<TextBox>(overview, box => box.PlaceholderText?.StartsWith("Review summary", StringComparison.Ordinal) == true)).Text = "Ship it";
+            Click(await FindButton(overview, "Approve"));
+            await WaitFor(() => writes.Any(call => call.Is("submitPullRequestReview")));
+            var submit = writes.Single(call => call.Is("submitPullRequestReview"));
+            Assert.AreEqual(("PRR_9", "APPROVE", "Ship it"), (submit.Variables["review"], submit.Variables["event"], submit.Body));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public void CommentTargetsAnchorInsideHunksAndFallBackToFileCommentsOutside()
+    {
+        var lines = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", i == 10 ? "changed" : $"l{i}", i, i,
+            i == 10 ? DiffKind.Removed : DiffKind.Context, i == 10 ? DiffKind.Added : DiffKind.Context)).ToList();
+        var block = new DiffBlock("src/a b.cs", lines, ["diff --git a/src/a b.cs b/src/a b.cs", "--- a/src/a b.cs", "+++ b/src/a b.cs"]);
+
+        var range = ReviewCommentTarget.From(block, 7, 9, side: null);
+        Assert.AreEqual(new ReviewAnchor("src/a b.cs", 10, 8), range.Anchor);
+        Assert.AreEqual("Comment on src/a b.cs, lines 8–10", range.Description);
+
+        var removed = ReviewCommentTarget.From(block, 9, 9, side: 0);
+        Assert.AreEqual(new ReviewAnchor("src/a b.cs", 10, null, LeftSide: true), removed.Anchor);
+
+        var outside = ReviewCommentTarget.From(block, 17, 18, side: null);
+        Assert.IsFalse(outside.InDiff);
+        Assert.IsTrue(outside.Anchor.IsFileLevel);
+        Assert.AreEqual("https://github.com/org/main/blob/head/src/a%20b.cs#L18-L19", outside.Reference("github.com/org/main", "head"));
+        var outsideRemoved = ReviewCommentTarget.From(block, 17, 17, side: 0);
+        Assert.IsTrue(outsideRemoved.Anchor.LeftSide);
+        Assert.AreEqual("On removed lines L18 of `src/a b.cs`:", outsideRemoved.Reference("github.com/org/main", "head"));
+    }
+
+    private static void Click(Control control) => control.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static Task<Button> FindButton(Control root, string label) =>
+        Find<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled);
+
+    private static async Task<T> Find<T>(Control root, Func<T, bool> match) where T : Control
+    {
+        T? found = null;
+        await WaitFor(() => (found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match)) is not null);
+        return found!;
+    }
+}

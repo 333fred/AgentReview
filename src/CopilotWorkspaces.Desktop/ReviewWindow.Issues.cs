@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using Avalonia.Threading;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Desktop.Editor;
 
@@ -11,30 +13,46 @@ namespace CopilotWorkspaces.Desktop;
 public sealed partial class ReviewWindow
 {
     private Issue? _shownIssue;
+    private string? _issueNotice;
+    private readonly Dictionary<string, string> _drafts = new(StringComparer.Ordinal);
 
-    internal async Task OpenIssueAsync(Issue issue)
+    private sealed record IssueView(GitHubIssue Details, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
+
+    internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
+
+    private async Task ShowIssueAsync(Issue issue, bool refresh)
     {
         if (issue.Repository is not { } repository)
             return;
 
-        CancelTranscript();
-        _showingChat = false;
-        _shownIssue = issue;
-        IssueTitle.Text = $"#{issue.Number} {issue.Title}";
-        IssueContent.Children.Clear();
-        IssueContent.Children.Add(IssueText("Loading issue..."));
-        IssuePane.Offset = default;
-        PrototypeToggle.IsChecked = false;
-        UpdateDocumentPane();
-        SelectItemTab(issue);
+        var offset = IssuePane.Offset;
+        if (!refresh)
+        {
+            CancelTranscript();
+            _showingChat = false;
+            _shownIssue = issue;
+            IssueTitle.Text = $"#{issue.Number} {issue.Title}";
+            IssueContent.Children.Clear();
+            IssueContent.Children.Add(IssueText("Loading issue..."));
+            IssuePane.Offset = default;
+            PrototypeToggle.IsChecked = false;
+            UpdateDocumentPane();
+            SelectItemTab(issue);
+        }
+
         List<MarkdownCodeFence> fences = [];
         var directory = ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
-        await LoadAsync($"Loading issue #{issue.Number}...",
-            token => _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token), details =>
+        await LoadAsync(refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...", async token =>
+        {
+            var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
+            return new IssueView(details, await TryLoadReactionsAsync(directory, repository,
+                [details.Id, .. (details.Comments ?? []).Select(comment => comment.Id)], token));
+        }, view =>
             {
-                if (_shownIssue != issue)
+                if (_shownIssue?.Number != issue.Number || _shownIssue.Repository != repository)
                     return;
 
+                var details = view.Details;
                 _shownIssue = issue with { Title = details.Title };
                 IssueTitle.Text = $"#{issue.Number} {details.Title}";
                 IssueContent.Children.Clear();
@@ -64,15 +82,36 @@ public sealed partial class ReviewWindow
                     metadata.Add($"Milestone: {milestone}");
                 if (metadata.Count > 0)
                     IssueContent.Children.Add(IssueText(string.Join(" · ", metadata)));
-                IssueContent.Children.Add(Post(details.Author, "opened this issue", details.CreatedAt, null, false,
-                    details.Body, details.Reactions));
+
+                var refreshIssue = () =>
+                {
+                    // A write can finish after the user moved on; reloading then would cancel the item they opened.
+                    if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository)
+                        return ShowIssueAsync(issue, refresh: true);
+                    _issueNotice = null;
+                    return Task.CompletedTask;
+                };
+                var surface = Comments(directory, repository, refreshIssue, href => IssueLink(href, repository), fences);
+                IssueContent.Children.Add(surface.Card(new(
+                    PostHeading(details.Author?.Login, "opened this issue", details.CreatedAt, null, false),
+                    details.Body, details.Id, ReactionsFor(view.Reactions, details.Id, details.Reactions))));
                 foreach (var comment in comments)
-                    IssueContent.Children.Add(Post(comment.Author, "commented", comment.CreatedAt, comment.AuthorAssociation,
-                        comment.Edited, comment.Body, comment.Reactions));
-                Status.Text = $"Issue #{issue.Number} · {repository}";
+                {
+                    IssueContent.Children.Add(surface.Card(new(
+                        PostHeading(comment.Author?.Login, "commented", comment.CreatedAt, comment.AuthorAssociation, comment.Edited),
+                        comment.Body, comment.Id, ReactionsFor(view.Reactions, comment.Id, comment.Reactions),
+                        comment.ViewerDidAuthor ? comment.Id : null)));
+                }
+
+                if (details.Id is { } subject)
+                    IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
+                Status.Text = _issueNotice ?? $"Issue #{issue.Number} · {repository}";
+                _issueNotice = null;
+                if (refresh)
+                    Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
             }, () =>
             {
-                if (_shownIssue != issue)
+                if (refresh || _shownIssue?.Number != issue.Number)
                     return;
                 IssueContent.Children.Clear();
                 IssueContent.Children.Add(IssueText(Status.Text ?? "Couldn't load the issue."));
@@ -82,54 +121,99 @@ public sealed partial class ReviewWindow
                 if (!token.IsCancellationRequested && notice is not null)
                     Status.Text = notice;
             });
+    }
 
-        Border Post(GitHubAuthor? author, string action, DateTimeOffset? date, string? association, bool edited,
-            string? body, GitHubReaction[]? reactions)
+    private Border IssueComposer(CommentSurface surface, string directory, string repository, string subject, bool open)
+    {
+        var key = $"issue:{repository}:{subject}";
+        List<ComposerAction> actions = [new("Comment",
+            text => _reviews.AddCommentAsync(directory, repository, subject, text, CancellationToken.None),
+            Accent: true, Tip: "Post this comment (Ctrl+Enter)")];
+        if (open)
         {
-            var header = IssueText(JoinDetails($"{author?.Login ?? "[deleted]"} {action}",
-                date?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
-                association is null or "NONE" ? null : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(association.ToLowerInvariant().Replace('_', ' ')),
-                edited ? "Edited" : null));
-            header.FontWeight = FontWeight.SemiBold;
-            var content = new StackPanel { Spacing = 10 };
-            content.Children.Add(MarkdownContent.Render(string.IsNullOrWhiteSpace(body)
-                ? "No text provided." : body, href => IssueLink(href, repository), fences));
-            var counts = string.Join(" · ", (reactions ?? []).Where(reaction => reaction.Users is { TotalCount: > 0 })
-                .Select(reaction => $"{ReactionName(reaction.Content)} {reaction.Users!.TotalCount}"));
-            if (counts.Length > 0)
+            actions.Add(new("Close as completed", text => CloseAsync(text, "COMPLETED"), AllowEmpty: true,
+                Tip: "Post any comment you wrote, then close the issue as completed"));
+            actions.Add(new("Close as not planned", text => CloseAsync(text, "NOT_PLANNED"), AllowEmpty: true,
+                Tip: "Post any comment you wrote, then close the issue as not planned"));
+        }
+        else
+        {
+            actions.Add(new("Reopen", text => CloseAsync(text, null), AllowEmpty: true,
+                Tip: "Post any comment you wrote, then reopen the issue"));
+        }
+
+        return new Border
+        {
+            Classes = { "composer-card" },
+            Child = surface.Composer(key, "Leave a comment (Markdown)", actions),
+        };
+
+        async Task CloseAsync(string text, string? reason)
+        {
+            if (string.IsNullOrWhiteSpace(text))
             {
-                var text = IssueText(counts, 12);
-                text.Bind(SelectableTextBlock.ForegroundProperty, new DynamicResourceExtension("Base04"));
-                content.Children.Add(text);
+                await _reviews.SetIssueStateAsync(directory, repository, subject, reason, CancellationToken.None);
+                return;
             }
-            var card = new Border
+
+            await _reviews.AddCommentAsync(directory, repository, subject, text, CancellationToken.None);
+            // The comment is posted, so retrying must not post it again; report a state failure in the status bar.
+            _drafts.Remove(key);
+            try
             {
-                Classes = { "issue-post" },
-                CornerRadius = new(7),
-                BorderThickness = new(1),
-                ClipToBounds = true,
-                Child = new StackPanel
-                {
-                    Children =
-                    {
-                        new Border { Classes = { "issue-post-header" }, Child = header },
-                        new Border { Classes = { "issue-post-body" }, Child = content },
-                    },
-                },
-            };
-            card.Bind(Border.BorderBrushProperty, new DynamicResourceExtension("Line"));
-            return card;
+                await _reviews.SetIssueStateAsync(directory, repository, subject, reason, CancellationToken.None);
+            }
+            catch (CommandException error)
+            {
+                _issueNotice = $"Your comment was posted, but the issue state didn't change: {CommentSurface.Describe(error)}";
+            }
         }
     }
 
-    private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
+    /// <summary>Creates the comment surface for one GitHub conversation; every write refreshes it afterward.</summary>
+    private CommentSurface Comments(string directory, string repository, Func<Task> refresh,
+        Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences) =>
+        new(message => Status.Text = message, _drafts)
+        {
+            ResolveLink = resolveLink,
+            Fences = fences,
+            Refresh = refresh,
+            React = (subject, content, add) =>
+                _reviews.SetReactionAsync(directory, repository, subject, content, add, CancellationToken.None),
+            Edit = (comment, body) => _reviews.UpdateCommentAsync(directory, repository, comment, body, CancellationToken.None),
+            Delete = comment => _reviews.DeleteCommentAsync(directory, repository, comment, CancellationToken.None),
+        };
 
-    private static string ReactionName(string name) => name switch
+    /// <summary>Reactions are secondary, so failing to read the viewer's own reactions shouldn't hide the conversation.</summary>
+    private async Task<IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>?> TryLoadReactionsAsync(string directory,
+        string repository, IEnumerable<string?> subjects, CancellationToken cancellationToken)
     {
-        "THUMBS_UP" => "👍", "THUMBS_DOWN" => "👎", "LAUGH" => "😄", "HOORAY" => "🎉",
-        "CONFUSED" => "😕", "HEART" => "❤️", "ROCKET" => "🚀", "EYES" => "👀",
-        _ => name,
-    };
+        var ids = subjects.OfType<string>().ToArray();
+        if (ids.Length == 0)
+            return null;
+        try
+        {
+            return await _reviews.LoadReactionsAsync(directory, repository, ids, cancellationToken);
+        }
+        catch (Exception error) when (error is CommandException or JsonException or IOException)
+        {
+            return null;
+        }
+    }
+
+    internal static IReadOnlyList<ReactionState> ReactionsFor(IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? loaded,
+        string? subject, GitHubReaction[]? fallback) =>
+        subject is not null && loaded?.TryGetValue(subject, out var reactions) == true
+            ? reactions
+            : (fallback ?? []).Select(reaction => new ReactionState(reaction.Content, reaction.Users?.TotalCount ?? 0, false)).ToArray();
+
+    internal static string PostHeading(string? login, string action, DateTimeOffset? date, string? association, bool edited) =>
+        JoinDetails($"{login ?? "[deleted]"} {action}",
+            date?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
+            association is null or "NONE" ? null : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(association.ToLowerInvariant().Replace('_', ' ')),
+            edited ? "Edited" : null);
+
+    private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
 
     private async void OpenIssueOnGitHub(object? sender, RoutedEventArgs args)
     {

@@ -22,5 +22,6 @@ public partial class ReviewWindow
         var page = DiffPane.IsVisible ? _shownReview?.ActivePage : null;
         DiffViewBar.IsVisible = page is { IsOverview: false };
         ChangedOnlyToggle.IsEnabled = InlineToggle.IsEnabled = page?.Block is not null;
+        UpdateCommentsPane();
     }
 }

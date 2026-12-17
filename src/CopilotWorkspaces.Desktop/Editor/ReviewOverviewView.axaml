@@ -3,14 +3,6 @@
              x:Class="CopilotWorkspaces.Desktop.Editor.ReviewOverviewView">
   <UserControl.Styles>
     <StyleInclude Source="avares://CopilotWorkspaces.Desktop/Editor/MarkdownStyles.axaml" />
-    <Style Selector="Border.comment">
-      <Setter Property="BoxShadow" Value="0 2 8 0 #59000000" />
-    </Style>
-    <Style Selector="Border.comment-header">
-      <Setter Property="Background" Value="{StaticResource Base01}" />
-      <Setter Property="CornerRadius" Value="7,7,0,0" />
-      <Setter Property="Padding" Value="14,8" />
-    </Style>
   </UserControl.Styles>
   <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
     <Grid Margin="28,22" RowDefinitions="Auto,Auto,*" RowSpacing="16" MaxWidth="1120"

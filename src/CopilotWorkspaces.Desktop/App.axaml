@@ -62,5 +62,6 @@
                                ListLow="#323843" ListMedium="#3F5570" />
       </FluentTheme.Palettes>
     </FluentTheme>
+    <StyleInclude Source="avares://CopilotWorkspaces.Desktop/Editor/CommentStyles.axaml" />
   </Application.Styles>
 </Application>

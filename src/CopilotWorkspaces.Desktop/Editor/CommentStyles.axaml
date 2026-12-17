@@ -1,0 +1,85 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <!-- Comment cards, composers, and reactions shared by issues, pull request conversations, and review threads. -->
+  <Style Selector="Border.issue-post">
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+    <Setter Property="Background" Value="{StaticResource Float}" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="Border.issue-post.pending">
+    <Setter Property="BorderBrush" Value="{StaticResource Yellow}" />
+  </Style>
+  <Style Selector="Border.issue-post-header">
+    <Setter Property="Background" Value="{StaticResource Base01}" />
+    <Setter Property="Padding" Value="14,7" />
+  </Style>
+  <Style Selector="Border.issue-post-body">
+    <Setter Property="Padding" Value="14,12" />
+  </Style>
+  <Style Selector="Border.comment-badge">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="7,1" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.comment-badge TextBlock">
+    <Setter Property="Foreground" Value="{StaticResource Base04}" />
+  </Style>
+  <Style Selector="Border.comment-badge.pending">
+    <Setter Property="BorderBrush" Value="{StaticResource Yellow}" />
+  </Style>
+  <Style Selector="Border.comment-badge.pending TextBlock">
+    <Setter Property="Foreground" Value="{StaticResource Yellow}" />
+  </Style>
+
+  <Style Selector="Button.cardTool">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Padding" Value="6,1" />
+    <Setter Property="Margin" Value="0,-3" />
+    <Setter Property="MinHeight" Value="0" />
+  </Style>
+  <Style Selector="Button.cardTool.danger">
+    <Setter Property="Foreground" Value="{StaticResource Red}" />
+  </Style>
+  <Style Selector="Button.danger">
+    <Setter Property="Foreground" Value="{StaticResource Red}" />
+  </Style>
+
+  <Style Selector="ToggleButton.reaction, Button.reaction">
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="8,2" />
+    <Setter Property="MinHeight" Value="24" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Background" Value="{StaticResource Base00}" />
+    <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+  <Style Selector="ToggleButton.reaction:checked /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{StaticResource Visual}" />
+    <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+    <Setter Property="Foreground" Value="{StaticResource Base07}" />
+  </Style>
+  <Style Selector="Button.addReaction">
+    <Setter Property="Foreground" Value="{StaticResource Base04}" />
+  </Style>
+
+  <Style Selector="StackPanel.composer TextBox.composer">
+    <Setter Property="Background" Value="{StaticResource Base00}" />
+    <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+    <Setter Property="Padding" Value="10,8" />
+  </Style>
+  <Style Selector="SelectableTextBlock.composer-error">
+    <Setter Property="Foreground" Value="{StaticResource Red}" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+  <Style Selector="Border.composer-card">
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+    <Setter Property="Background" Value="{StaticResource Float}" />
+    <Setter Property="Padding" Value="14,12" />
+  </Style>
+</Styles>

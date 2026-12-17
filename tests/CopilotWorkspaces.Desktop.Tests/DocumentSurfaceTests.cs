@@ -23,7 +23,7 @@ public sealed class TestBootstrap
 }
 
 [TestClass]
-public sealed class DocumentSurfaceTests
+public sealed partial class DocumentSurfaceTests
 {
     private static HeadlessUnitTestSession s_session = null!;
 
