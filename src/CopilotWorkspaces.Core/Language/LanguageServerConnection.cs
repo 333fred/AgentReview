@@ -47,6 +47,9 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
     /// </summary>
     public event Action<string, JsonElement>? Notification;
     public bool IsConnected => !_lifetime.IsCancellationRequested;
+
+    /// <summary>Serves the server's file watch registrations; without it, they're accepted and ignored.</summary>
+    public WatchedFileRegistrations? WatchedFiles { get; set; }
     public Task Disconnected => _reader;
 
     public Task NotifyAsync(string method, JsonNode? parameters, CancellationToken token) =>
@@ -192,8 +195,23 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
                     ["name"] = "Workspace",
                 });
                 break;
-            case "window/workDoneProgress/create" or "client/registerCapability" or "client/unregisterCapability"
-                or "window/showMessageRequest" or "window/showDocument":
+            case "client/registerCapability" or "client/unregisterCapability":
+                try
+                {
+                    if (method == "client/registerCapability")
+                        WatchedFiles?.Register(parameters);
+                    else
+                        WatchedFiles?.Unregister(parameters);
+                    response["result"] = null;
+                }
+                catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException
+                    or ArgumentException or UriFormatException or IOException)
+                {
+                    response["error"] = new JsonObject { ["code"] = -32602, ["message"] = error.Message };
+                }
+
+                break;
+            case "window/workDoneProgress/create" or "window/showMessageRequest" or "window/showDocument":
                 response["result"] = null;
                 break;
             case "workspace/semanticTokens/refresh" or "workspace/diagnostic/refresh" or "workspace/inlayHint/refresh"

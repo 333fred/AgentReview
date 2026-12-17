@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using CopilotWorkspaces.Core.FileWatching;
 
 namespace CopilotWorkspaces.Core.Language;
 
@@ -9,8 +10,12 @@ namespace CopilotWorkspaces.Core.Language;
 /// The language server sessions the app has open, one per server and checkout, kept for the owner's lifetime and
 /// restarted when one disconnects.
 /// </summary>
-internal sealed class LanguageWorkspaces : IAsyncDisposable
+internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisposable
 {
+    public LanguageWorkspaces() : this(FileWatchService.Shared)
+    {
+    }
+
     // Everything later features use is negotiated now, so servers answer in the shapes the client reads.
     private const string ClientCapabilities = """
         {
@@ -20,7 +25,7 @@ internal sealed class LanguageWorkspaces : IAsyncDisposable
             "workspaceFolders": true,
             "configuration": true,
             "applyEdit": false,
-            "didChangeWatchedFiles": { "dynamicRegistration": false },
+            "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
             "symbol": { "dynamicRegistration": false },
             "semanticTokens": { "refreshSupport": true },
             "diagnostics": { "refreshSupport": true }
@@ -130,6 +135,10 @@ internal sealed class LanguageWorkspaces : IAsyncDisposable
         }
 
         var connection = new LanguageServerConnection(process, uri);
+        // Servers that can delegate file watching, as Roslyn does, then share the app's watchers instead of opening their own.
+        var watched = new WatchedFileRegistrations(watchers, root,
+            changes => connection.NotifyAsync(WatchedFileRegistrations.Method, changes, CancellationToken.None));
+        connection.WatchedFiles = watched;
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (server.ReadyNotification is { } readyNotification)
         {
@@ -159,11 +168,12 @@ internal sealed class LanguageWorkspaces : IAsyncDisposable
             await connection.NotifyAsync("initialized", new JsonObject(), token).ConfigureAwait(false);
             if (server.ReadyNotification is null)
                 ready.TrySetResult();
-            return new(connection, root, capabilities, ready.Task);
+            return new(connection, root, capabilities, ready.Task, watched);
         }
         catch
         {
             ready.TrySetCanceled(CancellationToken.None);
+            watched.Dispose();
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }

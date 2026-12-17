@@ -150,6 +150,27 @@ Bindings follow the user's Neovim configuration:
   - `tools/measure-editor.cs` measures headlessly. Key handling is under 0.4 ms at p99 for motions, typing, and undo on both documents, but allocates 3–18 KB per key, mostly in key routing. Headless frames take 7–13 ms, dominated by software compositing and the framebuffer copy, so the frame half of the gate still needs measuring in a real window under NativeAOT.
 - [ ] Revisit a Neovim-backed adapter for editable buffers only if dogfooding shows recurring editing gaps the engine can't close cheaply. Measure the interactive path first: `nvim_input` through the buffer event, with conversion and rope updates, under UI load.
 
+#### Live checkouts
+
+Checkouts change underneath the app: pull requests get new commits, bases move, and people pull, commit, and switch branches. Views, buffers, and language servers must follow instead of showing a stale mix.
+
+**Decision:** one process-wide file watch service, which language servers share by delegating their watching to the client.
+
+- Roslyn registers globs over `workspace/didChangeWatchedFiles` when the client supports dynamic registration, and then opens no watchers of its own. Its registrations are already consolidated to at most 1,000 directories. Otherwise it falls back to its own `FileSystemWatcher`s, so every session would duplicate the app's watches.
+- .NET 11 shares one inotify instance across a process's watchers on Linux (dotnet/runtime#117148). That removes the 128-instance limit within a process, but not between processes, and each recursive watch still costs an inotify watch per directory.
+- The service serves a directory from any recursive watch that covers it, and a new recursive watch absorbs the narrower ones beneath it. A directory that doesn't exist yet is watched from its nearest existing ancestor. Overflows tell consumers to rescan.
+
+- [x] Shared file watch service, with language servers' watched-file registrations served from it. Verified against the Roslyn daemon: its registrations shared the app's watchers, and it saw a file created on disk.
+- [ ] Find a pull request's checkout by association, not only by an exact head match:
+  - Remember the checkout a pull request uses, starting with the one "Checkout in worktree" creates. Otherwise, use a worktree at the head or on the head branch.
+  - Show the checkout's state: at the head, ahead with local commits, behind, or elsewhere. A checkout ahead of the head stays local and editable; one that's behind or elsewhere falls back to the GitHub patch and says why.
+  - Fetch the base when it isn't present locally, instead of falling back to the GitHub patch.
+  - Offer "Update checkout", which fetches the head and moves a clean or detached checkout to it.
+- [ ] Keep a pull request current:
+  - Reloading its details reloads its diff, iterations, and threads together when the head moved, keeping the open file and position, so threads never sit on another revision's lines.
+  - Watch each open checkout's files and Git state. When its head or dirty state changes, reload the diff and iteration bar, re-check what's editable, and reload unedited buffers whose files changed on disk. Changes the app saved itself don't count as external.
+  - Files the pull request doesn't change, and All Files, read the current working tree rather than a snapshot.
+
 ### Phase 6: proposed, not started
 
 These need review before work starts.

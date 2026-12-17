@@ -1794,6 +1794,19 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
+    /// <summary>A file's text, or null while a save holds it open.</summary>
+    private static string? ReadShared(string path)
+    {
+        try
+        {
+            return File.ReadAllText(path);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
     [TestMethod]
     public async Task EditingADiffsRightSideEditsItsFileAndDiffsAgain()
     {

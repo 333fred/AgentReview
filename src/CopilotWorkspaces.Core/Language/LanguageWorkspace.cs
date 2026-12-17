@@ -13,6 +13,7 @@ internal sealed class LanguageWorkspace : IAsyncDisposable
 {
     private static readonly StringComparer s_paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
+    private readonly WatchedFileRegistrations? _watchedFiles;
     private readonly LanguageServerConnection _connection;
     private readonly object _gate = new();
     private readonly Dictionary<string, Document> _documents = new(s_paths);
@@ -22,9 +23,11 @@ internal sealed class LanguageWorkspace : IAsyncDisposable
     private Task _sent = Task.CompletedTask;
     private int _version;
 
-    public LanguageWorkspace(LanguageServerConnection connection, string root, JsonElement capabilities, Task ready)
+    public LanguageWorkspace(LanguageServerConnection connection, string root, JsonElement capabilities, Task ready,
+        WatchedFileRegistrations? watchedFiles = null)
     {
         _connection = connection;
+        _watchedFiles = watchedFiles;
         Root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         Capabilities = capabilities;
         Ready = ready;
@@ -338,6 +341,7 @@ internal sealed class LanguageWorkspace : IAsyncDisposable
         }
         finally
         {
+            _watchedFiles?.Dispose();
             await _connection.DisposeAsync().ConfigureAwait(false);
         }
 

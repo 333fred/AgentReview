@@ -106,7 +106,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("docs/readme.md", title.Text, "Undoing back to the file's text leaves it unmodified.");
             KeyInput.Send(diff, "<C-r>");
             KeyInput.Send(diff, ":w<CR>");
-            await WaitFor(() => File.ReadAllText(readme) == "# Read me\nadded\nSecond line.\n");
+            await WaitFor(() => ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
             await WaitFor(() => title.Text == "docs/readme.md");
 
             File.WriteAllText(readme, "Changed elsewhere.\n");
