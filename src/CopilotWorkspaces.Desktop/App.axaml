@@ -64,5 +64,9 @@
       </FluentTheme.Palettes>
     </FluentTheme>
     <StyleInclude Source="avares://CopilotWorkspaces.Desktop/Editor/CommentStyles.axaml" />
+    <!-- Without a background only the glyphs hit-test, so a selection couldn't start past the end of a short line. -->
+    <Style Selector="SelectableTextBlock">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
   </Application.Styles>
 </Application>

@@ -34,6 +34,27 @@ public sealed partial class DocumentSurfaceTests
     public static async Task Cleanup() => await s_session.DisposeAsync();
 
     [TestMethod]
+    public Task SelectionStartsInTheBlankSpacePastAShortLine() => s_session.Dispatch(() =>
+    {
+        var text = new SelectableTextBlock { Text = "short", TextWrapping = TextWrapping.Wrap };
+        var window = new Window { Width = 400, Height = 100, Content = new Border { Padding = new(10), Child = text } };
+        window.Show();
+        try
+        {
+            Pump();
+            var y = text.TranslatePoint(new(0, text.Bounds.Height / 2), window)!.Value.Y;
+            window.MouseDown(new(300, y), MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(new(11, y), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(new(11, y), MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("short", text.SelectedText);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task LargeSourceOnlyRendersAndRetainsViewportLines() => s_session.Dispatch(() =>
     {
         var surface = new DocumentSurface();
