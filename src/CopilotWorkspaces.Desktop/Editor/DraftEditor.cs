@@ -51,6 +51,7 @@ public sealed partial class DraftEditor : Control, IDisposable
         Cursor = new(StandardCursorType.Ibeam);
         AddHandler(TextInputMethodClientRequestedEvent, (_, e) => e.Client = _input);
         Document.Changed += OnDocumentChanged;
+        InitializeVim();
     }
 
     public VersionedDocument Document { get; }
@@ -72,6 +73,12 @@ public sealed partial class DraftEditor : Control, IDisposable
     }
 
     public void Select(int anchor, int caret)
+    {
+        SetSelection(anchor, caret);
+        SyncToEngine();
+    }
+
+    private void SetSelection(int anchor, int caret)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(anchor);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(anchor, _snapshot.TextLength);
@@ -144,11 +151,13 @@ public sealed partial class DraftEditor : Control, IDisposable
             }
         }
 
-        if (IsFocused)
+        if (IsFocused && (InInsertMode || _preedit.Length > 0))
         {
             var caret = GetCaretRectangle();
             context.DrawLine(CaretPen, caret.TopLeft, caret.BottomLeft);
         }
+
+        RenderVim(context);
 
         foreach (var row in _layouts.Keys.Where(row => !used.Contains(row)).ToArray())
         {
@@ -264,6 +273,9 @@ public sealed partial class DraftEditor : Control, IDisposable
 
         _caret = MapPosition(_caret);
         _anchor = MapPosition(_anchor);
+        // Edits the engine didn't make, such as typing over a selection or an app change, move its cursor too.
+        if (_engineDepth == 0)
+            SyncToEngine();
         RevealCaret();
         _input.NotifyText();
         InvalidateMeasure();
@@ -364,6 +376,8 @@ public sealed partial class DraftEditor : Control, IDisposable
         if (!_disposed)
         {
             EndTyping();
+            _vim.Reset();
+            _vim.StateChanged -= SyncFromEngine;
             Document.Changed -= OnDocumentChanged;
             ClearLayouts();
             _disposed = true;

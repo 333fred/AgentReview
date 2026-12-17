@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using CopilotWorkspaces.Desktop.Input;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
@@ -12,7 +13,7 @@ public sealed partial class DraftEditor
         base.OnTextInput(e);
         if (!e.Handled && !string.IsNullOrEmpty(e.Text))
         {
-            ReplaceSelection(e.Text);
+            HandleTextInput(e.Text);
             e.Handled = true;
         }
     }
@@ -22,6 +23,13 @@ public sealed partial class DraftEditor
         base.OnKeyDown(e);
         if (e.Handled)
         {
+            return;
+        }
+
+        // Without a window router (or when it already offered the key), the engine sees keys here first.
+        if (!KeyRouter.WasRouted(e) && VimKeys.From(e) is { } key && HandleVimKey(key))
+        {
+            e.Handled = true;
             return;
         }
 
@@ -66,7 +74,8 @@ public sealed partial class DraftEditor
             return;
         }
 
-        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt))
+        // Outside Insert mode, unmapped keys don't edit.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt) || !InInsertMode)
         {
             return;
         }

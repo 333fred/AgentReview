@@ -25,6 +25,8 @@ internal sealed class KeyRouter
     public static TimeSpan Timeout { get; set; } = TimeSpan.FromMilliseconds(1000);
 
     private readonly List<string> _pending = [];
+    private readonly List<string> _raw = [];
+    private IKeySink? _pendingSink;
     private readonly DispatcherTimer _timer;
     private IReadOnlyList<(string Context, Control Target)> _pendingScopes = [];
     private int _count;
@@ -74,6 +76,15 @@ internal sealed class KeyRouter
 
     public bool IsPending => _pending.Count > 0 || _count > 0;
 
+    [ThreadStatic]
+    private static KeyEventArgs? s_routed;
+
+    /// <summary>
+    /// True when a router already offered this key press to the focused <see cref="IKeySink"/>, so the sink's own
+    /// key handler shouldn't run it again.
+    /// </summary>
+    public static bool WasRouted(KeyEventArgs args) => ReferenceEquals(args, s_routed);
+
     private void OnKeyDown(object? sender, KeyEventArgs args)
     {
         if (args.Handled || ReferenceEquals(args, _lastEvent) || VimKeys.From(args) is not { } key)
@@ -86,18 +97,34 @@ internal sealed class KeyRouter
             && (source as Control)?.FindAncestorOfType<Button>(includeSelf: true) is not null)
             return;
 
-        var mode = IsTextEntry(source) ? KeyMode.Insert : KeyMode.Normal;
+        var sink = SinkOf(source);
+        var mode = sink?.Mode ?? (IsTextEntry(source) ? KeyMode.Insert : KeyMode.Normal);
         if (mode == KeyMode.Insert && IsPending)
             Reset();
 
-        if (Handle(key, source, mode))
+        if (sink is not null)
+            s_routed = args;
+        if (Handle(key, source, mode, sink))
             args.Handled = true;
     }
 
     /// <summary>Feeds one key; true when it was consumed.</summary>
-    internal bool Handle(string key, Visual source, KeyMode mode)
+    internal bool Handle(string key, Visual source, KeyMode mode) => Handle(key, source, mode, SinkOf(source));
+
+    private bool Handle(string key, Visual source, KeyMode mode, IKeySink? sink)
     {
+        // A sink mid-command (an operator, a register, a search) or in Insert mode sees keys before any mapping.
+        if (sink is not null && _pending.Count == 0 && _count == 0 && (sink.IsPending || sink.Mode == KeyMode.Insert))
+        {
+            if (sink.HandleKey(key))
+                return true;
+            if (sink.Mode != KeyMode.Insert)
+                return false;
+        }
+
         var scopes = _pending.Count > 0 ? _pendingScopes : Scopes(source);
+        if (_pending.Count == 0)
+            _pendingSink = sink;
         if (_showingAll && _pending.Count == 0)
         {
             HideAll();
@@ -109,6 +136,7 @@ internal sealed class KeyRouter
             && (key[0] != '0' || _count > 0) && !StartsAnyBinding(key, scopes, mode))
         {
             _count = Math.Min(_count * 10 + (key[0] - '0'), 99_999);
+            _raw.Add(key);
             return true;
         }
 
@@ -122,6 +150,9 @@ internal sealed class KeyRouter
         var candidates = Candidates(sequence, scopes, mode);
         if (candidates.Count == 0)
         {
+            if (_pendingSink is { } fallback)
+                return FeedSink(fallback, key);
+
             if (_pending.Count == 0)
             {
                 _count = 0;
@@ -130,11 +161,12 @@ internal sealed class KeyRouter
 
             // An unmatched sequence is dropped, as in Vim, and its last key starts over.
             Reset();
-            return Handle(key, source, mode);
+            return Handle(key, source, mode, sink);
         }
 
         if (candidates.Any(candidate => candidate.Binding.Keys.Count > sequence.Count))
         {
+            _raw.Add(key);
             _pending.Clear();
             _pending.AddRange(sequence);
             _pendingScopes = scopes;
@@ -145,6 +177,7 @@ internal sealed class KeyRouter
             return true;
         }
 
+        _raw.Add(key);
         return Run(candidates);
     }
 
@@ -155,6 +188,8 @@ internal sealed class KeyRouter
             .Where(candidate => candidate.Binding.Keys.Count == _pending.Count).ToList();
         if (candidates.Count > 0)
             Run(candidates);
+        else if (_pendingSink is { } sink)
+            FeedSink(sink, null);
         else
             Reset();
     }
@@ -162,6 +197,8 @@ internal sealed class KeyRouter
     private bool Run(List<(KeyBinding Binding, Control Target)> candidates)
     {
         var count = _count;
+        var sink = _pendingSink;
+        var raw = _raw.ToList();
         Reset();
         foreach (var (binding, target) in candidates)
         {
@@ -169,7 +206,37 @@ internal sealed class KeyRouter
                 return true;
         }
 
-        return false;
+        // Every mapping declined, so the keys are the sink's, as if unmapped.
+        return sink is not null && Feed(sink, raw);
+    }
+
+    /// <summary>Hands everything typed since the last command, plus <paramref name="key"/>, to the sink.</summary>
+    private bool FeedSink(IKeySink sink, string? key)
+    {
+        var raw = _raw.ToList();
+        if (key is not null)
+            raw.Add(key);
+        Reset();
+        return Feed(sink, raw);
+    }
+
+    private static bool Feed(IKeySink sink, List<string> keys)
+    {
+        var handled = false;
+        foreach (var key in keys)
+            handled = sink.HandleKey(key);
+        return handled;
+    }
+
+    private static IKeySink? SinkOf(Visual source)
+    {
+        for (Visual? visual = source; visual is not null; visual = visual.GetVisualParent())
+        {
+            if (visual is IKeySink { IsKeySinkActive: true } sink)
+                return sink;
+        }
+
+        return null;
     }
 
     private void Reset()
@@ -177,6 +244,8 @@ internal sealed class KeyRouter
         _timer.Stop();
         var hadHints = _pending.Count > 0;
         _pending.Clear();
+        _raw.Clear();
+        _pendingSink = null;
         _pendingScopes = [];
         _count = 0;
         if (hadHints && !_showingAll)
@@ -261,7 +330,10 @@ internal sealed class KeyRouter
     private static bool StartsAnyBinding(string key, IReadOnlyList<(string Context, Control Target)> scopes, KeyMode mode) =>
         Candidates([key], scopes, mode).Count > 0;
 
-    /// <summary>The contexts from the focused element outward, ending with the window's global bindings.</summary>
+    /// <summary>
+    /// The contexts from the focused element outward, ending with the window's global bindings. A key sink hides the
+    /// contexts around it, whose keys mean something else inside it.
+    /// </summary>
     private IReadOnlyList<(string Context, Control Target)> Scopes(Visual source)
     {
         var scopes = new List<(string, Control)>();
@@ -272,6 +344,9 @@ internal sealed class KeyRouter
                 foreach (var context in contexts.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                     scopes.Add((context, control));
             }
+
+            if (visual is IKeySink { IsKeySinkActive: true })
+                break;
         }
 
         scopes.Add(("global", Top));
@@ -279,5 +354,19 @@ internal sealed class KeyRouter
     }
 
     private static bool IsTextEntry(Visual source) =>
-        source is TextBox or DraftEditor || source.FindAncestorOfType<TextBox>() is not null;
+        source is TextBox || source.FindAncestorOfType<TextBox>() is not null;
+}
+
+/// <summary>A focused element with its own modal key handling, such as a Vim editor, that mappings fall back to.</summary>
+internal interface IKeySink
+{
+    /// <summary>False while the element handles keys natively instead.</summary>
+    bool IsKeySinkActive { get; }
+
+    KeyMode Mode { get; }
+
+    /// <summary>True mid-command, when the next keys belong to the sink rather than to mappings.</summary>
+    bool IsPending { get; }
+
+    bool HandleKey(string key);
 }

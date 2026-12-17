@@ -81,6 +81,9 @@ public sealed partial class DocumentSurfaceTests
             window.KeyTextInput("Native draft");
             Assert.AreEqual("Native draft", draft.Document.Text);
             window.KeyPress(Key.Escape, RawInputModifiers.None, default, null);
+            var editor = surface.GetVisualDescendants().OfType<DraftEditor>().Single();
+            Assert.AreEqual(CopilotWorkspaces.Core.Editing.VimMode.Normal, editor.Vim.Mode, "Esc leaves Insert mode first.");
+            window.KeyPress(Key.Escape, RawInputModifiers.None, default, null);
             window.KeyPress(Key.K, RawInputModifiers.None, default, null);
             Assert.AreEqual((1, 0), surface.CursorPosition);
             Assert.AreEqual("", surface.GetSelectedText());
@@ -1929,6 +1932,38 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(draft, surface.Blocks.OfType<DraftBlock>().Single());
             Assert.AreEqual("Keep this draft", draft.Document.Text);
             Assert.IsNotNull(surface.GetVisualDescendants().OfType<DraftEditor>().SingleOrDefault());
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DraftsEditWithVimKeysAndSwallowTheTextOfCommands() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            Assert.AreEqual(Core.Editing.VimMode.Insert, editor.Vim.Mode, "Drafts open in Insert mode.");
+            window.KeyTextInput("hello brave world");
+            KeyInput.Send(editor, "<Esc>bbdw");
+            Assert.AreEqual("hello world", document.Text);
+            Assert.AreEqual("NORMAL", editor.ModeText);
+
+            // A command key's own text input doesn't reach the text it starts editing.
+            KeyInput.Send(editor, "A");
+            window.KeyTextInput("A");
+            window.KeyTextInput("!");
+            Assert.AreEqual("hello world!", document.Text);
+
+            KeyInput.Send(editor, "<Esc>u");
+            Assert.AreEqual("hello world", document.Text);
+            KeyInput.Send(editor, "V");
+            Assert.AreEqual("V-LINE", editor.ModeText);
+            Assert.AreEqual("hello world", editor.SelectedText, "Visual selections show as the editor's selection.");
         }
         finally
         {

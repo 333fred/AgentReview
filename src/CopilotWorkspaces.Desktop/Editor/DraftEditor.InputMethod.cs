@@ -57,6 +57,7 @@ public sealed partial class DraftEditor
     protected override void OnLostFocus(FocusChangedEventArgs e)
     {
         EndTyping();
+        _vim.BreakUndo();
         ClearPreedit();
         base.OnLostFocus(e);
         InvalidateMeasure();
