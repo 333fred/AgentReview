@@ -23,6 +23,10 @@ internal static class KeyInput
         }
     }
 
+    /// <summary>Raises text input, as typing printable characters does after their key presses.</summary>
+    public static void Type(Control source, string text) =>
+        source.RaiseEvent(new TextInputEventArgs { RoutedEvent = InputElement.TextInputEvent, Text = text, Source = source });
+
     /// <summary>Feeds keys to a window's router directly, for controls an unshown window hasn't connected to its root yet.</summary>
     public static void Route(TopLevel window, Control source, string keys)
     {

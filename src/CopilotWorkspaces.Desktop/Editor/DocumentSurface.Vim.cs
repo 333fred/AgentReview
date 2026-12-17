@@ -1,4 +1,6 @@
 using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using Avalonia.Media;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Core.Editing;
@@ -7,8 +9,9 @@ using CopilotWorkspaces.Desktop.Input;
 namespace CopilotWorkspaces.Desktop.Editor;
 
 /// <summary>
-/// Drives the read-only surface with the Vim engine. The engine sees the surface as one buffer: a line per code row and
-/// per diff row (the text of the side being read), a line per line of prose, and a block's title while it's folded.
+/// Drives the surface with the Vim engine. The engine sees the surface as one buffer: a line per code row and per diff
+/// row (the text of the side being read), a line per line of prose, and a block's title while it's folded. The buffer is
+/// read-only unless the surface shows a single editable checkout file.
 /// </summary>
 public sealed partial class DocumentSurface : IKeySink
 {
@@ -26,6 +29,8 @@ public sealed partial class DocumentSurface : IKeySink
     private bool _commandLineReported;
     private Position _caret;
     private int _caretColumn;
+    private VimDocumentBuffer? _editBuffer;
+    private string? _shownMode;
 
     /// <summary>A buffer line: the block and row it shows, and for prose, where the line starts in the block's text.</summary>
     private readonly record struct LineRef(int Block, int Row, int Offset, int Length);
@@ -35,9 +40,18 @@ public sealed partial class DocumentSurface : IKeySink
     /// <summary>Runs ex commands the engine leaves to its host, such as <c>:w</c>; false reports them as unknown.</summary>
     public Func<VimCommand, bool>? CommandHandler { get; set; }
 
+    /// <summary>Raised after the engine edits <see cref="EditableCode"/>, including by undo and redo.</summary>
+    public event Action<CodeBlock>? CodeEdited;
+
+    /// <summary>The checkout file being edited: the only block, when it's editable and shown in full.</summary>
+    internal CodeBlock? EditableCode =>
+        _blocks is [CodeBlock { IsEditable: true, IsCollapsed: false, MaximumRows: int.MaxValue } code] ? code : null;
+
+    private bool InInsertMode => _vim?.Mode is VimMode.Insert or VimMode.Replace;
+
     bool IKeySink.IsKeySinkActive => HasRows;
 
-    KeyMode IKeySink.Mode => KeyMode.Normal;
+    KeyMode IKeySink.Mode => InInsertMode ? KeyMode.Insert : KeyMode.Normal;
 
     bool IKeySink.IsPending => _vim?.IsPending == true;
 
@@ -86,23 +100,57 @@ public sealed partial class DocumentSurface : IKeySink
         }
 
         // A typed character's text input follows its key press; the key already went to the command line.
-        _swallowText = handled && engine.CommandLine is not null && (!key.StartsWith('<') || key is "<Space>" or "<lt>")
+        _swallowText = handled && (engine.CommandLine is not null || InInsertMode) && (!key.StartsWith('<') || key is "<Space>" or "<lt>")
             ? key switch { "<Space>" => " ", "<lt>" => "<", _ => key }
             : null;
         SyncFromEngine();
         ShowCommandLine();
+        ShowMode();
         return handled;
     }
 
-    /// <summary>Text from an input method or a layout without key symbols goes to an open command line.</summary>
+    /// <summary>Shows Insert and Replace mode in the status bar, as Vim's showmode does.</summary>
+    private void ShowMode()
+    {
+        var mode = _vim?.Mode switch
+        {
+            VimMode.Insert => "-- INSERT --",
+            VimMode.Replace => "-- REPLACE --",
+            _ => null,
+        };
+        if (mode == _shownMode || _vim?.CommandLine is not null)
+            return;
+        var left = _shownMode is not null;
+        _shownMode = mode;
+        if (mode is not null)
+            StatusChanged?.Invoke(mode);
+        else if (left)
+            StatusChanged?.Invoke("");
+    }
+
+    /// <summary>Text from an input method or a layout without key symbols goes to an open command line or Insert mode.</summary>
     protected override void OnTextInput(Avalonia.Input.TextInputEventArgs e)
     {
         var swallow = _swallowText;
         _swallowText = null;
-        if (_vim?.CommandLine is not null && e.Text is { Length: > 0 } text && text != swallow)
+        if (_vim is { } engine && (engine.CommandLine is not null || InInsertMode) && e.Text is { Length: > 0 } text)
         {
-            _vim.InsertText(text);
-            ShowCommandLine();
+            if (text != swallow)
+            {
+                _engineDepth++;
+                try
+                {
+                    engine.InsertText(text);
+                }
+                finally
+                {
+                    _engineDepth--;
+                }
+
+                SyncFromEngine();
+                ShowCommandLine();
+            }
+
             e.Handled = true;
         }
 
@@ -349,6 +397,8 @@ public sealed partial class DocumentSurface : IKeySink
 
     private (Position Position, int Column) FromVim(VimPosition position)
     {
+        if (_linesStale)
+            RebuildLines();
         var entry = _lines[Math.Clamp(position.Line, 0, _lines.Count - 1)];
         return (new(entry.Block, entry.Row), entry.Offset + position.Column);
     }
@@ -445,7 +495,7 @@ public sealed partial class DocumentSurface : IKeySink
     {
         if (!IsFocused || _selectionMode == SelectionMode.Rows || CaretRect() is not { } caret)
             return;
-        context.FillRectangle(CaretBrush, caret);
+        context.FillRectangle(CaretBrush, InInsertMode ? caret.WithWidth(2) : caret);
     }
 
     /// <summary>Scrolls the caret into view, falling back to its row when it has no text position.</summary>
@@ -497,6 +547,28 @@ public sealed partial class DocumentSurface : IKeySink
         }
     }
 
+    /// <summary>Applies an engine edit to the editable file, keeping the buffer's lines and the surface's extent current.</summary>
+    private void EditCode(Action<VimDocumentBuffer> edit, int firstLine = 0, int lines = -1)
+    {
+        var code = EditableCode ?? throw new InvalidOperationException("The document is read-only.");
+        if (_editBuffer?.Document != code.Document)
+            _editBuffer = new VimDocumentBuffer(code.Document);
+        edit(_editBuffer);
+
+        var document = code.Document;
+        var last = lines < 0 ? document.LineCount - 1 : Math.Min(document.LineCount - 1, firstLine + lines);
+        for (var line = Math.Max(0, lines < 0 ? 0 : firstLine); line <= last; line++)
+            code.MaximumColumns = Math.Max(code.MaximumColumns, document.GetLineByNumber(line + 1).Length);
+        // The engine is mid-command, so only the line map is rebuilt; resetting the engine would drop its mode.
+        _linesStale = true;
+        // Row layouts are cached by row number, which an edit shifts.
+        foreach (var layout in _lineLayouts.Values)
+            layout.Dispose();
+        _lineLayouts.Clear();
+        RebuildHeights();
+        CodeEdited?.Invoke(code);
+    }
+
     private sealed class SurfaceBuffer(DocumentSurface owner) : IVimBuffer
     {
         public int LineCount
@@ -511,28 +583,38 @@ public sealed partial class DocumentSurface : IKeySink
 
         public string GetLine(int line) => owner.LineText(line);
 
-        public bool IsReadOnly => true;
+        public bool IsReadOnly => owner.EditableCode is null;
 
         public void Replace(VimPosition start, VimPosition end, string text) =>
-            throw new InvalidOperationException("The document is read-only.");
+            owner.EditCode(buffer => buffer.Replace(start, end, text), start.Line, text.Count(c => c == '\n'));
 
-        public IDisposable BeginChange(VimPosition caret) => new Empty();
+        public IDisposable BeginChange(VimPosition caret) =>
+            owner.EditableCode is { } code ? Editable(code).BeginChange(caret) : new Empty();
 
         public void SetChangeCaret(VimPosition caret)
         {
+            if (owner.EditableCode is { } code)
+                Editable(code).SetChangeCaret(caret);
         }
 
-        public bool Undo(out VimPosition? caret)
+        public bool Undo(out VimPosition? caret) => History(redo: false, out caret);
+
+        public bool Redo(out VimPosition? caret) => History(redo: true, out caret);
+
+        private bool History(bool redo, out VimPosition? caret)
         {
             caret = null;
-            return false;
+            if (owner.EditableCode is null)
+                return false;
+            var done = false;
+            VimPosition? moved = null;
+            owner.EditCode(buffer => done = redo ? buffer.Redo(out moved) : buffer.Undo(out moved));
+            caret = moved;
+            return done;
         }
 
-        public bool Redo(out VimPosition? caret)
-        {
-            caret = null;
-            return false;
-        }
+        private VimDocumentBuffer Editable(CodeBlock code) =>
+            owner._editBuffer?.Document == code.Document ? owner._editBuffer : owner._editBuffer = new VimDocumentBuffer(code.Document);
 
         private sealed class Empty : IDisposable
         {
@@ -551,7 +633,44 @@ public sealed partial class DocumentSurface : IKeySink
             _ = owner.CopyAsync(copied, linewise ? $"Copied {lines} line{(lines == 1 ? "" : "s")}." : "Copied selected text.");
         }
 
-        public void ReadClipboard(Action<string?> received) => received(null);
+        public void ReadClipboard(Action<string?> received)
+        {
+            if (owner.EditableCode is not { } code || TopLevel.GetTopLevel(owner)?.Clipboard is not { } clipboard)
+            {
+                received(null);
+                return;
+            }
+
+            _ = ReadAsync();
+
+            async Task ReadAsync()
+            {
+                string? text = null;
+                try
+                {
+                    text = await clipboard.TryGetTextAsync();
+                }
+                catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException)
+                {
+                    owner.StatusChanged?.Invoke($"Couldn't access the clipboard: {error.Message}");
+                }
+
+                // The surface may show another file by now; the paste belongs to the one it was asked for.
+                if (!ReferenceEquals(owner.EditableCode, code))
+                    text = null;
+                owner._engineDepth++;
+                try
+                {
+                    received(text?.Replace("\r\n", "\n", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    owner._engineDepth--;
+                }
+
+                owner.SyncFromEngine();
+            }
+        }
 
         public void ShowMessage(string message)
         {
@@ -561,9 +680,12 @@ public sealed partial class DocumentSurface : IKeySink
 
         public bool RunCommand(VimCommand command)
         {
+            // The handler reports its own outcome, so closing the command line mustn't clear it.
+            owner._commandLineReported = true;
             if (owner.CommandHandler?.Invoke(command) == true)
                 return true;
-            if (command.Name is not ("write" or "wq" or "xit"))
+            owner._commandLineReported = false;
+            if (command.Name is not ("write" or "wq" or "xit") || owner.EditableCode is not null)
                 return false;
             ShowMessage("This text is read-only.");
             return true;

@@ -360,6 +360,8 @@ public sealed partial class ReviewWindow
     {
         if (file.Root is { } root)
         {
+            if (CheckoutPaths.Resolve(root, file.Path) is { } full && _openFiles.TryGetValue(full, out var open) && open.IsDirty)
+                return open.Document.Text;
             return await Task.Run(() => CheckoutPaths.ReadTextAsync(root, file.Path, WorkspaceFiles.MaximumFileBytes,
                 cancellationToken), cancellationToken);
         }
@@ -521,10 +523,21 @@ public sealed partial class ReviewWindow
         }
 
         var navigation = _navigation;
-        string text;
+        SurfaceBlock block;
+        string? notice = null;
         try
         {
-            text = await LoadGoToTextAsync(file, _goToLifetime.Token);
+            try
+            {
+                (block, notice) = await LoadCheckoutFileAsync(file, _goToLifetime.Token);
+            }
+            catch (InvalidDataException error)
+            {
+                var text = await LoadGoToTextAsync(file, _goToLifetime.Token);
+                block = text.Contains('\0') ? new ProseBlock(file.Path, "Binary file.")
+                    : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'));
+                notice = $"{error.Message} It's open read-only.";
+            }
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {
@@ -552,15 +565,16 @@ public sealed partial class ReviewWindow
         ItemTabs.SelectedItem = null;
         foreach (var row in ItemTabs.GetRealizedContainers().OfType<ListBoxItem>())
             MarkActiveTab(row, row.DataContext);
-        SurfaceBlock block = text.Contains('\0') ? new ProseBlock(file.Path, "Binary file.")
-            : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'));
         _shownCheckoutFile = file;
         _shownCheckoutBlock = block as CodeBlock;
         DiffTitle.Text = file.Path;
+        UpdateFileTitle();
         ShowDocument(chat: false);
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        Status.Text = Path.Combine(file.Root!, file.Path);
+        Status.Text = notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
+            ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
+            : Path.Combine(file.Root!, file.Path));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
         FocusPane(Pane.Document);

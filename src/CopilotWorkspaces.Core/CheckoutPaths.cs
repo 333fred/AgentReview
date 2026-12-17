@@ -34,6 +34,16 @@ public static class CheckoutPaths
     public static async Task<string> ReadTextAsync(
         string root, string relativePath, int maximumBytes, CancellationToken cancellationToken)
     {
+        var bytes = await ReadBytesAsync(root, relativePath, maximumBytes, cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(new MemoryStream(bytes), System.Text.Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true);
+        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Reads a checkout file, failing when it's outside the checkout or larger than <paramref name="maximumBytes"/>.</summary>
+    public static async Task<byte[]> ReadBytesAsync(
+        string root, string relativePath, int maximumBytes, CancellationToken cancellationToken)
+    {
         var full = Resolve(root, relativePath) ?? throw new IOException("The file is outside its checkout.");
         await using var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
@@ -60,8 +70,7 @@ public static class CheckoutPaths
             throw new IOException("This file is too large to show.");
         }
 
-        using var reader = new StreamReader(new MemoryStream(bytes, 0, count), System.Text.Encoding.UTF8,
-            detectEncodingFromByteOrderMarks: true);
-        return await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        Array.Resize(ref bytes, count);
+        return bytes;
     }
 }

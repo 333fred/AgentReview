@@ -54,6 +54,7 @@ public sealed partial class ReviewWindow : Window
         Deactivated += (_, _) => EndItemDrag();
 
         Diff.StatusChanged += message => Status.Text = message;
+        InitializeEditing();
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
         Closed += (_, _) =>

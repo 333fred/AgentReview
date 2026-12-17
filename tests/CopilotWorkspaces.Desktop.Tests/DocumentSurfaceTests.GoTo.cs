@@ -92,6 +92,41 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
             KeyInput.Send(diff, "j");
             Assert.AreEqual((checkout, "docs/readme.md", 2), window.CurrentLocalFile(), ",n opens the checkout file at the cursor's line.");
+
+            var title = window.FindControl<TextBlock>("DiffTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var readme = Path.Combine(checkout, "docs", "readme.md");
+            KeyInput.Send(diff, "A");
+            KeyInput.Type(diff, "added");
+            KeyInput.Send(diff, "<Esc>");
+            Assert.AreEqual("added", diff.Blocks[0].GetRow(1));
+            Assert.AreEqual("docs/readme.md [+]", title.Text);
+            KeyInput.Send(diff, "u");
+            Assert.AreEqual("", diff.Blocks[0].GetRow(1));
+            Assert.AreEqual("docs/readme.md", title.Text, "Undoing back to the file's text leaves it unmodified.");
+            KeyInput.Send(diff, "<C-r>");
+            KeyInput.Send(diff, ":w<CR>");
+            await WaitFor(() => File.ReadAllText(readme) == "# Read me\nadded\nSecond line.\n");
+            await WaitFor(() => title.Text == "docs/readme.md");
+
+            File.WriteAllText(readme, "Changed elsewhere.\n");
+            KeyInput.Send(diff, "x");
+            KeyInput.Send(diff, ":w<CR>");
+            await WaitFor(() => status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
+            Assert.AreEqual("Changed elsewhere.\n", File.ReadAllText(readme), "Saving doesn't overwrite changes made on disk.");
+            KeyInput.Send(diff, ":e<CR>");
+            Assert.Contains("unsaved changes", status.Text!);
+            KeyInput.Send(diff, ":e!<CR>");
+            await WaitFor(() => diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
+            Assert.AreEqual("docs/readme.md", title.Text);
+
+            KeyInput.Send(diff, "dd");
+            window.Close();
+            Assert.IsTrue(window.IsVisible, "Closing with unsaved changes asks first.");
+            Assert.Contains("unsaved changes", status.Text!);
+            KeyInput.Send(diff, "o<Esc>");
+            window.Close();
+            Assert.IsTrue(window.IsVisible, "New edits ask again.");
         }
         finally
         {

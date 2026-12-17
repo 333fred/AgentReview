@@ -48,9 +48,44 @@ public sealed class CodeBlock : SurfaceBlock
         MaximumRows = maximumRows;
     }
 
+    /// <summary>An editable checkout file: its document is the file's text and <c>:w</c> saves it.</summary>
+    public CodeBlock(LocalTextFile file) : this(file.Path, file.Text)
+    {
+        File = file;
+        SavedRevision = Document.Revision;
+    }
+
     public VersionedDocument Document { get; }
-    public int MaximumColumns { get; }
+    public int MaximumColumns { get; internal set; }
     public int MaximumRows { get; } = int.MaxValue;
+
+    /// <summary>The checkout file this block edits, or null when it's read-only.</summary>
+    public LocalTextFile? File { get; }
+
+    /// <summary>The document revision that matches the file on disk.</summary>
+    public long SavedRevision { get; internal set; }
+
+    public bool IsEditable => File is not null;
+
+    /// <summary>True when the text differs from the file as loaded or last saved, including after undoing back to it.</summary>
+    public bool IsDirty
+    {
+        get
+        {
+            if (File is null || Document.Revision == SavedRevision)
+                return false;
+            if (_dirtyRevision != Document.Revision)
+            {
+                _dirtyRevision = Document.Revision;
+                _dirty = Document.TextLength != File.Text.Length || Document.Text != File.Text;
+            }
+
+            return _dirty;
+        }
+    }
+
+    private long _dirtyRevision = -1;
+    private bool _dirty;
     public override int RowCount => Math.Min(Document.LineCount, MaximumRows);
     public CodeBlock Excerpt(int rows) => new(
         $"{Title}  /  first {Math.Min(rows, RowCount)} of {RowCount:N0} lines", this, rows);

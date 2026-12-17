@@ -128,8 +128,9 @@ Bindings follow the user's Neovim configuration:
   - A checked-in list of supported behavior, tested against expectations recorded from `nvim --clean` so CI doesn't need Neovim.
 - [ ] Read-only surfaces: code and diff views, overview and issue text, transcripts, and the review browser and sidebars. This replaces today's ad hoc keys. Visual selection, yank, and search work across blocks; editing keys on read-only text do nothing and say why.
 - [x] Comment composers move to the modal editor before file editing, since they exercise Insert and Normal mode, Ctrl+S, and IME without file I/O.
-- [ ] Editable local files:
-  - Edit files in any local checkout, and the working-tree side of any diff opened from one, including a checkout that has moved past or away from the PR head. Edits always write the working-tree file. Save, track dirty state, and detect external changes, preserving encoding, BOM, and line endings.
+- [x] Edit checkout files opened from the palette: `:w`, `:wa`, `:e!`, dirty state, unsaved buffers kept across navigation, a prompt before closing with unsaved changes, refusing to overwrite external changes, and preserving encoding, BOM, line endings, and Unix permissions.
+- [ ] Editable diffs:
+  - Make the working-tree side of any diff opened from a local checkout editable, including a checkout that has moved past or away from the PR head. Edits always write the working-tree file.
   - Keep the editable working tree separate from the review comparison. When the working tree differs from the reviewed revision (local edits, or a checkout that isn't at the PR head), show that in the diff header. Map each review comment anchor through the local changes, and mark anchors that can't be mapped as stale. Never make the file read-only because of an anchor; only block sending a comment whose anchor is stale.
 - [x] Go-to-anything palette, centered over the window, which the `,` leader's pickers open:
   - Sources: files in the current workspace, issues, pull requests, and symbols. Filters scope a search to one source or a sensible combination, for example `,,` across everything, `,f` for files, and other `,` keys for the other sources.

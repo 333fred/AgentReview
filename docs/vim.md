@@ -72,6 +72,15 @@ report that the text is read-only. Space, `za`, and Enter keep their fold and dr
 local checkout: a checkout file, or a pull request's file when the repository is checked out, preferring the PR's
 worktree.
 
+## Editing files
+
+Files opened from a local checkout with the go-to-anything palette are editable; pull request files and diffs stay
+read-only. `:w` saves, `:wa` saves every changed file, and `:e!` discards changes and reloads. A changed file shows
+`[+]` after its name and keeps its changes when you open something else. Saving refuses to overwrite a file that
+changed on disk since it was opened (`:w!` overwrites it), and keeps the file's encoding, byte order mark, line
+endings, and final line break; a file mixing line endings is saved with its most common one. Files that aren't valid
+UTF-8 or UTF-16/32 with a byte order mark open read-only. `:wq` and `:x` save; there's no window to close.
+
 ## Comment composers
 
 Composers open in Insert mode. Ctrl+Enter, Ctrl+S, or `:w` submits, Ctrl+G inserts a suggested change, and Esc in
