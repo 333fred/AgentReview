@@ -80,6 +80,37 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task PendingSequencesWaitForTheirNextKey() => s_session.Dispatch(() =>
+    {
+        var runs = new List<string>();
+        KeyMap.Map<Border>("test-wait", "\\w", "Short", (_, _) => runs.Add("short"));
+        KeyMap.Map<Border>("test-wait", "\\wl", "Long", (_, _) => runs.Add("long"));
+        KeyMap.Map<Border>("test-wait", "\\z", "Other", (_, _) => runs.Add("other"));
+        var inner = new Border { Focusable = true };
+        KeyRouter.SetContext(inner, "test-wait");
+        var window = new Window { Content = inner };
+        window.Show();
+        Pump();
+        try
+        {
+            var router = KeyRouter.For(window);
+            KeyInput.Send(inner, "\\");
+            Thread.Sleep(1200);
+            Pump();
+            Assert.IsTrue(router.IsPending, "A prefix holds without a timeout, so its hints can be read.");
+            KeyInput.Send(inner, "wl");
+            KeyInput.Send(inner, "\\w\\z");
+            CollectionAssert.AreEqual(new[] { "long", "short", "other" }, runs,
+                "A mapping that's also a prefix runs when the next key doesn't continue it, which then starts over.");
+            Assert.IsFalse(router.IsPending);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task MovingTheCursorKeepsFiveLinesVisibleAroundIt() => s_session.Dispatch(() =>
     {
         var surface = new DocumentSurface();

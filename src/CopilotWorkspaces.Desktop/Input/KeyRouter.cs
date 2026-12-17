@@ -9,8 +9,8 @@ using CopilotWorkspaces.Desktop.Editor;
 namespace CopilotWorkspaces.Desktop.Input;
 
 /// <summary>
-/// Resolves key presses in one window against <see cref="KeyMap"/>, Vim-style: counts, multi-key sequences with a
-/// timeout, and the innermost focused context first. Elements opt in with <see cref="ContextProperty"/>.
+/// Resolves key presses in one window against <see cref="KeyMap"/>, Vim-style: counts, multi-key sequences, and the
+/// innermost focused context first. Elements opt in with <see cref="ContextProperty"/>.
 /// </summary>
 internal sealed class KeyRouter
 {
@@ -21,8 +21,11 @@ internal sealed class KeyRouter
     private static readonly AttachedProperty<KeyRouter?> RouterProperty =
         AvaloniaProperty.RegisterAttached<KeyRouter, TopLevel, KeyRouter?>("Router");
 
-    /// <summary>Vim's default <c>timeoutlen</c>.</summary>
-    public static TimeSpan Timeout { get; set; } = TimeSpan.FromMilliseconds(1000);
+    /// <summary>
+    /// Vim's <c>timeoutlen</c>, or null for <c>notimeout</c>: a sequence then waits, with its hints shown, until it
+    /// completes a mapping, can't, or is cancelled with Escape.
+    /// </summary>
+    public static TimeSpan? Timeout { get; set; }
 
     private readonly List<string> _pending = [];
     private readonly List<string> _raw = [];
@@ -38,7 +41,7 @@ internal sealed class KeyRouter
     private KeyRouter(TopLevel top)
     {
         Top = top;
-        _timer = new DispatcherTimer { Interval = Timeout };
+        _timer = new DispatcherTimer();
         _timer.Tick += (_, _) => TimedOut();
         top.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
         // A sequence or count belongs to the element it was typed in; moving focus abandons it.
@@ -150,6 +153,15 @@ internal sealed class KeyRouter
         var candidates = Candidates(sequence, scopes, mode);
         if (candidates.Count == 0)
         {
+            // A mapping that's also the start of a longer one runs once the next key doesn't continue it, which
+            // then starts over.
+            if (_pending.Count > 0 && Complete(_pending, _pendingScopes) is { Count: > 0 } complete)
+            {
+                Run(complete);
+                Handle(key, source, mode, SinkOf(source));
+                return true;
+            }
+
             if (_pendingSink is { } fallback)
                 return FeedSink(fallback, key);
 
@@ -171,8 +183,12 @@ internal sealed class KeyRouter
             _pending.AddRange(sequence);
             _pendingScopes = scopes;
             _timer.Stop();
-            _timer.Interval = Timeout;
-            _timer.Start();
+            if (Timeout is { } timeout)
+            {
+                _timer.Interval = timeout;
+                _timer.Start();
+            }
+
             HintsChanged?.Invoke(Continuations(sequence, scopes, mode));
             return true;
         }
@@ -184,8 +200,7 @@ internal sealed class KeyRouter
     private void TimedOut()
     {
         _timer.Stop();
-        var candidates = Candidates(_pending, _pendingScopes, KeyMode.Normal)
-            .Where(candidate => candidate.Binding.Keys.Count == _pending.Count).ToList();
+        var candidates = Complete(_pending, _pendingScopes);
         if (candidates.Count > 0)
             Run(candidates);
         else if (_pendingSink is { } sink)
@@ -326,6 +341,10 @@ internal sealed class KeyRouter
 
         return result;
     }
+
+    private static List<(KeyBinding Binding, Control Target)> Complete(IReadOnlyList<string> sequence,
+        IReadOnlyList<(string Context, Control Target)> scopes) =>
+        Candidates(sequence, scopes, KeyMode.Normal).Where(candidate => candidate.Binding.Keys.Count == sequence.Count).ToList();
 
     private static bool StartsAnyBinding(string key, IReadOnlyList<(string Context, Control Target)> scopes, KeyMode mode) =>
         Candidates([key], scopes, mode).Count > 0;
