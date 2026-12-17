@@ -36,8 +36,11 @@ public sealed partial class ReviewWindow
             KeyMap.Map<ReviewWindow>("global", "<C-l>", "Focus document", (window, _) => window.FocusPane(Pane.Document), mode);
             KeyMap.Map<ReviewWindow>("global", "<M-h>", "Focus pane to the left", (window, _) => window.FocusNeighborPane(-1), mode);
             KeyMap.Map<ReviewWindow>("global", "<M-l>", "Focus pane to the right", (window, _) => window.FocusNeighborPane(1), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-j>", "Focus output", (window, _) => window.OutputPane.IsVisible && window.FocusPane(Pane.Output), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-k>", "Focus document above output", (window, _) => window.CurrentPane() == Pane.Output && window.FocusPane(Pane.Document), mode);
         }
 
+        KeyMap.Map<ReviewWindow>("global", ",o", "Toggle output", (window, _) => window.ToggleOutput());
         KeyMap.Map<ReviewWindow>("global", "\\J", "Next file", (window, request) => window.MoveReviewFile(request.Count));
         KeyMap.Map<ReviewWindow>("global", "\\K", "Previous file", (window, request) => window.MoveReviewFile(-request.Count));
         MapGoToKeys();
@@ -50,6 +53,7 @@ public sealed partial class ReviewWindow
         Files,
         Document,
         Comments,
+        Output,
     }
 
     private static ReviewWindow? WindowOf(KeyRequest request) => request.Router.Top as ReviewWindow;
@@ -80,6 +84,8 @@ public sealed partial class ReviewWindow
         KeyRouter.SetContext(ItemTabs, "list item-tabs");
         KeyRouter.SetContext(ReviewFiles, "list review-files");
         KeyRouter.SetContext(Diff, "document diff");
+        KeyRouter.SetContext(OutputView, "document output");
+        InitializeOutput();
         InitializeGoTo();
         var router = KeyRouter.For(this);
         if (Content is Control root)
@@ -231,6 +237,8 @@ public sealed partial class ReviewWindow
             return Pane.Files;
         if (Inside(CommentsPane))
             return Pane.Comments;
+        if (Inside(OutputPane))
+            return Pane.Output;
         return Pane.Document;
     }
 
@@ -240,7 +248,8 @@ public sealed partial class ReviewWindow
             return false;
 
         var panes = VisiblePanes().ToList();
-        var index = panes.IndexOf(CurrentPane());
+        var current = CurrentPane();
+        var index = panes.IndexOf(current == Pane.Output ? Pane.Document : current);
         var next = Math.Clamp((index < 0 ? panes.IndexOf(Pane.Document) : index) + direction, 0, panes.Count - 1);
         return FocusPane(panes[next]);
     }
@@ -264,6 +273,9 @@ public sealed partial class ReviewWindow
                     first.Focus(NavigationMethod.Directional);
                 else
                     CommentsScroll.Focus(NavigationMethod.Directional);
+                break;
+            case Pane.Output:
+                ShowOutput();
                 break;
             default:
                 if (Prototype.IsVisible)

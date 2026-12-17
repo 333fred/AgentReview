@@ -72,6 +72,13 @@ report that the text is read-only. Space, `za`, and Enter keep their fold and dr
 local checkout: a checkout file, or a pull request's file when the repository is checked out, preferring the PR's
 worktree.
 
+`,o` toggles the Output pane below the document. Git, the GitHub CLI, Tree-sitter, and each language server write to
+their own channel, picked from the pane's header. The pane is a read-only document that follows new output while the
+cursor is on its last line. `Alt+J` focuses it and `Alt+K` returns to the document.
+
+Partly typed key sequences wait, with hints for the keys that can follow, until they complete or can't, or until
+`Esc` cancels them, as with Vim's `notimeout`.
+
 ## Editing files
 
 Files opened from a local checkout with the go-to-anything palette are editable, and so is the right side of a pull

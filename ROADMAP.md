@@ -119,7 +119,7 @@ Bindings follow the user's Neovim configuration:
 
 - [x] Foundations:
   - Normalize `KeyDown` and `TextInput` into Vim key notation so `,`, `;`, and `\` work on any layout. Leave IME composition alone outside Normal mode.
-  - Add one command registry with keymaps per mode and context, prefix timeouts, and which-key-style hints generated from the registry (`,?` lists everything).
+  - Add one command registry with keymaps per mode and context, prefixes that wait for their next key, and which-key-style hints generated from the registry (`,?` lists everything).
   - Add undo transactions to `VersionedDocument` so an Insert session, `.`, a counted operator, and app edits such as inserting a suggestion each undo as one step and restore the cursor. Undo stays linear.
   - Move window keys that collide with Vim (`v`, `c`, `p`, `Shift+J`/`K`) to their `\` groups.
 - [x] Engine core over a surface abstraction (positions across blocks, display lines, read-only spans, edits through the rope):

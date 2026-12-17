@@ -220,6 +220,23 @@
     <Style Selector="Thumb.splitter:pointerover /template/ Border#PART_Line">
       <Setter Property="Background" Value="{StaticResource Blue}" />
     </Style>
+    <Style Selector="Thumb.rowSplitter">
+      <Setter Property="Height" Value="6" />
+      <Setter Property="VerticalAlignment" Value="Top" />
+      <Setter Property="Margin" Value="0,-3,0,0" />
+      <Setter Property="ZIndex" Value="1" />
+      <Setter Property="Cursor" Value="SizeNorthSouth" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="Transparent">
+            <Border x:Name="PART_Line" Height="2" VerticalAlignment="Center" Background="Transparent" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Thumb.rowSplitter:pointerover /template/ Border#PART_Line">
+      <Setter Property="Background" Value="{StaticResource Blue}" />
+    </Style>
 
     <Style Selector="ProgressBar.loading">
       <Setter Property="Foreground" Value="{StaticResource Accent}" />
@@ -372,7 +389,7 @@
           </StackPanel>
         </Border>
 
-        <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
+        <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto,Auto" IsVisible="False">
           <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
             <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" Margin="8,7" ColumnSpacing="8">
               <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
@@ -523,7 +540,29 @@
             <editor:EditorPrototype x:Name="Prototype" IsVisible="False" />
           </Panel>
 
-          <Border Grid.Row="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
+          <Border x:Name="OutputPane" Grid.Row="3" IsVisible="False" Height="220" Background="{StaticResource Base00}"
+                  BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
+            <Grid RowDefinitions="Auto,*">
+              <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="8" Margin="10,4">
+                <TextBlock Classes="eyebrow" Text="OUTPUT" VerticalAlignment="Center" />
+                <ComboBox x:Name="OutputChannelPicker" Grid.Column="1" MinWidth="200" SelectionChanged="OutputChannelChanged"
+                          AutomationProperties.Name="Output channel" />
+                <Button Grid.Column="3" Classes="ghost" Content="Clear" Click="ClearOutput"
+                        ToolTip.Tip="Clear this channel" AutomationProperties.Name="Clear output channel" />
+                <Button Grid.Column="4" Classes="ghost" Content="✕" Click="CloseOutput"
+                        ToolTip.Tip="Close the output pane (,o)" AutomationProperties.Name="Close output pane" />
+              </Grid>
+              <ScrollViewer x:Name="OutputScroll" Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                <editor:DocumentSurface x:Name="OutputView" AutomationProperties.Name="Output" />
+              </ScrollViewer>
+              <TextBlock x:Name="OutputHint" Grid.Row="1" Classes="muted" Text="Nothing has been written to this channel."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Grid>
+          </Border>
+          <Thumb x:Name="OutputSplitter" Grid.Row="3" Classes="rowSplitter" DragDelta="ResizeOutputPane" IsVisible="{Binding #OutputPane.IsVisible}"
+                 ToolTip.Tip="Drag to resize the output pane" />
+
+          <Border Grid.Row="4" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
             <Grid ColumnDefinitions="Auto,3*,2*" ColumnSpacing="10">
               <Border Background="{StaticResource Accent}" Padding="10,3">
                 <TextBlock x:Name="RemoteBadge" Foreground="{StaticResource Rail}" FontWeight="Bold" FontSize="11.5"
