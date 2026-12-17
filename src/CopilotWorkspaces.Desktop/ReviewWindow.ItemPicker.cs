@@ -342,6 +342,7 @@ public sealed partial class ReviewWindow
         SetRepositories(_activeWorkspace?.Repository?.Id);
         dialog.Opened += async (_, _) => await DiscoverAsync();
         WorkspaceItemPicker = dialog;
+        dialog.FitTo(this);
         try { await dialog.ShowDialog(this); }
         finally
         {
