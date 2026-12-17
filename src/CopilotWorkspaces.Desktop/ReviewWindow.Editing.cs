@@ -15,6 +15,9 @@ public sealed partial class ReviewWindow
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     // Saves and reloads run one at a time, in the order they were asked for, so an older snapshot never lands last.
     private readonly SemaphoreSlim _fileWrites = new(1, 1);
+    private readonly LanguageDocuments _languages = new();
+    private CancellationTokenSource? _shownDiffHighlight;
+    private bool _closed;
     private bool _discardUnsaved;
 
     internal IEnumerable<CodeBlock> UnsavedFiles => _openFiles.Values.Where(block => block.IsDirty);
@@ -24,11 +27,19 @@ public sealed partial class ReviewWindow
         Diff.CommandHandler = RunFileCommand;
         Diff.CodeEdited += code =>
         {
+            // Highlighting started before the edit is for text that's gone; the rediff after a pause starts another.
+            _shownDiffHighlight?.Cancel();
             _discardUnsaved = false;
             if (ReferenceEquals(code, _shownCheckoutBlock))
                 UpdateFileTitle();
         };
-        Diff.DiffRediffed += block => _ = RehighlightEditedDiffAsync(block);
+        Diff.DiffRediffed += block => _ = HighlightShownDiffAsync([block]);
+        Closed += async (_, _) =>
+        {
+            _closed = true;
+            _shownDiffHighlight?.Cancel();
+            await _languages.DisposeAsync();
+        };
         Closing += (_, e) =>
         {
             var unsaved = UnsavedFiles.Count();
@@ -69,9 +80,24 @@ public sealed partial class ReviewWindow
         // Another open or an edit may have claimed the path while the file loaded; keep that buffer.
         if (_openFiles.TryGetValue(full, out var current) && (!ReferenceEquals(current, open) || current.IsDirty))
             return (current, null);
+        // Replacing a buffer a view shows would leave that view editing a file nobody tracks; :e reloads it there.
+        if (current is not null && IsBufferShown(current))
+            return (current, $"{file.Path} changed on disk. :e reloads it.");
         var block = new CodeBlock(loaded);
-        _openFiles[full] = block;
+        RegisterBuffer(full, block);
         return (block, null);
+    }
+
+    private bool IsBufferShown(CodeBlock block) =>
+        (ReferenceEquals(_shownCheckoutBlock, block) && Diff.Blocks.Contains(block)) || ReferenceEquals(Diff.EditableDiff?.File, block);
+
+    /// <summary>Makes <paramref name="block"/> the buffer for a file, in place of any earlier one.</summary>
+    private void RegisterBuffer(string full, CodeBlock block)
+    {
+        if (_openFiles.TryGetValue(full, out var previous))
+            _languages.Untrack(previous);
+        _openFiles[full] = block;
+        _languages.Track(block);
     }
 
     /// <summary>
@@ -120,6 +146,9 @@ public sealed partial class ReviewWindow
                 Diff.FilesAttached();
                 if (notice is not null)
                     Status.Text = notice;
+                // Lines the buffer changed since the diff loaded lost their colors when it was diffed again.
+                if (block.File is { IsDirty: true })
+                    _ = HighlightShownDiffAsync([block]);
             }
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
@@ -127,32 +156,67 @@ public sealed partial class ReviewWindow
             // The file stays read-only, as when it can't be opened from the palette.
         }
     }
-    /// <summary>Highlights an edited diff again; Roslyn reads the disk, so only a saved buffer uses it.</summary>
-    private async Task RehighlightEditedDiffAsync(DiffBlock block)
-    {
-        if (_shownReview is not { } document
-            || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { } diff)
-            return;
 
-        var rows = block.SourceLines;
-        var roslyn = document.EnableRoslyn && block.File is { IsDirty: false };
-        try
-        {
-            var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(_reviews, diff, [block], roslyn, CancellationToken.None));
-            if (ReferenceEquals(block.SourceLines, rows) && highlight.Files.TryGetValue(block, out var spans))
-            {
-                block.Highlight = spans;
-                Diff.RefreshSyntaxHighlighting();
-            }
-        }
-        catch (Exception error) when (error is CommandException or IOException or System.Text.Json.JsonException)
-        {
-        }
+    /// <summary>
+    /// Highlights shown diffs again, with the language server of a trusted checkout where one serves the file. Its
+    /// buffers are open in the server, so edits are classified as typed, without saving.
+    /// </summary>
+    private async Task HighlightShownDiffAsync(IReadOnlyList<DiffBlock> blocks)
+    {
+        if (_closed || _shownReview is not { } document)
+            return;
 
         if (CommentsPane.IsVisible && !CommentsPane.IsKeyboardFocusWithin)
             UpdateCommentsPane(force: true);
-    }
 
+        _shownDiffHighlight?.Cancel();
+        using var request = new CancellationTokenSource();
+        _shownDiffHighlight = request;
+        var token = request.Token;
+        try
+        {
+            foreach (var block in blocks)
+            {
+                if (!Diff.Blocks.Contains(block)
+                    || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { } diff)
+                    continue;
+
+                var rows = block.SourceLines;
+                string? notice = null;
+                Core.Language.LanguageWorkspace? language = null;
+                if (document.EnableRoslyn && diff.Worktree is { } worktree && ReviewDiffPaths.SidePath(block, right: true) is { } path)
+                {
+                    try
+                    {
+                        language = await _languages.WorkspaceAsync(worktree, path, token);
+                    }
+                    catch (Exception error) when (error is CommandException or IOException or InvalidDataException
+                        or System.Text.Json.JsonException)
+                    {
+                        notice = $"Semantic highlighting unavailable: {OneLine(error.Message)}";
+                    }
+                }
+
+                var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(_reviews, diff, [block], language, token), token);
+                if (token.IsCancellationRequested || _shownReview != document || !Diff.Blocks.Contains(block)
+                    || !ReferenceEquals(block.SourceLines, rows) || !highlight.Files.TryGetValue(block, out var spans))
+                    continue;
+
+                block.Highlight = spans;
+                Diff.RefreshSyntaxHighlighting();
+                if ((notice ?? highlight.Notice) is { } shown)
+                    Status.Text = shown;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_shownDiffHighlight, request))
+                _shownDiffHighlight = null;
+        }
+    }
     private void UpdateFileTitle()
     {
         if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
@@ -217,11 +281,13 @@ public sealed partial class ReviewWindow
                 var file = block.File!;
                 // Read the text once the earlier saves are done, so the newest edits are what's written.
                 var revision = block.Document.Revision;
-                var text = block.Document.Text;
+                var snapshot = block.Document.Current;
+                var text = snapshot.Text;
                 try
                 {
                     await Task.Run(() => file.SaveAsync(text, force, WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
                     block.SavedRevision = revision;
+                    _languages.Saved(block, snapshot);
                     saved++;
                 }
                 catch (LocalFileChangedException)
@@ -264,12 +330,13 @@ public sealed partial class ReviewWindow
 
             var block = new CodeBlock(loaded);
             if (_openFiles.TryGetValue(file.FullPath, out var registered) && ReferenceEquals(registered, code))
-                _openFiles[file.FullPath] = block;
+                RegisterBuffer(file.FullPath, block);
             if (Diff.EditableDiff is { } diff && ReferenceEquals(diff.File, code))
             {
                 // Other diffs of the file pick up the new buffer when they're shown.
                 diff.AttachFile(block);
                 Diff.FilesAttached();
+                _ = HighlightShownDiffAsync([diff]);
                 Status.Text = $"Reloaded {file.Path}.";
                 return;
             }

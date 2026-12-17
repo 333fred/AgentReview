@@ -349,7 +349,7 @@ public sealed class ReviewServiceTests
     [TestMethod]
     public void RoslynTokenOffsetsResetOnTheNextLine()
     {
-        var spans = RoslynHighlighting.Decode([1, 4, 5, 0, 0, 0, 6, 2, 1, 0, 2, 1, 3, 0, 0], ["class", "method"]);
+        var spans = CopilotWorkspaces.Core.Language.SemanticTokens.Decode([1, 4, 5, 0, 0, 0, 6, 2, 1, 0, 2, 1, 3, 0, 0], ["class", "method"]);
         CollectionAssert.AreEqual(new[] { new SyntaxSpan(4, 5, SyntaxKind.Type), new(10, 2, SyntaxKind.Function) }, spans[1]);
         CollectionAssert.AreEqual(new[] { new SyntaxSpan(1, 3, SyntaxKind.Type) }, spans[3]);
     }

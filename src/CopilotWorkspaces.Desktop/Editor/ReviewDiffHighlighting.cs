@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Xml;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Core.Language;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
@@ -13,30 +14,19 @@ internal static class ReviewDiffHighlighting
 {
     public static async Task<(Dictionary<DiffBlock, DiffHighlight> Files, string? Notice)> HighlightAsync(
         ReviewService reviews, PullRequestDiff review, IReadOnlyList<SurfaceBlock> blocks,
-        bool enableRoslyn, CancellationToken token)
+        LanguageWorkspace? language, CancellationToken token)
     {
         var files = new Dictionary<DiffBlock, DiffHighlight>();
         var unsupported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var notices = new HashSet<string>(StringComparer.Ordinal);
-        RoslynHighlighting? roslyn = null;
-        var roslynUnavailable = false;
+        var semanticUnavailable = false;
         var treeSitterUnavailable = false;
-        try
+        foreach (var block in blocks.OfType<DiffBlock>())
         {
-            foreach (var block in blocks.OfType<DiffBlock>())
-            {
-                token.ThrowIfCancellationRequested();
-                var left = await HighlightSide(block, right: false).ConfigureAwait(false);
-                var right = await HighlightSide(block, right: true).ConfigureAwait(false);
-                files.Add(block, new(left, right));
-            }
-        }
-        finally
-        {
-            if (roslyn is not null)
-            {
-                await roslyn.DisposeAsync().ConfigureAwait(false);
-            }
+            token.ThrowIfCancellationRequested();
+            var left = await HighlightSide(block, right: false).ConfigureAwait(false);
+            var right = await HighlightSide(block, right: true).ConfigureAwait(false);
+            files.Add(block, new(left, right));
         }
 
         return (files, notices.Count == 0 ? null : string.Join(" · ", notices));
@@ -59,59 +49,59 @@ internal static class ReviewDiffHighlighting
 
             var extension = Path.GetExtension(path);
             var languageKey = extension.Length > 0 ? extension : Path.GetFileName(path);
-            if (enableRoslyn && right && review.Worktree is { } worktree && !roslynUnavailable
-                && extension.Equals(".cs", StringComparison.OrdinalIgnoreCase))
+            if (language is not null && right && review.Worktree is { } worktree && !semanticUnavailable
+                && LanguageServerDefinition.For(path) is { } server)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(30));
+                timeout.CancelAfter(TimeSpan.FromSeconds(60));
                 try
                 {
-                    if (roslyn is null && !await reviews.IsCheckedOutAsync(worktree, review.Head, timeout.Token)
-                        .ConfigureAwait(false))
-                    {
+                    if (!await reviews.IsCheckedOutAsync(worktree, review.Head, timeout.Token).ConfigureAwait(false))
                         throw new CommandException("The worktree is no longer at the pull request revision.");
-                    }
 
-                    // A working-tree diff shows the files on disk, which Roslyn's workspace also reads.
-                    var source = (review.IsWorkingTree
-                        ? await ReviewService.ReadWorkingTreeFileAsync(worktree, path, timeout.Token).ConfigureAwait(false)
-                        : await reviews.ReadCommitFileAsync(worktree, review.Head, path, timeout.Token).ConfigureAwait(false))
-                        .Replace("\r\n", "\n", StringComparison.Ordinal);
-                    if (source.Length <= WorkspaceFiles.MaximumFileBytes && !source.Contains('\0'))
+                    // The right side is the file's buffer when it's attached, else the file on disk or at the head, in
+                    // the form editor buffers keep text so an unchanged open buffer answers for it.
+                    var source = block.File is { } buffer ? buffer.Document.Current.Text
+                        : EditorText(review.IsWorkingTree
+                            ? await ReviewService.ReadWorkingTreeFileAsync(worktree, path, timeout.Token).ConfigureAwait(false)
+                            : await reviews.ReadCommitFileAsync(worktree, review.Head, path, timeout.Token).ConfigureAwait(false));
+                    var lines = source.Split('\n');
+                    if (source.Length > WorkspaceFiles.MaximumFileBytes || source.Contains('\0'))
                     {
-                        var lines = source.Split('\n');
-                        if (rows.All(row => row.Number is > 0 && row.Number <= lines.Length
-                            && lines[row.Number.Value - 1] == row.Text))
-                        {
-                            roslyn ??= await RoslynHighlighting.OpenAsync(worktree, timeout.Token).ConfigureAwait(false);
-                            var semantic = await roslyn.HighlightAsync(path, source, timeout.Token).ConfigureAwait(false);
-                            var projected = Project(rows.Select(row => (row.Index, row.Number!.Value - 1, row.Text)), semantic);
-                            if (projected.Count > 0)
-                            {
-                                return projected;
-                            }
-
-                            notices.Add("Roslyn returned no semantic tokens; using Tree-sitter where available.");
-                        }
-                        else
-                        {
-                            notices.Add("The patch does not match the local C# source; using Tree-sitter for that file.");
-                        }
+                        notices.Add($"A file exceeds the {server.Name} highlighting limit; using Tree-sitter for its lines.");
+                    }
+                    else if (!rows.All(row => row.Number is > 0 && row.Number <= lines.Length && lines[row.Number.Value - 1] == row.Text))
+                    {
+                        notices.Add($"The diff does not match the local source; using Tree-sitter for {Path.GetFileName(path)}.");
                     }
                     else
                     {
-                        notices.Add("A C# file exceeds the semantic highlighting limit; using Tree-sitter for the reviewed lines.");
+                        await language.Ready.WaitAsync(timeout.Token).ConfigureAwait(false);
+                        var semantic = await SemanticTokens.RequestAsync(language, path, server.LanguageId, source, timeout.Token)
+                            .ConfigureAwait(false);
+                        if (semantic is null)
+                        {
+                            notices.Add($"{Path.GetFileName(path)} is open with other text; using Tree-sitter for this version.");
+                        }
+                        else
+                        {
+                            var projected = Project(rows.Select(row => (row.Index, row.Number!.Value - 1, row.Text)), semantic);
+                            if (projected.Count > 0)
+                                return projected;
+                            notices.Add($"{server.Name} returned no semantic tokens; using Tree-sitter where available.");
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
-                    roslynUnavailable = true;
-                    notices.Add("Roslyn highlighting timed out; using Tree-sitter where available.");
+                    semanticUnavailable = true;
+                    notices.Add($"{server.Name} highlighting timed out; using Tree-sitter where available.");
                 }
-                catch (Exception error) when (error is CommandException or IOException or JsonException or InvalidDataException)
+                catch (Exception error) when (error is CommandException or IOException or JsonException or InvalidDataException
+                    or UnauthorizedAccessException)
                 {
-                    roslynUnavailable = true;
-                    notices.Add($"Roslyn highlighting unavailable: {FirstLine(error.Message)}");
+                    semanticUnavailable = true;
+                    notices.Add($"{server.Name} highlighting unavailable: {FirstLine(error.Message)}");
                 }
             }
 
@@ -198,4 +188,11 @@ internal static class ReviewDiffHighlighting
         string.Equals(Path.GetExtension(ReviewDiffPaths.SidePath(block, right: true)), ".cs", StringComparison.OrdinalIgnoreCase);
 
     private static string FirstLine(string text) => text.Split('\n', 2)[0].TrimEnd('\r');
+
+    /// <summary>Text as <see cref="LocalTextFile"/> loads it into a buffer: LF line breaks, without the final one.</summary>
+    private static string EditorText(string text)
+    {
+        text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        return text.EndsWith('\n') ? text[..^1] : text;
+    }
 }

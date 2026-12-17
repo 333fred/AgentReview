@@ -20,7 +20,7 @@ Use the search box in the review browser to filter files by path, or select **Ov
 
 - Reviews use a commit-to-commit diff when a local worktree is at the exact PR head and the merge base is available. Otherwise they use the GitHub patch. Unchanged lines come from local Git objects when present, otherwise from the GitHub contents API; files that cannot be matched show changed hunks only. Opening a review does not fetch or check out revisions; creating a PR worktree is a separate action.
 - For syntax colors, put the `tree-sitter` CLI (0.27 or newer) on `PATH` and configure directories containing trusted grammars with highlight queries. Run `tree-sitter dump-languages` to verify discovery. Tree-sitter sees complete files when they could be loaded, and patch excerpts otherwise.
-- For semantic colors on the checked-out C# side, put `roslyn-language-server` on `PATH` and choose **Trust checkout for C# highlighting**. Only enable this for checkouts you trust: Roslyn loads local projects, which can run code. Tokens are applied only to lines matching the committed source. Without Roslyn, the view uses Tree-sitter where available.
+- For semantic colors on the checked-out C# side, put a daemon-capable `roslyn-language-server` on `PATH` and choose **Trust checkout for C# highlighting**. Only enable this for checkouts you trust: Roslyn loads local projects, which can run code. Open file buffers are synced to Roslyn as you type, so colors follow unsaved edits. Without Roslyn, the view uses Tree-sitter where available.
 
 Diffs remain readable without either tool. Highlighting runs after the diff opens, and unavailable highlighters are reported in the status bar.
 

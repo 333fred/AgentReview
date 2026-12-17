@@ -698,6 +698,7 @@ public sealed partial class ReviewWindow : Window
 
     private void DisplayReviewPage(ReviewDocument document)
     {
+        _shownDiffHighlight?.Cancel();
         CancelFileLoad();
         if (document.ActivePage.Blocks is { Count: > 0 } blocks)
         {
@@ -708,6 +709,7 @@ public sealed partial class ReviewWindow : Window
 
             Diff.SetBlocks(blocks);
             _ = AttachEditableFileAsync(document, document.ActivePage);
+            HighlightSemantically(document);
         }
         else if (!document.ActivePage.IsOverview)
         {
@@ -727,7 +729,7 @@ public sealed partial class ReviewWindow : Window
         DiffHint.IsVisible = DiffPane.IsVisible && _shownReview is null && _showDiffHint;
     }
 
-    private async void EnableRoslyn(object? sender, RoutedEventArgs args)
+    private void EnableRoslyn(object? sender, RoutedEventArgs args)
     {
         if (_shownReview is not { CanEnableRoslyn: true } document)
         {
@@ -735,14 +737,24 @@ public sealed partial class ReviewWindow : Window
         }
 
         document.EnableRoslyn = true;
-        foreach (var set in document.FileSets.Values)
-        {
-            set.Highlighted = false;
-        }
-
+        _languages.Trust(document.Diff!.Worktree!);
         UpdateHeaderControls();
-        await LoadAsync("Highlighting diff with Roslyn...", _ => Task.FromResult(document), _ => { },
-            afterDisplay: (document, token) => FinishFileSetAsync(document, document.Current, token));
+        HighlightSemantically(document);
+    }
+
+    /// <summary>
+    /// Asks the language server of a trusted checkout to classify the shown diffs. Tree-sitter colors them first, so
+    /// a server that's still loading the checkout doesn't hold up highlighting.
+    /// </summary>
+    private void HighlightSemantically(ReviewDocument document)
+    {
+        if (!document.EnableRoslyn)
+            return;
+        var blocks = Diff.Blocks.OfType<DiffBlock>()
+            .Where(block => ReviewDiffPaths.SidePath(block, right: true) is { } path && Core.Language.LanguageServerDefinition.For(path) is not null)
+            .ToArray();
+        if (blocks.Length > 0)
+            _ = HighlightShownDiffAsync(blocks);
     }
 
     private void UpdateHeaderControls()
@@ -755,13 +767,12 @@ public sealed partial class ReviewWindow : Window
 
     private async Task HighlightDiffAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token)
     {
-        var enableRoslyn = document.EnableRoslyn;
         string? notice = null;
         foreach (var (diff, blocks) in set.Runs)
         {
             var before = blocks.ToDictionary(block => block, block => block.SourceLines);
             var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(
-                _reviews, diff, blocks, enableRoslyn, token), token);
+                _reviews, diff, blocks, null, token), token);
             token.ThrowIfCancellationRequested();
             foreach (var (block, spans) in highlight.Files)
             {
@@ -783,6 +794,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         Diff.RefreshSyntaxHighlighting();
+        HighlightSemantically(document);
         if (DiffPane.IsVisible)
         {
             UpdateDiffStatus(document);
