@@ -1,26 +1,12 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Threading;
 
 namespace CopilotWorkspaces.Desktop;
 
 public sealed partial class WorkspaceItemPickerWindow : Window
 {
-    private Size? _fitted;
-
-    public WorkspaceItemPickerWindow()
-    {
-        InitializeComponent();
-        // Some window managers, such as i3, map a floating dialog at a size of their own; asking again once it's
-        // shown resizes it, since they honor a floating window's own resize requests.
-        Opened += (_, _) =>
-        {
-            if (_fitted is { } size && (ClientSize.Width < size.Width - 1 || ClientSize.Height < size.Height - 1))
-            {
-                Width = size.Width;
-                Height = size.Height;
-            }
-        };
-    }
+    public WorkspaceItemPickerWindow() => InitializeComponent();
 
     /// <summary>
     /// Sizes the dialog to a share of the screen its owner is on, so it isn't lost on large or high-resolution
@@ -33,6 +19,16 @@ public sealed partial class WorkspaceItemPickerWindow : Window
             : owner.ClientSize;
         Width = Math.Clamp(available.Width * 0.55, Width, Math.Max(Width, available.Width - 48));
         Height = Math.Clamp(available.Height * 0.7, Height, Math.Max(Height, available.Height - 48));
-        _fitted = new Size(Width, Height);
+
+        // Some window managers, such as i3, map a floating dialog at its minimum size hint rather than its requested
+        // size, so the minimum is the requested size until the dialog is shown, and then lets it shrink again.
+        var (minimumWidth, minimumHeight) = (MinWidth, MinHeight);
+        MinWidth = Width;
+        MinHeight = Height;
+        Opened += (_, _) => DispatcherTimer.RunOnce(() =>
+        {
+            MinWidth = minimumWidth;
+            MinHeight = minimumHeight;
+        }, TimeSpan.FromMilliseconds(500));
     }
 }
