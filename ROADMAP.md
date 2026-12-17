@@ -98,7 +98,7 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 
 ### Phase 5: editor interaction
 
-Every surface uses Neovim keybindings: code and diff views, overviews, issues, transcripts, comment composers, and the review browser and sidebars. Local checkouts open files and the working-tree side of diffs as editable. Remote, base, and historical content is read-only.
+Every surface uses Neovim keybindings: code and diff views, overviews, issues, transcripts, comment composers, and the review browser and sidebars. Local checkouts open files and the working-tree side of diffs as editable, whether or not the checkout matches the PR head. Remote-only, base, and historical content is read-only.
 
 **Decision:** a native modal engine over the app's own rope and layout, not headless Neovim behind editor surfaces. Headless Neovim answered motions and edits within about 1 ms p99 (startup about 58 ms; a 10k-line buffer loads in about 31 ms; 20 MiB per process), so latency isn't the obstacle. The reasons are architectural:
 
@@ -129,8 +129,8 @@ Bindings follow the user's Neovim configuration:
 - [ ] Read-only surfaces: code and diff views, overview and issue text, transcripts, and the review browser and sidebars. This replaces today's ad hoc keys. Visual selection, yank, and search work across blocks; editing keys on read-only text do nothing and say why.
 - [ ] Comment composers move to the modal editor before file editing, since they exercise Insert and Normal mode, Ctrl+S, and IME without file I/O.
 - [ ] Editable local files:
-  - Edit files in a checkout, and the working-tree side of a diff when that checkout is at the PR head. Save, track dirty state, and detect external changes, preserving encoding, BOM, and line endings.
-  - Remap or disable review comment anchors when local edits move the lines they target.
+  - Edit files in any local checkout, and the working-tree side of any diff opened from one, including a checkout that has moved past or away from the PR head. Edits always write the working-tree file. Save, track dirty state, and detect external changes, preserving encoding, BOM, and line endings.
+  - Keep the editable working tree separate from the review comparison. When the working tree differs from the reviewed revision (local edits, or a checkout that isn't at the PR head), show that in the diff header. Map each review comment anchor through the local changes, and mark anchors that can't be mapped as stale. Never make the file read-only because of an anchor; only block sending a comment whose anchor is stale.
 - [ ] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
 - [ ] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
 - [ ] Performance gate for every step: p99 time from keystroke to rendered frame under 4 ms on a 10k-line file and a 50k-line diff, with no steady-state allocation per motion, measured under NativeAOT.
