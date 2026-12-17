@@ -1,0 +1,44 @@
+# Vim support
+
+Editor surfaces use a native modal engine (`src/CopilotWorkspaces.Core/Editing`). It follows Neovim's defaults,
+plus the options from the user's configuration: `shiftwidth=4`, `tabstop=4`, `softtabstop=4`, `expandtab`,
+`nostartofline`, `wrapscan`, and `Y` as `y$`.
+
+`tests/CopilotWorkspaces.Core.Tests/Editing/VimCases.txt` holds the expected results, recorded from
+`nvim --clean`. To add a case, append it to that file and run `dotnet run tools/record-vim.cs` with Neovim on the
+path. CI only replays the recorded results.
+
+## Normal mode
+
+- Counts on motions, operators, and most commands; `"x` registers.
+- Motions: `h` `l` `j` `k` `+` `-` `_` `0` `^` `$` `|` `w` `W` `b` `B` `e` `E` `ge` `gE` `gg` `G` `g_` `gj` `gk`
+  `g0` `g$` `f` `F` `t` `T` `;` `,` `%` `{` `}` `H` `M` `L` `n` `N` `*` `#` `g*` `g#` `'x` `` `x `` `''`
+  `[(` `[{` `])` `]}`, Space, Backspace, Enter, and the arrow, Home, and End keys.
+- Operators: `d` `c` `y` `>` `<` `g~` `gu` `gU`, doubled for whole lines, with any motion, text object, or search.
+- Text objects: `iw` `aw` `iW` `aW` `ip` `ap`, quotes (`"` `'` `` ` ``), and brackets (`(` `)` `b` `[` `]` `{` `}`
+  `B` `<` `>`).
+- Commands: `x` `X` `D` `C` `s` `S` `Y` `i` `a` `I` `A` `gI` `gi` `o` `O` `p` `P` `gp` `gP` `J` `gJ` `~` `r`
+  `u` `Ctrl+R` `.` `v` `V` `gv` `m`, and scrolling with `Ctrl+D` `Ctrl+U` `Ctrl+F` `Ctrl+B` `Ctrl+E` `Ctrl+Y` `zt`
+  `zz` `zb`.
+- Esc clears the search highlight.
+
+## Insert mode
+
+Typing, Enter with autoindent, Backspace (removing a soft tab of spaces at once), Delete, Tab, `Ctrl+W`, `Ctrl+U`,
+`Ctrl+R x`, and the arrow, Home, and End keys. Counts repeat the insert (`3ix`, `2o`).
+
+## Visual mode
+
+`v` and `V` with any motion or text object, `o` to switch ends, and `d` `x` `y` `c` `s` `r` `J` `gJ` `~` `u` `U`
+`>` `<` `p` `P`. `.` repeats a Visual change over the same amount of text. Visual block mode isn't supported.
+
+## Registers
+
+The unnamed register, `0`–`9` (deletes shift through `1`–`9`), `a`–`z` (uppercase appends), `-` for small deletes,
+`_`, and `+`/`*` for the system clipboard.
+
+## Search
+
+`/` and `?` translate Vim patterns to .NET regular expressions. Supported: magic and very magic (`\v`) syntax, `\c`
+and `\C`, `\<` `\>`, `\(` `\)` `\|`, `\{n,m}`, `\s` `\S` `\d` `\D` `\w` `\W` `\a` `\l` `\u` `\x`, character
+classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer.

@@ -1,0 +1,217 @@
+using System.Text;
+using System.Text.Json;
+using CopilotWorkspaces.Core.Editing;
+using CopilotWorkspaces.Core.Text;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Core.Tests;
+
+/// <summary>Replays the cases recorded from Neovim by tools/record-vim.cs against <see cref="VimEngine"/>.</summary>
+[TestClass]
+public sealed class VimEngineTests
+{
+    private const char CursorMark = '█';
+    private const char AnchorMark = '◆';
+
+    public static IEnumerable<object[]> Cases => LoadCases().Select(c => new object[] { c.Name });
+
+    public static string CaseName(System.Reflection.MethodInfo _, object[] data) => (string)data[0];
+
+    [TestMethod]
+    [DynamicData(nameof(Cases), DynamicDataDisplayName = nameof(CaseName))]
+    public void MatchesNeovim(string name)
+    {
+        var c = LoadCases().Single(c => c.Name == name);
+        Assert.IsNotNull(c.Expected, "The case has no recorded result; run tools/record-vim.cs.");
+        Assert.AreEqual(c.Expected, Run(c), $"keys: {c.Keys}");
+    }
+
+    [TestMethod]
+    public void ReadOnlyBuffersRefuseEditsButStillMoveAndYank()
+    {
+        var host = new TestHost();
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("foo bar"), isReadOnly: true), host);
+        Feed(engine, "wdwyiw");
+        Assert.AreEqual(new VimPosition(0, 4), engine.Cursor);
+        Assert.AreEqual("foo bar", ((VimDocumentBuffer)engine.Buffer).Document.Text);
+        Assert.AreEqual("bar", engine.GetRegister('"').Text);
+        Assert.IsTrue(host.Messages.Count > 0);
+    }
+
+    [TestMethod]
+    public void ClipboardRegistersUseTheHost()
+    {
+        var host = new TestHost { Clipboard = "pasted" };
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("foo")), host);
+        Feed(engine, "\"+yiw$\"+p");
+        Assert.AreEqual("foo", host.Written);
+        Assert.AreEqual("foopasted", ((VimDocumentBuffer)engine.Buffer).Document.Text);
+    }
+
+    [TestMethod]
+    public void CrLfDocumentsKeepTheirLineBreaks()
+    {
+        var document = new VersionedDocument("a\r\nb");
+        var engine = new VimEngine(new VimDocumentBuffer(document), new TestHost());
+        Feed(engine, "ox<Esc>yyp");
+        Assert.AreEqual("a\r\nx\r\nx\r\nb", document.Text);
+    }
+
+    private static string Run(VimCase c)
+    {
+        var lines = new List<string>();
+        var cursor = new VimPosition(0, 0);
+        for (var i = 0; i < c.Before.Count; i++)
+        {
+            var line = c.Before[i];
+            var at = line.IndexOf(CursorMark, StringComparison.Ordinal);
+            if (at >= 0)
+            {
+                cursor = new(i, at);
+                line = line.Remove(at, 1);
+            }
+
+            lines.Add(line);
+        }
+
+        var buffer = new VimDocumentBuffer(new VersionedDocument(string.Join('\n', lines)));
+        var engine = new VimEngine(buffer, new TestHost()) { Cursor = cursor };
+        Feed(engine, c.Keys);
+
+        var register = engine.GetRegister('"');
+        var mode = engine.Mode switch
+        {
+            VimMode.Normal => "n",
+            VimMode.Insert => "i",
+            VimMode.Visual => "v",
+            VimMode.VisualLine => "V",
+            VimMode.Replace => "R",
+            _ => engine.Mode.ToString(),
+        };
+        var result = new StringBuilder();
+        result.Append(mode).Append(' ').Append(register.Kind == VimRegisterKind.Linewise ? 'V' : 'v').Append(' ')
+            .Append(JsonSerializer.Serialize(register.Text, JsonOptions)).Append('\n');
+        var after = Enumerable.Range(0, buffer.LineCount).Select(buffer.GetLine).ToList();
+        VimPosition? anchor = engine.IsVisual && engine.Anchor != engine.Cursor ? engine.Anchor : null;
+        for (var i = 0; i < after.Count; i++)
+        {
+            var line = after[i];
+            var marks = new List<(int Column, char Mark)>();
+            if (i == engine.Cursor.Line)
+                marks.Add((Math.Min(engine.Cursor.Column, line.Length), CursorMark));
+            if (anchor is { } a && a.Line == i)
+                marks.Add((Math.Min(a.Column, line.Length), AnchorMark));
+            foreach (var (column, mark) in marks.OrderByDescending(m => m.Column))
+                line = line.Insert(column, mark.ToString());
+            result.Append('|').Append(line).Append('\n');
+        }
+
+        return result.ToString();
+    }
+
+    private static readonly JsonSerializerOptions JsonOptions = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private static void Feed(VimEngine engine, string keys)
+    {
+        foreach (var key in Tokenize(keys))
+        {
+            if (engine.Handle(key))
+                continue;
+            var text = key switch
+            {
+                "<Space>" => " ",
+                "<lt>" => "<",
+                _ => key.Length == 1 || !key.StartsWith('<') ? key : null,
+            };
+            if (text is not null)
+                engine.InsertText(text);
+        }
+    }
+
+    private static IEnumerable<string> Tokenize(string keys)
+    {
+        for (var i = 0; i < keys.Length; i++)
+        {
+            if (keys[i] == '<')
+            {
+                var end = keys.IndexOf('>', i + 1);
+                if (end > i + 1)
+                {
+                    var token = keys[i..(end + 1)];
+                    yield return token switch
+                    {
+                        "<esc>" => "<Esc>",
+                        "<cr>" => "<CR>",
+                        _ => token,
+                    };
+                    i = end;
+                    continue;
+                }
+            }
+
+            yield return keys[i] == ' ' ? "<Space>" : keys[i].ToString();
+        }
+    }
+
+    private static List<VimCase> LoadCases()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Editing", "VimCases.txt");
+        var cases = new List<VimCase>();
+        VimCase? current = null;
+        StringBuilder? expected = null;
+        foreach (var line in File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            if (line.StartsWith("=== ", StringComparison.Ordinal))
+            {
+                Finish();
+                current = new VimCase(line[4..]);
+                expected = null;
+            }
+            else if (current is null)
+                continue;
+            else if (line.StartsWith("keys: ", StringComparison.Ordinal))
+                current.Keys = line[6..];
+            else if (line.StartsWith("--- ", StringComparison.Ordinal))
+                expected = new StringBuilder(line[4..]).Append('\n');
+            else if (line.StartsWith('|'))
+            {
+                if (expected is null)
+                    current.Before.Add(line[1..]);
+                else
+                    expected.Append(line).Append('\n');
+            }
+        }
+
+        Finish();
+        return cases;
+
+        void Finish()
+        {
+            if (current is null)
+                return;
+            current.Expected = expected?.ToString();
+            cases.Add(current);
+        }
+    }
+
+    private sealed class VimCase(string name)
+    {
+        public string Name { get; } = name;
+        public string Keys { get; set; } = "";
+        public List<string> Before { get; } = [];
+        public string? Expected { get; set; }
+    }
+
+    private sealed class TestHost : IVimHost
+    {
+        public string? Clipboard { get; set; }
+        public string? Written { get; private set; }
+        public List<string> Messages { get; } = [];
+
+        public void SetClipboard(string text, bool linewise) => Written = text;
+
+        public void ReadClipboard(Action<string?> received) => received(Clipboard);
+
+        public void ShowMessage(string message) => Messages.Add(message);
+    }
+}

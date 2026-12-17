@@ -1,0 +1,379 @@
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace CopilotWorkspaces.Core.Editing;
+
+/// <summary>Translates the commonly used subset of Vim's regular expressions to .NET ones.</summary>
+public static class VimRegex
+{
+    /// <summary>
+    /// Converts a Vim pattern. Supports magic and very magic (<c>\v</c>) syntax, <c>\c</c>/<c>\C</c>, <c>\&lt;</c>
+    /// and <c>\&gt;</c>, groups, alternation, <c>\{n,m}</c>, <c>\=</c>/<c>\?</c>, <c>\+</c>, and the <c>\s \S \d \D
+    /// \w \W \a \l \u \x</c> classes. Returns null when the pattern can't be translated.
+    /// </summary>
+    public static Regex? Translate(string pattern, bool ignoreCase, bool smartCase)
+    {
+        var builder = new StringBuilder();
+        var veryMagic = false;
+        bool? caseOverride = null;
+        var hasUpper = false;
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (c == '\\' && i + 1 < pattern.Length)
+            {
+                var next = pattern[++i];
+                switch (next)
+                {
+                    case 'v':
+                        veryMagic = true;
+                        continue;
+                    case 'm' or 'M' or 'V':
+                        veryMagic = false;
+                        continue;
+                    case 'c':
+                        caseOverride = true;
+                        continue;
+                    case 'C':
+                        caseOverride = false;
+                        continue;
+                    case '<':
+                        builder.Append(veryMagic ? "<" : @"\b(?=\w)");
+                        continue;
+                    case '>':
+                        builder.Append(veryMagic ? ">" : @"\b(?<=\w)");
+                        continue;
+                    case 's' or 'S' or 'd' or 'D' or 'w' or 'W':
+                        builder.Append('\\').Append(next);
+                        continue;
+                    case 'a':
+                        builder.Append("[A-Za-z]");
+                        continue;
+                    case 'l':
+                        builder.Append("[a-z]");
+                        continue;
+                    case 'u':
+                        builder.Append("[A-Z]");
+                        continue;
+                    case 'x':
+                        builder.Append("[0-9A-Fa-f]");
+                        continue;
+                    case 'n':
+                        builder.Append(@"\n");
+                        continue;
+                    case 't':
+                        builder.Append(@"\t");
+                        continue;
+                }
+
+                if (!veryMagic)
+                {
+                    switch (next)
+                    {
+                        case '(':
+                            builder.Append('(');
+                            continue;
+                        case ')':
+                            builder.Append(')');
+                            continue;
+                        case '|':
+                            builder.Append('|');
+                            continue;
+                        case '+':
+                            builder.Append('+');
+                            continue;
+                        case '=' or '?':
+                            builder.Append('?');
+                            continue;
+                        case '{':
+                            if (!AppendBraces(pattern, ref i, builder))
+                                return null;
+                            continue;
+                    }
+                }
+
+                if (char.IsAsciiDigit(next))
+                {
+                    builder.Append('\\').Append(next);
+                    continue;
+                }
+
+                builder.Append(Regex.Escape(next.ToString()));
+                continue;
+            }
+
+            hasUpper |= char.IsUpper(c);
+            switch (c)
+            {
+                case '~':
+                    builder.Append(@"\~");
+                    break;
+                case '(' or ')' or '|' or '+' or '?' when !veryMagic:
+                    builder.Append('\\').Append(c);
+                    break;
+                case '=' when veryMagic:
+                    builder.Append('?');
+                    break;
+                case '{' when veryMagic:
+                    if (!AppendBraces(pattern, ref i, builder))
+                        return null;
+                    break;
+                case '{' or '}':
+                    builder.Append('\\').Append(c);
+                    break;
+                case '<' or '>' when veryMagic:
+                    builder.Append(c == '<' ? @"\b(?=\w)" : @"\b(?<=\w)");
+                    break;
+                case '[':
+                    var end = pattern.IndexOf(']', i + 2);
+                    if (end < 0)
+                    {
+                        builder.Append(@"\[");
+                        break;
+                    }
+
+                    builder.Append(pattern, i, end - i + 1);
+                    i = end;
+                    break;
+                default:
+                    builder.Append(c);
+                    break;
+            }
+        }
+
+        var insensitive = caseOverride ?? (ignoreCase && !(smartCase && hasUpper));
+        try
+        {
+            return new Regex(builder.ToString(),
+                RegexOptions.CultureInvariant | RegexOptions.Multiline | (insensitive ? RegexOptions.IgnoreCase : 0),
+                TimeSpan.FromMilliseconds(250));
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    // \{n,m} in magic mode ({n,m} in very magic); a leading "-" (non-greedy) is supported.
+    private static bool AppendBraces(string pattern, ref int i, StringBuilder builder)
+    {
+        var close = pattern.IndexOf('}', i + 1);
+        if (close < 0)
+            return false;
+
+        var body = pattern[(i + 1)..close];
+        if (body.EndsWith('\\'))
+            body = body[..^1];
+        var lazy = body.StartsWith('-');
+        if (lazy)
+            body = body[1..];
+        builder.Append('{').Append(body.Length == 0 ? "0," : body.StartsWith(',') ? "0" + body : body).Append('}');
+        if (lazy)
+            builder.Append('?');
+        i = close;
+        return true;
+    }
+}
+
+public sealed partial class VimEngine
+{
+    private StringBuilder? _search;
+    private bool _searchForward = true;
+    private string? _lastPattern;
+    private bool _lastSearchForward = true;
+    private int _searchCount;
+    private char? _searchOperator;
+    private char? _searchRegister;
+    private List<string>? _searchCommand;
+
+    /// <summary>The search being typed after / or ?, or null.</summary>
+    public string? CommandLine => _search is null ? null : (_searchForward ? "/" : "?") + _search;
+
+    /// <summary>The last search pattern, for highlighting; null after :noh-style clears.</summary>
+    public Regex? SearchHighlight { get; private set; }
+
+    public void ClearSearchHighlight()
+    {
+        SearchHighlight = null;
+        StateChanged?.Invoke();
+    }
+
+    private void BeginSearch(bool forward, int count, char? op, char? register, List<string> command)
+    {
+        _search = new StringBuilder();
+        _searchForward = forward;
+        _searchCount = count;
+        _searchOperator = op;
+        _searchRegister = register;
+        _searchCommand = command;
+    }
+
+    private bool HandleSearchKey(string key)
+    {
+        var search = _search!;
+        switch (key)
+        {
+            case "<Esc>" or "<C-c>":
+                _search = null;
+                break;
+            case "<CR>":
+                _search = null;
+                var pattern = search.Length == 0 ? _lastPattern : search.ToString();
+                if (pattern is null)
+                {
+                    Host.ShowMessage("No previous search pattern.");
+                    break;
+                }
+
+                _lastPattern = pattern;
+                _lastSearchForward = _searchForward;
+                var command = _searchCommand!;
+                command.Add(search.ToString());
+                command.Add("<CR>");
+                if (SearchMotion(pattern, _searchForward, _searchCount) is { } motion)
+                    RunMotionOrOperator(motion, _searchOperator, _searchRegister, _searchCount, command);
+                break;
+            case "<BS>" or "<C-h>":
+                if (search.Length == 0)
+                    _search = null;
+                else
+                    search.Remove(search.Length - 1, 1);
+                break;
+            case "<C-u>":
+                search.Clear();
+                break;
+            default:
+                if (CharArgument(key) is { } c)
+                    search.Append(c);
+                else if (key.Length > 1 && !key.StartsWith('<'))
+                    search.Append(key);
+                break;
+        }
+
+        StateChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>Text typed while searching, such as pasted or IME-composed text.</summary>
+    private void AppendSearchText(string text)
+    {
+        _search?.Append(text);
+        StateChanged?.Invoke();
+    }
+
+    private Motion? SearchAgain(bool reverse, int count)
+    {
+        if (_lastPattern is null)
+        {
+            Host.ShowMessage("No previous search pattern.");
+            return null;
+        }
+
+        return SearchMotion(_lastPattern, _lastSearchForward != reverse, count);
+    }
+
+    private Motion? SearchWord(bool forward, bool whole, int count)
+    {
+        var text = CurrentLine;
+        var column = _cursor.Column;
+        while (column < text.Length && !VimText.IsKeyword(text, column))
+            column++;
+        if (column >= text.Length)
+        {
+            Host.ShowMessage("No string under cursor.");
+            return null;
+        }
+
+        var start = column;
+        while (start > 0 && VimText.IsKeyword(text, start - 1))
+            start--;
+        var end = column;
+        while (end < text.Length && VimText.IsKeyword(text, end))
+            end++;
+
+        var word = Regex.Escape(text[start..end]).Replace("~", @"\~", StringComparison.Ordinal);
+        _lastPattern = whole ? $@"\<{word}\>" : word;
+        _lastSearchForward = forward;
+        // The search starts from the word's start, so "#" on a word skips it.
+        var saved = _cursor;
+        _cursor = _cursor with { Column = start };
+        try
+        {
+            return SearchMotion(_lastPattern, forward, count);
+        }
+        finally
+        {
+            _cursor = saved;
+        }
+    }
+
+    private Motion? SearchMotion(string pattern, bool forward, int count)
+    {
+        if (VimRegex.Translate(pattern, Options.IgnoreCase, Options.SmartCase) is not { } regex)
+        {
+            Host.ShowMessage($"Invalid search pattern: {pattern}");
+            return null;
+        }
+
+        SearchHighlight = regex;
+        var position = _cursor;
+        var wrapped = false;
+        for (var i = 0; i < count; i++)
+        {
+            if (FindMatch(regex, position, forward, ref wrapped) is not { } found)
+            {
+                Host.ShowMessage($"Pattern not found: {pattern}");
+                return null;
+            }
+
+            position = found;
+        }
+
+        if (wrapped)
+            Host.ShowMessage(forward ? "Search hit BOTTOM, continuing at TOP." : "Search hit TOP, continuing at BOTTOM.");
+        return new Motion(position, MotionKind.Exclusive, Jump: true);
+    }
+
+    private VimPosition? FindMatch(Regex regex, VimPosition from, bool forward, ref bool wrapped)
+    {
+        var lines = Buffer.LineCount;
+        for (var step = 0; step <= lines; step++)
+        {
+            var offset = forward ? step : -step;
+            var line = from.Line + offset;
+            if (line < 0 || line >= lines)
+            {
+                if (!Options.WrapScan)
+                    return null;
+                wrapped = true;
+                line = (line % lines + lines) % lines;
+            }
+
+            var text = Line(line);
+            if (forward)
+            {
+                var startAt = step == 0 ? from.Column + 1 : 0;
+                var match = startAt <= text.Length ? regex.Match(text, startAt) : Match.Empty;
+                if (match.Success)
+                    return step == lines && match.Index > from.Column ? null : new VimPosition(line, match.Index);
+            }
+            else
+            {
+                Match? best = null;
+                foreach (Match match in regex.Matches(text))
+                {
+                    if (step == 0 && match.Index >= from.Column)
+                        break;
+                    if (step == lines && match.Index <= from.Column)
+                        continue;
+                    best = match;
+                }
+
+                if (best is not null)
+                    return new VimPosition(line, best.Index);
+            }
+        }
+
+        return null;
+    }
+}

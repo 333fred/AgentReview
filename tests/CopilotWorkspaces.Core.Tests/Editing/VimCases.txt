@@ -1,0 +1,1793 @@
+# Expected Vim behavior, recorded from Neovim by tools/record-vim.cs.
+# Each case starts with "=== name" and "keys:" (Vim key notation; write < as <lt>).
+# Lines starting with | are buffer text; █ marks the cursor and ◆ the Visual anchor.
+# The "---" line holds the recorded mode, unnamed register type, and register text,
+# followed by the buffer afterwards. Edit cases and rerun the recorder to refresh results.
+=== h l move within the line
+keys: llh
+|ab█cdef
+--- n v ""
+|abc█def
+
+=== h stops at column zero
+keys: 5h
+|a█bc
+--- n v ""
+|█abc
+
+=== l stops at the last character
+keys: 9l
+|a█bc
+--- n v ""
+|ab█c
+
+=== count l
+keys: 3l
+|█abcdef
+--- n v ""
+|abc█def
+
+=== j k keep the preferred column
+keys: jjk
+|abc█def
+|x
+|abcdefgh
+|abcdefgh
+--- n v ""
+|abcdef
+|█x
+|abcdefgh
+|abcdefgh
+
+=== j onto a shorter line clamps
+keys: j
+|abcd█ef
+|ab
+--- n v ""
+|abcdef
+|a█b
+
+=== 0 ^ $
+keys: $^
+|    hello █world
+--- n v ""
+|    █hello world
+
+=== 0 goes to column zero
+keys: 0
+|    hello █world
+--- n v ""
+|█    hello world
+
+=== count $ moves down
+keys: 2$
+|█ab
+|cdef
+|gh
+--- n v ""
+|ab
+|cde█f
+|gh
+
+=== w over punctuation
+keys: www
+|█foo.bar(baz)
+--- n v ""
+|foo.bar█(baz)
+
+=== w across lines
+keys: ww
+|foo █bar
+|  baz
+--- n v ""
+|foo bar
+|  ba█z
+
+=== W over punctuation
+keys: W
+|█foo.bar baz
+--- n v ""
+|foo.bar █baz
+
+=== b back over punctuation
+keys: bb
+|foo.bar █baz
+--- n v ""
+|foo█.bar baz
+
+=== B back
+keys: B
+|foo.bar █baz
+--- n v ""
+|█foo.bar baz
+
+=== e end of word
+keys: ee
+|█foo bar
+--- n v ""
+|foo ba█r
+
+=== E end of WORD
+keys: E
+|█foo.bar baz
+--- n v ""
+|foo.ba█r baz
+
+=== ge
+keys: ge
+|foo bar █baz
+--- n v ""
+|foo ba█r baz
+
+=== w at end of buffer
+keys: 5w
+|foo █bar
+--- n v ""
+|foo ba█r
+
+=== w over empty line stops
+keys: w
+|█foo
+|
+|bar
+--- n v ""
+|foo
+|█
+|bar
+
+=== gg G
+keys: Ggg
+|a
+|b█c
+|d
+--- n v ""
+|█a
+|bc
+|d
+
+=== count G
+keys: 2G
+|a
+|b
+|c█d
+--- n v ""
+|a
+|█b
+|cd
+
+=== G keeps the column (nostartofline)
+keys: G
+|  a█bc
+|xyz
+|  defg
+--- n v ""
+|  abc
+|xyz
+|  d█efg
+
+=== f t F T
+keys: fdtf
+|█abcdefg
+--- n v ""
+|abcd█efg
+
+=== F backward
+keys: Fa
+|xabc█d
+--- n v ""
+|x█abcd
+
+=== T backward
+keys: Ta
+|xab█cd
+--- n v ""
+|xa█bcd
+
+=== ; repeats f
+keys: fa;
+|█xaxaxa
+--- n v ""
+|xax█axa
+
+=== , reverses f
+keys: fa;,
+|█xaxaxa
+--- n v ""
+|x█axaxa
+
+=== t ; skips adjacent
+keys: ta;
+|█xxaxa
+--- n v ""
+|xxa█xa
+
+=== % jumps to matching bracket
+keys: %
+|if (█a(b)c) x
+--- n v ""
+|if (a(b█)c) x
+
+=== % searches forward for a bracket
+keys: %
+|█foo(bar)
+--- n v ""
+|foo(bar█)
+
+=== } and {
+keys: }}{
+|█a
+|b
+|
+|c
+|
+|d
+--- n v ""
+|a
+|b
+|█
+|c
+|
+|d
+
+=== H M L
+keys: L
+|█a
+|b
+|c
+--- n v ""
+|a
+|b
+|█c
+
+=== + and -
+keys: +-+
+|█  a
+|   b
+--- n v ""
+|  a
+|   █b
+
+=== _ with count
+keys: 2_
+|█  a
+|   b
+--- n v ""
+|  a
+|   █b
+
+=== | goes to a column
+keys: 3|
+|█abcdef
+--- n v ""
+|ab█cdef
+
+=== x deletes a character
+keys: x
+|ab█cd
+--- n v "c"
+|ab█d
+
+=== count x stops at the line end
+keys: 5x
+|ab█cd
+--- n v "cd"
+|a█b
+
+=== X deletes before
+keys: X
+|ab█cd
+--- n v "b"
+|a█cd
+
+=== dw
+keys: dw
+|foo █bar baz
+--- n v "bar "
+|foo █baz
+
+=== dw at the last word of a line
+keys: dw
+|foo █bar
+|baz
+--- n v "bar"
+|foo█ 
+|baz
+
+=== d2w
+keys: d2w
+|█one two three
+--- n v "one two "
+|█three
+
+=== 2dw
+keys: 2dw
+|█one two three
+--- n v "one two "
+|█three
+
+=== de
+keys: de
+|█foo bar
+--- n v "foo"
+|█ bar
+
+=== db
+keys: db
+|foo bar█ baz
+--- n v "bar"
+|foo █ baz
+
+=== dd
+keys: dd
+|a
+|b█c
+|d
+--- n V "bc\n"
+|a
+|█d
+
+=== dd on the last line
+keys: dd
+|a
+|b█c
+--- n V "bc\n"
+|█a
+
+=== 2dd
+keys: 2dd
+|a
+|█b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== dj
+keys: dj
+|█a
+|b
+|c
+--- n V "a\nb\n"
+|█c
+
+=== dk
+keys: dk
+|a
+|b
+|█c
+--- n V "b\nc\n"
+|█a
+
+=== d$ and D
+keys: D
+|foo █bar
+--- n v "bar"
+|foo█ 
+
+=== d0
+keys: d0
+|foo █bar
+--- n v "foo "
+|█bar
+
+=== dG
+keys: dG
+|a
+|█b
+|c
+--- n V "b\nc\n"
+|█a
+
+=== dgg
+keys: dgg
+|a
+|█b
+|c
+--- n V "a\nb\n"
+|█c
+
+=== df
+keys: dfc
+|█abcde
+--- n v "abc"
+|█de
+
+=== dt
+keys: dtc
+|█abcde
+--- n v "ab"
+|█cde
+
+=== d}
+keys: d}
+|█a
+|b
+|
+|c
+--- n V "a\nb\n"
+|█
+|c
+
+=== d% inclusive
+keys: d%
+|x █(a b) y
+--- n v "(a b)"
+|x █ y
+
+=== dl at line end
+keys: dl
+|ab█c
+--- n v "c"
+|a█b
+
+=== multi-line charwise d becomes linewise
+keys: d/baz<CR>
+|  █foo
+|bar
+|baz
+--- n V "  foo\nbar\n"
+|█baz
+
+=== cw changes to word end
+keys: cwX<Esc>
+|█foo bar
+--- n v "foo"
+|█X bar
+
+=== cw on whitespace
+keys: cwX<Esc>
+|foo█  bar
+--- n v "  "
+|foo█Xbar
+
+=== cc keeps indent
+keys: ccX<Esc>
+|    █foo
+--- n V "    foo\n"
+|    █X
+
+=== C
+keys: CX<Esc>
+|foo █bar
+--- n v "bar"
+|foo █X
+
+=== s
+keys: 2sX<Esc>
+|█abcd
+--- n v "ab"
+|█Xcd
+
+=== S
+keys: SX<Esc>
+|  █abc
+--- n V "  abc\n"
+|  █X
+
+=== c2w
+keys: c2wX<Esc>
+|█a b c
+--- n v "a b"
+|█X c
+
+=== ciw
+keys: ciwX<Esc>
+|foo b█ar baz
+--- n v "bar"
+|foo █X baz
+
+=== diw on spaces
+keys: diw
+|foo █  bar
+--- n v "   "
+|foo█bar
+
+=== daw takes trailing space
+keys: daw
+|foo b█ar baz
+--- n v "bar "
+|foo █baz
+
+=== daw at line end takes leading space
+keys: daw
+|foo b█ar
+--- n v " bar"
+|fo█o
+
+=== diW
+keys: diW
+|x foo.b█ar y
+--- n v "foo.bar"
+|x █ y
+
+=== di( from inside
+keys: di(
+|f(a, █b) x
+--- n v "a, b"
+|f(█) x
+
+=== da(
+keys: da(
+|f(a, █b) x
+--- n v "(a, b)"
+|f█ x
+
+=== di( nested picks inner
+keys: di(
+|f(a, (b█c), d)
+--- n v "bc"
+|f(a, (█), d)
+
+=== ci{
+keys: ci{X<Esc>
+|x { a █b }
+--- n v " a b "
+|x {█X}
+
+=== di[
+keys: di]
+|x[1█2]
+--- n v "12"
+|x[█]
+
+=== di<lt>
+keys: di<lt>
+|List<i█nt>
+--- n v "int"
+|List<█>
+
+=== di"
+keys: di"
+|say "hel█lo" now
+--- n v "hello"
+|say "█" now
+
+=== da"
+keys: da"
+|say "hel█lo" now
+--- n v "\"hello\" "
+|say █now
+
+=== ci" from before the quotes
+keys: ci"X<Esc>
+|█x = "abc"
+--- n v "abc"
+|x = "█X"
+
+=== di'
+keys: di'
+|a 'b█c' d
+--- n v "bc"
+|a '█' d
+
+=== dip
+keys: dip
+|a
+|█b
+|
+|c
+--- n V "a\nb\n"
+|█
+|c
+
+=== dap
+keys: dap
+|a
+|█b
+|
+|c
+--- n V "a\nb\n\n"
+|█c
+
+=== yw and p
+keys: ywP
+|█foo bar
+--- n v "foo "
+|foo█ foo bar
+
+=== yy p
+keys: yyp
+|█a
+|b
+--- n V "a\n"
+|a
+|█a
+|b
+
+=== yy P
+keys: yyP
+|a
+|█b
+--- n V "b\n"
+|a
+|█b
+|b
+
+=== p after a deleted word
+keys: dwwP
+|█foo bar baz
+--- n v "foo "
+|bar foo█ baz
+
+=== count p
+keys: yl3p
+|█ab
+--- n v "a"
+|aaa█ab
+
+=== xp swaps
+keys: xp
+|█ab
+--- n v "a"
+|b█a
+
+=== ddp swaps lines
+keys: ddp
+|█a
+|b
+|c
+--- n V "a\n"
+|b
+|█a
+|c
+
+=== Y yanks to the end of the line
+keys: Y$p
+|a█bc
+--- n v "bc"
+|abcb█c
+
+=== gp moves after the put
+keys: yygpx
+|█a
+|b
+--- n v "b"
+|a
+|a
+|█
+
+=== named register
+keys: "ayw"bywe"ap
+|█foo bar
+--- n v "foo "
+|foofoo█  bar
+
+=== append to named register
+keys: "ayw"Aywxx"ap
+|█foo bar
+--- n v "o"
+|ofoo foo█  bar
+
+=== numbered delete register shifts
+keys: dddd"2p
+|█a
+|b
+|c
+--- n V "b\n"
+|c
+|█a
+
+=== yank register zero survives delete
+keys: yyjdd"0p
+|█a
+|b
+|c
+--- n V "b\n"
+|a
+|c
+|█a
+
+=== small delete register
+keys: dwj"-P
+|█foo bar
+|baz
+--- n v "foo "
+|bar
+|foo█ baz
+
+=== black hole register
+keys: yw"_ddP
+|█foo
+|bar
+--- n v "foo"
+|fo█obar
+
+=== J joins with a space
+keys: J
+|█foo
+|   bar
+--- n v ""
+|foo█ bar
+
+=== J with count
+keys: 3J
+|█a
+|b
+|c
+|d
+--- n v ""
+|a b█ c
+|d
+
+=== J before a paren skips the space
+keys: J
+|█foo(
+|)
+--- n v ""
+|foo(█)
+
+=== gJ keeps spacing
+keys: gJ
+|█foo
+|  bar
+--- n v ""
+|foo█  bar
+
+=== r replaces
+keys: rX
+|a█bc
+--- n v ""
+|a█Xc
+
+=== count r
+keys: 3rX
+|█abcd
+--- n v ""
+|XX█Xd
+
+=== r past the end fails
+keys: 5rX
+|█abc
+--- n v ""
+|█abc
+
+=== ~ toggles case and moves
+keys: ~~
+|█aBc
+--- n v ""
+|Ab█c
+
+=== g~w
+keys: g~w
+|█Foo bar
+--- n v ""
+|█fOO bar
+
+=== guu
+keys: guu
+|█FOO Bar
+--- n v ""
+|█foo bar
+
+=== gUiw
+keys: gUiw
+|fo█o bar
+--- n v ""
+|█FOO bar
+
+=== >> shifts
+keys: >>
+|█foo
+--- n v ""
+|█    foo
+
+=== 3>> shifts three lines
+keys: 3>>
+|█a
+|b
+|c
+|d
+--- n v ""
+|█    a
+|    b
+|    c
+|d
+
+=== <lt><lt> unshifts
+keys: <lt><lt>
+|      █foo
+--- n v ""
+|  fo█o
+
+=== >j
+keys: >j
+|█a
+|b
+--- n v ""
+|█    a
+|    b
+
+=== i inserts
+keys: iXY<Esc>
+|ab█c
+--- n v ""
+|abX█Yc
+
+=== a appends
+keys: aX<Esc>
+|ab█c
+--- n v ""
+|abc█X
+
+=== I at first non-blank
+keys: IX<Esc>
+|  ab█c
+--- n v ""
+|  █Xabc
+
+=== A at line end
+keys: AX<Esc>
+|a█bc
+--- n v ""
+|abc█X
+
+=== gI at column zero
+keys: gIX<Esc>
+|  ab█c
+--- n v ""
+|█X  abc
+
+=== o opens below with indent
+keys: ox<Esc>
+|    █foo
+--- n v ""
+|    foo
+|    █x
+
+=== O opens above with indent
+keys: Ox<Esc>
+|    █foo
+--- n v ""
+|    █x
+|    foo
+
+=== 3i repeats
+keys: 3iab<Esc>
+|█x
+--- n v ""
+|ababa█bx
+
+=== 2o repeats lines
+keys: 2ox<Esc>
+|█a
+--- n v ""
+|a
+|x
+|█x
+
+=== insert enter splits with indent
+keys: A<CR>x<Esc>
+|    fo█o
+--- n v ""
+|    foo
+|    █x
+
+=== insert enter in middle
+keys: i<CR><Esc>
+|ab█cd
+--- n v ""
+|ab
+|█cd
+
+=== insert backspace
+keys: a<BS><BS><Esc>
+|abc█d
+--- n v ""
+|a█b
+
+=== insert backspace joins lines
+keys: i<BS><Esc>
+|ab
+|█cd
+--- n v ""
+|a█bcd
+
+=== insert ctrl-w
+keys: A<C-w><Esc>
+|foo bar█
+--- n v ""
+|foo█ 
+
+=== insert ctrl-w stops at the insert start
+keys: A baz<C-w><C-w><Esc>
+|foo bar
+--- n v ""
+|foo ba█r
+
+=== insert ctrl-u
+keys: A<C-u><Esc>
+|  foo ba█r
+--- n v ""
+| █ 
+
+=== insert tab expands
+keys: I<Tab><Esc>
+|█x
+--- n v ""
+|   █ x
+
+=== insert ctrl-r pastes a register
+keys: yiwA <C-r>"<Esc>
+|█foo
+--- n v "foo"
+|foo fo█o
+
+=== empty autoindent line is cleared on escape
+keys: o<Esc>
+|    █foo
+--- n v ""
+|    foo
+|█
+
+=== dot repeats dw
+keys: dw.
+|█a b c d
+--- n v "b "
+|█c d
+
+=== dot repeats with a new count
+keys: dw3.
+|█a b c d e f
+--- n v "b c d "
+|█e f
+
+=== dot repeats an insert
+keys: ix<Esc>j.
+|a█b
+|cd
+--- n v ""
+|axb
+|c█xd
+
+=== dot repeats A
+keys: A;<Esc>j.
+|█a
+|b
+--- n v ""
+|a;
+|b█;
+
+=== dot repeats cw
+keys: cwX<Esc>w.
+|█foo bar
+--- n v "bar"
+|X █X
+
+=== dot repeats ciw with typed text
+keys: ciwnew<Esc>ww.
+|█old x old
+--- n v "old"
+|new x ne█w
+
+=== dot repeats o
+keys: onew<Esc>.
+|█a
+--- n v ""
+|a
+|new
+|ne█w
+
+=== dot repeats x with count
+keys: 2x.
+|█abcdef
+--- n v "cd"
+|█ef
+
+=== dot repeats J
+keys: J.
+|█a
+|b
+|c
+--- n v ""
+|a b█ c
+
+=== dot repeats >>
+keys: >>.
+|█a
+--- n v ""
+|█        a
+
+=== dot repeats a visual delete
+keys: vld.
+|█abcdef
+--- n v "cd"
+|█ef
+
+=== undo restores the cursor
+keys: dwu
+|foo █bar baz
+--- n v "bar "
+|foo █bar baz
+
+=== undo an insert
+keys: ifoo<Esc>u
+|a█b
+--- n v ""
+|a█b
+
+=== redo
+keys: ddu<C-r>
+|a
+|█b
+|c
+--- n V "b\n"
+|a
+|█c
+
+=== undo twice
+keys: xxuu
+|█abc
+--- n v "b"
+|█abc
+
+=== v yank
+keys: vly
+|█abc
+--- n v "ab"
+|█abc
+
+=== v d
+keys: vlld
+|█abcde
+--- n v "abc"
+|█de
+
+=== v across lines d
+keys: vjd
+|a█bc
+|def
+--- n v "bc\nde"
+|a█f
+
+=== V d
+keys: Vjd
+|a
+|█b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== V y and P
+keys: VyP
+|█a
+|b
+--- n V "a\n"
+|█a
+|a
+|b
+
+=== v c
+keys: vlcX<Esc>
+|█abc
+--- n v "ab"
+|█Xc
+
+=== v o swaps ends
+keys: vllohd
+|a█bcd
+--- n v "abcd"
+|█
+
+=== v iw
+keys: viwd
+|foo b█ar baz
+--- n v "bar"
+|foo █ baz
+
+=== v aw
+keys: vawd
+|foo b█ar baz
+--- n v "bar "
+|foo █baz
+
+=== v i(
+keys: vi(d
+|f(a█b)
+--- n v "ab"
+|f(█)
+
+=== v r
+keys: vlrX
+|█abc
+--- n v ""
+|█XXc
+
+=== V r
+keys: VrX
+|a█b
+--- n v ""
+|█XX
+
+=== v J
+keys: VjjJ
+|█a
+|b
+|c
+--- n v ""
+|a b█ c
+
+=== v ~
+keys: vl~
+|█abc
+--- n v ""
+|█ABc
+
+=== v U
+keys: vlU
+|█abc
+--- n v ""
+|█ABc
+
+=== V >
+keys: Vj>
+|█a
+|b
+--- n v ""
+|█    a
+|    b
+
+=== v p replaces the selection
+keys: yiwwviwp
+|█foo bar
+--- n v "bar"
+|foo fo█o
+
+=== v p puts the old text in the register
+keys: yiwwviwp0P
+|█foo bar
+--- n v "bar"
+|ba█rfoo foo
+
+=== v $ to line end
+keys: v$d
+|a█bc
+|d
+--- n v "bc\n"
+|a█d
+
+=== v stays in visual
+keys: vl
+|█abc
+--- v v ""
+|◆a█bc
+
+=== V stays in visual line
+keys: Vj
+|a█bc
+|def
+--- V v ""
+|a◆bc
+|d█ef
+
+=== gv restores the selection
+keys: vl<Esc>$gvd
+|█abcd
+--- n v "ab"
+|█cd
+
+=== v count motion
+keys: v2ed
+|█a b c
+--- n v "a b c"
+|█
+
+=== / searches forward
+keys: /bar<CR>
+|█foo bar baz bar
+--- n v ""
+|foo █bar baz bar
+
+=== / wraps around
+keys: /foo<CR>
+|foo █bar
+--- n v ""
+|█foo bar
+
+=== ? searches backward
+keys: ?foo<CR>
+|foo bar █baz
+--- n v ""
+|█foo bar baz
+
+=== n and N
+keys: /a<CR>nN
+|█xaxaxa
+--- n v ""
+|x█axaxa
+
+=== count n
+keys: /a<CR>2n
+|█xaxaxax
+--- n v ""
+|xaxax█ax
+
+=== * searches the word
+keys: *
+|█foo bar foo
+--- n v ""
+|foo bar █foo
+
+=== * whole word only
+keys: *
+|█foo foobar foo
+--- n v ""
+|foo foobar █foo
+
+=== # searches backward
+keys: #
+|foo bar █foo
+--- n v ""
+|█foo bar foo
+
+=== d/ exclusive
+keys: d/c<CR>
+|█abcd
+--- n v "ab"
+|█cd
+
+=== search with regex
+keys: /b\+<CR>
+|█aabbb
+--- n v ""
+|aa█bbb
+
+=== search \v
+keys: /\v(ab)+c<CR>
+|█xx ababc
+--- n v ""
+|xx █ababc
+
+=== search very magic word start
+keys: /\v<lt>bar<CR>
+|█foobar bar
+--- n v ""
+|foobar █bar
+
+=== mark and jump back
+keys: majj`a
+|a█bc
+|d
+|e
+--- n v ""
+|a█bc
+|d
+|e
+
+=== mark line jump
+keys: majj'a
+|  a█bc
+|d
+|e
+--- n v ""
+|  █abc
+|d
+|e
+
+=== d to mark
+keys: majjd'a
+|█a
+|b
+|c
+|d
+--- n V "a\nb\nc\n"
+|█d
+
+=== '' jumps back
+keys: G''
+|a
+|█b
+|c
+|d
+--- n v ""
+|a
+|█b
+|c
+|d
+
+=== count with operator and motion
+keys: 2d2w
+|█a b c d e
+--- n v "a b c d "
+|█e
+
+=== yank then paste linewise at the end
+keys: yyGp
+|█a
+|b
+--- n V "a\n"
+|a
+|b
+|█a
+
+=== P linewise keeps the cursor on the first line
+keys: yjGP
+|█a
+|b
+|c
+--- n V "a\nb\n"
+|a
+|b
+|█a
+|b
+|c
+
+=== unicode w over CJK
+keys: w
+|█漢字abc
+--- n v ""
+|漢字█abc
+
+=== unicode emoji is one character
+keys: lx
+|█a😀b
+--- n v "\uD83D\uDE00"
+|a█b
+
+=== unicode combining mark
+keys: x
+|█éx
+--- n v "é"
+|█x
+
+=== unicode cw
+keys: cwX<Esc>
+|█日本語 text
+--- n v "日本語"
+|█X text
+
+=== e on single-char words
+keys: ee
+|█a b c
+--- n v ""
+|a b █c
+
+=== tabs and j
+keys: j
+|		█x
+|abcdefghij
+--- n v ""
+|		x
+|abcdefgh█ij
+
+=== cw at the end of a word stays on it
+keys: cwX<Esc>
+|fo█o bar
+--- n v "o"
+|fo█X bar
+
+=== dw on the last word in the buffer
+keys: dw
+|foo █bar
+--- n v "bar"
+|foo█ 
+
+=== cc on a single line
+keys: ccnew<Esc>
+|█old
+--- n V "old\n"
+|ne█w
+
+=== D with count
+keys: 2D
+|a█bc
+|def
+|ghi
+--- n v "bc\ndef"
+|█a
+|ghi
+
+=== x on an empty line does nothing
+keys: x
+|█
+|a
+--- n v ""
+|█
+|a
+
+=== p into an empty buffer line
+keys: yiwjp
+|█foo
+|
+--- n v "foo"
+|foo
+|fo█o
+
+=== s at line end
+keys: $sX<Esc>
+|█abc
+--- n v "c"
+|ab█X
+
+=== a at line end appends
+keys: $aX<Esc>
+|█abc
+--- n v ""
+|abc█X
+
+=== yiw keeps the cursor
+keys: yiw
+|foo b█ar
+--- n v "bar"
+|foo █bar
+
+=== y$ keeps the cursor
+keys: y$
+|fo█o bar
+--- n v "o bar"
+|fo█o bar
+
+=== yb moves the cursor back
+keys: yb
+|foo b█ar
+--- n v "b"
+|foo █bar
+
+=== ye
+keys: yeP
+|█foo bar
+--- n v "foo"
+|fo█ofoo bar
+
+=== y with count j
+keys: 2yjGp
+|█a
+|b
+|c
+--- n V "a\nb\nc\n"
+|a
+|b
+|c
+|█a
+|b
+|c
+
+=== ip on blank lines
+keys: dip
+|a
+|
+|█
+|
+|b
+--- n V "\n\n\n"
+|a
+|█b
+
+=== gg then dG empties
+keys: ggdG
+|a
+|█b
+--- n V "a\nb\n"
+|█
+
+=== { at the top
+keys: {
+|a
+|█b
+--- n v ""
+|█a
+|b
+
+=== % with nothing
+keys: %
+|█abc
+--- n v ""
+|█abc
+
+=== f fails keeps the cursor
+keys: fz
+|█abc
+--- n v ""
+|█abc
+
+=== dfz does nothing
+keys: dfz
+|█abc
+--- n v ""
+|█abc
+
+=== dot after insert with count
+keys: 2ix<Esc>j.
+|█a
+|b
+--- n v ""
+|xxa
+|x█xb
+
+=== >> without shiftround adds shiftwidth
+keys: >>
+|  █foo
+--- n v ""
+|  █    foo
+
+=== 2>> in visual shifts twice
+keys: V2>
+|█a
+--- n v ""
+|█        a
+
+=== d2$ keeps the following line
+keys: d2$
+|█abc
+|def
+|ghi
+--- n V "abc\ndef\n"
+|█ghi
+
+=== 0d2$ becomes linewise
+keys: d2$
+|█abc
+|def
+|ghi
+--- n V "abc\ndef\n"
+|█ghi
+
+=== dot repeats a linewise visual delete
+keys: Vjd.
+|█a
+|b
+|c
+|d
+|e
+--- n V "c\nd\n"
+|█e
+
+=== dot repeats a visual change
+keys: vecX<Esc>w.
+|█foo bar baz
+--- n v "bar"
+|X █X baz
+
+=== p charwise multi-line text
+keys: vjy$p
+|█ab
+|cd
+--- n v "ab\nc"
+|ab█ab
+|c
+|cd
+
+=== P charwise multi-line text
+keys: vjyP
+|a█b
+|cd
+--- n v "b\ncd"
+|a█b
+|cdb
+|cd
+
+=== insert arrows move
+keys: ix<Left>y<Right>z<Esc>
+|█ab
+--- n v ""
+|yx█zab
+
+=== gi resumes insert
+keys: ix<Esc>jgiy<Esc>
+|a█b
+|cd
+--- n v ""
+|ax█yb
+|cd
+
+=== ct stops before
+keys: ct)X<Esc>
+|f(█abc)
+--- n v "abc"
+|f(█X)
+
+=== yi( then P
+keys: yi(0P
+|f(a█bc)
+--- n v "abc"
+|ab█cf(abc)
+
+=== % from a closing bracket
+keys: %
+|(a [b] c█)
+--- n v ""
+|█(a [b] c)
+
+=== c with a count and undo
+keys: 2cwX<Esc>u
+|█a b c
+--- n v "a b"
+|█a b c
+
+=== x then dot then undo
+keys: x.u
+|█abcd
+--- n v "b"
+|█bcd
+
+=== o then undo
+keys: ofoo<Esc>u
+|a█b
+|c
+--- n v ""
+|a█b
+|c
+
+=== J undo
+keys: Ju
+|a█b
+|cd
+--- n v ""
+|a█b
+|cd
+
+=== cc then dot
+keys: ccx<Esc>j.
+|  █a
+|  b
+--- n V "  b\n"
+|  x
+|  █x
+
+=== A with count
+keys: 3A-<Esc>
+|a█b
+--- n v ""
+|ab--█-
+
+=== I with dot
+keys: I# <Esc>j.
+|█a
+|  b
+--- n v ""
+|# a
+|  #█ b
+
+=== r then dot
+keys: rxl.
+|█abc
+--- n v ""
+|x█xc
+
+=== ~ with count past end
+keys: 5~
+|a█bc
+--- n v ""
+|aB█C
+
+=== search ? with offset wrap
+keys: ?a<CR>
+|█xxa
+--- n v ""
+|xx█a
+
+=== N after ?
+keys: ?a<CR>N
+|xaxa█x
+--- n v ""
+|x█axax
+
+=== star then N
+keys: *N
+|foo █foo foo
+--- n v ""
+|foo █foo foo
+
+=== search no match keeps cursor
+keys: /zzz<CR>
+|a█bc
+--- n v ""
+|a█bc
+
+=== yank with motion back keeps start
+keys: y0P
+|ab█cd
+--- n v "ab"
+|a█babcd
+
+=== d with inclusive e at end
+keys: de
+|foo b█ar
+--- n v "ar"
+|foo █b
+
+=== ce at a word end changes the next word
+keys: ceX<Esc>
+|fo█o bar
+--- n v "o bar"
+|fo█X
+
+=== w on punctuation run
+keys: w
+|█a..b
+--- n v ""
+|a█..b
+
+=== b at buffer start
+keys: b
+|█abc
+--- n v ""
+|█abc
+
+=== e across lines
+keys: e
+|fo█o
+|bar
+--- n v ""
+|foo
+|ba█r
+
+=== gE backward
+keys: gE
+|a.b c█d
+--- n v ""
+|a.█b cd
+
+=== diw on punctuation
+keys: diw
+|a█..b
+--- n v ".."
+|a█b
+
+=== daW
+keys: daW
+|x a.█b y
+--- n v "a.b "
+|x █y
+
+=== dap at the end
+keys: dap
+|a
+|
+|█b
+|c
+--- n V "\nb\nc\n"
+|█a
+
+=== di( across lines
+keys: di(
+|f(
+|  █a
+|)
+--- n V "  a\n"
+|f(
+|█)
+
+=== ci" empty quotes
+keys: ci"X<Esc>
+|a "█" b
+--- n v ""
+|a "█X" b
+
+=== da' with trailing space
+keys: da'
+|x 'a█b' y
+--- n v "'ab' "
+|x █y
+
+=== yiw on multibyte word
+keys: yiwP
+|█日本 x
+--- n v "日本"
+|日█本日本 x
+
+=== emoji x then p
+keys: xp
+|█😀a
+--- n v "\uD83D\uDE00"
+|a█😀
+
+=== tab in insert after text
+keys: Aab<Tab>c<Esc>
+|█x
+--- n v ""
+|xab █c
+
+=== backspace removes soft tab
+keys: A<Tab><BS><Esc>
+|█ab
+--- n v ""
+|a█b
+
+=== ctrl-w removes punctuation run
+keys: A<C-w><Esc>
+|foo..
+--- n v ""
+|fo█o

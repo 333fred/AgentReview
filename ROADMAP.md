@@ -117,7 +117,7 @@ Bindings follow the user's Neovim configuration:
 - `gd`/`gr`/`gi` are code navigation, and Ctrl+. shows code actions.
 - Comment editors open in Insert mode, send with Ctrl+S, and cancel with Esc.
 
-- [ ] Foundations:
+- [x] Foundations:
   - Normalize `KeyDown` and `TextInput` into Vim key notation so `,`, `;`, and `\` work on any layout. Leave IME composition alone outside Normal mode.
   - Add one command registry with keymaps per mode and context, prefix timeouts, and which-key-style hints generated from the registry (`,?` lists everything).
   - Add undo transactions to `VersionedDocument` so an Insert session, `.`, a counted operator, and app edits such as inserting a suggestion each undo as one step and restore the cursor. Undo stays linear.
