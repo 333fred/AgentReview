@@ -31,6 +31,64 @@ public sealed class TextDocumentTests
     }
 
     [TestMethod]
+    public void UndoGroupsUndoAsOneStepAndRestoreTheCaret()
+    {
+        var document = new VersionedDocument("abc def ghi");
+        DocumentEdit? edit = null;
+        document.Changed += change => edit = change;
+        using (var group = document.BeginUndoGroup(caretBefore: 4))
+        {
+            document.Replace(4, 3, "D");
+            using (document.BeginUndoGroup())
+            {
+                document.Insert(5, "EF");
+            }
+
+            Assert.IsTrue(document.CanUndo, "Edits in an open group can be undone.");
+            document.Replace(0, 1, "A");
+            group.CaretAfter = 7;
+        }
+
+        Assert.AreEqual("Abc DEF ghi", document.Text);
+        Assert.AreEqual(4, document.Undo());
+        Assert.AreEqual("abc def ghi", document.Text);
+        Assert.AreEqual(0, edit!.Offset, "The step covers the span between its first and last changed characters.");
+        Assert.AreEqual("Abc DEF", edit.RemovedText);
+        Assert.AreEqual("abc def", edit.InsertedText);
+        Assert.IsFalse(document.CanUndo);
+        Assert.AreEqual(7, document.Redo());
+        Assert.AreEqual("Abc DEF ghi", document.Text);
+
+        document.Undo();
+        using (document.BeginUndoGroup())
+        {
+        }
+
+        Assert.IsTrue(document.CanRedo, "An empty group doesn't clear the redo stack.");
+        document.Insert(0, "x");
+        Assert.IsNull(document.Undo(), "Ungrouped edits record no caret.");
+    }
+
+    [TestMethod]
+    public void UndoInsideAnOpenGroupUndoesTheEditsSoFar()
+    {
+        var document = new VersionedDocument("one");
+        document.Replace(0, 3, "two");
+        using var group = document.BeginUndoGroup(caretBefore: 3);
+        document.Insert(3, "!");
+        document.Insert(4, "?");
+        Assert.AreEqual(3, document.Undo());
+        Assert.AreEqual("two", document.Text);
+        document.Insert(3, ".");
+        group.Dispose();
+        Assert.AreEqual("two.", document.Text);
+        document.Undo();
+        Assert.AreEqual("two", document.Text);
+        document.Undo();
+        Assert.AreEqual("one", document.Text);
+    }
+
+    [TestMethod]
     public void RandomReplacementsAndLineLookupsMatchAFlatReference()
     {
         var random = new Random(48539);

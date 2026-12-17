@@ -1951,6 +1951,13 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("A😀e\u0301Z", document.Text);
             window.KeyPress(Key.Z, RawInputModifiers.Control | RawInputModifiers.Shift, default, null);
             Assert.AreEqual("AβZ", document.Text);
+            Assert.AreEqual(2, editor.SelectionStart, "Redo restores the caret after the edit.");
+            window.KeyTextInput("c");
+            window.KeyTextInput("d");
+            Assert.AreEqual("AβcdZ", document.Text);
+            window.KeyPress(Key.Z, RawInputModifiers.Control, default, null);
+            Assert.AreEqual("AβZ", document.Text, "Consecutive typing undoes as one step.");
+            Assert.AreEqual(2, editor.SelectionStart);
             document.Text = "A😀e\u0301Z";
             editor.Select(5, 5);
             window.KeyPress(Key.Back, RawInputModifiers.None, default, null);

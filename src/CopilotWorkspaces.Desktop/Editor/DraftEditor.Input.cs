@@ -41,10 +41,12 @@ public sealed partial class DraftEditor
                     break;
                 case Key.Z when shift:
                 case Key.Y:
-                    Document.Redo();
+                    EndTyping();
+                    RestoreCaret(Document.Redo());
                     break;
                 case Key.Z:
-                    Document.Undo();
+                    EndTyping();
+                    RestoreCaret(Document.Undo());
                     break;
                 case Key.C or Key.X or Key.V:
                     e.Handled = true;
@@ -123,6 +125,7 @@ public sealed partial class DraftEditor
 
     private void MoveTo(int position, bool extend)
     {
+        EndTyping();
         ClearPreedit();
         _input.ResetComposition();
         Select(extend ? _anchor : position, position);
@@ -166,6 +169,7 @@ public sealed partial class DraftEditor
                     if (!_disposed && IsFocused && Document.IsCurrent(version)
                         && SelectionStart == start && SelectionEnd == end)
                     {
+                        EndTyping();
                         Document.Replace(start, end - start, "");
                         Select(start, start);
                     }

@@ -27,6 +27,7 @@ public sealed partial class DraftEditor : Control, IDisposable
     private TextSnapshot _display;
     private BlockHeightIndex _heights;
     private int _caret;
+    private VersionedDocument.UndoGroup? _typing;
     private int _anchor;
     private double _width;
     private double _scrollY;
@@ -279,8 +280,26 @@ public sealed partial class DraftEditor : Control, IDisposable
         var start = SelectionStart;
         var length = SelectionEnd - start;
         ClearPreedit();
+        // Consecutive typing undoes as one step, like an Insert-mode session; moving the caret ends it.
+        _typing ??= Document.BeginUndoGroup(_caret);
         Document.Replace(start, length, text);
+        _typing.CaretAfter = start + text.Length;
         Select(start + text.Length, start + text.Length);
+    }
+
+    private void EndTyping()
+    {
+        _typing?.Dispose();
+        _typing = null;
+    }
+
+    private void RestoreCaret(int? caret)
+    {
+        if (caret is { } position)
+        {
+            position = Math.Clamp(position, 0, _snapshot.TextLength);
+            Select(position, position);
+        }
     }
 
     private int AdjacentGrapheme(int position, bool forward)
@@ -344,6 +363,7 @@ public sealed partial class DraftEditor : Control, IDisposable
     {
         if (!_disposed)
         {
+            EndTyping();
             Document.Changed -= OnDocumentChanged;
             ClearLayouts();
             _disposed = true;

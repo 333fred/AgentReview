@@ -56,6 +56,7 @@ public sealed partial class DraftEditor
 
     protected override void OnLostFocus(FocusChangedEventArgs e)
     {
+        EndTyping();
         ClearPreedit();
         base.OnLostFocus(e);
         InvalidateMeasure();
