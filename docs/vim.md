@@ -77,9 +77,10 @@ their own channel, picked from the pane's header. The pane is a read-only docume
 cursor is on its last line. `Alt+J` focuses it and `Alt+K` returns to the document.
 
 The `\r` group follows a Neovim review workflow: `\rp` shows every change in the pull request, `\rP` the iterations
-since your last review, and `\rl` the checkout's uncommitted changes; `\rc` focuses the iteration bar. `\ru` opens the
-review summary to submit, `\rm` marks the file viewed, and `\rt` makes the review's files read-only. `\ra` approves and
-`\rd` discards your pending review; each asks for the same keys again within five seconds before writing to GitHub.
+since your last review, and `\rl` the checkout's uncommitted changes; `\rc` focuses the iteration bar.
+`\rs` starts a pending review and `\ru` submits it: choose Comment, Approve, or Request changes, and all but Approve ask
+for a summary. `\ra` approves, submitting the pending review when there is one. `\rd` discards the pending review after
+you confirm. `\rm` marks the file viewed, and `\rt` makes the review's files read-only.
 
 Partly typed key sequences wait, with hints for the keys that can follow, until they complete or can't, or until
 `Esc` cancels them, as with Vim's `notimeout`.

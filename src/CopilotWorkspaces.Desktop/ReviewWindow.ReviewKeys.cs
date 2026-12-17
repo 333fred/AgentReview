@@ -1,3 +1,4 @@
+using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.LogicalTree;
@@ -9,13 +10,6 @@ namespace CopilotWorkspaces.Desktop;
 /// <summary>The <c>\r</c> review keys, following the user's Neovim review workflow.</summary>
 public sealed partial class ReviewWindow
 {
-    private static readonly TimeSpan ConfirmWindow = TimeSpan.FromSeconds(5);
-
-    /// <summary>
-    /// A review write that the same key, pressed again soon for the same pull request, confirms. The state records
-    /// what the prompt described, so a refresh that changes it asks again.
-    /// </summary>
-    private (ReviewDocument Document, string Keys, string State, long Armed)? _armedReviewKey;
     private bool _reviewKeyWriting;
 
     private static void MapReviewKeys()
@@ -23,20 +17,17 @@ public sealed partial class ReviewWindow
         static void Map(string keys, string description, Func<ReviewWindow, ReviewDocument, bool> action) =>
             KeyMap.Map<ReviewWindow>("global", keys, description, (window, _) =>
             {
-                if (window.ReviewForKeys() is not { } document)
-                    return false;
-                if (window._armedReviewKey is { } armed && (armed.Document != document || armed.Keys != keys))
-                    window._armedReviewKey = null;
-                return action(window, document);
+                return window.ReviewForKeys() is { } document && action(window, document);
             });
 
         Map("\\rp", "All PR changes", (window, document) => window.SelectIterationsFromKey(document, []));
         Map("\\rP", "Since last review", (window, document) => window.SinceReviewFromKey(document));
         Map("\\rl", "Uncommitted changes", (window, document) => window.UncommittedFromKey(document));
         Map("\\rc", "Choose iterations", (window, _) => window.FocusIterationsFromKey());
-        Map("\\ru", "Submit review", (window, document) => window.FinishReviewFromKey(document));
-        Map("\\ra", "Approve (twice)", (window, document) => window.ApproveFromKey(document));
-        Map("\\rd", "Discard review (twice)", (window, document) => window.DiscardReviewFromKey(document));
+        Map("\\rs", "Start review", (window, document) => window.StartReviewFromKey(document));
+        Map("\\ru", "Submit review", (window, document) => window.SubmitReviewFromKey(document));
+        Map("\\ra", "Approve PR", (window, document) => window.ApproveFromKey(document));
+        Map("\\rd", "Discard review (confirm)", (window, document) => window.DiscardReviewFromKey(document));
         Map("\\rm", "Mark file viewed", (window, document) => window.ToggleViewed(document.ActivePage));
         Map("\\rt", "Toggle read-only", (window, document) => window.ToggleReviewReadOnly(document));
     }
@@ -87,19 +78,84 @@ public sealed partial class ReviewWindow
         return target?.Focus(NavigationMethod.Directional) ?? false;
     }
 
-    private bool FinishReviewFromKey(ReviewDocument document)
+    private bool StartReviewFromKey(ReviewDocument document)
     {
-        if (document.Conversation is null)
+        if (document.Conversation is not { } conversation)
         {
             Status.Text = "Your review status is still loading.";
             return true;
         }
 
-        document.ActivePage = ReviewBrowserItem.Overview;
-        DisplayReviewPage(document);
-        UpdateReviewFiles();
-        ReviewOverview.FocusReviewSummary();
+        if (conversation.Pending is not null)
+        {
+            Status.Text = "Review already started.";
+            return true;
+        }
+
+        if (document.Diff?.Head is not { } head || !string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+        {
+            Status.Text = "The pull request has new commits. Reopen it to review the latest code.";
+            return true;
+        }
+
+        _ = WriteReviewFromKeyAsync(document, async () =>
+        {
+            await WriteAsync(document, (directory, repository, token) =>
+                _reviews.StartReviewAsync(directory, repository, document.Details.Id!, head, token));
+            Status.Text = "Review started. Comments are held until you submit it with \\ru.";
+        });
         return true;
+    }
+
+    /// <summary>Asks how to submit the pending review; approving submits it, and the others ask for a summary first.</summary>
+    private bool SubmitReviewFromKey(ReviewDocument document)
+    {
+        if (document.Conversation is not { } conversation)
+        {
+            Status.Text = "Your review status is still loading.";
+            return true;
+        }
+
+        if (conversation.Pending is not { } pending)
+        {
+            Status.Text = "No review started. Use \\rs to start one.";
+            return true;
+        }
+
+        _ = SubmitReviewFromKeyAsync(document, pending);
+        return true;
+    }
+
+    private async Task SubmitReviewFromKeyAsync(ReviewDocument document, PendingReview pending)
+    {
+        var restore = FocusRestorer();
+        var choice = await Prompt.SelectAsync("Submit review as:", ["Comment", "Approve", "Request changes"], restore);
+        if (choice is null || !SameReview(document, pending))
+            return;
+
+        var kind = choice switch { 1 => ReviewEvent.Approve, 2 => ReviewEvent.RequestChanges, _ => ReviewEvent.Comment };
+        if (kind == ReviewEvent.Approve)
+        {
+            _ = WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, ""));
+            return;
+        }
+
+        var surface = new Editor.CommentSurface(message => Status.Text = message, _drafts)
+        {
+            Refresh = () => _shownReview == document ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
+        };
+        var label = kind == ReviewEvent.Comment ? "Submit review" : "Request changes";
+        var composer = surface.Composer(ReviewSummaryKey(document), "Review summary (Markdown)",
+            [new(label, async text =>
+            {
+                await SubmitReviewAsync(document, kind, text);
+                Prompt.Close();
+            }, Accent: true, AllowEmpty: kind == ReviewEvent.Comment && pending.CommentCount > 0)]);
+        // Esc leaves the summary as a draft, which the overview's review card shares.
+        if (composer.GetLogicalDescendants().OfType<Editor.DraftEditor>().FirstOrDefault() is { } editor)
+            editor.EscapeInNormal = () => Prompt.Close();
+        Prompt.ShowContent($"{label} on #{document.Request.Number}", composer,
+            "Ctrl+S or :w submit   Esc in Normal mode closes and keeps the draft", restore);
     }
 
     private bool ApproveFromKey(ReviewDocument document)
@@ -116,63 +172,66 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        var key = ReviewSummaryKey(document);
-        var summary = _drafts.GetValueOrDefault(key, "");
-        if (!Confirmed(document, "\\ra", $"{conversation.Pending?.Id}|{conversation.Pending?.CommentCount}|{document.Details.Head}|{summary}"))
-        {
-            Status.Text = $"Press \\ra again within {ConfirmWindow.TotalSeconds:0} seconds to approve #{document.Request.Number}"
-                + (summary.Length > 0 ? " with your review summary." : ".");
-            return true;
-        }
-
-        _ = WriteReviewFromKeyAsync(document, async () =>
-        {
-            await SubmitReviewAsync(document, ReviewEvent.Approve, summary);
-            if (_drafts.GetValueOrDefault(key) == summary)
-                _drafts.Remove(key);
-        });
+        Status.Text = $"Approving #{document.Request.Number}...";
+        _ = WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, ""));
         return true;
     }
 
     private bool DiscardReviewFromKey(ReviewDocument document)
     {
-        if (document.Conversation?.Pending is not { } pending)
+        if (document.Conversation is not { } conversation)
         {
-            Status.Text = document.Conversation is null ? "Your review status is still loading." : "You have no pending review.";
+            Status.Text = "Your review status is still loading.";
             return true;
         }
 
-        if (!Confirmed(document, "\\rd", $"{pending.Id}|{pending.CommentCount}"))
+        if (conversation.Pending is not { } pending)
         {
-            Status.Text = pending.CommentCount switch
-            {
-                0 => "Press \\rd again to discard your pending review.",
-                1 => "Press \\rd again to discard your pending review and delete its unpublished comment.",
-                _ => $"Press \\rd again to discard your pending review and delete its {pending.CommentCount} unpublished comments.",
-            };
+            Status.Text = "No review started.";
             return true;
+        }
+
+        _ = DiscardReviewFromKeyAsync(document, pending);
+        return true;
+    }
+
+    private async Task DiscardReviewFromKeyAsync(ReviewDocument document, PendingReview pending)
+    {
+        var comments = pending.CommentCount switch
+        {
+            0 => "",
+            1 => " and its unpublished comment",
+            _ => $" and its {pending.CommentCount} unpublished comments",
+        };
+        var choice = await Prompt.SelectAsync($"Discard your pending review of #{document.Request.Number}{comments}?",
+            ["Confirm", "Cancel"], FocusRestorer());
+        if (choice != 0)
+            return;
+        if (!SameReview(document, pending))
+        {
+            Status.Text = "The review changed; retry the action.";
+            return;
         }
 
         _ = WriteReviewFromKeyAsync(document, async () =>
         {
             await WriteAsync(document, (directory, repository, token) => _reviews.DiscardReviewAsync(directory, repository, pending.Id, token));
-            Status.Text = "Discarded your pending review.";
+            Status.Text = "Review discarded.";
         });
-        return true;
     }
 
-    private bool Confirmed(ReviewDocument document, string keys, string state)
-    {
-        var now = Environment.TickCount64;
-        if (_armedReviewKey is { } armed && armed.Document == document && armed.Keys == keys && armed.State == state
-            && now - armed.Armed <= ConfirmWindow.TotalMilliseconds)
-        {
-            _armedReviewKey = null;
-            return true;
-        }
+    /// <summary>Whether <paramref name="document"/> is still shown with the pending review a prompt was opened for.</summary>
+    private bool SameReview(ReviewDocument document, PendingReview pending) =>
+        _shownReview == document && document.Conversation?.Pending is { } current && current.Id == pending.Id;
 
-        _armedReviewKey = (document, keys, state, now);
-        return false;
+    private Action FocusRestorer()
+    {
+        var focused = FocusManager?.GetFocusedElement() as Control;
+        return () =>
+        {
+            if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
+                FocusPane(Pane.Document);
+        };
     }
 
     private async Task WriteReviewFromKeyAsync(ReviewDocument document, Func<Task> write)
@@ -203,7 +262,6 @@ public sealed partial class ReviewWindow
             _reviewKeyWriting = false;
         }
     }
-
     private string ReviewSummaryKey(ReviewDocument document) =>
         $"review:{document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request"}#{document.Request.Number}";
 

@@ -366,7 +366,8 @@ internal sealed class KeyRouter
 
             if (visual is IKeySink { IsKeySinkActive: true, HidesOuterScopes: true } sink)
             {
-                if (sink.IsModal)
+                // An editor inside a modal overlay, such as a prompt's composer, is as cut off from the window as the overlay.
+                if (sink.IsModal || visual.GetVisualAncestors().OfType<IKeySink>().Any(outer => outer is { IsKeySinkActive: true, IsModal: true }))
                     return scopes;
                 break;
             }

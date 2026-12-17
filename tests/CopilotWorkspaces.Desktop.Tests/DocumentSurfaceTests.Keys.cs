@@ -29,6 +29,37 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public Task SelectPromptOwnsTheKeyboardUntilAChoiceOrCancel() => s_session.Dispatch(async () =>
+    {
+        var behind = new Border { Focusable = true };
+        var prompt = new Palette.SelectPrompt();
+        var window = new Window { Width = 600, Height = 400, Content = new Panel { Children = { behind, prompt } } };
+        window.Show();
+        Pump();
+        try
+        {
+            behind.Focus();
+            var restored = 0;
+            var choice = prompt.SelectAsync("Discard your pending review?", ["Confirm", "Cancel"], () => restored++);
+            Pump();
+            KeyInput.Send((Control)window.FocusManager!.GetFocusedElement()!, "j");
+            KeyInput.Send((Control)window.FocusManager!.GetFocusedElement()!, "<CR>");
+            Assert.AreEqual(1, await choice);
+            Assert.AreEqual(1, restored);
+            Assert.IsFalse(prompt.IsOpen);
+
+            choice = prompt.SelectAsync("Discard your pending review?", ["Confirm", "Cancel"], null);
+            Pump();
+            KeyInput.Send((Control)window.FocusManager!.GetFocusedElement()!, "<Esc>");
+            Assert.IsNull(await choice);
+            Assert.IsFalse(prompt.IsOpen);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+    [TestMethod]
     public Task RouterRunsSequencesInnermostContextFirst() => s_session.Dispatch(() =>
     {
         var runs = new List<string>();

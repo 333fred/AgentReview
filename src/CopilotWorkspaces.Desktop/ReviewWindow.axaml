@@ -650,6 +650,9 @@
       <!-- Go to anything: ,, and the source-specific openers such as ,f -->
       <palette:GoToPalette x:Name="GoTo" Grid.ColumnSpan="3" />
 
+      <!-- Choices and summaries for keyboard actions, such as \rd's confirmation -->
+      <palette:SelectPrompt x:Name="Prompt" Grid.ColumnSpan="3" />
+
       <!-- Which-key hints for a pending key sequence, or every binding for ,? -->
       <Border x:Name="KeyHintsPanel" Grid.ColumnSpan="3" Classes="card" IsVisible="False" IsHitTestVisible="False"
               HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,40" Padding="14,10" MaxWidth="760"
