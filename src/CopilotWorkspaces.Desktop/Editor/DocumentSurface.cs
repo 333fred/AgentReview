@@ -75,6 +75,9 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     /// <summary>The selection side of an inline diff row, which shows one text across the block.</summary>
     private const int InlineSide = 2;
 
+    private static readonly IBrush MarkedRowBrush = new SolidColorBrush(Color.FromArgb(0x30, 0xEB, 0xCB, 0x8B));
+    private (SurfaceBlock Block, int Row)? _markedRow;
+
     public DocumentSurface()
     {
         Focusable = true;
@@ -263,6 +266,20 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         _showKeyboardCursor = true;
         RestoreCursor((index, row));
         InvalidateVisual();
+    }
+
+    /// <summary>Moves the cursor to a code row and scrolls it to the middle of the viewport, like Vim's <c>zz</c>.</summary>
+    /// <param name="mark">Also highlights the row, as previews do for the line they were asked to show.</param>
+    internal void CenterRow(CodeBlock block, int row, bool mark = false)
+    {
+        _markedRow = mark ? (block, row) : null;
+        RevealRow(block, row);
+        var index = IndexOf(block);
+        if (index < 0 || block.IsCollapsed)
+            return;
+
+        var y = _heights.GetTop(index) + BodyInset(block) + _cursor.Row * LineHeight;
+        Offset = new(Offset.X, y - (Viewport.Height - LineHeight) / 2);
     }
 
     internal void RestoreCursor((int Block, int Row) cursor)
@@ -606,6 +623,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             case CodeBlock code:
                 DrawRows(code.RowCount, (row, rowY) =>
                 {
+                    if (_markedRow is { } marked && marked.Block == code && marked.Row == row)
+                        context.FillRectangle(MarkedRowBrush, new Rect(x + 1, rowY, width - 2, LineHeight));
                     DrawSelection(row, rowY);
                     DrawNumber(row + 1, x, rowY);
                     var (start, text, lineLength) = CodeWindow(code, row);

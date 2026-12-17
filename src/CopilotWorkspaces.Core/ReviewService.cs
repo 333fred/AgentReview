@@ -72,6 +72,9 @@ public sealed record DiffRow(string Text, DiffKind Kind)
 
 public sealed partial class ReviewService(RunCommand run)
 {
+    /// <summary>The runner the service's commands go through, for helpers that should share it.</summary>
+    internal RunCommand Run => run;
+
     public ReviewService() : this(CommandRunner.RunAsync)
     {
     }
@@ -165,6 +168,20 @@ public sealed partial class ReviewService(RunCommand run)
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
         return pr.ToPullRequest(repository);
+    }
+
+    /// <summary>The Markdown description of a pull request or issue, for previews that don't need the conversation.</summary>
+    public async Task<string> LoadBodyAsync(
+        string directory, string repository, bool pullRequest, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(directory, repository,
+            [pullRequest ? "pr" : "issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository,
+                "--json", "body"],
+            cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
+            ? body.GetString() ?? ""
+            : "";
     }
 
     /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>

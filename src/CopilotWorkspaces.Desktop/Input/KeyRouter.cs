@@ -345,8 +345,12 @@ internal sealed class KeyRouter
                     scopes.Add((context, control));
             }
 
-            if (visual is IKeySink { IsKeySinkActive: true, HidesOuterScopes: true })
+            if (visual is IKeySink { IsKeySinkActive: true, HidesOuterScopes: true } sink)
+            {
+                if (sink.IsModal)
+                    return scopes;
                 break;
+            }
         }
 
         scopes.Add(("global", Top));
@@ -375,4 +379,7 @@ internal interface IKeySink
     /// window bindings, such as review commands, in effect.
     /// </summary>
     bool HidesOuterScopes => true;
+
+    /// <summary>True for overlays that own the keyboard while open, so even window-wide bindings don't apply.</summary>
+    bool IsModal => false;
 }

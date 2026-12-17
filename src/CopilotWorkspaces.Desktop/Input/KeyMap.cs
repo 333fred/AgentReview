@@ -42,6 +42,7 @@ internal static class KeyMap
         ["\\r"] = "Reviews",
         ["\\c"] = "Comments",
         ["\\p"] = "Pull requests",
+        ["\\i"] = "Issues",
         ["\\d"] = "Diffs",
         ["\\h"] = "Hunks",
         ["\\g"] = "Git",

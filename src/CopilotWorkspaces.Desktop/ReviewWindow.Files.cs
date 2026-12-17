@@ -86,6 +86,7 @@ public sealed partial class ReviewWindow
         if (document.FileContents.TryGetValue(page.Path, out var cached))
         {
             Diff.SetBlocks([cached]);
+            ApplyPendingReveal(page.Path, cached);
             return;
         }
 
@@ -109,6 +110,7 @@ public sealed partial class ReviewWindow
             if (_shownReview == document && document.ActivePage == page)
             {
                 Diff.SetBlocks([block]);
+                ApplyPendingReveal(page.Path, block);
                 UpdateDiffStatus(document);
             }
         }

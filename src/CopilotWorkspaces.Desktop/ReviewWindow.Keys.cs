@@ -40,6 +40,7 @@ public sealed partial class ReviewWindow
 
         KeyMap.Map<ReviewWindow>("global", "\\J", "Next file", (window, request) => window.MoveReviewFile(request.Count));
         KeyMap.Map<ReviewWindow>("global", "\\K", "Previous file", (window, request) => window.MoveReviewFile(-request.Count));
+        MapGoToKeys();
     }
 
     private enum Pane
@@ -78,6 +79,7 @@ public sealed partial class ReviewWindow
         KeyRouter.SetContext(ItemTabs, "list item-tabs");
         KeyRouter.SetContext(ReviewFiles, "list review-files");
         KeyRouter.SetContext(Diff, "document diff");
+        InitializeGoTo();
         var router = KeyRouter.For(this);
         if (Content is Control root)
             router.Listen(root);

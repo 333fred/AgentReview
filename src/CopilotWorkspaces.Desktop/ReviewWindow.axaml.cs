@@ -778,8 +778,12 @@ public sealed partial class ReviewWindow : Window
         Loading.IsIndeterminate = loading;
     }
 
+    // Bumped whenever the shown item changes, so slower opens started earlier can tell they've been superseded.
+    private int _navigation;
+
     private void CancelLoad()
     {
+        _navigation++;
         var previous = _load;
         _load = null;
         previous?.Cancel();

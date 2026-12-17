@@ -3,6 +3,7 @@
         xmlns:core="using:CopilotWorkspaces.Core"
         xmlns:desktop="using:CopilotWorkspaces.Desktop"
         xmlns:editor="using:CopilotWorkspaces.Desktop.Editor"
+        xmlns:palette="using:CopilotWorkspaces.Desktop.Palette"
         x:Class="CopilotWorkspaces.Desktop.ReviewWindow"
         Title="Copilot Workspaces" Width="1340" Height="820" MinWidth="780" MinHeight="480"
         Background="{StaticResource Base00}" Foreground="{StaticResource Base05}">
@@ -48,6 +49,39 @@
     <Style Selector="ListBox">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="BorderThickness" Value="0" />
+    </Style>
+
+    <!-- Go-to palette -->
+    <Style Selector="TextBox.goToQuery">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="TextBox.goToQuery:pointerover /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="TextBox.goToQuery:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="ListBox.goTo">
+      <Setter Property="Padding" Value="6,4" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem">
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <Style Selector="ListBox.goTo TextBlock.goToDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:selected TextBlock.goToDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
     </Style>
     <Style Selector="ListBox.rail ListBoxItem">
       <Setter Property="Width" Value="48" />
@@ -590,6 +624,9 @@
         <TextBlock x:Name="SettingsStatus" Grid.Row="2" Margin="0,12,0,0" Classes="muted" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
       </Grid>
+
+      <!-- Go to anything: ,, and the source-specific openers such as ,f -->
+      <palette:GoToPalette x:Name="GoTo" Grid.ColumnSpan="3" />
 
       <!-- Which-key hints for a pending key sequence, or every binding for ,? -->
       <Border x:Name="KeyHintsPanel" Grid.ColumnSpan="3" Classes="card" IsVisible="False" IsHitTestVisible="False"

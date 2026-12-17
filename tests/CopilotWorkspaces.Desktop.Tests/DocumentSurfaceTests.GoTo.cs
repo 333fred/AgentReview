@@ -1,0 +1,110 @@
+using Avalonia.Controls;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+using CopilotWorkspaces.Desktop.Palette;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    [TestMethod]
+    public Task GoToPaletteFiltersSourcesPreviewsAndOpens() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("goto-checkout").FullName;
+        Directory.CreateDirectory(Path.Combine(checkout, "src"));
+        Directory.CreateDirectory(Path.Combine(checkout, "docs"));
+        File.WriteAllText(Path.Combine(checkout, "src", "Parser.cs"), "class Parser\n{\n    void Parse() { }\n}\n");
+        File.WriteAllText(Path.Combine(checkout, "docs", "readme.md"), "# Read me\n\nSecond line.\n");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["ls-files", ..]) => Task.FromResult("src/Parser.cs\0docs/readme.md\0"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult(
+                """[{"number":1,"title":"Parser cleanup","author":{"login":"a"},"isDraft":false}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult(
+                """[{"number":3,"title":"Crash on empty input","author":{"login":"c"},"labels":[]}]"""),
+            ("gh", ["pr", "view", "1", "--repo", "github.com/org/main", "--json", "body"]) =>
+                Task.FromResult("""{"body":"Fixes **the parser** loop."}"""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.ContainerFromIndex(0) is not null);
+            var start = rail.ContainerFromIndex(0)!;
+            start.Focus();
+
+            KeyInput.Send(start, ",f");
+            Assert.IsTrue(palette.IsOpen);
+            Assert.AreEqual(GoToSources.Files, palette.Sources);
+            Assert.IsTrue(palette.Query.IsFocused, "Typing goes straight to the query.");
+            KeyInput.Send(palette.Query, "<C-h>");
+            Assert.IsTrue(palette.IsOpen && palette.Query.IsFocused, "Window keys don't reach behind the palette.");
+            await WaitFor(() => Texts(palette).Count == 2);
+
+            palette.Query.Text = "parcs";
+            await WaitFor(() => Texts(palette) is ["src/Parser.cs"]);
+            await WaitFor(() => palette.CodePreview.Blocks is [CodeBlock { } code] && code.GetRow(0) == "class Parser");
+            Assert.AreEqual("src/Parser.cs", palette.PreviewTitle);
+
+            KeyInput.Send(palette.Query, "<M-p>");
+            Assert.AreEqual(GoToSources.Files | GoToSources.PullRequests, palette.Sources);
+            palette.Query.Text = "parser cleanup";
+            await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"]);
+            await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")));
+            Assert.AreEqual("org/main pull request #1", palette.PreviewTitle);
+
+            palette.Query.Text = "zzz";
+            await WaitFor(() => palette.EmptyText == "No matches.");
+
+            KeyInput.Send(palette.Query, "<Esc>");
+            Assert.IsFalse(palette.IsOpen);
+            Assert.IsTrue(start.IsFocused, "Closing returns focus to where the palette was opened.");
+
+            KeyInput.Send(start, ",,");
+            Assert.AreEqual(GoToSources.All, palette.Sources);
+            palette.Query.Text = "parser";
+            await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs");
+            // Enter right after typing opens the match for the new text, not the row still shown from the old one.
+            palette.Query.Text = "readme";
+            KeyInput.Send(palette.Query, "<CR>");
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
+            Assert.IsFalse(palette.IsOpen);
+            Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
+        }
+        finally
+        {
+            window.Close();
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+
+        static List<string> Texts(GoToPalette palette) =>
+            [.. palette.Results.Items.OfType<GoToItem>().Select(item => item.Text)];
+
+        static IEnumerable<string> TextsIn(Control root) =>
+            Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(root).OfType<TextBlock>()
+                .Select(block => block.Inlines?.Text ?? block.Text ?? "");
+    }, TestContext.CancellationToken);
+}

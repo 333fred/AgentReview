@@ -54,3 +54,15 @@ report that the text is read-only. Space, `za`, and Enter keep their fold and dr
 
 Composers open in Insert mode. Ctrl+Enter or Ctrl+S submits, Ctrl+G inserts a suggested change, and Esc in Normal mode
 cancels the composer (or returns to the pane when it has nothing to cancel).
+
+## Go to anything
+
+`,,` opens the palette over every source; `,f` (files), `,m` (symbols in the shown file), `,s` (workspace symbols),
+`,b` (tabs), `\po` (pull requests), and `\io` (issues) open it on one. Alt plus the source's letter (`b` `f` `p` `i`
+`m` `s`) adds or removes a source while it's open. Space-separated terms must all match, in order within each term,
+and a term with uppercase letters matches case. Ctrl+N/Ctrl+P (or Ctrl+J/Ctrl+K and the arrow keys) move,
+Ctrl+D/Ctrl+U scroll the preview, Enter opens, and Esc closes.
+
+Files come from `git ls-files` in each local checkout of the workspace, or from the shown pull request when it has no
+checkout. Symbols come from the `tree-sitter` CLI with the C# grammar. Checkout files open read-only; a file or symbol
+from the shown pull request opens in its diff, or at the pull request head when the line isn't in the diff.
