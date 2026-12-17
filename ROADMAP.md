@@ -96,7 +96,47 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Link sessions to the open PRs whose head branch they ran on (fork PRs require the session's repository to be the fork). Each PR shows its session count, and either side's menu opens the other.
 - [ ] Link sessions to issues once session metadata records the issue it works on; the Copilot CLI's `workspace.yaml` doesn't today.
 
-### Phase 5: proposed, not started
+### Phase 5: editor interaction
+
+Every surface uses Neovim keybindings: code and diff views, overviews, issues, transcripts, comment composers, and the review browser and sidebars. Local checkouts open files and the working-tree side of diffs as editable. Remote, base, and historical content is read-only.
+
+**Decision:** a native modal engine over the app's own rope and layout, not headless Neovim behind editor surfaces. Headless Neovim answered motions and edits within about 1 ms p99 (startup about 58 ms; a 10k-line buffer loads in about 31 ms; 20 MiB per process), so latency isn't the obstacle. The reasons are architectural:
+
+- Most surfaces aren't Neovim buffers, so a native engine is needed regardless. Backing only editable buffers with Neovim would add a second engine at the seam between read-only and editable panes.
+- The most-used mappings depend on app state Neovim can't see: display-line `j`/`k`, folds, and diff spacer rows.
+- Neovim would add buffer synchronization, UTF-8/UTF-16 conversion, and an undo model separate from app edits, plus an external process.
+
+Independent reviews by three other model families reached the same decision. Neovim stays out of the keystroke path. It records test expectations, and a later non-interactive ex-command service is allowed if Vim regex fidelity proves costly.
+
+Bindings follow the user's Neovim configuration:
+
+- `,` is the leader for editor actions: files, buffers, symbols, diagnostics, explorer, jumps, Copilot, and sessions.
+- `\` is the local leader for Git and review, grouped by subject: `\r` reviews, `\c` comments, `\p` pull requests, `\d` diffs, `\h` hunks, `\g` Git, and `\x` merge conflicts.
+- Frequent navigation gets dedicated keys, such as `\j`/`\k` for the next and previous change.
+- `j`/`k` move by display line, Space toggles folds, `;` opens the command line, and Alt+hjkl moves between panes.
+- `gd`/`gr`/`gi` are code navigation, and Ctrl+. shows code actions.
+- Comment editors open in Insert mode, send with Ctrl+S, and cancel with Esc.
+
+- [ ] Foundations:
+  - Normalize `KeyDown` and `TextInput` into Vim key notation so `,`, `;`, and `\` work on any layout. Leave IME composition alone outside Normal mode.
+  - Add one command registry with keymaps per mode and context, prefix timeouts, and which-key-style hints generated from the registry (`,?` lists everything).
+  - Add undo transactions to `VersionedDocument` so an Insert session, `.`, a counted operator, and app edits such as inserting a suggestion each undo as one step and restore the cursor. Undo stays linear.
+  - Move window keys that collide with Vim (`v`, `c`, `p`, `Shift+J`/`K`) to their `\` groups.
+- [ ] Engine core over a surface abstraction (positions across blocks, display lines, read-only spans, edits through the rope):
+  - Counts, motions, operators, text objects, registers including `+`, `.`, visual modes, `/` search, and folds.
+  - Grapheme-aware motions with Vim's keyword rules.
+  - A checked-in list of supported behavior, tested against expectations recorded from `nvim --clean` so CI doesn't need Neovim.
+- [ ] Read-only surfaces: code and diff views, overview and issue text, transcripts, and the review browser and sidebars. This replaces today's ad hoc keys. Visual selection, yank, and search work across blocks; editing keys on read-only text do nothing and say why.
+- [ ] Comment composers move to the modal editor before file editing, since they exercise Insert and Normal mode, Ctrl+S, and IME without file I/O.
+- [ ] Editable local files:
+  - Edit files in a checkout, and the working-tree side of a diff when that checkout is at the PR head. Save, track dirty state, and detect external changes, preserving encoding, BOM, and line endings.
+  - Remap or disable review comment anchors when local edits move the lines they target.
+- [ ] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
+- [ ] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
+- [ ] Performance gate for every step: p99 time from keystroke to rendered frame under 4 ms on a 10k-line file and a 50k-line diff, with no steady-state allocation per motion, measured under NativeAOT.
+- [ ] Revisit a Neovim-backed adapter for editable buffers only if dogfooding shows recurring editing gaps the engine can't close cheaply. Measure the interactive path first: `nvim_input` through the buffer event, with conversion and rope updates, under UI load.
+
+### Phase 6: proposed, not started
 
 These need review before work starts.
 
