@@ -190,15 +190,9 @@ public sealed partial class ReviewService
     internal async Task SubmitReviewAsync(string directory, string repository, string review, ReviewEvent kind, string body,
         CancellationToken cancellationToken)
     {
-        var value = kind switch
-        {
-            ReviewEvent.Approve => "APPROVE",
-            ReviewEvent.RequestChanges => "REQUEST_CHANGES",
-            _ => "COMMENT",
-        };
         var json = await GraphQLWithBodyAsync(directory, repository,
             "mutation($review: ID!, $event: PullRequestReviewEvent!, $body: String!) { submitPullRequestReview(input: {pullRequestReviewId: $review, event: $event, body: $body}) { pullRequestReview { id } } }",
-            [("-f", $"review={review}"), ("-f", $"event={value}")], body, cancellationToken, allowEmpty: true).ConfigureAwait(false);
+            [("-f", $"review={review}"), ("-f", $"event={EventName(kind)}")], body, cancellationToken, allowEmpty: true).ConfigureAwait(false);
         RequireNode(json, "submitPullRequestReview", "GitHub didn't submit the review.");
     }
 
@@ -206,6 +200,39 @@ public sealed partial class ReviewService
         GraphQLAsync(directory, repository,
             "mutation($review: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $review}) { pullRequestReview { id } } }",
             [("-f", $"review={review}")], cancellationToken);
+
+    /// <summary>Submits a review that has no pending comments, such as an approval.</summary>
+    internal async Task SubmitNewReviewAsync(string directory, string repository, string pullRequest, string head,
+        ReviewEvent kind, string body, CancellationToken cancellationToken)
+    {
+        var json = await GraphQLWithBodyAsync(directory, repository,
+            "mutation($pr: ID!, $commit: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) { addPullRequestReview(input: {pullRequestId: $pr, commitOID: $commit, event: $event, body: $body}) { pullRequestReview { id } } }",
+            [("-f", $"pr={pullRequest}"), ("-f", $"commit={head}"), ("-f", $"event={EventName(kind)}")], body,
+            cancellationToken, allowEmpty: kind == ReviewEvent.Approve).ConfigureAwait(false);
+        RequireNode(json, "addPullRequestReview", "GitHub didn't submit the review.");
+    }
+
+    /// <summary>Closes an issue as completed or not planned, or reopens it when <paramref name="reason"/> is null.</summary>
+    internal Task SetIssueStateAsync(string directory, string repository, string issue, string? reason,
+        CancellationToken cancellationToken)
+    {
+        if (reason is not (null or "COMPLETED" or "NOT_PLANNED"))
+            throw new ArgumentException($"Unknown close reason {reason}.", nameof(reason));
+        return reason is null
+            ? GraphQLAsync(directory, repository,
+                "mutation($issue: ID!) { reopenIssue(input: {issueId: $issue}) { issue { id } } }",
+                [("-f", $"issue={issue}")], cancellationToken)
+            : GraphQLAsync(directory, repository,
+                "mutation($issue: ID!, $reason: IssueClosedStateReason!) { closeIssue(input: {issueId: $issue, stateReason: $reason}) { issue { id } } }",
+                [("-f", $"issue={issue}"), ("-f", $"reason={reason}")], cancellationToken);
+    }
+
+    private static string EventName(ReviewEvent kind) => kind switch
+    {
+        ReviewEvent.Approve => "APPROVE",
+        ReviewEvent.RequestChanges => "REQUEST_CHANGES",
+        _ => "COMMENT",
+    };
 
     /// <summary>
     /// Whether GitHub accepts a line thread on <paramref name="sourceRow"/>: changed lines, and unchanged lines inside
