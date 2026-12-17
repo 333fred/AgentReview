@@ -11,7 +11,8 @@ using Markdig;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
-internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences)
+internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences,
+    IReadOnlyList<string>? suggestionBase = null)
 {
     private static readonly MarkdownPipeline s_pipeline = new MarkdownPipelineBuilder()
         .UseEmphasisExtras(Markdig.Extensions.EmphasisExtras.EmphasisExtraOptions.Strikethrough)
@@ -20,12 +21,15 @@ internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolve
         .UseAutoLinks()
         .Build();
 
+    /// <param name="suggestionBase">
+    /// The lines a review comment applies to. GitHub renders its <c>suggestion</c> fences as a diff that replaces them.
+    /// </param>
     internal static StackPanel Render(string markdown, Func<string, Func<Task>?>? resolveLink = null,
-        List<MarkdownCodeFence>? fences = null)
+        List<MarkdownCodeFence>? fences = null, IReadOnlyList<string>? suggestionBase = null)
     {
         var document = new HtmlDocument();
         document.LoadHtml(Markdig.Markdown.ToHtml(markdown, s_pipeline));
-        return new MarkdownContent(resolveLink, fences).RenderFlow(document.DocumentNode.ChildNodes);
+        return new MarkdownContent(resolveLink, fences, suggestionBase).RenderFlow(document.DocumentNode.ChildNodes);
     }
 
     private StackPanel RenderFlow(IEnumerable<HtmlNode> nodes, int spacing = 8)
@@ -75,17 +79,47 @@ internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolve
         // Markdig terminates the code element with a newline; preserve any intentional blank lines before it.
         if (source.EndsWith('\n'))
             source = source[..^1];
+        var language = node.Element("code")?.GetAttributeValue("class", "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(name => name.StartsWith("language-", StringComparison.Ordinal))?["language-".Length..];
+        if (language == "suggestion")
+            return RenderSuggestion(source);
+
         var text = new SelectableTextBlock
         {
             Classes = { "markdown", "code" },
             Text = source,
             TextWrapping = TextWrapping.Wrap,
         };
-        var language = node.Element("code")?.GetAttributeValue("class", "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
-            .FirstOrDefault(name => name.StartsWith("language-", StringComparison.Ordinal))?["language-".Length..];
         if (fences is not null && MarkdownCodeFence.PathFor(language) is { } path && source.Length is > 0 and <= 65_536)
             fences.Add(new(path, source, text));
         return new Border { Classes = { "markdown-code" }, Child = text };
+    }
+
+    /// <summary>
+    /// A GitHub suggested change: the commented lines, when known, as removed, and the fence's lines as their
+    /// replacement. An empty fence suggests deleting the lines.
+    /// </summary>
+    private Border RenderSuggestion(string source)
+    {
+        var panel = new StackPanel();
+        var title = new TextBlock { Classes = { "markdown-suggestion-title" }, Text = "Suggested change" };
+        panel.Children.Add(new Border { Classes = { "markdown-suggestion-header" }, Child = title });
+        if (suggestionBase is { Count: > 0 } removed)
+            panel.Children.Add(Side(removed, "-", "removed"));
+        if (source.Length > 0)
+            panel.Children.Add(Side(source.Split('\n'), "+", "added"));
+        return new Border { Classes = { "markdown-suggestion" }, Child = panel };
+
+        static Border Side(IReadOnlyList<string> lines, string marker, string kind) => new()
+        {
+            Classes = { "markdown-suggestion-lines", kind },
+            Child = new SelectableTextBlock
+            {
+                Classes = { "markdown", "code" },
+                Text = string.Join('\n', lines.Select(line => $"{marker} {line}")),
+                TextWrapping = TextWrapping.Wrap,
+            },
+        };
     }
 
     private SelectableTextBlock RenderText(HtmlNode node)

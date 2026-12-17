@@ -225,13 +225,17 @@ public sealed partial class DocumentSurfaceTests
             var pane = window.FindControl<StackPanel>("CommentsContent")!;
             Assert.IsTrue(window.FindControl<Border>("CommentsPane")!.IsVisible);
             Assert.IsTrue(pane.GetVisualDescendants().OfType<SelectableTextBlock>().Any(text => text.Text == "Comment on src/app.txt, line 2"));
-            (await Find<TextBox>(pane, box => box.PlaceholderText == "Write a review comment (Markdown)")).Text = "Why?";
+            var commentBox = await Find<TextBox>(pane, box => box.PlaceholderText == "Write a review comment (Markdown)");
+            commentBox.Text = "Why?";
+            commentBox.CaretIndex = 4;
+            Click(await FindButton(pane, "± Suggest change"));
+            Assert.AreEqual("Why?\n```suggestion\nnew\n```\n", commentBox.Text, "The suggestion starts from the commented line.");
             Click(await FindButton(pane, "Start a review"));
             await WaitFor(() => writes.Any(call => call.Is("addPullRequestReviewThread")));
             var start = writes.Single(call => call.Is("addPullRequestReview"));
             Assert.AreEqual(("PR_42", head), (start.Variables["pr"], start.Variables["commit"]));
             var thread = writes.Single(call => call.Is("addPullRequestReviewThread"));
-            Assert.AreEqual(("PRR_9", "src/app.txt", "2", "Why?"),
+            Assert.AreEqual(("PRR_9", "src/app.txt", "2", "Why?\n```suggestion\nnew\n```\n"),
                 (thread.Variables["review"], thread.Variables["path"], thread.Variables["line"], thread.Body));
             StringAssert.Contains(thread.Query, "side: RIGHT");
             await FindButton(pane, "Finish review");
@@ -276,6 +280,27 @@ public sealed partial class DocumentSurfaceTests
         Assert.IsTrue(outsideRemoved.Anchor.LeftSide);
         Assert.AreEqual("On removed lines L18 of `src/a b.cs`:", outsideRemoved.Reference("github.com/org/main", "head"));
     }
+
+    [TestMethod]
+    public Task SuggestedChangesRenderAsReplacementsOfTheCommentedLines() => s_session.Dispatch<bool>(() =>
+    {
+        static string[] Sides(StackPanel content) => content.GetVisualDescendants().OfType<Border>()
+            .Where(border => border.Classes.Contains("markdown-suggestion-lines"))
+            .Select(border => $"{border.Classes.Last()}:{((SelectableTextBlock)border.Child!).Text}").ToArray();
+
+        var markdown = "Try this:\n\n```suggestion\nvar total = a + b;\nreturn total;\n```";
+        CollectionAssert.AreEqual(new[] { "removed:- return a+b;", "added:+ var total = a + b;\n+ return total;" },
+            Sides(MarkdownContent.Render(markdown, suggestionBase: ["return a+b;"])));
+        CollectionAssert.AreEqual(new[] { "added:+ var total = a + b;\n+ return total;" }, Sides(MarkdownContent.Render(markdown)),
+            "Without the commented lines, only the replacement is shown.");
+        CollectionAssert.AreEqual(new[] { "removed:- return a+b;" },
+            Sides(MarkdownContent.Render("```suggestion\n```", suggestionBase: ["return a+b;"])), "An empty suggestion deletes the lines.");
+
+        var block = new DiffBlock("a.cs", [new("x", "y", 4, 4, DiffKind.Removed, DiffKind.Added), new("z", "z", 5, 5, DiffKind.Context, DiffKind.Context)], []);
+        CollectionAssert.AreEqual(new[] { "y", "z" }, ReviewCommentTarget.HeadLines(block, 4, 5)!.ToArray());
+        Assert.IsNull(ReviewCommentTarget.HeadLines(block, 4, 6), "Lines missing from the diff can't be suggested against.");
+        return Task.FromResult(true);
+    }, TestContext.CancellationToken);
 
     private static void Click(Control control) => control.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 

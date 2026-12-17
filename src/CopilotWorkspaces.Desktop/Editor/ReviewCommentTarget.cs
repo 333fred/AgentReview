@@ -47,6 +47,26 @@ internal sealed record ReviewCommentTarget(ReviewAnchor Anchor, string Descripti
     }
 
     /// <summary>
+    /// The head-side text of lines <paramref name="start"/> through <paramref name="end"/>, which a suggested change
+    /// replaces, or null when the diff doesn't contain all of them.
+    /// </summary>
+    public static IReadOnlyList<string>? HeadLines(DiffBlock block, int start, int end)
+    {
+        var lines = new string[end - start + 1];
+        var found = 0;
+        foreach (var line in block.SourceLines)
+        {
+            if (line.RightNumber is { } number && number >= start && number <= end && lines[number - start] is null)
+            {
+                lines[number - start] = line.Right;
+                found++;
+            }
+        }
+
+        return found == lines.Length ? lines : null;
+    }
+
+    /// <summary>
     /// How a file comment points at the picked lines it can't anchor to: a link at <paramref name="head"/> for added or
     /// unchanged lines, or the line numbers for removed ones, which no single commit link numbers reliably.
     /// </summary>

@@ -15,8 +15,10 @@ namespace CopilotWorkspaces.Desktop.Editor;
 /// <summary>One GitHub post: an issue or PR body, a conversation comment, a review, or a review comment.</summary>
 /// <param name="Subject">The reactable node, or null when GitHub doesn't accept reactions on it.</param>
 /// <param name="Editable">The comment node the viewer may edit and delete.</param>
+/// <param name="SuggestionBase">The lines a review comment's suggested changes replace, when known.</param>
 internal sealed record CommentCardModel(string Heading, string? Body, string? Subject,
-    IReadOnlyList<ReactionState> Reactions, string? Editable = null, string? Badge = null, bool Pending = false);
+    IReadOnlyList<ReactionState> Reactions, string? Editable = null, string? Badge = null, bool Pending = false,
+    IReadOnlyList<string>? SuggestionBase = null);
 
 /// <summary>A button in a comment composer. <paramref name="Submit"/> receives the draft text.</summary>
 internal sealed record ComposerAction(string Label, Func<string, Task> Submit, bool Accent = false,
@@ -65,7 +67,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
 
         var body = new StackPanel { Spacing = 10 };
         var rendered = MarkdownContent.Render(string.IsNullOrWhiteSpace(model.Body) ? "No text provided." : model.Body,
-            ResolveLink, Fences);
+            ResolveLink, Fences, model.SuggestionBase);
         body.Children.Add(rendered);
         if (model.Editable is { } editable && Edit is { } edit && Delete is { } delete)
         {
@@ -109,7 +111,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
                         editButton.IsEnabled = true;
                         return Task.CompletedTask;
                     }, AllowEmpty: true, Writes: false),
-                ]);
+                ], suggestion: model.SuggestionBase);
                 body.Children.RemoveAt(index);
                 body.Children.Insert(index, composer);
                 var editor = composer.FindDescendantOfType<TextBox>();
@@ -193,9 +195,11 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
 
     /// <summary>
     /// A text box with actions. Ctrl+Enter runs the first action. A successful action clears the draft; a failed one
-    /// keeps it and shows why.
+    /// keeps it and shows why. With <paramref name="suggestion"/>, the lines a review comment applies to, a button
+    /// inserts a GitHub suggested change that starts from them.
     /// </summary>
-    public StackPanel Composer(string key, string placeholder, IReadOnlyList<ComposerAction> actions, string? note = null)
+    public StackPanel Composer(string key, string placeholder, IReadOnlyList<ComposerAction> actions, string? note = null,
+        IReadOnlyList<string>? suggestion = null)
     {
         var box = new TextBox
         {
@@ -242,10 +246,41 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
         var panel = new StackPanel { Classes = { "composer" }, Spacing = 8 };
         if (note is not null)
             panel.Children.Add(Muted(note, 12));
+        if (suggestion is not null)
+        {
+            var suggest = new Button { Classes = { "ghost", "cardTool" }, Content = "± Suggest change", HorizontalAlignment = HorizontalAlignment.Left };
+            ToolTip.SetTip(suggest, "Insert a suggested change for these lines (Ctrl+G)");
+            suggest.Click += (_, _) => InsertSuggestion();
+            box.KeyDown += (_, args) =>
+            {
+                if (args.Key == Key.G && args.KeyModifiers == KeyModifiers.Control)
+                {
+                    args.Handled = true;
+                    InsertSuggestion();
+                }
+            };
+            panel.Children.Add(suggest);
+        }
+
         panel.Children.Add(box);
         panel.Children.Add(error);
         panel.Children.Add(buttons);
         return panel;
+
+        void InsertSuggestion()
+        {
+            if (box.IsReadOnly)
+                return;
+
+            var text = box.Text ?? "";
+            var caret = Math.Clamp(box.CaretIndex, 0, text.Length);
+            var before = caret == 0 || text[caret - 1] == '\n' ? "" : "\n";
+            var block = $"{before}```suggestion\n{string.Join('\n', suggestion!)}\n```\n";
+            box.Text = text.Insert(caret, block);
+            // Leave the caret on the suggested lines' first line, ready to edit them.
+            box.CaretIndex = caret + before.Length + "```suggestion\n".Length;
+            box.Focus();
+        }
 
         async Task Submit(ComposerAction action)
         {

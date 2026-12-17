@@ -375,7 +375,8 @@ public sealed partial class ReviewWindow
         var heading = CommentSurface.Text(target.Description, 12.5);
         heading.FontWeight = FontWeight.SemiBold;
         panel.Children.Add(heading);
-        panel.Children.Add(surface.Composer(key, "Write a review comment (Markdown)", actions, note));
+        panel.Children.Add(surface.Composer(key, "Write a review comment (Markdown)", actions, note,
+            SuggestionBase(page, target.InDiff && !target.Anchor.LeftSide, target.StartLine, target.Line)));
         return new Border { Classes = { "composer-card" }, Child = panel };
 
         void Finish()
@@ -440,21 +441,25 @@ public sealed partial class ReviewWindow
             tools.Children.Insert(0, show);
         }
 
+        var suggestionBase = SuggestionBase(page, !thread.IsFileLevel && !thread.IsLeftSide && !thread.IsOutdated,
+            thread.StartLine, thread.Line);
         foreach (var comment in thread.Comments)
         {
             comments.Children.Add(surface.Card(new(
                 JoinDetails(comment.Author, comment.CreatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)),
                 comment.Body, comment.NodeId, ReactionsFor(conversation.Reactions, comment.NodeId, null),
-                comment.ViewerDidAuthor ? comment.NodeId : null, comment.IsPending ? "Pending" : null, comment.IsPending)));
+                comment.ViewerDidAuthor ? comment.NodeId : null, comment.IsPending ? "Pending" : null, comment.IsPending,
+                suggestionBase)));
         }
 
         if (thread.ViewerCanReply)
-            comments.Children.Add(ReplyArea(document, thread, surface, conversation.Pending));
+            comments.Children.Add(ReplyArea(document, thread, surface, conversation.Pending, suggestionBase));
         panel.Children.Add(comments);
         return new Border { Classes = { "composer-card" }, Padding = new(10), Child = panel };
     }
 
-    private Control ReplyArea(ReviewDocument document, ReviewThread thread, CommentSurface surface, PendingReview? pending)
+    private Control ReplyArea(ReviewDocument document, ReviewThread thread, CommentSurface surface, PendingReview? pending,
+        IReadOnlyList<string>? suggestionBase)
     {
         if (pending is null && document.Conversation?.PendingKnown != true)
             return CommentSurface.Muted("Refresh to reply: GitHub didn't say whether you have a pending review.", 12);
@@ -487,10 +492,19 @@ public sealed partial class ReviewWindow
                 UpdateCommentsPane(force: true);
                 return Task.CompletedTask;
             }, AllowEmpty: true, Writes: false),
-        ]);
+        ], suggestion: suggestionBase);
     }
 
     private const string ReplyPlaceholder = "Reply to this thread (Markdown)";
+
+    /// <summary>
+    /// The head lines a suggested change on <paramref name="start"/>–<paramref name="line"/> replaces. GitHub only
+    /// applies suggestions to current lines on the head side, so other comments get none.
+    /// </summary>
+    private static IReadOnlyList<string>? SuggestionBase(ReviewBrowserItem page, bool applies, int? start, int? line) =>
+        applies && line is { } end && page.Block is DiffBlock block
+            ? ReviewCommentTarget.HeadLines(block, start ?? end, end)
+            : null;
 
     private void RevealLine(DiffBlock block, int line, bool left)
     {

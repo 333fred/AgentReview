@@ -13,6 +13,30 @@
     <Setter Property="CornerRadius" Value="5" />
     <Setter Property="Padding" Value="10,8" />
   </Style>
+  <Style Selector="Border.markdown-suggestion">
+    <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="5" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="Border.markdown-suggestion-header">
+    <Setter Property="Background" Value="{StaticResource Sidebar}" />
+    <Setter Property="Padding" Value="10,6" />
+  </Style>
+  <Style Selector="TextBlock.markdown-suggestion-title">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{StaticResource Base04}" />
+  </Style>
+  <Style Selector="Border.markdown-suggestion-lines">
+    <Setter Property="Padding" Value="10,4" />
+  </Style>
+  <Style Selector="Border.markdown-suggestion-lines.removed">
+    <Setter Property="Background" Value="{StaticResource DiffDelete}" />
+  </Style>
+  <Style Selector="Border.markdown-suggestion-lines.added">
+    <Setter Property="Background" Value="{StaticResource DiffAdd}" />
+  </Style>
   <Style Selector="Border.markdown-quote">
     <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
     <Setter Property="BorderThickness" Value="3,0,0,0" />
