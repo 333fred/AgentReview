@@ -72,7 +72,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private sealed record PickerRow(string Detail, ItemTarget Target, ReviewWorkspace? Source = null);
+    private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
 
     private async Task ShowItemPickerAsync(Guid workspaceId)
     {
@@ -104,9 +104,12 @@ public sealed partial class ReviewWindow
             };
             if (row.Detail.Length > 0)
                 content.Children.Add(new TextBlock { Text = row.Detail, Classes = { "pickerDetail" } });
-            ToolTip.SetTip(content, row.Target.WorkspaceName + (row.Detail.Length > 0 ? $"\n{row.Detail}" : ""));
-            Avalonia.Automation.AutomationProperties.SetName(content, row.Target.WorkspaceName);
-            return content;
+            var line = new Grid { ColumnDefinitions = new("Auto,*"), ColumnSpacing = 8, Children = { GitHubIconState.Icon(row.Item) } };
+            Grid.SetColumn(content, 1);
+            line.Children.Add(content);
+            ToolTip.SetTip(line, row.Target.WorkspaceName + (row.Detail.Length > 0 ? $"\n{row.Detail}" : ""));
+            Avalonia.Automation.AutomationProperties.SetName(line, row.Target.WorkspaceName);
+            return line;
         });
         var hint = dialog.PickerHint;
         var add = dialog.PickerAdd;
@@ -196,13 +199,13 @@ public sealed partial class ReviewWindow
                         if (sessionRepository is null && session.Repository is { } name)
                             sessionRepository = _catalog.FindRepositoryBySlug("github.com/" + name)?.Id;
                         return new PickerRow(session.Directory,
-                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title));
+                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
                     })];
                 }
                 else if (selectedKind == WorkspaceItemKind.Repository)
                 {
                     candidates = [.. repositories.Select(entry => new PickerRow(entry.Repository.Slug ?? entry.Repository.LocalPath ?? "",
-                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title)))];
+                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title), entry.Repository))];
                 }
                 else if (selected is not null)
                 {
@@ -212,9 +215,9 @@ public sealed partial class ReviewWindow
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(pr => new PickerRow(pr.Summary,
-                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), listing))]
+                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), pr, listing))]
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
-                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), listing))];
+                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];
                 }
                 hint.Text = candidates.Length != 0 ? "" : selectedKind switch
                 {
