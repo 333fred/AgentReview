@@ -226,6 +226,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             var anchor = CaptureScrollAnchor();
             _heights.SetHeight(index, EstimateHeight(block));
             RestoreScrollAnchor(anchor);
+            OverviewInvalidated();
             if (followTail)
             {
                 Offset = new(Offset.X, Math.Max(0, Extent.Height - Viewport.Height));
@@ -1301,6 +1302,94 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         return true;
     }
 
+    /// <summary>Raised when <see cref="OverviewMarks"/> may have changed, such as after an edit.</summary>
+    internal event Action? OverviewChanged;
+
+    private int _overviewStamp;
+    private (int Stamp, double Width, IReadOnlyList<OverviewMark> Marks)? _overview;
+
+    private void OverviewInvalidated()
+    {
+        _overviewStamp++;
+        OverviewChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Runs of added, removed, and modified rows where they lie in the document, for an overview of the whole of it
+    /// beside the scroll position.
+    /// </summary>
+    internal IReadOnlyList<OverviewMark> OverviewMarks
+    {
+        get
+        {
+            if (_overview is { } cached && cached.Stamp == _overviewStamp && cached.Width == Viewport.Width)
+                return cached.Marks;
+
+            var marks = new List<OverviewMark>();
+            for (var index = 0; index < _blocks.Count; index++)
+            {
+                if (_blocks[index] is not DiffBlock { IsCollapsed: false } diff)
+                    continue;
+
+                var lines = diff.Lines;
+                var start = 0;
+                OverviewKind? run = null;
+                for (var row = 0; row <= lines.Count; row++)
+                {
+                    var kind = row < lines.Count ? ChangeKind(lines[row]) : null;
+                    if (kind == run)
+                        continue;
+                    if (run is { } finished)
+                        marks.Add(Mark(index, start, row - 1, finished));
+                    run = kind;
+                    start = row;
+                }
+            }
+
+            _overview = (_overviewStamp, Viewport.Width, marks);
+            return marks;
+
+            OverviewMark Mark(int block, int first, int last, OverviewKind kind)
+            {
+                var (top, _) = RowExtent(block, first);
+                var (lastTop, lastHeight) = RowExtent(block, last);
+                return new(block, first, top, lastTop + lastHeight - top, kind);
+            }
+
+            static OverviewKind? ChangeKind(ProjectedDiffLine line) => line.IsHeader ? null
+                : (line.LeftKind == DiffKind.Removed, line.RightKind == DiffKind.Added) switch
+                {
+                    (true, true) => OverviewKind.Modified,
+                    (true, false) => OverviewKind.Removed,
+                    (false, true) => OverviewKind.Added,
+                    _ => line.LeftKind == DiffKind.Added || line.RightKind == DiffKind.Added ? OverviewKind.Added
+                        : line.RightKind == DiffKind.Removed ? OverviewKind.Removed : null,
+                };
+        }
+    }
+
+    /// <summary>Moves the cursor to the start of a run the overview ruler marks.</summary>
+    internal void RevealMark(OverviewMark mark)
+    {
+        FocusRow(mark.Block, mark.Row);
+        Focus();
+    }
+
+    /// <summary>Puts the cursor on a row and scrolls it to the middle of the viewport.</summary>
+    internal void FocusRow(int block, int row)
+    {
+        if (block < 0 || block >= _blocks.Count)
+            return;
+        _cursor = _anchor = new(block, Math.Clamp(row, 0, LastRow(block)));
+        _cursorColumn = _anchorColumn = 0;
+        _selectionMode = SelectionMode.None;
+        _showKeyboardCursor = true;
+        SurfaceMoved();
+        var (top, height) = RowExtent(block, _cursor.Row);
+        Offset = new(Offset.X, top - (Viewport.Height - height) / 2);
+        InvalidateVisual();
+    }
+
     /// <summary>The first row of the first run of changed lines, or null when the shown diffs change nothing.</summary>
     internal (int Block, int Row)? FirstChange()
     {
@@ -1514,6 +1603,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     private void RebuildHeights(bool invalidate = true)
     {
+        OverviewInvalidated();
         _heights = new(_blocks.Select(EstimateHeight));
         _contentWidth = Math.Max(Viewport.Width, _blocks.Select(block => block switch
         {

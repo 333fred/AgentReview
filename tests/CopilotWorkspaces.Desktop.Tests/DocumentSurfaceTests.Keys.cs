@@ -1,4 +1,7 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
 using Avalonia.Input;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Desktop.Editor;
@@ -141,6 +144,60 @@ public sealed partial class DocumentSurfaceTests
             surface.FocusFirstChange();
             Assert.AreEqual((0, 59), surface.CursorPosition);
             Assert.AreEqual(surface.RowExtent(0, 59).Top - 5 * 21, surface.Offset.Y, 0.5, "A few lines of context show above it.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TheOverviewRulerMarksChangesAndScrollsToWhereItIsPressed() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var lines = Enumerable.Range(1, 120).Select(n => n switch
+        {
+            30 or 31 => new ProjectedDiffLine($"{n}", $"{n}", n, n, DiffKind.Added, DiffKind.Added),
+            80 => new ProjectedDiffLine($"{n}", $"{n}", n, n, DiffKind.Removed, DiffKind.Removed),
+            100 => new ProjectedDiffLine($"{n}", $"{n}", n, n, DiffKind.Removed, DiffKind.Added),
+            _ => new ProjectedDiffLine($"{n}", $"{n}", n, n, DiffKind.Context, DiffKind.Context),
+        }).ToArray();
+        surface.SetBlocks([new DiffBlock("f.cs", lines)]);
+        var ruler = new OverviewRuler { Surface = surface };
+        var grid = new Grid { ColumnDefinitions = new("*,Auto") };
+        grid.Children.Add(new ScrollViewer { Content = surface, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden });
+        Grid.SetColumn(ruler, 1);
+        grid.Children.Add(ruler);
+        var window = new Window { Width = 800, Height = 600, Content = grid };
+        window.Show();
+        Pump();
+        try
+        {
+            CollectionAssert.AreEqual(
+                new[] { (29, OverviewKind.Added), (79, OverviewKind.Removed), (99, OverviewKind.Modified) },
+                surface.OverviewMarks.Select(mark => (mark.Row, mark.Kind)).ToArray());
+            var added = surface.OverviewMarks[0];
+            Assert.AreEqual(surface.RowExtent(0, 29).Top, added.Top, 0.5);
+            Assert.AreEqual(2 * 21, added.Height, 0.5);
+
+            var scale = ruler.Bounds.Height / surface.Extent.Height;
+            var x = ruler.Bounds.X + ruler.Bounds.Width / 2;
+            window.MouseDown(new Point(x, (added.Top + added.Height / 2) * scale), MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(new Point(x, (added.Top + added.Height / 2) * scale), MouseButton.Left, RawInputModifiers.None);
+            Pump();
+            Assert.AreEqual((0, 29), surface.CursorPosition, "Pressing a mark moves to the change.");
+
+            var y = surface.RowExtent(0, 60).Top * scale;
+            window.MouseDown(new Point(x, y), MouseButton.Left, RawInputModifiers.None);
+            Pump();
+            Assert.AreEqual(y / scale - surface.Viewport.Height / 2, surface.Offset.Y, 0.5,
+                "Pressing elsewhere centers that part of the document.");
+            Assert.AreEqual((0, 29), surface.CursorPosition, "Scrolling leaves the cursor where it was.");
+            var end = ruler.Bounds.Height - 1;
+            window.MouseMove(new Point(x, end), RawInputModifiers.LeftMouseButton);
+            Pump();
+            Assert.AreEqual(surface.Extent.Height - surface.Viewport.Height, surface.Offset.Y, 0.5, "Dragging keeps scrolling.");
+            window.MouseUp(new Point(x, end), MouseButton.Left, RawInputModifiers.None);
         }
         finally
         {

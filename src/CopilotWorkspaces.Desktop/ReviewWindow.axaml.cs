@@ -40,6 +40,7 @@ public sealed partial class ReviewWindow : Window
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         InitializeComponent();
+        DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         InitializeKeys();
         foreach (var list in (ListBox[])[ItemTabs, RepositoryList])

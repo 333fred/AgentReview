@@ -489,10 +489,14 @@
                      ToolTip.Tip="Drag to resize the file browser" />
               <Panel Grid.Row="1" Grid.Column="1">
                 <editor:ReviewOverviewView x:Name="ReviewOverview" />
-                <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
-                              IsVisible="False">
-                  <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
-                </ScrollViewer>
+                <Grid ColumnDefinitions="*,Auto">
+                  <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Hidden"
+                                IsVisible="False">
+                    <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
+                  </ScrollViewer>
+                  <editor:OverviewRuler x:Name="DiffRuler" Grid.Column="1" IsVisible="{Binding #DiffScroll.IsVisible}"
+                                        AutomationProperties.Name="Document overview and scroll position" />
+                </Grid>
                 <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a workspace item from the sidebar."
                            HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
               </Panel>
