@@ -42,3 +42,8 @@ The unnamed register, `0`–`9` (deletes shift through `1`–`9`), `a`–`z` (up
 `/` and `?` translate Vim patterns to .NET regular expressions. Supported: magic and very magic (`\v`) syntax, `\c`
 and `\C`, `\<` `\>`, `\(` `\)` `\|`, `\{n,m}`, `\s` `\S` `\d` `\D` `\w` `\W` `\a` `\l` `\u` `\x`, character
 classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer.
+
+## Comment composers
+
+Composers open in Insert mode. Ctrl+Enter or Ctrl+S submits, Ctrl+G inserts a suggested change, and Esc in Normal mode
+cancels the composer (or returns to the pane when it has nothing to cancel).

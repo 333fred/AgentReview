@@ -190,7 +190,7 @@ public sealed partial class ReviewWindow
     /// <summary>Focuses the Comments pane's composer for <paramref name="key"/> once the pane has been laid out.</summary>
     private void FocusComposer(string key, bool top = false) => Dispatcher.UIThread.Post(() =>
     {
-        if (CommentsContent.GetVisualDescendants().OfType<TextBox>().FirstOrDefault(box => Equals(box.Tag, key)) is { } box)
+        if (CommentsContent.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(box => Equals(box.Tag, key)) is { } box)
         {
             box.Focus();
             if (top)

@@ -18,6 +18,7 @@ public sealed partial class DraftEditor : Control, IDisposable
     private const double Inset = 6;
     private static readonly IBrush ForegroundBrush = Brush.Parse("#C0C5CE");
     private static readonly IBrush SelectionBrush = Brush.Parse("#3F5570");
+    private static readonly IBrush PlaceholderBrush = Brush.Parse("#65737E");
     private static readonly Pen CaretPen = new(Brush.Parse("#96B5B4"), 1.5);
     private readonly Typeface _font = new(new FontFamily(
         "Monaspace Neon NF,Monaspace Neon,Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"));
@@ -61,6 +62,68 @@ public sealed partial class DraftEditor : Control, IDisposable
     public string SelectedText => _snapshot.GetText(SelectionStart, SelectionEnd - SelectionStart);
     public event Action<string>? StatusChanged;
 
+    public string Text
+    {
+        get => Document.Text;
+        set => Document.Text = value;
+    }
+
+    /// <summary>Shown while the draft is empty.</summary>
+    public string? Placeholder
+    {
+        get => _placeholder;
+        set
+        {
+            _placeholder = value;
+            InvalidateVisual();
+        }
+    }
+
+    /// <summary>While read-only, as during a send, edits do nothing and Insert mode ends.</summary>
+    public bool IsReadOnly
+    {
+        get => _vimBuffer.IsReadOnly;
+        set
+        {
+            if (_vimBuffer.IsReadOnly == value)
+                return;
+            _vimBuffer.IsReadOnly = value;
+            if (value)
+            {
+                EndTyping();
+                _vim.Reset();
+            }
+
+            InvalidateVisual();
+        }
+    }
+
+    /// <summary>Inserts <paramref name="text"/> as one undo step and puts the caret at <paramref name="caretAfter"/>.</summary>
+    public void Insert(int offset, string text, int caretAfter)
+    {
+        if (IsReadOnly)
+            return;
+        EndTyping();
+        _vim.EditAsSeparateStep(() =>
+        {
+            using (var group = Document.BeginUndoGroup(_caret))
+            {
+                Document.Replace(offset, 0, text);
+                group.CaretAfter = caretAfter;
+            }
+
+            Select(caretAfter, caretAfter);
+        });
+    }
+
+    /// <summary>When set, the editor is as tall as its text, up to the height it is given, as in a composer.</summary>
+    public bool GrowsWithContent { get; init; }
+
+    /// <summary>Enters Insert mode at the caret, ready for typing.</summary>
+    public void StartInsert() => _vim.StartInsertMode();
+
+    private string? _placeholder;
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
@@ -102,8 +165,18 @@ public sealed partial class DraftEditor : Control, IDisposable
             _heights = new(Enumerable.Repeat(LineHeight, _display.LineCount));
         }
 
-        MeasureVisible(double.IsFinite(availableSize.Height) ? availableSize.Height : 128);
-        return new(width, double.IsFinite(availableSize.Height) ? availableSize.Height : 128);
+        if (GrowsWithContent || !double.IsFinite(availableSize.Height))
+        {
+            for (var row = 0; row < _display.LineCount && _heights.GetTop(row) <= availableSize.Height; row++)
+                GetLayout(row);
+            // Composers keep a strip below the text for the mode label.
+            var content = _heights.TotalHeight + Inset * 2 + (GrowsWithContent ? 14 : 0);
+            if (content <= availableSize.Height || !double.IsFinite(availableSize.Height))
+                return new(width, content);
+        }
+
+        MeasureVisible(availableSize.Height);
+        return new(width, availableSize.Height);
     }
 
     private void MeasureVisible(double height)
@@ -119,6 +192,12 @@ public sealed partial class DraftEditor : Control, IDisposable
     {
         base.Render(context);
         context.FillRectangle(Brush.Parse("#2B303B"), new Rect(Bounds.Size));
+        if (_snapshot.TextLength == 0 && _preedit.Length == 0 && _placeholder is { Length: > 0 } placeholder)
+        {
+            using var hint = new TextLayout(placeholder, _font, 13, PlaceholderBrush, textWrapping: TextWrapping.Wrap,
+                maxWidth: Math.Max(1, _width - Inset * 2), lineHeight: LineHeight);
+            hint.Draw(context, new(Inset, Inset - _scrollY));
+        }
         var used = new HashSet<int>();
         var first = _heights.FindBlock(_scrollY);
         for (var row = Math.Max(0, first);
@@ -271,6 +350,8 @@ public sealed partial class DraftEditor : Control, IDisposable
             }
         }
 
+        if (GrowsWithContent)
+            InvalidateMeasure();
         _caret = MapPosition(_caret);
         _anchor = MapPosition(_anchor);
         // Edits the engine didn't make, such as typing over a selection or an app change, move its cursor too.
@@ -289,6 +370,8 @@ public sealed partial class DraftEditor : Control, IDisposable
 
     private void ReplaceSelection(string text)
     {
+        if (IsReadOnly)
+            return;
         var start = SelectionStart;
         var length = SelectionEnd - start;
         ClearPreedit();
@@ -386,9 +469,15 @@ public sealed partial class DraftEditor : Control, IDisposable
 
     private sealed class DraftPeer(DraftEditor owner) : ControlAutomationPeer(owner), IValueProvider
     {
-        public bool IsReadOnly => false;
+        public bool IsReadOnly => owner.IsReadOnly;
         public string Value => owner.Document.Text;
-        public void SetValue(string? value) => owner.Document.Text = value ?? "";
+
+        public void SetValue(string? value)
+        {
+            if (owner.IsReadOnly)
+                throw new InvalidOperationException("The draft is read-only.");
+            owner.Document.Text = value ?? "";
+        }
         protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Edit;
     }
 }

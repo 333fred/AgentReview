@@ -16,7 +16,7 @@ public sealed partial class DraftEditor : IKeySink
     private VimDocumentBuffer _vimBuffer = null!;
     private VimEngine _vim = null!;
     private int _engineDepth;
-    private bool _swallowText;
+    private string? _swallowText;
     private int _vimCaret;
     private double _characterWidth;
 
@@ -32,6 +32,12 @@ public sealed partial class DraftEditor : IKeySink
         VimMode.VisualBlock => "V-BLOCK",
         _ => "NORMAL",
     } + (_vim.PendingKeys.Length > 0 ? "  " + _vim.PendingKeys : ""));
+
+    /// <summary>Handles Esc in Normal mode with nothing pending, such as by closing a composer.</summary>
+    public Action? EscapeInNormal { get; set; }
+
+    /// <summary>Sees each key before the engine, even mid-command, and returns true for keys it handled, such as submit shortcuts.</summary>
+    public Func<string, bool>? KeyOverride { get; set; }
 
     private bool InInsertMode => _vim.Mode is VimMode.Insert or VimMode.Replace;
 
@@ -54,13 +60,22 @@ public sealed partial class DraftEditor : IKeySink
 
     private bool HandleVimKey(string key)
     {
-        _swallowText = false;
+        _swallowText = null;
         if (_disposed || _preedit.Length > 0)
             return false;
 
         // A selection made with the mouse or Ctrl+A in Insert mode is replaced the usual way.
         if (InInsertMode && SelectionStart != SelectionEnd && key is "<BS>" or "<Del>" or "<CR>" or "<Tab>")
             return false;
+
+        if (KeyOverride?.Invoke(key) == true)
+            return true;
+
+        if (key == "<Esc>" && _vim.Mode == VimMode.Normal && !_vim.IsPending && EscapeInNormal is { } escape)
+        {
+            escape();
+            return true;
+        }
 
         bool handled;
         _engineDepth++;
@@ -85,7 +100,7 @@ public sealed partial class DraftEditor : IKeySink
 
         // The key's text input, which follows the key press, was part of the command.
         if (handled && (key.Length == 1 || key is "<Space>" or "<lt>"))
-            _swallowText = true;
+            _swallowText = key switch { "<Space>" => " ", "<lt>" => "<", _ => key };
         SyncFromEngine();
         return handled;
     }
@@ -93,11 +108,10 @@ public sealed partial class DraftEditor : IKeySink
     /// <summary>Routes typed text: inserted in Insert mode or a search, and otherwise already run as a command.</summary>
     private void HandleTextInput(string text)
     {
-        if (_swallowText)
-        {
-            _swallowText = false;
+        var swallow = _swallowText;
+        _swallowText = null;
+        if (text == swallow)
             return;
-        }
 
         if (_vim.CommandLine is null && !InInsertMode)
             return;

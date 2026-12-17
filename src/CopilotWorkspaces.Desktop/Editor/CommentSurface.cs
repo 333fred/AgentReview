@@ -7,8 +7,11 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Core.Editing;
+using CopilotWorkspaces.Core.Text;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
@@ -114,7 +117,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
                 ], suggestion: model.SuggestionBase);
                 body.Children.RemoveAt(index);
                 body.Children.Insert(index, composer);
-                var editor = composer.FindDescendantOfType<TextBox>();
+                var editor = composer.FindDescendantOfType<DraftEditor>();
                 Avalonia.Threading.Dispatcher.UIThread.Post(() => editor?.Focus(), Avalonia.Threading.DispatcherPriority.Loaded);
             }
 
@@ -194,32 +197,38 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
     }
 
     /// <summary>
-    /// A text box with actions. Ctrl+Enter runs the first action. A successful action clears the draft; a failed one
-    /// keeps it and shows why. With <paramref name="suggestion"/>, the lines a review comment applies to, a button
+    /// A Vim editor with actions. It opens in Insert mode; Ctrl+S or Ctrl+Enter runs the first action, and Esc in
+    /// Normal mode runs a Cancel action or returns focus to the pane. A successful action clears the draft; a failed
+    /// one keeps it and shows why. With <paramref name="suggestion"/>, the lines a review comment applies to, a button
     /// inserts a GitHub suggested change that starts from them.
     /// </summary>
     public StackPanel Composer(string key, string placeholder, IReadOnlyList<ComposerAction> actions, string? note = null,
         IReadOnlyList<string>? suggestion = null)
     {
-        var box = new TextBox
+        var document = new VersionedDocument(Drafts.TryGetValue(key, out var draft) ? draft : "");
+        var box = new DraftEditor(document)
         {
-            Classes = { "composer" },
-            AcceptsReturn = true,
-            TextWrapping = TextWrapping.Wrap,
-            PlaceholderText = placeholder,
+            Placeholder = placeholder,
+            GrowsWithContent = true,
             MinHeight = 72,
             MaxHeight = 320,
-            Text = Drafts.TryGetValue(key, out var draft) ? draft : "",
             Tag = key,
         };
+        box.Select(document.TextLength, document.TextLength);
+        box.StatusChanged += Report;
         Avalonia.Automation.AutomationProperties.SetName(box, placeholder);
-        box.TextChanged += (_, _) =>
+        document.Changed += change =>
         {
-            if (string.IsNullOrEmpty(box.Text))
+            // A composer a refresh replaced can still finish a late edit, such as a clipboard put; it no longer owns the draft.
+            if (!box.IsAttachedToVisualTree())
+                return;
+            var text = change.Snapshot.Text.Text;
+            if (text.Length == 0)
                 Drafts.Remove(key);
             else
-                Drafts[key] = box.Text;
+                Drafts[key] = text;
         };
+        var frame = new Border { Classes = { "composer-editor" }, Child = box };
         var error = new SelectableTextBlock { Classes = { "composer-error" }, TextWrapping = TextWrapping.Wrap, IsVisible = false };
         var buttons = new WrapPanel { ItemSpacing = 8, LineSpacing = 6 };
         var all = new List<Button>();
@@ -235,13 +244,28 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             buttons.Children.Add(button);
         }
 
-        box.KeyDown += async (_, args) =>
+        box.KeyOverride = key =>
         {
-            if (args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.Control && actions.Count > 0)
+            if (key is "<C-CR>" or "<C-s>" && actions.Count > 0)
             {
-                args.Handled = true;
-                await Submit(actions[0]);
+                _ = Submit(actions[0]);
+                return true;
             }
+
+            if (key == "<C-g>" && suggestion is not null)
+            {
+                InsertSuggestion();
+                return true;
+            }
+
+            return false;
+        };
+        box.EscapeInNormal = async () =>
+        {
+            if (actions.FirstOrDefault(action => action is { Writes: false, AllowEmpty: true }) is { } cancel)
+                await Submit(cancel);
+            else
+                FocusPane(box);
         };
         var panel = new StackPanel { Classes = { "composer" }, Spacing = 8 };
         if (note is not null)
@@ -251,18 +275,10 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             var suggest = new Button { Classes = { "ghost", "cardTool" }, Content = "± Suggest change", HorizontalAlignment = HorizontalAlignment.Left };
             ToolTip.SetTip(suggest, "Insert a suggested change for these lines (Ctrl+G)");
             suggest.Click += (_, _) => InsertSuggestion();
-            box.KeyDown += (_, args) =>
-            {
-                if (args.Key == Key.G && args.KeyModifiers == KeyModifiers.Control)
-                {
-                    args.Handled = true;
-                    InsertSuggestion();
-                }
-            };
             panel.Children.Add(suggest);
         }
 
-        panel.Children.Add(box);
+        panel.Children.Add(frame);
         panel.Children.Add(error);
         panel.Children.Add(buttons);
         return panel;
@@ -272,13 +288,12 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             if (box.IsReadOnly)
                 return;
 
-            var text = box.Text ?? "";
+            var text = box.Text;
             var caret = Math.Clamp(box.CaretIndex, 0, text.Length);
             var before = caret == 0 || text[caret - 1] == '\n' ? "" : "\n";
             var block = $"{before}```suggestion\n{string.Join('\n', suggestion!)}\n```\n";
-            box.Text = text.Insert(caret, block);
             // Leave the caret on the suggested lines' first line, ready to edit them.
-            box.CaretIndex = caret + before.Length + "```suggestion\n".Length;
+            box.Insert(caret, block, caret + before.Length + "```suggestion\n".Length);
             box.Focus();
         }
 
@@ -301,7 +316,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
 
         async Task SubmitCore(ComposerAction action)
         {
-            var text = box.Text ?? "";
+            var text = box.Text;
             if (!action.AllowEmpty && string.IsNullOrWhiteSpace(text))
             {
                 ShowError("Write something first.");
@@ -330,14 +345,39 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
 
             Drafts.Remove(key);
             box.Text = "";
+            box.StartInsert();
             if (action.Writes && Refresh is not null)
+            {
+                var hadFocus = box.IsKeyboardFocusWithin;
+                var root = TopLevel.GetTopLevel(box);
                 await Refresh();
+                // The refresh rebuilds the pane; keep typing in the composer that replaced this one.
+                if (hadFocus && root is not null && !box.IsAttachedToVisualTree())
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (root.FocusManager?.GetFocusedElement() is null or ScrollViewer or TopLevel
+                            && root.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(editor => Equals(editor.Tag, key)) is { } replacement)
+                            replacement.Focus();
+                    }, DispatcherPriority.Loaded);
+                }
+            }
         }
 
         void ShowError(string message)
         {
             error.Text = message;
             error.IsVisible = true;
+        }
+    }
+
+    /// <summary>Leaves a composer for the scrolling pane around it, where the pane's keys work again.</summary>
+    private static void FocusPane(Control composer)
+    {
+        if (composer.GetVisualAncestors().OfType<ScrollViewer>().FirstOrDefault() is { } pane)
+        {
+            pane.Focusable = true;
+            pane.Focus();
         }
     }
 

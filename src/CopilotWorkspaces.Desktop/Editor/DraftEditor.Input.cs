@@ -47,6 +47,8 @@ public sealed partial class DraftEditor
                 case Key.A:
                     Select(0, _snapshot.TextLength);
                     break;
+                case Key.Z or Key.Y when IsReadOnly:
+                    break;
                 case Key.Z when shift:
                 case Key.Y:
                     EndTyping();
@@ -55,6 +57,8 @@ public sealed partial class DraftEditor
                 case Key.Z:
                     EndTyping();
                     RestoreCaret(Document.Undo());
+                    break;
+                case Key.X or Key.V when IsReadOnly:
                     break;
                 case Key.C or Key.X or Key.V:
                     e.Handled = true;
@@ -75,7 +79,7 @@ public sealed partial class DraftEditor
         }
 
         // Outside Insert mode, unmapped keys don't edit.
-        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt) || !InInsertMode)
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt) || !InInsertMode || IsReadOnly)
         {
             return;
         }
@@ -175,7 +179,7 @@ public sealed partial class DraftEditor
                 await clipboard.SetTextAsync(version.Text.GetText(start, end - start));
                 if (command == Key.X)
                 {
-                    if (!_disposed && IsFocused && Document.IsCurrent(version)
+                    if (!_disposed && !IsReadOnly && IsFocused && Document.IsCurrent(version)
                         && SelectionStart == start && SelectionEnd == end)
                     {
                         EndTyping();

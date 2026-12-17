@@ -238,6 +238,31 @@ public sealed partial class VimEngine
         }
     }
 
+    /// <summary>
+    /// Runs an edit the host makes, such as inserting a template, as its own undo step, apart from any typing in an
+    /// open Insert mode. The edit should leave the cursor where typing continues.
+    /// </summary>
+    public void EditAsSeparateStep(Action edit)
+    {
+        ArgumentNullException.ThrowIfNull(edit);
+        if (_insertChange is null)
+        {
+            edit();
+            return;
+        }
+
+        CloseInsertChange();
+        try
+        {
+            edit();
+        }
+        finally
+        {
+            BreakInsert();
+            _insertChange = Buffer.BeginChange(_cursor);
+        }
+    }
+
     /// <summary>Ends the current undo step without leaving Insert mode, like <c>i_CTRL-G_u</c>.</summary>
     public void BreakUndo()
     {

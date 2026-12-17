@@ -88,7 +88,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", []) { Repository = "github.com/org/docs" });
             var content = window.FindControl<StackPanel>("IssueContent")!;
-            var composer = await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)");
+            var composer = await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)");
             composer.Text = "Thanks";
             Click(await FindButton(content, "Comment"));
             var error = await Find<SelectableTextBlock>(content, block => block.Classes.Contains("composer-error") && block.IsVisible);
@@ -100,7 +100,7 @@ public sealed partial class DocumentSurfaceTests
             var posted = writes.Single(call => call.Is("addComment"));
             Assert.AreEqual("I_7", posted.Variables["subject"]);
             Assert.AreEqual("Thanks", posted.Body);
-            Assert.AreEqual("", (await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)")).Text);
+            Assert.AreEqual("", (await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)")).Text);
 
             var reaction = await Find<ToggleButton>(content, button => Equals(button.Content, "👍 1"));
             Assert.IsTrue(reaction.IsChecked);
@@ -110,10 +110,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(("I_7", "THUMBS_UP"), (removed.Variables["subject"], removed.Variables["content"]));
 
             Click(await FindButton(content, "Edit"));
-            var edit = await Find<TextBox>(content, box => box.PlaceholderText == "Edit comment");
+            var edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             Assert.AreEqual("Mine", edit.Text);
+            KeyInput.Send(edit, "<Esc><Esc>");
+            await WaitFor(() => !content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
+            Assert.IsFalse(writes.Any(call => call.Is("updateIssueComment")), "Esc in Normal mode cancels without saving.");
+
+            Click(await FindButton(content, "Edit"));
+            edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             edit.Text = "Mine, edited";
-            Click(await FindButton(content, "Save"));
+            KeyInput.Send(edit, "<C-s>");
             await WaitFor(() => writes.Any(call => call.Is("updateIssueComment")));
             var updated = writes.Single(call => call.Is("updateIssueComment"));
             Assert.AreEqual(("IC_1", "Mine, edited"), (updated.Variables["id"], updated.Body));
@@ -133,7 +139,7 @@ public sealed partial class DocumentSurfaceTests
 
             failState = true;
             var reopen = await FindButton(content, "Reopen");
-            composer = await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)");
+            composer = await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)");
             composer.Text = "Reopening note";
             Click(reopen);
             Click(reopen);
@@ -141,7 +147,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => status.Text?.StartsWith("Your comment was posted", StringComparison.Ordinal) == true);
             Assert.AreEqual(1, writes.Count(call => call.Is("addComment") && call.Body == "Reopening note"),
                 "A second click while writing, or a failed state change, doesn't post the comment again.");
-            Assert.AreEqual("", (await Find<TextBox>(content, box => box.PlaceholderText == "Leave a comment (Markdown)")).Text);
+            Assert.AreEqual("", (await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)")).Text);
         }
         finally
         {
@@ -225,9 +231,9 @@ public sealed partial class DocumentSurfaceTests
             var pane = window.FindControl<StackPanel>("CommentsContent")!;
             Assert.IsTrue(window.FindControl<Border>("CommentsPane")!.IsVisible);
             Assert.IsTrue(pane.GetVisualDescendants().OfType<SelectableTextBlock>().Any(text => text.Text == "Comment on src/app.txt, line 2"));
-            var commentBox = await Find<TextBox>(pane, box => box.PlaceholderText == "Write a review comment (Markdown)");
+            var commentBox = await Find<DraftEditor>(pane, box => box.Placeholder == "Write a review comment (Markdown)");
             commentBox.Text = "Why?";
-            commentBox.CaretIndex = 4;
+            commentBox.Select(4, 4);
             Click(await FindButton(pane, "± Suggest change"));
             Assert.AreEqual("Why?\n```suggestion\nnew\n```\n", commentBox.Text, "The suggestion starts from the commented line.");
             Click(await FindButton(pane, "Start a review"));
@@ -244,7 +250,7 @@ public sealed partial class DocumentSurfaceTests
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
             Assert.IsTrue(overview.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.Text == "Your pending review has 1 comment. Submitting it publishes the comment."));
-            (await Find<TextBox>(overview, box => box.PlaceholderText?.StartsWith("Review summary", StringComparison.Ordinal) == true)).Text = "Ship it";
+            (await Find<DraftEditor>(overview, box => box.Placeholder?.StartsWith("Review summary", StringComparison.Ordinal) == true)).Text = "Ship it";
             Click(await FindButton(overview, "Approve"));
             await WaitFor(() => writes.Any(call => call.Is("submitPullRequestReview")));
             var submit = writes.Single(call => call.Is("submitPullRequestReview"));

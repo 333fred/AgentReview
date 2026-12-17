@@ -187,7 +187,7 @@ public sealed partial class ReviewOverviewView : UserControl
     /// <summary>Scrolls to the review card's summary and focuses it, once the overview has been laid out.</summary>
     public void FocusReviewSummary() => Dispatcher.UIThread.Post(() =>
     {
-        if (ActivityItems.GetVisualDescendants().OfType<TextBox>()
+        if (ActivityItems.GetVisualDescendants().OfType<DraftEditor>()
             .FirstOrDefault(box => box.Tag is string key && key.StartsWith("review:", StringComparison.Ordinal)) is { } box)
         {
             var card = box.GetVisualAncestors().OfType<Border>().FirstOrDefault(border => border.Classes.Contains("composer-card"));

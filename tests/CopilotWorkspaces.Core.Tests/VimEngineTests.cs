@@ -58,6 +58,26 @@ public sealed class VimEngineTests
     }
 
     [TestMethod]
+    public void HostEditsDuringInsertUndoSeparately()
+    {
+        var document = new VersionedDocument("");
+        var engine = new VimEngine(new VimDocumentBuffer(document), new TestHost());
+        Feed(engine, "i");
+        engine.InsertText("ab");
+        engine.EditAsSeparateStep(() =>
+        {
+            document.Replace(2, 0, "X");
+            engine.Cursor = new(0, 3);
+        });
+        engine.InsertText("c");
+        Feed(engine, "<Esc>u");
+        Assert.AreEqual("abX", document.Text);
+        Feed(engine, "u");
+        Assert.AreEqual("ab", document.Text);
+        Feed(engine, "u");
+        Assert.AreEqual("", document.Text);
+    }
+    [TestMethod]
     public void ReadOnlyBuffersRefuseUndoAndInsert()
     {
         var document = new VersionedDocument("abc");

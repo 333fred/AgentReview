@@ -66,10 +66,16 @@
     <Setter Property="Foreground" Value="{StaticResource Base04}" />
   </Style>
 
-  <Style Selector="StackPanel.composer TextBox.composer">
+  <Style Selector="Border.composer-editor">
     <Setter Property="Background" Value="{StaticResource Base00}" />
     <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
-    <Setter Property="Padding" Value="10,8" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Padding" Value="4,2" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="Border.composer-editor:focus-within">
+    <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
   </Style>
   <Style Selector="SelectableTextBlock.composer-error">
     <Setter Property="Foreground" Value="{StaticResource Red}" />
