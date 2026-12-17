@@ -25,6 +25,8 @@ public sealed partial class VimEngine
 
         if (Mode is not (VimMode.Insert or VimMode.Replace) || text.Length == 0)
             return false;
+        if (!RequireEditable())
+            return true;
 
         text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
         if (text.Contains('\n'))
@@ -114,6 +116,9 @@ public sealed partial class VimEngine
 
     private bool HandleInsertKey(string key)
     {
+        if (Buffer.IsReadOnly && key is not ("<Esc>" or "<C-c>" or "<C-[>"))
+            return !RequireEditable();
+
         if (_insertRegister)
         {
             _insertRegister = false;
@@ -209,10 +214,78 @@ public sealed partial class VimEngine
                 return;
         }
 
-        // Moving starts a new insert, so its keys don't stop at the old start.
+        _preferredColumn = DisplayColumn(_cursor);
+        BreakInsert();
+    }
+
+    /// <summary>
+    /// Starts a new undo step and insert within the same Insert session, as moving the cursor does: a count no longer
+    /// repeats what came before, and Ctrl+W and Ctrl+U stop at the new start.
+    /// </summary>
+    private void BreakInsert()
+    {
+        if (_replaying)
+            return;
         _insertStart = _cursor;
         _stoppedAtInsertStart = false;
+        _insertCount = 1;
+        _openLinePrefix = "";
+        _session.Clear();
+        if (_insertChange is not null)
+        {
+            CloseInsertChange();
+            _insertChange = Buffer.BeginChange(_cursor);
+        }
+    }
+
+    /// <summary>Ends the current undo step without leaving Insert mode, like <c>i_CTRL-G_u</c>.</summary>
+    public void BreakUndo()
+    {
+        if (Mode is VimMode.Insert or VimMode.Replace)
+            BreakInsert();
+    }
+
+    /// <summary>Enters Insert mode at the cursor, as <c>:startinsert</c> does.</summary>
+    public void StartInsertMode()
+    {
+        if (Mode is VimMode.Insert or VimMode.Replace)
+            return;
+        if (IsVisual)
+            ExitVisual();
+        _keys.Clear();
+        if (!RequireEditable())
+            return;
+        EnterInsertMode(Buffer.BeginChange(_cursor), 1);
+    }
+
+    /// <summary>Selects text with the mouse: Visual mode from Normal mode, or just the cursor otherwise.</summary>
+    public void SetSelection(VimPosition anchor, VimPosition cursor)
+    {
+        _keys.Clear();
+        if (anchor == cursor || Mode is VimMode.Insert or VimMode.Replace)
+        {
+            if (IsVisual)
+                ExitVisual();
+            Cursor = cursor;
+            return;
+        }
+
+        if (!IsVisual)
+            Mode = VimMode.Visual;
+        _anchor = Clamp(anchor, allowEnd: true);
+        _cursor = Clamp(cursor, allowEnd: true);
         _preferredColumn = DisplayColumn(_cursor);
+        StateChanged?.Invoke();
+    }
+
+    private void CloseInsertChange()
+    {
+        var change = _insertChange;
+        _insertChange = null;
+        if (change is null)
+            return;
+        Buffer.SetChangeCaret(_cursor);
+        change.Dispose();
     }
 
     private void InsertNewline()
@@ -377,9 +450,7 @@ public sealed partial class VimEngine
             _cursor = _cursor with { Column = VimText.PreviousGrapheme(CurrentLine, _cursor.Column) };
         _cursor = Clamp(_cursor, allowEnd: false);
         _preferredColumn = DisplayColumn(_cursor);
-        Buffer.SetChangeCaret(_cursor);
-        _insertChange?.Dispose();
-        _insertChange = null;
+        CloseInsertChange();
         _insertCount = 1;
         _openLinePrefix = "";
         _autoIndentLine = null;
@@ -494,8 +565,34 @@ public sealed partial class VimEngine
             {
                 if (index + 1 >= _keys.Count)
                     return Parse.NeedMore;
-                if (ParseTextObject(key, _keys[index + 1], count, out var result) is not { } textObject)
+
+                // A word object on a selection that already extends forward adds the next words after it.
+                var extending = _keys[index + 1] is "w" or "W" && _cursor > _anchor;
+                var saved = _cursor;
+                if (extending)
+                {
+                    var text = CurrentLine;
+                    if (_cursor.Column + 1 < text.Length && VimText.NextGrapheme(text, _cursor.Column) < text.Length)
+                        _cursor = _cursor with { Column = VimText.NextGrapheme(text, _cursor.Column) };
+                    else if (_cursor.Line < LastLine)
+                        _cursor = new(_cursor.Line + 1, 0);
+                    else
+                        return Parse.Done;
+                }
+
+                var parsed = ParseTextObject(key, _keys[index + 1], count, out var result);
+                if (parsed is not { } textObject)
+                {
+                    _cursor = saved;
                     return result == Parse.Invalid ? Parse.Invalid : Parse.Done;
+                }
+
+                if (extending)
+                {
+                    _cursor = textObject.End;
+                    _preferredColumn = DisplayColumn(_cursor);
+                    return Parse.Done;
+                }
                 if (textObject.Kind == MotionKind.Exclusive && textObject.Start == textObject.End)
                     return Parse.Done;
                 if (_anchor == _cursor || textObject.Start < _anchor)
@@ -689,7 +786,9 @@ public sealed partial class VimEngine
             var deleted = RegisterValue(start, endExclusive, kind);
             using (Buffer.BeginChange(_cursor))
             {
-                var body = string.Concat(Enumerable.Repeat(value.Kind == VimRegisterKind.Linewise && value.Text.EndsWith('\n') ? value.Text[..^1] : value.Text, count));
+                var body = value.Kind == VimRegisterKind.Linewise
+                    ? string.Join('\n', Enumerable.Repeat(value.Text.EndsWith('\n') ? value.Text[..^1] : value.Text, count))
+                    : string.Concat(Enumerable.Repeat(value.Text, count));
                 if (kind == MotionKind.Linewise)
                 {
                     Buffer.Replace(new(start.Line, 0), new(end.Line, Line(end.Line).Length), body);

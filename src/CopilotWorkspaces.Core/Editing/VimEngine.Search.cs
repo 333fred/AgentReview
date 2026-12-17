@@ -228,7 +228,9 @@ public sealed partial class VimEngine
                 _lastPattern = pattern;
                 _lastSearchForward = _searchForward;
                 var command = _searchCommand!;
-                command.Add(search.ToString());
+                // Replays feed the pattern one character at a time, so a "<" in it isn't read as a key name.
+                foreach (var ch in pattern)
+                    command.Add(ch == '<' ? "<lt>" : ch == ' ' ? "<Space>" : ch.ToString());
                 command.Add("<CR>");
                 if (SearchMotion(pattern, _searchForward, _searchCount) is { } motion)
                     RunMotionOrOperator(motion, _searchOperator, _searchRegister, _searchCount, command);
@@ -275,23 +277,48 @@ public sealed partial class VimEngine
     private Motion? SearchWord(bool forward, bool whole, int count)
     {
         var text = CurrentLine;
-        var column = _cursor.Column;
-        while (column < text.Length && !VimText.IsKeyword(text, column))
-            column++;
-        if (column >= text.Length)
+        var starts = VimText.GraphemeStarts(text);
+        var last = starts.Length - 1;
+        var index = Array.BinarySearch(starts, _cursor.Column);
+        if (index < 0)
+            index = ~index - 1;
+        var keyword = index;
+        while (keyword < last && !VimText.IsKeyword(text, starts[keyword]))
+            keyword++;
+
+        // Without a keyword after the cursor, Vim searches for the non-blank text under it instead, as is.
+        Func<int, bool> inWord = i => VimText.IsKeyword(text, starts[i]);
+        if (keyword >= last)
+        {
+            whole = false;
+            while (index < last && VimText.IsBlank(text, starts[index]))
+                index++;
+            inWord = i => !VimText.IsBlank(text, starts[i]);
+        }
+        else
+        {
+            index = keyword;
+        }
+
+        if (index >= last)
         {
             Host.ShowMessage("No string under cursor.");
             return null;
         }
 
-        var start = column;
-        while (start > 0 && VimText.IsKeyword(text, start - 1))
-            start--;
-        var end = column;
-        while (end < text.Length && VimText.IsKeyword(text, end))
+        var first = index;
+        while (first > 0 && inWord(first - 1))
+            first--;
+        var end = index;
+        while (end < last && inWord(end))
             end++;
 
-        var word = Regex.Escape(text[start..end]).Replace("~", @"\~", StringComparison.Ordinal);
+        var start = starts[first];
+        var raw = text[start..starts[end]];
+        // .NET word boundaries only know \w characters; Vim's also separate emoji and other word classes.
+        if (!raw.All(c => char.IsLetterOrDigit(c) || c == '_'))
+            whole = false;
+        var word = Regex.Escape(raw).Replace("~", @"\~", StringComparison.Ordinal);
         _lastPattern = whole ? $@"\<{word}\>" : word;
         _lastSearchForward = forward;
         // The search starts from the word's start, so "#" on a word skips it.
@@ -352,10 +379,15 @@ public sealed partial class VimEngine
             var text = Line(line);
             if (forward)
             {
-                var startAt = step == 0 ? from.Column + 1 : 0;
-                var match = startAt <= text.Length ? regex.Match(text, startAt) : Match.Empty;
-                if (match.Success)
+                var startAt = step == 0 ? VimText.NextGrapheme(text, from.Column) : 0;
+                for (var match = startAt <= text.Length && (step > 0 || from.Column < text.Length) ? regex.Match(text, startAt) : Match.Empty;
+                     match.Success; match = match.NextMatch())
+                {
+                    // Matches inside a grapheme (such as half of a surrogate pair) aren't positions the cursor can take.
+                    if (VimText.GraphemeStart(text, match.Index) != match.Index)
+                        continue;
                     return step == lines && match.Index > from.Column ? null : new VimPosition(line, match.Index);
+                }
             }
             else
             {
@@ -364,7 +396,7 @@ public sealed partial class VimEngine
                 {
                     if (step == 0 && match.Index >= from.Column)
                         break;
-                    if (step == lines && match.Index <= from.Column)
+                    if (step == lines && match.Index <= from.Column || VimText.GraphemeStart(text, match.Index) != match.Index)
                         continue;
                     best = match;
                 }

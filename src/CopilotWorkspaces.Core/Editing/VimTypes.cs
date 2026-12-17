@@ -43,9 +43,11 @@ public interface IVimBuffer
     /// <summary>Sets the caret the open change restores on redo.</summary>
     void SetChangeCaret(VimPosition caret);
 
-    VimPosition? Undo();
+    /// <summary>Undoes one step, reporting the caret it recorded, if any; false when there's nothing to undo.</summary>
+    bool Undo(out VimPosition? caret);
 
-    VimPosition? Redo();
+    /// <summary>Redoes one step, reporting the caret it recorded, if any; false when there's nothing to redo.</summary>
+    bool Redo(out VimPosition? caret);
 }
 
 /// <summary>What the engine needs from the surface around it.</summary>

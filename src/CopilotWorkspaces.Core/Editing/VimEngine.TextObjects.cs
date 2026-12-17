@@ -42,13 +42,15 @@ public sealed partial class VimEngine
         var index = Array.BinarySearch(starts, _cursor.Column);
         if (index < 0)
             index = ~index - 1;
+        // Visual "$" rests past the last character; the word there is the last one.
+        index = Math.Min(index, starts.Length - 2);
 
         int Cls(int i) => i < 0 || i >= starts.Length - 1 ? -1 : bigWord && VimText.Class(text, starts[i]) != 0 ? 1 : VimText.Class(text, starts[i]);
 
         int RunEnd(int i)
         {
             var cls = Cls(i);
-            while (Cls(i + 1) == cls)
+            while (cls >= 0 && Cls(i + 1) == cls)
                 i++;
             return i;
         }
@@ -56,7 +58,7 @@ public sealed partial class VimEngine
         int RunStart(int i)
         {
             var cls = Cls(i);
-            while (Cls(i - 1) == cls)
+            while (cls >= 0 && Cls(i - 1) == cls)
                 i--;
             return i;
         }

@@ -1791,3 +1791,71 @@ keys: A<C-w><Esc>
 |foo..
 --- n v ""
 |fo█o
+
+=== star on an emoji
+keys: *
+|█😀 x 😀
+--- n v ""
+|😀 x █😀
+
+=== search by any character skips surrogate halves
+keys: d/.<CR>
+|█😀z
+--- n v "\uD83D\uDE00"
+|█z
+
+=== v$iw at the end of the line
+keys: v$iwd
+|a█bc
+|def
+--- n v "bc\ndef"
+|█a
+
+=== insert arrow splits undo
+keys: A!<Left>?<Esc>u
+|alpha █beta
+--- n v ""
+|alpha beta█!
+
+=== insert arrow stops count repeat
+keys: 3iX<Left>Y<Esc>
+|█alpha beta
+--- n v ""
+|█YXalpha beta
+
+=== dot repeats a search delete with a less-than sign
+keys: d/<lt>banana<CR>/apple<CR>.
+|█apple <banana apple <banana
+--- n v "apple "
+|<banana █<banana
+
+=== dot walks numbered registers
+keys: dddd"1P.
+|█abc
+|def
+|ghi
+--- n V "def\n"
+|█abc
+|def
+|ghi
+
+=== d2d
+keys: jd2d
+|a
+|b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== linewise visual put with a count
+keys: yyjV2p
+|█a
+|b
+|c
+--- n V "b\n"
+|a
+|█a
+|a
+|c

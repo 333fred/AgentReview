@@ -57,6 +57,72 @@ public sealed class VimEngineTests
         Assert.AreEqual("a\r\nx\r\nx\r\nb", document.Text);
     }
 
+    [TestMethod]
+    public void ReadOnlyBuffersRefuseUndoAndInsert()
+    {
+        var document = new VersionedDocument("abc");
+        var buffer = new VimDocumentBuffer(document);
+        var engine = new VimEngine(buffer, new TestHost());
+        Feed(engine, "x");
+        buffer.IsReadOnly = true;
+        Feed(engine, "u");
+        Assert.AreEqual("bc", document.Text);
+
+        buffer.IsReadOnly = false;
+        Feed(engine, "i");
+        buffer.IsReadOnly = true;
+        Feed(engine, "X<BS>");
+        Assert.AreEqual("bc", document.Text);
+    }
+
+    [TestMethod]
+    public void LateClipboardAnswersAreIgnoredAfterCancel()
+    {
+        var host = new TestHost { Deferred = true };
+        var document = new VersionedDocument("abc");
+        var engine = new VimEngine(new VimDocumentBuffer(document), host);
+        Feed(engine, "\"+p");
+        Assert.IsTrue(engine.IsPending);
+        Feed(engine, "<Esc>");
+        Assert.IsFalse(engine.IsPending);
+        host.Answer!("X");
+        Assert.AreEqual("abc", document.Text);
+    }
+
+    [TestMethod]
+    public void ClipboardLineBreaksArentDoubledInCrLfDocuments()
+    {
+        var document = new VersionedDocument("a\r\nb");
+        var engine = new VimEngine(new VimDocumentBuffer(document), new TestHost { Clipboard = "x\r\ny" });
+        Feed(engine, "i<C-r>+<Esc>");
+        Assert.AreEqual("x\r\nya\r\nb", document.Text);
+    }
+
+    [TestMethod]
+    public void ResetClosesTheInsertUndoStep()
+    {
+        var document = new VersionedDocument("abc");
+        var engine = new VimEngine(new VimDocumentBuffer(document), new TestHost());
+        Feed(engine, "iX");
+        engine.Reset();
+        Assert.AreEqual(VimMode.Normal, engine.Mode);
+        var next = new VimEngine(new VimDocumentBuffer(document), new TestHost());
+        Feed(next, "xu");
+        Assert.AreEqual("Xabc", document.Text);
+    }
+
+    [TestMethod]
+    public void UndoingAnOutsideEditKeepsTheCursorInTheText()
+    {
+        var document = new VersionedDocument("abc");
+        var engine = new VimEngine(new VimDocumentBuffer(document), new TestHost());
+        document.Insert(3, "\nx");
+        engine.Cursor = new(1, 0);
+        Feed(engine, "uw");
+        Assert.AreEqual("abc", document.Text);
+        Assert.AreEqual(0, engine.Cursor.Line);
+    }
+
     private static string Run(VimCase c)
     {
         var lines = new List<string>();
@@ -207,10 +273,18 @@ public sealed class VimEngineTests
         public string? Clipboard { get; set; }
         public string? Written { get; private set; }
         public List<string> Messages { get; } = [];
+        public bool Deferred { get; set; }
+        public Action<string?>? Answer { get; private set; }
 
         public void SetClipboard(string text, bool linewise) => Written = text;
 
-        public void ReadClipboard(Action<string?> received) => received(Clipboard);
+        public void ReadClipboard(Action<string?> received)
+        {
+            if (Deferred)
+                Answer = received;
+            else
+                received(Clipboard);
+        }
 
         public void ShowMessage(string message) => Messages.Add(message);
     }

@@ -109,7 +109,12 @@ public sealed partial class VimEngine
 
     private Parse ExecuteOperator(char op, int index, char? register, int count, bool hasCount, List<string> command)
     {
-        // A doubled operator (dd, >>, gUU, gUgU) works on lines.
+        if (ParseCount(ref index, out var count2, out var hasCount2) == Parse.NeedMore)
+            return Parse.NeedMore;
+        var total = count * count2;
+        var anyCount = hasCount || hasCount2;
+
+        // A doubled operator (dd, d2d, >>, gUU, gUgU) works on lines.
         var doubled = _keys[index] == OperatorKey(op)
             || (op is '~' or 'u' or 'U' && _keys[index] == "g" && index + 1 < _keys.Count && _keys[index + 1] == OperatorKey(op));
         if (op is '~' or 'u' or 'U' && _keys[index] == "g" && index + 1 >= _keys.Count)
@@ -117,17 +122,12 @@ public sealed partial class VimEngine
 
         if (doubled)
         {
-            var last = _cursor.Line + count - 1;
+            var last = _cursor.Line + total - 1;
             if (last > LastLine)
                 return Parse.Invalid;
-            RunOperator(op, _cursor, new(last, 0), MotionKind.Linewise, register, count, command);
+            RunOperator(op, _cursor, new(last, 0), MotionKind.Linewise, register, total, command);
             return Parse.Done;
         }
-
-        if (ParseCount(ref index, out var count2, out var hasCount2) == Parse.NeedMore)
-            return Parse.NeedMore;
-        var total = count * count2;
-        var anyCount = hasCount || hasCount2;
 
         if (_keys[index] is "i" or "a")
         {
@@ -663,23 +663,24 @@ public sealed partial class VimEngine
     }
     private Parse Undo(int count, bool redo)
     {
+        if (!RequireEditable())
+            return Parse.Done;
+
         VimPosition? caret = null;
+        var applied = 0;
         for (var i = 0; i < count; i++)
         {
-            var result = redo ? Buffer.Redo() : Buffer.Undo();
-            if (result is null && caret is null)
-            {
-                Host.ShowMessage(redo ? "Already at newest change." : "Already at oldest change.");
-                return Parse.Done;
-            }
-
+            VimPosition? result;
+            if (!(redo ? Buffer.Redo(out result) : Buffer.Undo(out result)))
+                break;
+            applied++;
             caret = result ?? caret;
         }
 
-        if (caret is { } position)
-            MoveTo(position);
-        else
-            MoveTo(_cursor);
+        if (applied == 0)
+            Host.ShowMessage(redo ? "Already at newest change." : "Already at oldest change.");
+        // An edit made outside the engine has no caret to restore; the old cursor may no longer exist.
+        MoveTo(caret ?? _cursor);
         return Parse.Done;
     }
 
@@ -689,6 +690,13 @@ public sealed partial class VimEngine
             return Parse.Done;
 
         var keys = change.Keys;
+        // Repeating a put from a numbered register uses the next one, so "1p... walks back through deletes.
+        if (keys is ["\"", [>= '1' and <= '8'] digit, ..])
+        {
+            keys = ["\"", ((char)(digit[0] + 1)).ToString(), .. keys.Skip(2)];
+            _lastChange = (keys, change.Inserted);
+        }
+
         if (count is { } newCount && keys is not ["v" or "V", ..])
         {
             // A count given to "." replaces the original one.

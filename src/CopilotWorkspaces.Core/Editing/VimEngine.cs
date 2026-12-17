@@ -58,6 +58,13 @@ public sealed partial class VimEngine
     /// <summary>Handles one key; false means the engine has no use for it and the host may.</summary>
     public bool Handle(string key)
     {
+        if (_pendingClipboard && key is "<Esc>" or "<C-c>")
+        {
+            CancelClipboard();
+            StateChanged?.Invoke();
+            return true;
+        }
+
         if (_search is not null)
             return HandleSearchKey(key);
 
@@ -84,7 +91,37 @@ public sealed partial class VimEngine
         _keys.Clear();
         _search = null;
         _insertRegister = false;
+        CancelClipboard();
         StateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Returns to Normal mode without finishing anything: closes an open Insert session's undo step as it is, leaves
+    /// Visual mode, and drops partly typed commands. Hosts call it when they stop editing, or the text becomes
+    /// read-only.
+    /// </summary>
+    public void Reset()
+    {
+        _keys.Clear();
+        _search = null;
+        _insertRegister = false;
+        CancelClipboard();
+        if (IsVisual)
+            ExitVisual();
+        if (Mode is VimMode.Insert or VimMode.Replace)
+        {
+            Mode = VimMode.Normal;
+            CloseInsertChange();
+        }
+
+        _cursor = Clamp(_cursor, allowEnd: false);
+        StateChanged?.Invoke();
+    }
+
+    private void CancelClipboard()
+    {
+        _clipboardRequest++;
+        _pendingClipboard = false;
     }
 
     public VimRegister GetRegister(char name) =>
@@ -240,11 +277,16 @@ public sealed partial class VimEngine
         if (name is '+' or '*')
         {
             _pendingClipboard = true;
+            var request = ++_clipboardRequest;
             Host.ReadClipboard(text =>
             {
+                // Escape, Reset, or a newer request abandons this one.
+                if (request != _clipboardRequest)
+                    return;
                 _pendingClipboard = false;
-                received(text is null ? null
-                    : text.EndsWith('\n') ? new(text, VimRegisterKind.Linewise) : new(text, VimRegisterKind.Characterwise));
+                text = text?.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+                if (text is not null && RequireEditable())
+                    received(text.EndsWith('\n') ? new(text, VimRegisterKind.Linewise) : new(text, VimRegisterKind.Characterwise));
                 StateChanged?.Invoke();
             });
             return;
@@ -254,4 +296,5 @@ public sealed partial class VimEngine
     }
 
     private bool _pendingClipboard;
+    private int _clipboardRequest;
 }

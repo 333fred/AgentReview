@@ -33,12 +33,15 @@ public sealed class VimDocumentBuffer(VersionedDocument document, bool isReadOnl
 
     public VimPosition ToPosition(int offset)
     {
-        var info = Document.GetLineByOffset(Math.Clamp(offset, 0, Document.TextLength));
+        offset = Math.Clamp(offset, 0, Document.TextLength);
+        var info = Document.GetLineByOffset(offset);
         return new(info.Number - 1, Math.Min(offset - info.Offset, info.Length));
     }
 
     public void Replace(VimPosition start, VimPosition end, string text)
     {
+        if (IsReadOnly)
+            throw new InvalidOperationException("The buffer is read-only.");
         var from = ToOffset(start);
         var to = Math.Max(from, ToOffset(end));
         var newLine = NewLine;
@@ -61,9 +64,23 @@ public sealed class VimDocumentBuffer(VersionedDocument document, bool isReadOnl
             change.CaretAfter = ToOffset(caret);
     }
 
-    public VimPosition? Undo() => Document.Undo() is { } caret ? ToPosition(caret) : null;
+    public bool Undo(out VimPosition? caret)
+    {
+        caret = null;
+        if (IsReadOnly || !Document.CanUndo)
+            return false;
+        caret = Document.Undo() is { } offset ? ToPosition(offset) : null;
+        return true;
+    }
 
-    public VimPosition? Redo() => Document.Redo() is { } caret ? ToPosition(caret) : null;
+    public bool Redo(out VimPosition? caret)
+    {
+        caret = null;
+        if (IsReadOnly || !Document.CanRedo)
+            return false;
+        caret = Document.Redo() is { } offset ? ToPosition(offset) : null;
+        return true;
+    }
 
     private sealed class Change(VimDocumentBuffer owner, VersionedDocument.UndoGroup group, VersionedDocument.UndoGroup? outer) : IDisposable
     {
