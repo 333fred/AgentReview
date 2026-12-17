@@ -37,8 +37,15 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 
 ### Review comments
 
-- [ ] Allow comments anywhere in a file, including unchanged lines, using GitHub-native review comments. Verify how GitHub stores anchors outside diff hunks before choosing how to submit them.
-  - GitHub's REST API requires `line`/`start_line` to fall within the PR diff, and rejects lines outside hunks. The only native anchor elsewhere is a file-level comment (`subject_type: file`). Proposed: submit line comments inside hunks natively. For unchanged lines, submit a file-level comment whose body begins with a permalink to the line range at the PR head commit, and render it back on that line. Confirm the 422 behavior against a scratch repository before building submission.
+- [x] Post, edit, delete, and react to pull request and issue comments; close and reopen issues.
+- [x] Comment from the diff, using pending reviews, immediate comments, replies, and thread resolution, and submit, approve, request changes on, or discard reviews from the overview.
+- [x] Allow comments anywhere in a file. GitHub rejects line comments outside diff hunks (verified: `addPullRequestReviewThread` returns no thread). Those lines get a file comment whose body begins with a permalink at the PR head, or names the lines on the removed side.
+- [ ] Mark lines that have review threads in the diff gutter, and render permalinked file comments back on their lines.
+- [ ] Edit and delete submitted review summaries.
+- [ ] Support suggested changes in review comments.
+- [ ] Make the reaction picker testable headlessly; its flyout currently needs a real window.
+- [ ] Confirm the remote patch's revision when loading it, since `gh pr diff` is read separately from the PR head it's labeled with.
+- [ ] Keep a composer locked when it's rebuilt during its own write, such as after switching files and back.
 - [ ] Add review thread states beyond GitHub's resolved/unresolved distinction. Proposed mapping: 👀 for pending, 👍 for addressed, and GitHub's native thread resolution for resolved.
 
 ### Later

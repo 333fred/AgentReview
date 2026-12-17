@@ -23,3 +23,7 @@ Use the search box in the review browser to filter files by path, or select **Ov
 - For semantic colors on the checked-out C# side, put `roslyn-language-server` on `PATH` and choose **Trust checkout for C# highlighting**. Only enable this for checkouts you trust: Roslyn loads local projects, which can run code. Tokens are applied only to lines matching the committed source. Without Roslyn, the view uses Tree-sitter where available.
 
 Diffs remain readable without either tool. Highlighting runs after the diff opens, and unavailable highlighters are reported in the status bar.
+
+### Comments and reviews
+
+Pull request overviews and issues accept comments, edits and deletion of your own comments, and reactions. Issues can also be closed or reopened. In a diff, press `c` or use **Comments** to open the review comments pane for the current file. New comments target the cursor line or selection and can start a pending review, join one, or post immediately. Threads can be replied to and resolved there. Submit, approve, request changes on, or discard a pending review from the overview's review card. Commenting requires **All** iterations, since comments anchor to the PR head. GitHub only accepts line comments inside diff hunks, so comments on other lines become file comments that link to, or name, the lines.
