@@ -41,7 +41,25 @@ The unnamed register, `0`–`9` (deletes shift through `1`–`9`), `a`–`z` (up
 
 `/` and `?` translate Vim patterns to .NET regular expressions. Supported: magic and very magic (`\v`) syntax, `\c`
 and `\C`, `\<` `\>`, `\(` `\)` `\|`, `\{n,m}`, `\s` `\S` `\d` `\D` `\w` `\W` `\a` `\l` `\u` `\x`, character
-classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer.
+classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer. Patterns match within a line.
+
+## Command line
+
+`:` opens the command line, and so does `;` in Normal mode, as in the user's configuration (`,` and `;` still repeat
+`f`/`t` in other modes). A count gives a range (`3:` is `.,.+2`), and Visual mode gives `'<,'>`. Up and Down recall
+earlier commands that start with what's typed; Ctrl+U and Ctrl+W delete; Esc cancels.
+
+- Ranges: line numbers, `.`, `$`, `%`, marks (`'a`, `'<`, `'>`), `/pattern/` and `?pattern?`, `+n`/`-n` offsets, and
+  `,` or `;` between two addresses. A range alone goes to its last line.
+- `:s/pattern/replacement/flags [count]` with any punctuation delimiter, the `g`, `i`, `I`, `e`, and `n` flags, and an
+  empty pattern for the last search. Replacements take `&`, `\0`–`\9`, `~`, `\r` (and `\n`) for a line break, `\t`,
+  and `\u` `\l` `\U` `\L` `\E`. `:s` and `&` repeat the last substitute.
+- `:g/pattern/command` and `:v` (or `:g!`) run `:s`, `:d`, `:j`, `:normal`, or another command on each matching line, as one undo step. Lines an earlier run deleted are skipped.
+- `:d [x] [count]`, `:y [x] [count]`, `:j[!] [count]`, `:normal keys` (one undo step), `:noh`, `:u`, and `:red`.
+- `:set` with `ignorecase`, `smartcase`, `wrapscan`, `expandtab` (each with `no`, `inv`, `!`, and `?`), and
+  `shiftwidth` and `tabstop` (`=n`, `?`).
+- `:w`, `:q`, `:wq`, and `:x` belong to the surface and take no range. A comment composer sends on `:w` and closes on `:q`, which needs
+  `!` when the draft has text. Read-only documents report that they can't be written.
 
 ## Read-only documents
 
@@ -52,8 +70,8 @@ report that the text is read-only. Space, `za`, and Enter keep their fold and dr
 
 ## Comment composers
 
-Composers open in Insert mode. Ctrl+Enter or Ctrl+S submits, Ctrl+G inserts a suggested change, and Esc in Normal mode
-cancels the composer (or returns to the pane when it has nothing to cancel).
+Composers open in Insert mode. Ctrl+Enter, Ctrl+S, or `:w` submits, Ctrl+G inserts a suggested change, and Esc in
+Normal mode or `:q!` cancels the composer (or returns to the pane when it has nothing to cancel).
 
 ## Go to anything
 

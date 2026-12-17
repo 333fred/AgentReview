@@ -112,6 +112,16 @@ public sealed partial class DocumentSurfaceTests
             Click(await FindButton(content, "Edit"));
             var edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             Assert.AreEqual("Mine", edit.Text);
+            KeyInput.Send(edit, "<Esc>:q");
+            KeyInput.Send(edit, "<CR>");
+            edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
+            Assert.AreEqual("Mine", edit.Text, ":q keeps a draft with text open.");
+            KeyInput.Send(edit, ":q!<CR>");
+            await WaitFor(() => !content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
+            Assert.IsFalse(writes.Any(call => call.Is("updateIssueComment")), ":q! cancels without saving.");
+
+            Click(await FindButton(content, "Edit"));
+            edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             KeyInput.Send(edit, "<Esc><Esc>");
             await WaitFor(() => !content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
             Assert.IsFalse(writes.Any(call => call.Is("updateIssueComment")), "Esc in Normal mode cancels without saving.");

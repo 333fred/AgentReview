@@ -272,6 +272,13 @@ public sealed partial class VimEngine
             case "/" or "?":
                 BeginSearch(key == "/", count, null, register, command);
                 return Parse.Done;
+            case ":":
+            case ";" when Options.SemicolonOpensCommandLine:
+                BeginCommandLine(hasCount ? count == 1 ? "." : $".,.+{count - 1}" : "");
+                return Parse.Done;
+            case "&":
+                ExecuteCommandLine("s");
+                return Parse.Done;
             case "m":
                 if (index + 1 >= _keys.Count)
                     return Parse.NeedMore;
@@ -387,63 +394,63 @@ public sealed partial class VimEngine
         switch (op)
         {
             case 'y':
-            {
-                var value = RegisterValue(start, endExclusive, kind);
-                Store(register, value, delete: false);
-                if (kind != MotionKind.Linewise)
-                    MoveTo(start);
-                else if (start.Line != _cursor.Line)
-                    MoveTo(new(start.Line, ColumnForDisplay(start.Line, _preferredColumn)), keepPreferred: true);
-                return;
-            }
-
-            case 'd' or 'c':
-            {
-                var value = RegisterValue(start, endExclusive, kind);
-                Store(register, value, delete: true);
-                RecordChange(command);
-                var before = _cursor;
-                if (op == 'c')
                 {
-                    var change = Buffer.BeginChange(before);
-                    if (kind == MotionKind.Linewise)
-                    {
-                        var indent = Line(start.Line)[..VimText.FirstNonBlank(Line(start.Line))];
-                        Buffer.Replace(new(start.Line, 0), new(end.Line, Line(end.Line).Length), indent);
-                        _cursor = new(start.Line, indent.Length);
-                    }
-                    else
-                    {
-                        Buffer.Replace(start, endExclusive, "");
-                        _cursor = start;
-                    }
-
-                    EnterInsertMode(change, 1);
+                    var value = RegisterValue(start, endExclusive, kind);
+                    Store(register, value, delete: false);
+                    if (kind != MotionKind.Linewise)
+                        MoveTo(start);
+                    else if (start.Line != _cursor.Line)
+                        MoveTo(new(start.Line, ColumnForDisplay(start.Line, _preferredColumn)), keepPreferred: true);
                     return;
                 }
 
-                using (Buffer.BeginChange(before))
+            case 'd' or 'c':
                 {
-                    if (kind == MotionKind.Linewise)
+                    var value = RegisterValue(start, endExclusive, kind);
+                    Store(register, value, delete: true);
+                    RecordChange(command);
+                    var before = _cursor;
+                    if (op == 'c')
                     {
-                        DeleteLines(start.Line, end.Line);
-                        var line = Math.Min(start.Line, LastLine);
-                        if (toFirstNonBlank)
-                            MoveTo(new(line, VimText.FirstNonBlank(Line(line))));
+                        var change = Buffer.BeginChange(before);
+                        if (kind == MotionKind.Linewise)
+                        {
+                            var indent = Line(start.Line)[..VimText.FirstNonBlank(Line(start.Line))];
+                            ReplaceText(new(start.Line, 0), new(end.Line, Line(end.Line).Length), indent);
+                            _cursor = new(start.Line, indent.Length);
+                        }
                         else
-                            MoveTo(new(line, ColumnForDisplay(line, _preferredColumn)), keepPreferred: true);
+                        {
+                            ReplaceText(start, endExclusive, "");
+                            _cursor = start;
+                        }
+
+                        EnterInsertMode(change, 1);
+                        return;
                     }
-                    else
+
+                    using (Buffer.BeginChange(before))
                     {
-                        Buffer.Replace(start, endExclusive, "");
-                        MoveTo(start);
+                        if (kind == MotionKind.Linewise)
+                        {
+                            DeleteLines(start.Line, end.Line);
+                            var line = Math.Min(start.Line, LastLine);
+                            if (toFirstNonBlank)
+                                MoveTo(new(line, VimText.FirstNonBlank(Line(line))));
+                            else
+                                MoveTo(new(line, ColumnForDisplay(line, _preferredColumn)), keepPreferred: true);
+                        }
+                        else
+                        {
+                            ReplaceText(start, endExclusive, "");
+                            MoveTo(start);
+                        }
+
+                        Buffer.SetChangeCaret(_cursor);
                     }
 
-                    Buffer.SetChangeCaret(_cursor);
+                    return;
                 }
-
-                return;
-            }
 
             case '>' or '<':
                 RecordChange(command);
@@ -471,7 +478,7 @@ public sealed partial class VimEngine
                         _ => ToggleCaseText(text),
                     };
                     if (changed != text)
-                        Buffer.Replace(from, to, changed);
+                        ReplaceText(from, to, changed);
                     MoveTo(kind == MotionKind.Linewise ? new(start.Line, cursorStart ? _cursor.Column : start.Column) : start);
                     Buffer.SetChangeCaret(_cursor);
                 }
@@ -515,11 +522,11 @@ public sealed partial class VimEngine
     private void DeleteLines(int first, int last)
     {
         if (last < LastLine)
-            Buffer.Replace(new(first, 0), new(last + 1, 0), "");
+            ReplaceText(new(first, 0), new(last + 1, 0), "");
         else if (first > 0)
-            Buffer.Replace(new(first - 1, Line(first - 1).Length), new(last, Line(last).Length), "");
+            ReplaceText(new(first - 1, Line(first - 1).Length), new(last, Line(last).Length), "");
         else
-            Buffer.Replace(new(0, 0), new(last, Line(last).Length), "");
+            ReplaceText(new(0, 0), new(last, Line(last).Length), "");
     }
 
     private void Shift(int line, int levels)
@@ -537,7 +544,7 @@ public sealed partial class VimEngine
         var indent = Options.ExpandTab ? new string(' ', target)
             : new string('\t', target / Options.TabStop) + new string(' ', target % Options.TabStop);
         if (indent != text[..indentEnd])
-            Buffer.Replace(new(line, 0), new(line, indentEnd), indent);
+            ReplaceText(new(line, 0), new(line, indentEnd), indent);
     }
 
     private static string ToggleCaseText(string text)
@@ -574,7 +581,7 @@ public sealed partial class VimEngine
             var part = text[_cursor.Column..end];
             var toggled = ToggleCaseText(part);
             if (toggled != part)
-                Buffer.Replace(_cursor, _cursor with { Column = end }, toggled);
+                ReplaceText(_cursor, _cursor with { Column = end }, toggled);
             MoveTo(_cursor with { Column = Math.Min(end, VimText.LastGrapheme(CurrentLine)) });
             Buffer.SetChangeCaret(_cursor);
         }
@@ -616,7 +623,7 @@ public sealed partial class VimEngine
         RecordChange(command);
         using (Buffer.BeginChange(_cursor))
         {
-            Buffer.Replace(_cursor, _cursor with { Column = end }, replacement);
+            ReplaceText(_cursor, _cursor with { Column = end }, replacement);
             if (key == "<CR>")
                 MoveTo(new(_cursor.Line + 1, 0));
             else
@@ -656,7 +663,7 @@ public sealed partial class VimEngine
             var separator = spaces && trimmed.Length > 0 && current.Length > 0 && !current.EndsWith(' ')
                 && !current.EndsWith('\t') && !trimmed.StartsWith(')') ? " " : "";
             column = current.Length;
-            Buffer.Replace(new(first, current.Length), new(first + 1, next.Length - trimmed.Length), separator);
+            ReplaceText(new(first, current.Length), new(first + 1, next.Length - trimmed.Length), separator);
         }
 
         MoveTo(new(first, column));
@@ -665,6 +672,11 @@ public sealed partial class VimEngine
     {
         if (!RequireEditable())
             return Parse.Done;
+        if (_batchDepth > 0)
+        {
+            Host.ShowMessage("Undo isn't available inside :global or :normal.");
+            return Parse.Done;
+        }
 
         VimPosition? caret = null;
         var applied = 0;
@@ -791,12 +803,12 @@ public sealed partial class VimEngine
             if (after)
             {
                 first = _cursor.Line + 1;
-                Buffer.Replace(new(_cursor.Line, Line(_cursor.Line).Length), new(_cursor.Line, Line(_cursor.Line).Length), "\n" + repeated);
+                ReplaceText(new(_cursor.Line, Line(_cursor.Line).Length), new(_cursor.Line, Line(_cursor.Line).Length), "\n" + repeated);
             }
             else
             {
                 first = _cursor.Line;
-                Buffer.Replace(new(_cursor.Line, 0), new(_cursor.Line, 0), repeated + "\n");
+                ReplaceText(new(_cursor.Line, 0), new(_cursor.Line, 0), repeated + "\n");
             }
 
             if (moveAfter)
@@ -809,7 +821,7 @@ public sealed partial class VimEngine
         var inserted = string.Concat(Enumerable.Repeat(text, count));
         var line = CurrentLine;
         var at = after && line.Length > 0 ? _cursor with { Column = VimText.NextGrapheme(line, _cursor.Column) } : _cursor;
-        Buffer.Replace(at, at, inserted);
+        ReplaceText(at, at, inserted);
         var lines = inserted.Split('\n');
         var end = lines.Length == 1 ? at with { Column = at.Column + inserted.Length }
             : new VimPosition(at.Line + lines.Length - 1, lines[^1].Length);

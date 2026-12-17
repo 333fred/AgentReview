@@ -178,6 +178,7 @@ public static class VimRegex
 public sealed partial class VimEngine
 {
     private StringBuilder? _search;
+    private char _prompt = '/';
     private bool _searchForward = true;
     private string? _lastPattern;
     private bool _lastSearchForward = true;
@@ -186,8 +187,8 @@ public sealed partial class VimEngine
     private char? _searchRegister;
     private List<string>? _searchCommand;
 
-    /// <summary>The search being typed after / or ?, or null.</summary>
-    public string? CommandLine => _search is null ? null : (_searchForward ? "/" : "?") + _search;
+    /// <summary>The command line being typed after /, ?, or :, including that character, or null.</summary>
+    public string? CommandLine => _search is null ? null : _prompt + _search.ToString();
 
     /// <summary>The last search pattern, for highlighting; null after :noh-style clears.</summary>
     public Regex? SearchHighlight { get; private set; }
@@ -201,6 +202,9 @@ public sealed partial class VimEngine
     private void BeginSearch(bool forward, int count, char? op, char? register, List<string> command)
     {
         _search = new StringBuilder();
+        _prompt = forward ? '/' : '?';
+        _historyIndex = _searchHistory.Count;
+        _historyPrefix = null;
         _searchForward = forward;
         _searchCount = count;
         _searchOperator = op;
@@ -216,9 +220,37 @@ public sealed partial class VimEngine
             case "<Esc>" or "<C-c>":
                 _search = null;
                 break;
+            case "<CR>" when _prompt == ':':
+                _search = null;
+                if (search.Length > 0)
+                    Remember(_commandHistory, search.ToString());
+                ExecuteCommandLine(search.ToString());
+                return true;
+            case "<Up>" or "<Down>" or "<S-Up>" or "<S-Down>" or "<C-p>" or "<C-n>":
+                RecallHistory(key is "<Up>" or "<S-Up>" or "<C-p>" ? -1 : 1);
+                break;
+            case "<C-w>":
+                {
+                    var typed = search.ToString();
+                    var start = typed.Length;
+                    while (start > 0 && typed[start - 1] == ' ')
+                        start--;
+                    if (start > 0)
+                    {
+                        var word = VimText.IsKeyword(typed, start - 1);
+                        while (start > 0 && typed[start - 1] != ' ' && VimText.IsKeyword(typed, start - 1) == word)
+                            start--;
+                    }
+
+                    search.Remove(start, typed.Length - start);
+                    break;
+                }
+
             case "<CR>":
                 _search = null;
                 var pattern = search.Length == 0 ? _lastPattern : search.ToString();
+                if (search.Length > 0)
+                    Remember(_searchHistory, search.ToString());
                 if (pattern is null)
                 {
                     Host.ShowMessage("No previous search pattern.");

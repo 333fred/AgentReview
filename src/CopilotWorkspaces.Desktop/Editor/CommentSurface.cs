@@ -267,6 +267,27 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             else
                 FocusPane(box);
         };
+        // :w sends like Ctrl+S. :q closes like Esc, which discards the draft, so it needs ! when there's text.
+        box.CommandHandler = command =>
+        {
+            switch (command.Name)
+            {
+                case "write" or "wq" or "xit" when command.Argument.Length > 0:
+                    Report("A comment can't be written to a file. Use :w alone to send it.");
+                    return true;
+                case "write" or "wq" or "xit" when actions.Count > 0:
+                    _ = Submit(actions[0]);
+                    return true;
+                case "quit" when !command.Bang && !string.IsNullOrWhiteSpace(box.Text):
+                    Report("The draft has text. Use :q! to discard it, or :w to send it.");
+                    return true;
+                case "quit":
+                    box.EscapeInNormal?.Invoke();
+                    return true;
+                default:
+                    return false;
+            }
+        };
         var panel = new StackPanel { Classes = { "composer" }, Spacing = 8 };
         if (note is not null)
             panel.Children.Add(Muted(note, 12));

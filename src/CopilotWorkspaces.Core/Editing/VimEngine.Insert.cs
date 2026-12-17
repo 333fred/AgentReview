@@ -46,7 +46,7 @@ public sealed partial class VimEngine
 
     private void InsertRaw(string text)
     {
-        Buffer.Replace(_cursor, _cursor, text);
+        ReplaceText(_cursor, _cursor, text);
         var lines = text.Split('\n');
         _cursor = lines.Length == 1 ? _cursor with { Column = _cursor.Column + text.Length }
             : new VimPosition(_cursor.Line + lines.Length - 1, lines[^1].Length);
@@ -85,12 +85,12 @@ public sealed partial class VimEngine
         var indent = text[..VimText.FirstNonBlank(text)];
         if (below)
         {
-            Buffer.Replace(_cursor with { Column = text.Length }, _cursor with { Column = text.Length }, "\n" + indent);
+            ReplaceText(_cursor with { Column = text.Length }, _cursor with { Column = text.Length }, "\n" + indent);
             _cursor = new(_cursor.Line + 1, indent.Length);
         }
         else
         {
-            Buffer.Replace(_cursor with { Column = 0 }, _cursor with { Column = 0 }, indent + "\n");
+            ReplaceText(_cursor with { Column = 0 }, _cursor with { Column = 0 }, indent + "\n");
             _cursor = _cursor with { Column = indent.Length };
         }
 
@@ -157,14 +157,14 @@ public sealed partial class VimEngine
                 Record(false, key);
                 break;
             case "<Tab>":
-            {
-                var text = Options.ExpandTab
-                    ? new string(' ', Options.ShiftWidth - DisplayColumn(_cursor) % Options.ShiftWidth)
-                    : "\t";
-                InsertRaw(text);
-                Record(true, text);
-                break;
-            }
+                {
+                    var text = Options.ExpandTab
+                        ? new string(' ', Options.ShiftWidth - DisplayColumn(_cursor) % Options.ShiftWidth)
+                        : "\t";
+                    InsertRaw(text);
+                    Record(true, text);
+                    break;
+                }
 
             case "<C-w>":
                 DeleteBefore(word: true);
@@ -324,12 +324,12 @@ public sealed partial class VimEngine
         // A line holding only the indent this insert added loses it, as with 'autoindent'.
         if (_autoIndentLine == _cursor.Line && text.Trim().Length == 0)
         {
-            Buffer.Replace(_cursor with { Column = 0 }, _cursor with { Column = text.Length }, "\n" + indent);
+            ReplaceText(_cursor with { Column = 0 }, _cursor with { Column = text.Length }, "\n" + indent);
             _cursor = new(_cursor.Line + 1, indent.Length);
         }
         else
         {
-            Buffer.Replace(_cursor, _cursor with { Column = rest }, "\n" + indent);
+            ReplaceText(_cursor, _cursor with { Column = rest }, "\n" + indent);
             _cursor = new(_cursor.Line + 1, indent.Length);
         }
 
@@ -346,7 +346,7 @@ public sealed partial class VimEngine
             if (_cursor.Line == 0)
                 return;
             var previous = Line(_cursor.Line - 1);
-            Buffer.Replace(new(_cursor.Line - 1, previous.Length), _cursor, "");
+            ReplaceText(new(_cursor.Line - 1, previous.Length), _cursor, "");
             _cursor = new(_cursor.Line - 1, previous.Length);
         }
         else
@@ -367,7 +367,7 @@ public sealed partial class VimEngine
                 start = column;
             }
 
-            Buffer.Replace(_cursor with { Column = start }, _cursor, "");
+            ReplaceText(_cursor with { Column = start }, _cursor, "");
             _cursor = _cursor with { Column = start };
         }
 
@@ -378,9 +378,9 @@ public sealed partial class VimEngine
     {
         var text = CurrentLine;
         if (_cursor.Column < text.Length)
-            Buffer.Replace(_cursor, _cursor with { Column = VimText.NextGrapheme(text, _cursor.Column) }, "");
+            ReplaceText(_cursor, _cursor with { Column = VimText.NextGrapheme(text, _cursor.Column) }, "");
         else if (_cursor.Line < LastLine)
-            Buffer.Replace(_cursor, new(_cursor.Line + 1, 0), "");
+            ReplaceText(_cursor, new(_cursor.Line + 1, 0), "");
     }
 
     /// <summary>Ctrl+W and Ctrl+U: delete the word or the text before the cursor, stopping once at the insert start.</summary>
@@ -425,7 +425,7 @@ public sealed partial class VimEngine
             _stoppedAtInsertStart = true;
         }
 
-        Buffer.Replace(_cursor with { Column = start }, _cursor, "");
+        ReplaceText(_cursor with { Column = start }, _cursor, "");
         _cursor = _cursor with { Column = start };
         _preferredColumn = DisplayColumn(_cursor);
     }
@@ -444,7 +444,7 @@ public sealed partial class VimEngine
                     if (_openLinePrefix.Length > 0)
                     {
                         var end = CurrentLine.Length;
-                        Buffer.Replace(_cursor with { Column = end }, _cursor with { Column = end }, _openLinePrefix);
+                        ReplaceText(_cursor with { Column = end }, _cursor with { Column = end }, _openLinePrefix);
                         _cursor = new(_cursor.Line + 1, _openLinePrefix.Length - 1);
                     }
 
@@ -465,7 +465,7 @@ public sealed partial class VimEngine
 
         if (_autoIndentLine == _cursor.Line && CurrentLine.Trim().Length == 0 && CurrentLine.Length > 0)
         {
-            Buffer.Replace(_cursor with { Column = 0 }, _cursor with { Column = CurrentLine.Length }, "");
+            ReplaceText(_cursor with { Column = 0 }, _cursor with { Column = CurrentLine.Length }, "");
             _cursor = _cursor with { Column = 0 };
         }
 
@@ -540,14 +540,14 @@ public sealed partial class VimEngine
                 ExitVisual();
                 return Parse.Done;
             case "v" or "V":
-            {
-                var mode = key == "v" ? VimMode.Visual : VimMode.VisualLine;
-                if (Mode == mode)
-                    ExitVisual();
-                else
-                    Mode = mode;
-                return Parse.Done;
-            }
+                {
+                    var mode = key == "v" ? VimMode.Visual : VimMode.VisualLine;
+                    if (Mode == mode)
+                        ExitVisual();
+                    else
+                        Mode = mode;
+                    return Parse.Done;
+                }
 
             case "<C-v>":
                 Host.ShowMessage("Visual block mode isn't supported yet.");
@@ -587,49 +587,49 @@ public sealed partial class VimEngine
             case "p" or "P":
                 return VisualPut(register, keepRegister: key == "P", count, command);
             case "i" or "a":
-            {
-                if (index + 1 >= _keys.Count)
-                    return Parse.NeedMore;
-
-                // A word object on a selection that already extends forward adds the next words after it.
-                var extending = _keys[index + 1] is "w" or "W" && _cursor > _anchor;
-                var saved = _cursor;
-                if (extending)
                 {
-                    var text = CurrentLine;
-                    if (_cursor.Column + 1 < text.Length && VimText.NextGrapheme(text, _cursor.Column) < text.Length)
-                        _cursor = _cursor with { Column = VimText.NextGrapheme(text, _cursor.Column) };
-                    else if (_cursor.Line < LastLine)
-                        _cursor = new(_cursor.Line + 1, 0);
-                    else
+                    if (index + 1 >= _keys.Count)
+                        return Parse.NeedMore;
+
+                    // A word object on a selection that already extends forward adds the next words after it.
+                    var extending = _keys[index + 1] is "w" or "W" && _cursor > _anchor;
+                    var saved = _cursor;
+                    if (extending)
+                    {
+                        var text = CurrentLine;
+                        if (_cursor.Column + 1 < text.Length && VimText.NextGrapheme(text, _cursor.Column) < text.Length)
+                            _cursor = _cursor with { Column = VimText.NextGrapheme(text, _cursor.Column) };
+                        else if (_cursor.Line < LastLine)
+                            _cursor = new(_cursor.Line + 1, 0);
+                        else
+                            return Parse.Done;
+                    }
+
+                    var parsed = ParseTextObject(key, _keys[index + 1], count, out var result);
+                    if (parsed is not { } textObject)
+                    {
+                        _cursor = saved;
+                        return result == Parse.Invalid ? Parse.Invalid : Parse.Done;
+                    }
+
+                    if (extending)
+                    {
+                        _cursor = textObject.End;
+                        _preferredColumn = DisplayColumn(_cursor);
                         return Parse.Done;
-                }
-
-                var parsed = ParseTextObject(key, _keys[index + 1], count, out var result);
-                if (parsed is not { } textObject)
-                {
-                    _cursor = saved;
-                    return result == Parse.Invalid ? Parse.Invalid : Parse.Done;
-                }
-
-                if (extending)
-                {
-                    _cursor = textObject.End;
+                    }
+                    if (textObject.Kind == MotionKind.Exclusive && textObject.Start == textObject.End)
+                        return Parse.Done;
+                    if (_anchor == _cursor || textObject.Start < _anchor)
+                        _anchor = textObject.Start;
+                    _cursor = textObject.Kind == MotionKind.Linewise
+                        ? new(textObject.End.Line, Line(textObject.End.Line).Length == 0 ? 0 : VimText.LastGrapheme(Line(textObject.End.Line)))
+                        : textObject.End;
+                    if (textObject.Kind == MotionKind.Linewise && Mode == VimMode.Visual)
+                        Mode = VimMode.VisualLine;
                     _preferredColumn = DisplayColumn(_cursor);
                     return Parse.Done;
                 }
-                if (textObject.Kind == MotionKind.Exclusive && textObject.Start == textObject.End)
-                    return Parse.Done;
-                if (_anchor == _cursor || textObject.Start < _anchor)
-                    _anchor = textObject.Start;
-                _cursor = textObject.Kind == MotionKind.Linewise
-                    ? new(textObject.End.Line, Line(textObject.End.Line).Length == 0 ? 0 : VimText.LastGrapheme(Line(textObject.End.Line)))
-                    : textObject.End;
-                if (textObject.Kind == MotionKind.Linewise && Mode == VimMode.Visual)
-                    Mode = VimMode.VisualLine;
-                _preferredColumn = DisplayColumn(_cursor);
-                return Parse.Done;
-            }
 
             case "g":
                 if (index + 1 >= _keys.Count)
@@ -659,14 +659,18 @@ public sealed partial class VimEngine
             case "/" or "?":
                 BeginSearch(key == "/", count, null, register, command);
                 return Parse.Done;
-            case "$" or "<End>":
-            {
-                // In Visual mode, $ selects through the end of the line.
-                var line = Math.Min(LastLine, _cursor.Line + count - 1);
-                _cursor = new(line, Line(line).Length);
-                _preferredColumn = int.MaxValue;
+            case ":":
+                ExitVisual();
+                BeginCommandLine("'<,'>");
                 return Parse.Done;
-            }
+            case "$" or "<End>":
+                {
+                    // In Visual mode, $ selects through the end of the line.
+                    var line = Math.Min(LastLine, _cursor.Line + count - 1);
+                    _cursor = new(line, Line(line).Length);
+                    _preferredColumn = int.MaxValue;
+                    return Parse.Done;
+                }
         }
 
         var motionIndex = index;
@@ -783,7 +787,7 @@ public sealed partial class VimEngine
                 var replaced = new StringBuilder();
                 for (var i = 0; i < VimText.GraphemeCount(text[from..to]); i++)
                     replaced.Append(c);
-                Buffer.Replace(new(line, from), new(line, to), replaced.ToString());
+                ReplaceText(new(line, from), new(line, to), replaced.ToString());
             }
 
             MoveTo(kind == MotionKind.Linewise ? new(start.Line, 0) : start);
@@ -816,17 +820,17 @@ public sealed partial class VimEngine
                     : string.Concat(Enumerable.Repeat(value.Text, count));
                 if (kind == MotionKind.Linewise)
                 {
-                    Buffer.Replace(new(start.Line, 0), new(end.Line, Line(end.Line).Length), body);
+                    ReplaceText(new(start.Line, 0), new(end.Line, Line(end.Line).Length), body);
                     MoveTo(new(start.Line, VimText.FirstNonBlank(Line(start.Line))));
                 }
                 else if (value.Kind == VimRegisterKind.Linewise)
                 {
-                    Buffer.Replace(start, endExclusive, "\n" + body + "\n");
+                    ReplaceText(start, endExclusive, "\n" + body + "\n");
                     MoveTo(new(start.Line + 1, VimText.FirstNonBlank(Line(start.Line + 1))));
                 }
                 else
                 {
-                    Buffer.Replace(start, endExclusive, body);
+                    ReplaceText(start, endExclusive, body);
                     var lines = body.Split('\n');
                     MoveTo(lines.Length > 1 ? start
                         : start with { Column = Math.Max(start.Column, start.Column + body.Length - 1) });

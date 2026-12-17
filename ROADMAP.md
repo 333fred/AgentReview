@@ -136,7 +136,7 @@ Bindings follow the user's Neovim configuration:
   - Fuzzy matching that filters live as you type and stays fast on large workspaces. Typing never waits on the network or the file system; results stream in as sources finish.
   - Results on the left and a preview of the selected one on the right, like Snacks pickers: file contents at the matching line, rendered issues and pull requests, and the code around a symbol.
   - Follow-ups: symbols for languages beyond C#, syntax colors in code previews, recent files first in `,,`, and editable files once local editing lands.
-- [ ] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
+- [x] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
 - [ ] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
 - [ ] Performance gate for every step: p99 time from keystroke to rendered frame under 4 ms on a 10k-line file and a 50k-line diff, with no steady-state allocation per motion, measured under NativeAOT.
 - [ ] Revisit a Neovim-backed adapter for editable buffers only if dogfooding shows recurring editing gaps the engine can't close cheaply. Measure the interactive path first: `nvim_input` through the buffer event, with conversion and rope updates, under UI load.

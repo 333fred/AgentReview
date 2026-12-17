@@ -39,6 +39,75 @@ public sealed class VimEngineTests
     }
 
     [TestMethod]
+    public void CommandLineHandsUnknownCommandsToTheHost()
+    {
+        var host = new TestHost();
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("abc")), host,
+            new VimOptions { SemicolonOpensCommandLine = true });
+        Feed(engine, ";w");
+        Assert.AreEqual(":w", engine.CommandLine);
+        Feed(engine, "<CR>:wq!<CR>:frob<CR>");
+        CollectionAssert.AreEqual(new[] { new VimCommand("write", false, ""), new VimCommand("wq", true, "") }, host.Commands);
+        Assert.AreEqual("Not an editor command: frob", host.Messages[^1]);
+
+        // Up recalls earlier commands that start with what's typed.
+        Feed(engine, ":w<Up>");
+        Assert.AreEqual(":wq!", engine.CommandLine);
+        Feed(engine, "<Up>");
+        Assert.AreEqual(":w", engine.CommandLine);
+        Feed(engine, "<Esc>");
+        Assert.IsNull(engine.CommandLine);
+    }
+
+    [TestMethod]
+    public void CommandLineRejectsWhatItCantDoSafely()
+    {
+        var host = new TestHost();
+        var document = new VersionedDocument("a\nb\nc\nx");
+        var engine = new VimEngine(new VimDocumentBuffer(document), host);
+        engine.ExecuteCommandLine("2147483648");
+        Assert.AreEqual("Invalid range.", host.Messages[^1]);
+        engine.ExecuteCommandLine("3d 2147483647");
+        Assert.AreEqual("a\nb", document.Text, "A huge count deletes to the end.");
+
+        engine.ExecuteCommandLine("1,2w");
+        engine.ExecuteCommandLine("g/a/w");
+        Assert.IsEmpty(host.Commands, "Writes act on the whole text, never a range or a :global line.");
+
+        engine.ExecuteCommandLine("g/a/normal u");
+        Assert.AreEqual("Undo isn't available inside :global or :normal.", host.Messages[^1]);
+        Assert.AreEqual("a\nb", document.Text);
+    }
+
+    [TestMethod]
+    public void SetChangesOptions()
+    {
+        var host = new TestHost();
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("Abc")), host);
+        engine.ExecuteCommandLine("set ic sw=2 noet");
+        Assert.IsTrue(engine.Options.IgnoreCase);
+        Assert.AreEqual(2, engine.Options.ShiftWidth);
+        Assert.IsFalse(engine.Options.ExpandTab);
+        engine.ExecuteCommandLine("set invic ts?");
+        Assert.IsFalse(engine.Options.IgnoreCase);
+        Assert.AreEqual("tabstop=4", host.Messages[^1]);
+        engine.ExecuteCommandLine("set bogus");
+        Assert.AreEqual("Unknown option: bogus", host.Messages[^1]);
+    }
+
+    [TestMethod]
+    public void ReadOnlyBuffersRefuseSubstitutesButCountMatches()
+    {
+        var host = new TestHost();
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("aa\na"), isReadOnly: true), host);
+        engine.ExecuteCommandLine("%s/a/b/g");
+        Assert.AreEqual("aa\na", ((VimDocumentBuffer)engine.Buffer).Document.Text);
+        Assert.AreEqual("This text is read-only.", host.Messages[^1]);
+        engine.ExecuteCommandLine("%s/a//gn");
+        Assert.AreEqual("3 matches on 2 lines", host.Messages[^1]);
+    }
+
+    [TestMethod]
     public void ClipboardRegistersUseTheHost()
     {
         var host = new TestHost { Clipboard = "pasted" };
@@ -324,5 +393,15 @@ public sealed class VimEngineTests
         }
 
         public void ShowMessage(string message) => Messages.Add(message);
+
+        public List<VimCommand> Commands { get; } = [];
+
+        public bool RunCommand(VimCommand command)
+        {
+            if (command.Name is not ("write" or "wq"))
+                return false;
+            Commands.Add(command);
+            return true;
+        }
     }
 }

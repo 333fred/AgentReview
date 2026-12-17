@@ -205,6 +205,34 @@ public sealed partial class VimEngine
 
     private void Fail() => _keys.Clear();
 
+    // Line numbers that :global and :normal still have to visit, kept pointing at the same lines as edits happen.
+    private readonly List<List<int>> _trackedLines = [];
+
+    /// <summary>Edits the buffer, moving tracked line numbers past the change and dropping the ones it deletes.</summary>
+    private void ReplaceText(VimPosition start, VimPosition end, string text)
+    {
+        Buffer.Replace(start, end, text);
+        if (_trackedLines.Count == 0)
+            return;
+
+        var added = text.Count(c => c == '\n');
+        // Whole lines replaced (or lines inserted before a line) delete the lines in the range; an edit that starts
+        // mid-line keeps its first line and deletes the lines it joins into it.
+        var wholeLines = start.Column == 0 && end.Column == 0 && (end.Line > start.Line || text.EndsWith('\n'));
+        var firstDeleted = wholeLines ? start.Line : start.Line + 1;
+        var removed = end.Line - start.Line;
+        foreach (var lines in _trackedLines)
+        {
+            for (var i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i];
+                if (line < firstDeleted)
+                    continue;
+                lines[i] = line < end.Line + (wholeLines ? 0 : 1) ? -1 : line + added - removed;
+            }
+        }
+    }
+
     // Registers ------------------------------------------------------------------------------------------------
 
     private static bool IsRegisterName(string key) => key.Length == 1 && (char.IsAsciiLetterOrDigit(key[0]) || key[0] is '"' or '-' or '_' or '+' or '*' or '.' or '/' or ':');

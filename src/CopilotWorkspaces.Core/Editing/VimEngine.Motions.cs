@@ -44,16 +44,16 @@ public sealed partial class VimEngine
             case "^":
                 return new Motion(_cursor with { Column = VimText.FirstNonBlank(CurrentLine) }, MotionKind.Exclusive);
             case "$" or "<End>":
-            {
-                var line = Math.Min(LastLine, _cursor.Line + count - 1);
-                if (_cursor.Line + count - 1 > LastLine)
-                    return null;
-                var text = Line(line);
-                // With an operator, $ reaches the end of the last line without taking its line break.
-                return pending
-                    ? new Motion(new(line, text.Length), MotionKind.Exclusive, KeepColumn: true)
-                    : new Motion(new(line, VimText.LastGrapheme(text)), MotionKind.Inclusive, KeepColumn: true);
-            }
+                {
+                    var line = Math.Min(LastLine, _cursor.Line + count - 1);
+                    if (_cursor.Line + count - 1 > LastLine)
+                        return null;
+                    var text = Line(line);
+                    // With an operator, $ reaches the end of the last line without taking its line break.
+                    return pending
+                        ? new Motion(new(line, text.Length), MotionKind.Exclusive, KeepColumn: true)
+                        : new Motion(new(line, VimText.LastGrapheme(text)), MotionKind.Inclusive, KeepColumn: true);
+                }
             case "|":
                 return new Motion(_cursor with { Column = ColumnForDisplay(_cursor.Line, count - 1) }, MotionKind.Exclusive);
             case "w" or "W":
@@ -95,11 +95,11 @@ public sealed partial class VimEngine
             case "L":
                 return LineStartJump(Math.Max(Host.VisibleLines.First, Math.Min(LastLine, Host.VisibleLines.Last) - count + 1));
             case "M":
-            {
-                var (first, bottom) = Host.VisibleLines;
-                bottom = Math.Min(LastLine, bottom);
-                return LineStartJump(Math.Max(0, first) + (bottom - Math.Max(0, first)) / 2);
-            }
+                {
+                    var (first, bottom) = Host.VisibleLines;
+                    bottom = Math.Min(LastLine, bottom);
+                    return LineStartJump(Math.Max(0, first) + (bottom - Math.Max(0, first)) / 2);
+                }
             case "n" or "N":
                 return SearchAgain(key == "N", count);
             case "*" or "#":
@@ -136,16 +136,16 @@ public sealed partial class VimEngine
                     case "E":
                         return WordEndBackward(count, bigWord: true);
                     case "_":
-                    {
-                        var line = _cursor.Line + count - 1;
-                        if (line > LastLine)
-                            return null;
-                        var text = Line(line);
-                        var column = text.Length;
-                        while (column > 0 && text[column - 1] is ' ' or '\t')
-                            column--;
-                        return new Motion(new(line, Math.Max(0, VimText.PreviousGrapheme(text, column))), MotionKind.Inclusive);
-                    }
+                        {
+                            var line = _cursor.Line + count - 1;
+                            if (line > LastLine)
+                                return null;
+                            var text = Line(line);
+                            var column = text.Length;
+                            while (column > 0 && text[column - 1] is ' ' or '\t')
+                                column--;
+                            return new Motion(new(line, Math.Max(0, VimText.PreviousGrapheme(text, column))), MotionKind.Inclusive);
+                        }
                     case "j" or "<Down>":
                         return DisplayVertical(count);
                     case "k" or "<Up>":

@@ -76,6 +76,9 @@ public interface IVimHost
     void ScrollTo(int line, VimScrollAnchor anchor)
     {
     }
+
+    /// <summary>Runs an ex command the engine doesn't implement, such as <c>:w</c>; false reports it as unknown.</summary>
+    bool RunCommand(VimCommand command) => false;
 }
 
 public enum VimScrollAnchor
@@ -94,6 +97,9 @@ public sealed class VimOptions
     public bool IgnoreCase { get; set; }
     public bool SmartCase { get; set; }
     public bool WrapScan { get; set; } = true;
+
+    /// <summary>Normal-mode <c>;</c> opens the command line, as the user's Neovim configuration maps it.</summary>
+    public bool SemicolonOpensCommandLine { get; set; }
 
     /// <summary>Yanks, deletes, and puts without a register use the system clipboard too, like <c>clipboard=unnamedplus</c>.</summary>
     public bool UseSystemClipboard { get; set; }

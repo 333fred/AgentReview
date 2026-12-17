@@ -1859,3 +1859,353 @@ keys: yyjV2p
 |█a
 |a
 |c
+
+=== ex substitute the first match on the line
+keys: :s/b/X/<CR>
+|a█bcb
+--- n v ""
+|█aXcb
+
+=== ex substitute every match with g
+keys: :s/b/X/g<CR>
+|a█bcb
+--- n v ""
+|█aXcX
+
+=== ex substitute over the whole buffer leaves the cursor on the last change
+keys: :%s/o/0/g<CR>
+|█foo
+|bar
+|    boo
+|baz
+--- n v ""
+|f00
+|bar
+|    █b00
+|baz
+
+=== ex substitute over a numeric range
+keys: :2,3s/a/b/<CR>
+|█a
+|a
+|a
+|a
+--- n v ""
+|a
+|b
+|█b
+|a
+
+=== ex substitute swaps groups
+keys: :s/\(\w\+\) \(\w\+\)/\2 \1/<CR>
+|█hello world
+--- n v ""
+|█world hello
+
+=== ex substitute ampersand repeats the match
+keys: :s/x/&&/<CR>
+|a█xb
+--- n v ""
+|█axxb
+
+=== ex substitute backslash r splits the line
+keys: :s/,/\r/g<CR>
+|█a,b,c
+--- n v ""
+|a
+|b
+|█c
+
+=== ex substitute case modifiers
+keys: :s/\w\+/\u&/g<CR>
+|█one two
+--- n v ""
+|█One Two
+
+=== ex substitute uppercase span
+keys: :s/b\w*/\U&\E!/<CR>
+|█abc bcd
+--- n v ""
+|█aBC! bcd
+
+=== ex substitute over a Visual selection
+keys: Vj:s/a/b/<CR>
+|█a1
+|a2
+|a3
+--- n v ""
+|b1
+|█b2
+|a3
+
+=== ex substitute with an empty pattern uses the last search
+keys: /b<CR>:s//X/<CR>
+|█abcb
+--- n v ""
+|█aXcb
+
+=== ex substitute with another delimiter
+keys: :s#/#-#g<CR>
+|█a/b/c
+--- n v ""
+|█a-b-c
+
+=== ex substitute e flag ignores a missing pattern
+keys: :s/q/z/e<CR>
+|a█bc
+--- n v ""
+|a█bc
+
+=== ex substitute then ampersand repeats on another line
+keys: :s/a/b/<CR>j&
+|█aa
+|aa
+--- n v ""
+|ba
+|█ba
+
+=== ex substitute is one undo step
+keys: :%s/a/b/g<CR>u
+|xa
+|█aa
+--- n v ""
+|xa
+|█aa
+
+=== ex global delete
+keys: :g/x/d<CR>
+|█ax
+|b
+|cx
+|d
+--- n V "cx\n"
+|b
+|█d
+
+=== ex vglobal delete
+keys: :v/x/d<CR>
+|█ax
+|b
+|cx
+|d
+--- n V "d\n"
+|ax
+|█cx
+
+=== ex global substitute
+keys: :g/a/s/b/c/<CR>
+|█ab
+|b
+|ab
+--- n v ""
+|ac
+|b
+|█ac
+
+=== ex global normal appends
+keys: :g/a/normal Ax<CR>
+|█a
+|b
+|a
+--- n v ""
+|ax
+|b
+|a█x
+
+=== ex normal over every line
+keys: :%norm A;<CR>
+|█a
+|  b
+--- n v ""
+|a;
+|  b█;
+
+=== ex delete one line
+keys: :2d<CR>
+|█a
+|b
+|c
+--- n V "b\n"
+|a
+|█c
+
+=== ex delete a range
+keys: :2,3d<CR>
+|█a
+|b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== ex delete the last line
+keys: :$d<CR>
+|█a
+|b
+|c
+--- n V "c\n"
+|a
+|█b
+
+=== ex delete with a count
+keys: :d 2<CR>
+|a
+|█b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== ex delete from a mark
+keys: majj:'a,.d<CR>
+|█a
+|b
+|c
+|d
+--- n V "a\nb\nc\n"
+|█d
+
+=== ex delete with a semicolon range
+keys: :2;+1d<CR>
+|█a
+|b
+|c
+|d
+--- n V "b\nc\n"
+|a
+|█d
+
+=== ex delete at a search address
+keys: :/c/d<CR>
+|█a
+|b
+|c
+|d
+--- n V "c\n"
+|a
+|b
+|█d
+
+=== ex yank into a register
+keys: :.,+1y<CR>
+|█a
+|b
+|c
+--- n V "a\nb\n"
+|█a
+|b
+|c
+
+=== ex line number jumps to its first non-blank
+keys: :3<CR>
+|█a
+|b
+|    c
+--- n v ""
+|a
+|b
+|█    c
+
+=== ex relative line number
+keys: :+2<CR>
+|█a
+|b
+|c
+--- n v ""
+|a
+|b
+|█c
+
+=== ex last line
+keys: :$<CR>
+|█a
+|b
+|  c
+--- n v ""
+|a
+|b
+|█  c
+
+=== ex undo
+keys: x:u<CR>
+|█abc
+--- n v "a"
+|█abc
+
+=== ex count prefixes a range
+keys: 2:d<CR>
+|█a
+|b
+|c
+--- n V "a\nb\n"
+|█c
+
+=== ex backspace on an empty command line cancels
+keys: :<BS>x
+|█abc
+--- n v "a"
+|█bc
+
+=== ex ranged normal skips lines an earlier run deleted
+keys: :1,3normal 3dd<CR>
+|█a
+|b
+|c
+|d
+--- n V "a\nb\nc\n"
+|█d
+
+=== ex global tracks lines through deletes below the match
+keys: :g/x/+1d<CR>
+|█x
+|x
+|tail
+|keep
+--- n V "x\n"
+|x
+|█tail
+|keep
+
+=== ex global join
+keys: :g/a/j<CR>
+|█a
+|1
+|a
+|2
+--- n v ""
+|a 1
+|█a 2
+
+=== ex substitute with bang as the delimiter
+keys: :s!a!b!<CR>
+|█aa
+--- n v ""
+|█ba
+
+=== ex substitute skips an empty match after a match
+keys: :s/a*/z/g<CR>
+|█aax
+--- n v ""
+|█zx
+
+=== ex substitute empty matches between characters
+keys: :s/x*/-/g<CR>
+|█abc
+--- n v ""
+|█-a-b-c
+
+=== ex substitute end of line pattern after a match
+keys: :s/a\|$/X/g<CR>
+|█ab
+--- n v ""
+|█XbX
+
+=== ex normal is one undo step
+keys: :normal xj0x<CR>u
+|█ab
+|cd
+--- n v "c"
+|█ab
+|cd

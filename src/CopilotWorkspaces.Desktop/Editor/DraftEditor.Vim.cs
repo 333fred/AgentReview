@@ -36,6 +36,9 @@ public sealed partial class DraftEditor : IKeySink
     /// <summary>Handles Esc in Normal mode with nothing pending, such as by closing a composer.</summary>
     public Action? EscapeInNormal { get; set; }
 
+    /// <summary>Runs ex commands the engine leaves to its host, such as <c>:w</c> and <c>:q</c>; false reports them as unknown.</summary>
+    public Func<VimCommand, bool>? CommandHandler { get; set; }
+
     /// <summary>Sees each key before the engine, even mid-command, and returns true for keys it handled, such as submit shortcuts.</summary>
     public Func<string, bool>? KeyOverride { get; set; }
 
@@ -52,7 +55,8 @@ public sealed partial class DraftEditor : IKeySink
     private void InitializeVim()
     {
         _vimBuffer = new VimDocumentBuffer(Document);
-        _vim = new VimEngine(_vimBuffer, new VimHost(this), new VimOptions { UseSystemClipboard = true });
+        _vim = new VimEngine(_vimBuffer, new VimHost(this),
+            new VimOptions { UseSystemClipboard = true, SemicolonOpensCommandLine = true });
         _vim.StateChanged += SyncFromEngine;
         // Drafts open ready for typing, like Neovim's comment buffers with startinsert.
         _vim.StartInsertMode();
@@ -99,7 +103,7 @@ public sealed partial class DraftEditor : IKeySink
         }
 
         // The key's text input, which follows the key press, was part of the command.
-        if (handled && (key.Length == 1 || key is "<Space>" or "<lt>"))
+        if (handled && (!key.StartsWith('<') || key is "<Space>" or "<lt>"))
             _swallowText = key switch { "<Space>" => " ", "<lt>" => "<", _ => key };
         SyncFromEngine();
         return handled;
@@ -339,6 +343,8 @@ public sealed partial class DraftEditor : IKeySink
         }
 
         public void ShowMessage(string message) => owner.StatusChanged?.Invoke(message);
+
+        public bool RunCommand(VimCommand command) => owner.CommandHandler?.Invoke(command) ?? false;
 
         public VimPosition? MoveByDisplayLines(VimPosition from, int lines, int preferredColumn) =>
             owner.MoveByDisplayLines(from, lines, preferredColumn);

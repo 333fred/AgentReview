@@ -21,6 +21,9 @@ public sealed partial class DocumentSurface : IKeySink
     private bool _engineStale = true;
     private int _engineDepth;
     private int _readSide = 1;
+    private string? _shownCommandLine;
+    private string? _swallowText;
+    private bool _commandLineReported;
     private Position _caret;
     private int _caretColumn;
 
@@ -28,6 +31,9 @@ public sealed partial class DocumentSurface : IKeySink
     private readonly record struct LineRef(int Block, int Row, int Offset, int Length);
 
     internal VimEngine Vim => _vim ??= CreateEngine();
+
+    /// <summary>Runs ex commands the engine leaves to its host, such as <c>:w</c>; false reports them as unknown.</summary>
+    public Func<VimCommand, bool>? CommandHandler { get; set; }
 
     bool IKeySink.IsKeySinkActive => HasRows;
 
@@ -41,7 +47,8 @@ public sealed partial class DocumentSurface : IKeySink
 
     private VimEngine CreateEngine()
     {
-        var engine = new VimEngine(new SurfaceBuffer(this), new SurfaceHost(this), new VimOptions { UseSystemClipboard = true });
+        var engine = new VimEngine(new SurfaceBuffer(this), new SurfaceHost(this),
+            new VimOptions { UseSystemClipboard = true, SemicolonOpensCommandLine = true });
         engine.StateChanged += () =>
         {
             if (_engineDepth > 0)
@@ -78,8 +85,45 @@ public sealed partial class DocumentSurface : IKeySink
             _engineDepth--;
         }
 
+        // A typed character's text input follows its key press; the key already went to the command line.
+        _swallowText = handled && engine.CommandLine is not null && (!key.StartsWith('<') || key is "<Space>" or "<lt>")
+            ? key switch { "<Space>" => " ", "<lt>" => "<", _ => key }
+            : null;
         SyncFromEngine();
+        ShowCommandLine();
         return handled;
+    }
+
+    /// <summary>Text from an input method or a layout without key symbols goes to an open command line.</summary>
+    protected override void OnTextInput(Avalonia.Input.TextInputEventArgs e)
+    {
+        var swallow = _swallowText;
+        _swallowText = null;
+        if (_vim?.CommandLine is not null && e.Text is { Length: > 0 } text && text != swallow)
+        {
+            _vim.InsertText(text);
+            ShowCommandLine();
+            e.Handled = true;
+        }
+
+        base.OnTextInput(e);
+    }
+
+    /// <summary>Shows a / ? or : command line in the status bar while it's typed, as Vim's last line does.</summary>
+    private void ShowCommandLine()
+    {
+        var line = _vim?.CommandLine;
+        if (line == _shownCommandLine)
+            return;
+
+        var started = _shownCommandLine is null;
+        _shownCommandLine = line;
+        if (started)
+            _commandLineReported = false;
+        if (line is not null)
+            StatusChanged?.Invoke(line);
+        else if (!_commandLineReported)
+            StatusChanged?.Invoke("");
     }
 
     private void EnsureEngine()
@@ -509,7 +553,21 @@ public sealed partial class DocumentSurface : IKeySink
 
         public void ReadClipboard(Action<string?> received) => received(null);
 
-        public void ShowMessage(string message) => owner.StatusChanged?.Invoke(message);
+        public void ShowMessage(string message)
+        {
+            owner._commandLineReported = true;
+            owner.StatusChanged?.Invoke(message);
+        }
+
+        public bool RunCommand(VimCommand command)
+        {
+            if (owner.CommandHandler?.Invoke(command) == true)
+                return true;
+            if (command.Name is not ("write" or "wq" or "xit"))
+                return false;
+            ShowMessage("This text is read-only.");
+            return true;
+        }
 
         public (int First, int Last) VisibleLines => owner.VisibleLines();
 

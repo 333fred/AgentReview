@@ -92,6 +92,19 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("This text is read-only.", messages[^1]);
             Assert.AreEqual("old text", diff.Lines[0].Left);
 
+            KeyInput.Send(surface, "<Esc>;2<CR>0ve");
+            Assert.AreEqual("gamma", surface.GetSelectedText(), "; opens the command line, where a number goes to that line.");
+            KeyInput.Send(surface, "<Esc>:w");
+            Assert.AreEqual(":w", messages[^1], "The command line shows in the status bar as it's typed.");
+            KeyInput.Send(surface, "<CR>");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            KeyInput.Send(surface, ":g/a/d<CR>");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            KeyInput.Send(surface, ":frob<CR>");
+            Assert.AreEqual("Not an editor command: frob", messages[^1]);
+            KeyInput.Send(surface, ":noh<Esc>");
+            Assert.AreEqual("", messages[^1], "Cancelling clears the command line.");
+
             surface.SetBlocks([new DiffBlock("empty.cs", [])]);
             KeyInput.Send(surface, "vl<C-c>");
             Assert.AreEqual("No", surface.GetSelectedText(), "An empty diff's message is a line like any other.");
