@@ -295,15 +295,39 @@ public sealed partial class ReviewService(RunCommand run)
         }
     }
 
-    public async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
-        ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
+    /// <summary>
+    /// Loads a pull request's patch from GitHub. GitHub refuses patches of more than 300 files, so those come from
+    /// comparing its base and head instead, which is the same three-dot diff without that limit.
+    /// </summary>
+    public Task<IReadOnlyList<DiffRow>> LoadDiffAsync(ReviewWorkspace workspace, int number, CancellationToken cancellationToken) =>
+        LoadDiffAsync(workspace, number, null, cancellationToken);
+
+    internal async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
+        ReviewWorkspace workspace, int number, PullRequestDetails? details, CancellationToken cancellationToken)
     {
-        var diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["pr", "diff", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--color", "never"],
-            cancellationToken).ConfigureAwait(false);
+        string diff;
+        try
+        {
+            diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+                ["pr", "diff", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--color", "never"],
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (error is not GitHubAuthException && IsTooLarge(error.Message))
+        {
+            details ??= await LoadPullRequestDetailsAsync(workspace, number, cancellationToken).ConfigureAwait(false);
+            var slash = workspace.Repository.IndexOf('/');
+            diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+                ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
+                    $"repos/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
+                cancellationToken).ConfigureAwait(false);
+        }
 
         cancellationToken.ThrowIfCancellationRequested();
         return DiffProjection.Parse(diff, cancellationToken);
+
+        static bool IsTooLarge(string message) =>
+            message.Contains("too_large", StringComparison.Ordinal)
+            || message.Contains("diff exceeded the maximum", StringComparison.OrdinalIgnoreCase);
     }
 
     internal async Task<PullRequestDetails> LoadPullRequestDetailsAsync(
@@ -330,7 +354,7 @@ public sealed partial class ReviewService(RunCommand run)
         string? notice = null;
         if (!workspace.HasCheckout)
         {
-            return new(await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false),
+            return new(await LoadDiffAsync(workspace, number, details, cancellationToken).ConfigureAwait(false),
                 details.Head, null, false, null);
         }
 
@@ -368,7 +392,7 @@ public sealed partial class ReviewService(RunCommand run)
             notice = $"Using the GitHub patch because the local diff is unavailable: {error.Message}";
         }
 
-        var rows = await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false);
+        var rows = await LoadDiffAsync(workspace, number, details, cancellationToken).ConfigureAwait(false);
         return new(rows, details.Head, checkout is { IsLocal: true } ? checkout.Path : null, false,
             notice ?? (checkout is { IsLocal: false } ? checkout.Describe(details.Head) : null))
         {

@@ -292,6 +292,32 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task PatchesGitHubRefusesAsTooLargeComeFromComparingBaseAndHead()
+    {
+        var calls = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            calls.Add(string.Join(' ', args));
+            return args switch
+            {
+                ["pr", "diff", ..] => throw new CommandException(
+                    "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300). "
+                    + "Consider using 'List pull requests files' API or locally cloning the repository instead.\nPullRequest.diff too_large"),
+                ["pr", "view", ..] => Task.FromResult($$"""{"baseRefOid":"{{new string('b', 40)}}","headRefOid":"{{new string('a', 40)}}"}"""),
+                ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var path]
+                    when path == $"repos/org/main/compare/{new string('b', 40)}...{new string('a', 40)}" =>
+                    Task.FromResult("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            };
+        });
+
+        var rows = await service.LoadDiffAsync(new("checkout", "origin", "github.com/org/main", [], []), 42, TestContext.CancellationToken);
+        CollectionAssert.AreEqual(new[] { DiffKind.Header, DiffKind.Header, DiffKind.Header, DiffKind.Header, DiffKind.Removed, DiffKind.Added },
+            rows.Select(row => row.Kind).ToArray());
+        Assert.HasCount(3, calls);
+    }
+
+    [TestMethod]
     [DataRow(true, true)]
     [DataRow(false, true)]
     [DataRow(true, false)]
