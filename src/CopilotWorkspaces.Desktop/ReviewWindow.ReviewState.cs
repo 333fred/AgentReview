@@ -149,7 +149,16 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Toggles the selected file, or every changed file under the selected folder.</summary>
-    private bool ToggleViewedFromKey() => ToggleViewed(ReviewFiles.SelectedItem as ReviewBrowserItem);
+    private bool ToggleViewedFromKey()
+    {
+        if (ReviewFiles.SelectedItem is ReviewBrowserItem { IsOverview: true })
+        {
+            Status.Text = "Select a file or folder to mark it viewed.";
+            return true;
+        }
+
+        return ToggleViewed(ReviewFiles.SelectedItem as ReviewBrowserItem);
+    }
 
     /// <summary>Toggles <paramref name="selected"/>, or every changed file under it when it's a folder.</summary>
     private bool ToggleViewed(ReviewBrowserItem? selected)

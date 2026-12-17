@@ -101,21 +101,22 @@ public partial class ReviewWindow
     private async void AllIterationsToggled(object? sender, RoutedEventArgs args)
     {
         if (_shownReview is { } document)
-        {
-            document.SelectedIterations.Clear();
-            document.IterationAnchor = null;
-            await SelectIterationsAsync(document);
-        }
+            await SelectIterationsAsync(document, []);
     }
 
     private async void SinceReviewClicked(object? sender, RoutedEventArgs args)
     {
-        if (_shownReview is not { } document || document.ReviewIterations.Count == 0)
-            return;
+        if (_shownReview is { ReviewIterations.Count: > 0 } document)
+            await SelectIterationsAsync(document, document.ReviewIterations);
+    }
+
+    /// <summary>Selects exactly <paramref name="iterations"/>, or the whole pull request when empty.</summary>
+    private Task SelectIterationsAsync(ReviewDocument document, IEnumerable<int> iterations)
+    {
         document.IterationAnchor = null;
         document.SelectedIterations.Clear();
-        document.SelectedIterations.UnionWith(document.ReviewIterations);
-        await ApplyIterationSelectionAsync(document);
+        document.SelectedIterations.UnionWith(iterations);
+        return ApplyIterationSelectionAsync(document);
     }
 
     private async Task ToggleIterationAsync(int number, bool extend)

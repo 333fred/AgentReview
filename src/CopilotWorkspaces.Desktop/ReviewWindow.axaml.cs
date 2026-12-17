@@ -721,6 +721,7 @@ public sealed partial class ReviewWindow : Window
                 block.SetView(_diffView);
             }
 
+            Diff.IsReadOnly = document.IsReadOnly;
             Diff.SetBlocks(blocks);
             Diff.FocusFirstChange();
             _ = AttachEditableFileAsync(document, document.ActivePage);
@@ -936,6 +937,9 @@ public sealed partial class ReviewWindow : Window
         private ReviewFileSet? _current;
         public ReviewBrowserItem[] Files => Current.Files;
         public bool ShowAllFiles { get; set; }
+
+        /// <summary>Keeps the review's checkout files from being edited (`\rt`).</summary>
+        public bool IsReadOnly { get; set; }
         public IReadOnlyList<string>? AllPaths { get; set; }
         public bool AllPathsTruncated { get; set; }
         public ReviewBrowserItem[]? AllFiles => AllPaths is null ? null

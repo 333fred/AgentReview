@@ -1854,6 +1854,12 @@ public sealed partial class DocumentSurfaceTests
                 {
                     surface.Focus();
                     Assert.AreSame(code, surface.EditableFile);
+                    surface.IsReadOnly = true;
+                    Assert.IsNull(surface.EditableFile);
+                    KeyInput.Send(surface, "x");
+                    Assert.AreEqual("one\ntwo\nTHREE", code.Document.Text, "A read-only review can't edit its files.");
+                    surface.IsReadOnly = false;
+                    Assert.AreSame(code, surface.EditableFile);
                     KeyInput.Send(surface, "jdd");
                     Assert.AreEqual("one\nTHREE", code.Document.Text, "j skips the row that only shows the base, as in Vim's diff mode.");
                     Assert.IsTrue(code.IsDirty);

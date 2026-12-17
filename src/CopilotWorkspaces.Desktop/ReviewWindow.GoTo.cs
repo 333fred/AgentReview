@@ -570,6 +570,7 @@ public sealed partial class ReviewWindow
         DiffTitle.Text = file.Path;
         UpdateFileTitle();
         ShowDocument(chat: false);
+        Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
         Status.Text = notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed

@@ -47,14 +47,30 @@ public sealed partial class DocumentSurface : IKeySink
 
     /// <summary>The checkout file being edited: the only block, when it's editable and shown in full.</summary>
     internal CodeBlock? EditableCode =>
-        _blocks is [CodeBlock { IsEditable: true, IsCollapsed: false, MaximumRows: int.MaxValue } code] ? code : null;
+        !_readOnly && _blocks is [CodeBlock { IsEditable: true, IsCollapsed: false, MaximumRows: int.MaxValue } code] ? code : null;
+
+    private bool _readOnly;
+
+    /// <summary>Keeps files that could be edited read-only, so reading them can't change them by accident.</summary>
+    public bool IsReadOnly
+    {
+        get => _readOnly;
+        set
+        {
+            if (_readOnly == value)
+                return;
+            _readOnly = value;
+            LinesChanged();
+            InvalidateVisual();
+        }
+    }
 
     /// <summary>
     /// The diff whose right side edits its working-tree file: the only block, read from the right or inline. As in
     /// Vim's diff mode, the engine then sees the file's lines and skips rows that only show the left side.
     /// </summary>
     internal DiffBlock? EditableDiff =>
-        _blocks is [DiffBlock { IsEditable: true, IsCollapsed: false } diff] && ReadSide(diff) != 0 ? diff : null;
+        !_readOnly && _blocks is [DiffBlock { IsEditable: true, IsCollapsed: false } diff] && ReadSide(diff) != 0 ? diff : null;
 
     /// <summary>The file buffer the engine edits, shown on its own or as a diff's right side.</summary>
     internal CodeBlock? EditableFile => EditableCode ?? EditableDiff?.File;
