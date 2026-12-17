@@ -63,6 +63,45 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ReadOnlySurfaceTakesVimMotionsSearchAndDiffSides() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var diff = new DiffBlock("f.cs", [new ProjectedDiffLine("old text", "new text", 1, 1, DiffKind.Removed, DiffKind.Added)]);
+        surface.SetBlocks([new CodeBlock("a.cs", "alpha beta\ngamma"), new ProseBlock("Agent", "first line\nsecond words"), diff]);
+        var window = Show(surface);
+        var messages = new List<string>();
+        surface.StatusChanged += messages.Add;
+        try
+        {
+            surface.Focus();
+            KeyInput.Send(surface, "wve");
+            Assert.AreEqual("beta", surface.GetSelectedText());
+
+            KeyInput.Send(surface, "<Esc>/sec<CR>ve");
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+            Assert.AreEqual("second", surface.GetSelectedText(), "Prose lines are buffer lines.");
+            KeyInput.Send(surface, "<Esc>V");
+            Assert.AreEqual("second words", surface.GetSelectedText(), "Line selection in prose takes only its lines.");
+
+            KeyInput.Send(surface, "<Esc>G0ve");
+            Assert.AreEqual("new", surface.GetSelectedText(), "Diffs read the right side first.");
+            KeyInput.Send(surface, "<Esc><C-w>h0ve");
+            Assert.AreEqual("old", surface.GetSelectedText());
+
+            KeyInput.Send(surface, "<Esc>x");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            Assert.AreEqual("old text", diff.Lines[0].Left);
+
+            surface.SetBlocks([new DiffBlock("empty.cs", [])]);
+            KeyInput.Send(surface, "vl<C-c>");
+            Assert.AreEqual("No", surface.GetSelectedText(), "An empty diff's message is a line like any other.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+    [TestMethod]
     public Task SelectionCrossesBlocksAndDraftsKeepNativeTextInput() => s_session.Dispatch(() =>
     {
         var surface = new DocumentSurface();

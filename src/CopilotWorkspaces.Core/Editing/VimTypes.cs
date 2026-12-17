@@ -94,6 +94,9 @@ public sealed class VimOptions
     public bool IgnoreCase { get; set; }
     public bool SmartCase { get; set; }
     public bool WrapScan { get; set; } = true;
+
+    /// <summary>Yanks, deletes, and puts without a register use the system clipboard too, like <c>clipboard=unnamedplus</c>.</summary>
+    public bool UseSystemClipboard { get; set; }
 }
 
 /// <summary>The contents of a register.</summary>

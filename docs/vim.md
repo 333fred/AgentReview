@@ -43,6 +43,13 @@ The unnamed register, `0`–`9` (deletes shift through `1`–`9`), `a`–`z` (up
 and `\C`, `\<` `\>`, `\(` `\)` `\|`, `\{n,m}`, `\s` `\S` `\d` `\D` `\w` `\W` `\a` `\l` `\u` `\x`, character
 classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer.
 
+## Read-only documents
+
+Diffs, code, and transcripts are one read-only buffer: a line per code or diff row, a line per line of prose, and a
+folded block's title. A split diff reads one side at a time; `Ctrl+W h` and `Ctrl+W l` switch sides, and clicking a
+side switches to it. Yanks and `Ctrl+C` copy to the system clipboard, as with `clipboard=unnamedplus`. Editing keys
+report that the text is read-only. Space, `za`, and Enter keep their fold and draft meanings.
+
 ## Comment composers
 
 Composers open in Insert mode. Ctrl+Enter or Ctrl+S submits, Ctrl+G inserts a suggested change, and Esc in Normal mode

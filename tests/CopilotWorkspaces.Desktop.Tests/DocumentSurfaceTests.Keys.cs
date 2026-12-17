@@ -101,7 +101,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual((0, 1), surface.CursorPosition);
             KeyInput.Send(surface, "GVk");
             var selected = surface.GetSelectedText();
-            Assert.IsTrue(selected.StartsWith("-6", StringComparison.Ordinal) && selected.EndsWith(" 7", StringComparison.Ordinal), selected);
+            Assert.AreEqual($"6{Environment.NewLine}7", selected, "Copying selected diff lines takes the side being read, as y does.");
             KeyInput.Send(surface, "<Esc>");
             Assert.AreEqual("", surface.GetSelectedText());
         }

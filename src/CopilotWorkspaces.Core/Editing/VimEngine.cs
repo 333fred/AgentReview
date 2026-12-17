@@ -220,6 +220,7 @@ public sealed partial class VimEngine
         if (name is '+' or '*')
         {
             Host.SetClipboard(value.Text, value.Kind == VimRegisterKind.Linewise);
+            _lastClipboard = value;
             _registers[name] = value;
             _registers[Unnamed] = value;
             return;
@@ -248,6 +249,11 @@ public sealed partial class VimEngine
         }
 
         _registers[Unnamed] = value;
+        if (Options.UseSystemClipboard)
+        {
+            Host.SetClipboard(value.Text, value.Kind == VimRegisterKind.Linewise);
+            _lastClipboard = value;
+        }
         if (!delete)
         {
             _registers['0'] = value;
@@ -274,6 +280,9 @@ public sealed partial class VimEngine
     private void Fetch(char? register, Action<VimRegister?> received)
     {
         var name = char.ToLowerInvariant(register ?? Unnamed);
+        var unnamed = name == Unnamed ? _registers.GetValueOrDefault(Unnamed) : null;
+        if (name == Unnamed && Options.UseSystemClipboard)
+            name = '+';
         if (name is '+' or '*')
         {
             _pendingClipboard = true;
@@ -285,8 +294,12 @@ public sealed partial class VimEngine
                     return;
                 _pendingClipboard = false;
                 text = text?.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-                if (text is not null && RequireEditable())
-                    received(text.EndsWith('\n') ? new(text, VimRegisterKind.Linewise) : new(text, VimRegisterKind.Characterwise));
+                // Text this engine put on the clipboard keeps its kind, such as a blockwise yank.
+                var value = text is null ? unnamed
+                    : _lastClipboard is { } last && last.Text == text ? last
+                    : text.EndsWith('\n') ? new(text, VimRegisterKind.Linewise) : new(text, VimRegisterKind.Characterwise);
+                if (value is not null && RequireEditable())
+                    received(value);
                 StateChanged?.Invoke();
             });
             return;
@@ -296,5 +309,6 @@ public sealed partial class VimEngine
     }
 
     private bool _pendingClipboard;
+    private VimRegister? _lastClipboard;
     private int _clipboardRequest;
 }

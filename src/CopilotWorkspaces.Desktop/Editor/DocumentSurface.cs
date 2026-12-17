@@ -15,7 +15,7 @@ using CopilotWorkspaces.Desktop.Input;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
-public sealed class DocumentSurface : Control, ILogicalScrollable
+public sealed partial class DocumentSurface : Control, ILogicalScrollable
 {
     private const double HeaderHeight = 36;
     private const double LineHeight = 21;
@@ -134,13 +134,16 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var selectionBlock = _anchor.Block < _blocks.Count ? _blocks[_anchor.Block] : null;
         var cursorRow = _cursor.Row;
         var anchorRow = _anchor.Row;
+        var (cursorColumn, anchorColumn) = (_cursorColumn, _anchorColumn);
         var preserveRows = preservePosition && _selectionMode == SelectionMode.Rows;
         ClearLayouts();
         _roots = blocks;
         _blocks = blocks.Any(block => block is ActivityBlock) ? VisibleBlocks(blocks).ToArray() : blocks;
         _cursor = _anchor = default;
+        _cursorColumn = _anchorColumn = 0;
         _selectionMode = SelectionMode.None;
         _dragging = false;
+        LinesChanged();
         if (!preservePosition)
         {
             _showKeyboardCursor = false;
@@ -171,11 +174,13 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (preservePosition && cursorBlock is not null && IndexOf(cursorBlock) is var cursorIndex && cursorIndex >= 0)
         {
             _cursor = new(cursorIndex, Math.Min(cursorRow, LastRow(cursorIndex)));
+            _cursorColumn = _anchorColumn = cursorColumn;
         }
 
         if (preservePosition && selectionBlock is not null && IndexOf(selectionBlock) is var anchorIndex && anchorIndex >= 0)
         {
             _anchor = new(anchorIndex, Math.Min(anchorRow, LastRow(anchorIndex)));
+            _anchorColumn = anchorColumn;
             if (preserveRows && cursorBlock is not null && IndexOf(cursorBlock) >= 0)
             {
                 _selectionMode = SelectionMode.Rows;
@@ -208,6 +213,10 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var index = IndexOf(block);
         if (index >= 0)
         {
+            // Text arriving below the cursor, as while a transcript streams, leaves the engine's lines where they were.
+            _linesStale = true;
+            if (index <= Math.Max(Math.Max(_cursor.Block, _anchor.Block), _caret.Block))
+                _engineStale = true;
             var anchor = CaptureScrollAnchor();
             _heights.SetHeight(index, EstimateHeight(block));
             RestoreScrollAnchor(anchor);
@@ -261,7 +270,9 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (cursor.Block >= 0 && cursor.Block < _blocks.Count)
         {
             _cursor = _anchor = new(cursor.Block, Math.Clamp(cursor.Row, 0, LastRow(cursor.Block)));
+            _cursorColumn = _anchorColumn = 0;
             _selectionMode = SelectionMode.None;
+            SurfaceMoved();
             RevealCursor();
         }
     }
@@ -302,6 +313,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (cursorBlock is not null && cursorSource >= 0)
         {
             _cursor = _anchor = new(IndexOf(cursorBlock), cursorBlock.DisplayRow(cursorSource));
+            SurfaceMoved();
         }
 
         if (anchor is not null && IndexOf(anchor) is var index and >= 0)
@@ -342,7 +354,9 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         if (index >= 0)
         {
             _cursor = _anchor = new(index, 0);
+            _cursorColumn = _anchorColumn = 0;
             _selectionMode = SelectionMode.None;
+            SurfaceMoved();
             Offset = new(Offset.X, _heights.GetTop(index));
             InvalidateVisual();
         }
@@ -354,6 +368,9 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         {
             return "";
         }
+
+        if (EngineSelectedText() is { } selected)
+            return selected;
 
         var (start, end) = Selection();
         var text = new StringBuilder();
@@ -488,6 +505,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 visible.Add(_blocks[i]);
                 RenderBlock(context, i, used);
             }
+
+            RenderCaret(context);
         }
 
         foreach (var block in _proseLayouts.Keys.Where(block => !visible.Contains(block)).ToArray())
@@ -935,6 +954,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                 return position == _anchor ? diff.GetRow(position.Row) : null;
             }
 
+            if (diff.Lines.Count == 0)
+                return null;
             var line = diff.Lines[position.Row];
             return line.IsHeader ? null : side == InlineSide ? DiffBlock.InlineText(line) : side == 0
                 ? (line.LeftNumber.HasValue ? line.Left : null)
@@ -995,6 +1016,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
         Focus();
         _showKeyboardCursor = false;
+        SurfaceMoved();
         var point = e.GetPosition(this);
         var position = HitTest(point);
         if (position is not { } hit)
@@ -1022,6 +1044,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
                     : side.HasValue ? _anchor.Block == hit.Block : _anchor == hit);
             _cursor = hit;
             _diffSelectionSide = side;
+            if (side is 0 or 1)
+                _readSide = side.Value;
             if (!extend)
             {
                 _anchor = hit;
@@ -1073,6 +1097,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
 
         _cursorColumn = HitTextColumn(_cursor, point);
+        SurfaceMoved();
         InvalidateVisual();
     }
 
@@ -1105,52 +1130,22 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     static DocumentSurface()
     {
         const string Context = "document";
-        KeyMap.Map<DocumentSurface>(Context, "j", "Move down", (surface, request) => surface.MoveCursor(request.Count));
-        KeyMap.Map<DocumentSurface>(Context, "<Down>", "Move down", (surface, request) => surface.MoveCursor(request.Count));
-        KeyMap.Map<DocumentSurface>(Context, "k", "Move up", (surface, request) => surface.MoveCursor(-request.Count));
-        KeyMap.Map<DocumentSurface>(Context, "<Up>", "Move up", (surface, request) => surface.MoveCursor(-request.Count));
-        KeyMap.Map<DocumentSurface>(Context, "gg", "Go to the top", (surface, _) => surface.MoveCursorTo(end: false));
-        KeyMap.Map<DocumentSurface>(Context, "G", "Go to the bottom", (surface, _) => surface.MoveCursorTo(end: true));
-        KeyMap.Map<DocumentSurface>(Context, "<C-d>", "Scroll down half a page", (surface, _) => surface.ScrollPage(0.5));
-        KeyMap.Map<DocumentSurface>(Context, "<C-u>", "Scroll up half a page", (surface, _) => surface.ScrollPage(-0.5));
         KeyMap.Map<DocumentSurface>(Context, "<PageDown>", "Scroll down a page", (surface, _) => surface.ScrollPage(1));
         KeyMap.Map<DocumentSurface>(Context, "<PageUp>", "Scroll up a page", (surface, _) => surface.ScrollPage(-1));
         KeyMap.Map<DocumentSurface>(Context, "za", "Toggle fold", (surface, _) => surface.ToggleFoldAtCursor());
         KeyMap.Map<DocumentSurface>(Context, "<Space>", "Toggle fold", (surface, _) => surface.ToggleFoldAtCursor());
         KeyMap.Map<DocumentSurface>(Context, "<CR>", "Expand activity or edit draft", (surface, _) => surface.ActivateAtCursor(edit: false));
         KeyMap.Map<DocumentSurface>(Context, "i", "Edit draft", (surface, _) => surface.ActivateAtCursor(edit: true));
-        KeyMap.Map<DocumentSurface>(Context, "V", "Select lines", (surface, _) => surface.ToggleLineSelection());
-        KeyMap.Map<DocumentSurface>(Context, "<Esc>", "Clear selection", (surface, _) => surface.ClearSelection());
-        KeyMap.Map<DocumentSurface>(Context, "y", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: true));
-        KeyMap.Map<DocumentSurface>(Context, "<C-c>", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: false));
-        KeyMap.Map<DocumentSurface>(Context, "<C-S-c>", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: false));
+        KeyMap.Map<DocumentSurface>(Context, "<C-c>", "Copy selection", (surface, _) => surface.CopySelection());
+        KeyMap.Map<DocumentSurface>(Context, "<C-S-c>", "Copy selection", (surface, _) => surface.CopySelection());
+        KeyMap.Map<DocumentSurface>(Context, "<C-w>h", "Read the diff's left side", (surface, _) => surface.SwitchReadSide(0));
+        KeyMap.Map<DocumentSurface>(Context, "<C-w>l", "Read the diff's right side", (surface, _) => surface.SwitchReadSide(1));
         KeyMap.Map<DocumentSurface>(Context, "\\j", "Next change", (surface, request) => surface.MoveToChange(request.Count));
         KeyMap.Map<DocumentSurface>(Context, "\\k", "Previous change", (surface, request) => surface.MoveToChange(-request.Count));
     }
 
     private bool HasRows => _blocks.Count > 0;
 
-    /// <summary>Moves the cursor by display rows; in line selection the selection follows it.</summary>
-    internal bool MoveCursor(int rows)
-    {
-        if (!HasRows)
-            return false;
-
-        for (var i = 0; i < Math.Abs(rows); i++)
-            Move(Math.Sign(rows));
-        CursorMoved();
-        return true;
-    }
-
-    internal bool MoveCursorTo(bool end)
-    {
-        if (!HasRows)
-            return false;
-
-        _cursor = end ? new(_blocks.Count - 1, LastRow(_blocks.Count - 1)) : default;
-        CursorMoved();
-        return true;
-    }
 
     private bool ScrollPage(double pages)
     {
@@ -1192,51 +1187,17 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
     }
 
-    private bool ToggleLineSelection()
-    {
-        if (!HasRows)
-            return false;
-
-        if (_selectionMode == SelectionMode.Rows)
-        {
-            _anchor = _cursor;
-            _selectionMode = SelectionMode.None;
-        }
-        else
-        {
-            _anchor = _cursor;
-            _selectionMode = SelectionMode.Rows;
-        }
-
-        _showKeyboardCursor = true;
-        InvalidateVisual();
-        return true;
-    }
-
-    private bool ClearSelection()
-    {
-        if (_selectionMode == SelectionMode.None)
-            return false;
-
-        _anchor = _cursor;
-        _selectionMode = SelectionMode.None;
-        InvalidateVisual();
-        return true;
-    }
-
-    private bool CopySelection(bool clearAfter)
+    private bool CopySelection()
     {
         var text = GetSelectedText();
         if (text.Length == 0)
-            return !clearAfter;
+            return true;
 
-        _ = CopyAsync(text);
-        if (clearAfter)
-            ClearSelection();
+        _ = CopyAsync(text, "Copied selected text.");
         return true;
     }
 
-    private async Task CopyAsync(string text)
+    private async Task CopyAsync(string text, string message)
     {
         if (TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
         {
@@ -1247,7 +1208,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         try
         {
             await clipboard.SetTextAsync(text);
-            StatusChanged?.Invoke("Copied selected text.");
+            StatusChanged?.Invoke(message);
         }
         catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException)
         {
@@ -1326,6 +1287,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
     private void CursorMoved()
     {
+        SurfaceMoved();
         if (_selectionMode != SelectionMode.Rows)
         {
             _anchor = _cursor;
@@ -1357,22 +1319,6 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         InvalidateVisual();
     }
 
-    private void Move(int direction)
-    {
-        var row = _cursor.Row + direction;
-        if (row < 0 && _cursor.Block > 0)
-        {
-            _cursor = new(_cursor.Block - 1, LastRow(_cursor.Block - 1));
-        }
-        else if (row > LastRow(_cursor.Block) && _cursor.Block + 1 < _blocks.Count)
-        {
-            _cursor = new(_cursor.Block + 1, 0);
-        }
-        else
-        {
-            _cursor = _cursor with { Row = Math.Clamp(row, 0, LastRow(_cursor.Block)) };
-        }
-    }
 
     private int LastRow(int block) => _blocks[block].IsCollapsed ? 0 : _blocks[block].RowCount - 1;
 
@@ -1381,6 +1327,8 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         var block = _blocks[index];
         block.IsCollapsed = !block.IsCollapsed;
         _cursor = _anchor = new(index, 0);
+        _cursorColumn = _anchorColumn = 0;
+        LinesChanged();
         _selectionMode = SelectionMode.None;
         if (block is ActivityBlock)
         {

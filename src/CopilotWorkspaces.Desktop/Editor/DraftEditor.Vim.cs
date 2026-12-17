@@ -52,7 +52,7 @@ public sealed partial class DraftEditor : IKeySink
     private void InitializeVim()
     {
         _vimBuffer = new VimDocumentBuffer(Document);
-        _vim = new VimEngine(_vimBuffer, new VimHost(this));
+        _vim = new VimEngine(_vimBuffer, new VimHost(this), new VimOptions { UseSystemClipboard = true });
         _vim.StateChanged += SyncFromEngine;
         // Drafts open ready for typing, like Neovim's comment buffers with startinsert.
         _vim.StartInsertMode();

@@ -78,6 +78,23 @@ public sealed class VimEngineTests
         Assert.AreEqual("", document.Text);
     }
     [TestMethod]
+    public void UnnamedPlusYanksToAndPutsFromTheClipboard()
+    {
+        var host = new TestHost();
+        var document = new VersionedDocument("one\ntwo");
+        var engine = new VimEngine(new VimDocumentBuffer(document), host, new VimOptions { UseSystemClipboard = true });
+        Feed(engine, "yy");
+        Assert.AreEqual("one\n", host.Written);
+
+        host.Clipboard = host.Written;
+        Feed(engine, "jp");
+        Assert.AreEqual("one\ntwo\none", document.Text, "The engine's own linewise yank pastes as lines.");
+
+        host.Clipboard = "X";
+        Feed(engine, "P");
+        Assert.AreEqual("one\ntwo\nXone", document.Text, "Text copied elsewhere pastes from the clipboard.");
+    }
+    [TestMethod]
     public void ReadOnlyBuffersRefuseUndoAndInsert()
     {
         var document = new VersionedDocument("abc");

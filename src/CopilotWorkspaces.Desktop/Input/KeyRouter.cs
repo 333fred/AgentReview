@@ -331,8 +331,8 @@ internal sealed class KeyRouter
         Candidates([key], scopes, mode).Count > 0;
 
     /// <summary>
-    /// The contexts from the focused element outward, ending with the window's global bindings. A key sink hides the
-    /// contexts around it, whose keys mean something else inside it.
+    /// The contexts from the focused element outward, ending with the window's global bindings. A text editor sink hides
+    /// the contexts around it, whose keys mean something else inside it.
     /// </summary>
     private IReadOnlyList<(string Context, Control Target)> Scopes(Visual source)
     {
@@ -345,7 +345,7 @@ internal sealed class KeyRouter
                     scopes.Add((context, control));
             }
 
-            if (visual is IKeySink { IsKeySinkActive: true })
+            if (visual is IKeySink { IsKeySinkActive: true, HidesOuterScopes: true })
                 break;
         }
 
@@ -369,4 +369,10 @@ internal interface IKeySink
     bool IsPending { get; }
 
     bool HandleKey(string key);
+
+    /// <summary>
+    /// True for text editors, whose keys mean something else to the contexts around them. Read-only surfaces leave
+    /// window bindings, such as review commands, in effect.
+    /// </summary>
+    bool HidesOuterScopes => true;
 }
