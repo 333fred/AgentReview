@@ -153,10 +153,6 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        if (Prototype.IsVisible)
-        {
-            _ = Prototype.OpenWorkspaceAsync(directory);
-        }
 
         _ = LoadSessionsAsync(SessionRoots());
         if (_reviewCache.TryGetValue(directory, out var cached))

@@ -278,11 +278,6 @@ public sealed partial class ReviewWindow
                 ShowOutput();
                 break;
             default:
-                if (Prototype.IsVisible)
-                {
-                    Prototype.FocusDocument();
-                    return true;
-                }
 
                 Control target = IssuePane.IsVisible ? IssuePane : _showingChat ? Chat : ReviewOverview.IsVisible ? ReviewOverview : Diff;
                 target.Focusable = true;

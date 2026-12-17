@@ -75,29 +75,25 @@ public sealed partial class ReviewWindow
     {
         _shownIssue = null;
         _showingChat = chat;
-        PrototypeToggle.IsChecked = false;
         UpdateDocumentPane();
     }
 
     private void UpdateDocumentPane()
     {
-        var lab = PrototypeToggle.IsChecked == true;
-        Prototype.IsVisible = lab;
         var issue = _shownIssue is not null;
-        DiffPane.IsVisible = !lab && !_showingChat && !issue;
+        DiffPane.IsVisible = !_showingChat && !issue;
         UpdateHeaderControls();
-        ChatPane.IsVisible = !lab && _showingChat;
+        ChatPane.IsVisible = _showingChat;
         DiffTitle.IsVisible = !_showingChat && !issue;
         ChatTitle.IsVisible = _showingChat;
-        IssuePane.IsVisible = !lab && issue;
+        IssuePane.IsVisible = issue;
         IssueTitle.IsVisible = issue;
-        OpenIssueOnGitHubButton.IsVisible = !lab && issue;
+        OpenIssueOnGitHubButton.IsVisible = issue;
         UpdatePullRequestView();
     }
 
     /// <summary>The pull request or session the document pane shows, if any.</summary>
-    private object? ShownItem => PrototypeToggle.IsChecked == true ? null
-        : _shownIssue is { } issue ? issue
+    private object? ShownItem => _shownIssue is { } issue ? issue
         : _showingChat ? _shownSession
         : _shownReview?.Request;
 

@@ -35,7 +35,6 @@ public sealed partial class ReviewWindow
             IssueContent.Children.Clear();
             IssueContent.Children.Add(IssueText("Loading issue..."));
             IssuePane.Offset = default;
-            PrototypeToggle.IsChecked = false;
             UpdateDocumentPane();
             SelectItemTab(issue);
         }

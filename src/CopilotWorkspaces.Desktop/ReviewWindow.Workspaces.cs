@@ -256,14 +256,6 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async void ToggleEditorPrototype(object? sender, RoutedEventArgs args)
-    {
-        UpdateDocumentPane();
-        if (Prototype.IsVisible && _activeWorkspace?.Directory is { } directory)
-        {
-            await Prototype.OpenWorkspaceAsync(directory);
-        }
-    }
 
     private async void AddCheckout(object? sender, RoutedEventArgs args)
     {

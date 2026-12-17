@@ -2059,33 +2059,6 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task CompositionViewLoadsItsTemplatesAndKeepsDraftsWhenChangingMode() => s_session.Dispatch(() =>
-    {
-        var prototype = new EditorPrototype();
-        var window = new Window { Width = 1000, Height = 700, Content = prototype };
-        window.Show();
-        try
-        {
-            Pump();
-            var surface = prototype.FindControl<DocumentSurface>("Surface")!;
-            var draft = surface.Blocks.OfType<DraftBlock>().Single();
-            draft.Document.Text = "Keep this draft";
-            var codeMode = prototype.FindControl<Button>("CodeMode");
-            Assert.IsNotNull(codeMode);
-            codeMode.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            var mixed = prototype.FindControl<Button>("MixedMode")!;
-            mixed.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            Assert.AreSame(draft, surface.Blocks.OfType<DraftBlock>().Single());
-            Assert.AreEqual("Keep this draft", draft.Document.Text);
-            Assert.IsNotNull(surface.GetVisualDescendants().OfType<DraftEditor>().SingleOrDefault());
-        }
-        finally
-        {
-            window.Close();
-        }
-    }, TestContext.CancellationToken);
-
-    [TestMethod]
     public Task DraftsEditWithVimKeysAndSwallowTheTextOfCommands() => s_session.Dispatch(() =>
     {
         var document = new VersionedDocument("");
