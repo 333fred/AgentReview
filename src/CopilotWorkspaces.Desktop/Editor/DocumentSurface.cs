@@ -1327,23 +1327,39 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     private void RevealCursor()
     {
-        var block = _blocks[_cursor.Block];
-        var folded = block.IsCollapsed || block is ActivityBlock;
-        var (rowTop, rowHeight) = folded ? (0.0, LineHeight)
-            : block is DiffBlock diff && DiffTops(diff) is var tops
-                ? (tops[_cursor.Row] * LineHeight, (tops[_cursor.Row + 1] - tops[_cursor.Row]) * LineHeight)
-                : (_cursor.Row * LineHeight, LineHeight);
-        var y = _heights.GetTop(_cursor.Block) + (folded ? TopContentInset(block) : BodyInset(block) + rowTop);
-        if (y < Offset.Y)
+        var (y, rowHeight) = RowExtent(_cursor.Block, _cursor.Row);
+        var margin = ScrollMargin(rowHeight);
+        if (y - margin < Offset.Y)
         {
-            Offset = new(Offset.X, y);
+            Offset = new(Offset.X, y - margin);
         }
-        else if (y + rowHeight > Offset.Y + Viewport.Height)
+        else if (y + rowHeight + margin > Offset.Y + Viewport.Height)
         {
-            Offset = new(Offset.X, Math.Min(y, y + rowHeight - Viewport.Height));
+            Offset = new(Offset.X, Math.Min(y - margin, y + rowHeight + margin - Viewport.Height));
         }
 
         InvalidateVisual();
+    }
+
+    /// <summary>
+    /// The space kept visible above and below the cursor, like Vim's <c>scrolloff</c>, shrunk in short viewports so
+    /// the cursor's row still fits. Scrolling stops at the document's ends, where the cursor can reach the edge.
+    /// </summary>
+    private double ScrollMargin(double rowHeight) =>
+        Math.Clamp((Viewport.Height - rowHeight) / 2, 0, ScrollOffLines * LineHeight);
+
+    private const int ScrollOffLines = 5;
+
+    /// <summary>Where a display row lies in the document, in the same coordinates as <see cref="Offset"/>.</summary>
+    internal (double Top, double Height) RowExtent(int blockIndex, int row)
+    {
+        var block = _blocks[blockIndex];
+        if (block.IsCollapsed || block is ActivityBlock)
+            return (_heights.GetTop(blockIndex) + TopContentInset(block), LineHeight);
+        var (rowTop, rowHeight) = block is DiffBlock diff && DiffTops(diff) is var tops
+            ? (tops[row] * LineHeight, (tops[row + 1] - tops[row]) * LineHeight)
+            : (row * LineHeight, LineHeight);
+        return (_heights.GetTop(blockIndex) + BodyInset(block) + rowTop, rowHeight);
     }
 
 

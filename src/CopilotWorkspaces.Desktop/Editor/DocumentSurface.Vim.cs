@@ -598,10 +598,11 @@ public sealed partial class DocumentSurface : IKeySink
         }
 
         var y = Offset.Y;
-        if (caret.Y < 0)
-            y += caret.Y;
-        else if (caret.Bottom > Viewport.Height)
-            y += Math.Min(caret.Y, caret.Bottom - Viewport.Height);
+        var margin = ScrollMargin(caret.Height);
+        if (caret.Y - margin < 0)
+            y += caret.Y - margin;
+        else if (caret.Bottom + margin > Viewport.Height)
+            y += Math.Min(caret.Y - margin, caret.Bottom + margin - Viewport.Height);
         Offset = new(Math.Max(0, x), y);
         InvalidateVisual();
     }

@@ -77,6 +77,55 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task MovingTheCursorKeepsFiveLinesVisibleAroundIt() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var code = new CodeBlock("f.cs", string.Join('\n', Enumerable.Range(1, 200)));
+        surface.SetBlocks([code]);
+        var window = Show(surface);
+        try
+        {
+            surface.Focus();
+            const double margin = 5 * 21;
+            void AssertMargins(string because)
+            {
+                var (block, row) = surface.CursorPosition;
+                var (top, height) = surface.RowExtent(block, row);
+                var atStart = surface.Offset.Y <= 0.5;
+                var atEnd = surface.Offset.Y >= surface.Extent.Height - surface.Viewport.Height - 0.5;
+                if (!atStart)
+                    Assert.IsTrue(top - surface.Offset.Y >= margin - 0.5, $"Above the cursor: {because}");
+                if (!atEnd)
+                    Assert.IsTrue(surface.Offset.Y + surface.Viewport.Height - (top + height) >= margin - 0.5, $"Below the cursor: {because}");
+            }
+
+            for (var i = 0; i < 40; i++)
+            {
+                KeyInput.Send(surface, "j");
+                AssertMargins($"moving down to row {surface.CursorPosition.Row}");
+            }
+
+            Assert.IsTrue(surface.Offset.Y > 0);
+            for (var i = 0; i < 40; i++)
+            {
+                KeyInput.Send(surface, "k");
+                AssertMargins($"moving up to row {surface.CursorPosition.Row}");
+            }
+
+            KeyInput.Send(surface, "100G");
+            AssertMargins("jumping down");
+            KeyInput.Send(surface, "G");
+            Assert.AreEqual(surface.Extent.Height - surface.Viewport.Height, surface.Offset.Y, 0.5, "The last line can reach the bottom edge.");
+            KeyInput.Send(surface, "gg");
+            Assert.AreEqual(0, surface.Offset.Y, 0.5);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task DocumentKeysTakeCountsAndJumpBetweenChanges() => s_session.Dispatch(() =>
     {
         var surface = new DocumentSurface();
