@@ -231,6 +231,7 @@ public partial class ReviewWindow
 
         var worktree = document.Diff?.Worktree;
         var head = document.Details.Head;
+        var clean = document.Diff is { IsWorkingTree: true, HasLocalChanges: false };
         await LoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async token =>
         {
             var runs = await Task.WhenAll(ranges.Select(async range =>
@@ -239,8 +240,10 @@ public partial class ReviewWindow
 
                 // Only the head run matches the checkout, which Roslyn highlighting needs.
                 var local = range.To == PullRequestIterations.WorkingTree;
-                var checkout = local || string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase) ? worktree : null;
-                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null) { IsWorkingTree = local },
+                var atHead = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase);
+                var checkout = local || atHead ? worktree : null;
+                // A clean checkout at the head is the latest iteration's right side, so it stays editable.
+                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null) { IsWorkingTree = local || (atHead && clean) },
                     Blocks: DocumentComposition.Review(rows, token));
             }));
             return runs;

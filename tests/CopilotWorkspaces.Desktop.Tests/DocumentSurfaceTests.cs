@@ -1795,6 +1795,66 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public async Task EditingADiffsRightSideEditsItsFileAndDiffsAgain()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-edit").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "one\ntwo\nTHREE", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            string[] left = ["one", "gone", "two", "three"];
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(left, ["one", "two", "THREE"]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                var window = Show(surface);
+                var messages = new List<string>();
+                var rediffed = 0;
+                surface.StatusChanged += messages.Add;
+                surface.DiffRediffed += _ => rediffed++;
+                try
+                {
+                    surface.Focus();
+                    Assert.AreSame(code, surface.EditableFile);
+                    KeyInput.Send(surface, "jdd");
+                    Assert.AreEqual("one\nTHREE", code.Document.Text, "j skips the row that only shows the base, as in Vim's diff mode.");
+                    Assert.IsTrue(code.IsDirty);
+                    Assert.IsTrue(diff.NeedsRediff);
+                    Assert.IsNotNull(diff.Anchors?.Unavailable, "Comments wait until the edit is mapped to the head again.");
+                    Assert.AreEqual(4, diff.SourceLines.Count(line => line.LeftNumber.HasValue), "The base keeps all its lines.");
+
+                    surface.RediffNow();
+                    Assert.AreEqual(1, rediffed);
+                    Assert.IsFalse(diff.NeedsRediff);
+                    Assert.IsNull(diff.Anchors?.Unavailable);
+                    CollectionAssert.AreEqual(LineDiff.Rows(left, ["one", "THREE"]).ToArray(), diff.SourceLines.ToArray());
+
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("one\ntwo\nTHREE", code.Document.Text);
+                    surface.RediffNow();
+                    Assert.AreEqual("two", diff.SourceLines.Single(line => line.LeftNumber == 3).Right);
+
+                    KeyInput.Send(surface, "<C-w>hx");
+                    Assert.AreEqual("This text is read-only.", messages[^1], "The base is never editable.");
+                    Assert.IsNull(surface.EditableFile);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void ChangedOnlyFoldsUnchangedRunsButKeepsFilesWithoutChanges()
     {
         var unchanged = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();

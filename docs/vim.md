@@ -74,8 +74,13 @@ worktree.
 
 ## Editing files
 
-Files opened from a local checkout with the go-to-anything palette are editable; pull request files and diffs stay
-read-only. `:w` saves, `:wa` saves every changed file, and `:e!` discards changes and reloads. A changed file shows
+Files opened from a local checkout with the go-to-anything palette are editable, and so is the right side of a pull
+request diff that compares the base with the checkout on disk at its newest iteration: **All** or **Uncommitted**, or
+the last commit when nothing is uncommitted. A file shown in several places shares one buffer. As in Vim's diff mode,
+reading the right or inline side moves over the file's lines and skips rows that only show the base; the left side
+and older iterations stay read-only. The diff pairs changed lines again once typing pauses, at least every couple of
+seconds, and before saving; new comments wait for that. `:w` saves, `:wa` saves every changed file, and `:e!`
+discards changes and reloads. A changed file shows
 `[+]` after its name and keeps its changes when you open something else. Saving refuses to overwrite a file that
 changed on disk since it was opened (`:w!` overwrites it), and keeps the file's encoding, byte order mark, line
 endings, and final line break; a file mixing line endings is saved with its most common one. Files that aren't valid

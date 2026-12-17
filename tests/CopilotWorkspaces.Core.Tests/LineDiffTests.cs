@@ -86,4 +86,44 @@ public sealed class LineDiffTests
         Assert.AreEqual(-1, map[40_000]);
         Assert.AreEqual(49_999, map[^1]);
     }
+
+    [TestMethod]
+    public void ReplacingRightLinesKeepsAValidDiff()
+    {
+        var random = new Random(4321);
+        for (var run = 0; run < 2_000; run++)
+        {
+            var left = Lines(random.Next(0, 10));
+            var right = Lines(random.Next(1, 10));
+            var rows = LineDiff.Rows(left, right);
+            var first = random.Next(1, right.Length + 1);
+            var removed = random.Next(1, right.Length - first + 2);
+            var inserted = Lines(random.Next(1, 5));
+            var patched = LineDiff.ReplaceRight(rows, first, removed, inserted);
+            Assert.IsNotNull(patched);
+            string[] expected = [.. right.Take(first - 1), .. inserted, .. right.Skip(first - 1 + removed)];
+
+            var (result, start, oldCount, newCount) = patched.Value;
+            Assert.AreEqual(rows.Count - oldCount + newCount, result.Count);
+            CollectionAssert.AreEqual(rows.Take(start).ToArray(), result.Take(start).ToArray());
+            CollectionAssert.AreEqual(expected, result.Where(row => row.RightNumber.HasValue).Select(row => row.Right).ToArray());
+            CollectionAssert.AreEqual(Enumerable.Range(1, expected.Length).ToArray(),
+                result.Where(row => row.RightNumber.HasValue).Select(row => row.RightNumber!.Value).ToArray());
+            CollectionAssert.AreEqual(left, result.Where(row => row.LeftNumber.HasValue).Select(row => row.Left).ToArray());
+            CollectionAssert.AreEqual(Enumerable.Range(1, left.Length).ToArray(),
+                result.Where(row => row.LeftNumber.HasValue).Select(row => row.LeftNumber!.Value).ToArray());
+            foreach (var row in result)
+            {
+                var unchanged = row.LeftKind == DiffKind.Context && row.RightKind == DiffKind.Context;
+                Assert.AreEqual(unchanged, row.LeftNumber.HasValue && row.RightNumber.HasValue && row.Left == row.Right
+                    && row.LeftKind != DiffKind.Removed, $"Run {run}: {row}");
+                Assert.AreEqual(row.LeftNumber.HasValue && !unchanged, row.LeftKind == DiffKind.Removed);
+                Assert.AreEqual(row.RightNumber.HasValue && !unchanged, row.RightKind == DiffKind.Added);
+            }
+        }
+
+        Assert.IsNull(LineDiff.ReplaceRight(LineDiff.Rows(["a"], ["a"]), 2, 1, ["b"]));
+
+        string[] Lines(int count) => [.. Enumerable.Range(0, count).Select(_ => "abc"[random.Next(3)].ToString())];
+    }
 }

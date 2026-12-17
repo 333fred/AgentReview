@@ -28,6 +28,7 @@ public sealed partial class ReviewWindow
             if (ReferenceEquals(code, _shownCheckoutBlock))
                 UpdateFileTitle();
         };
+        Diff.DiffRediffed += block => _ = RehighlightEditedDiffAsync(block);
         Closing += (_, e) =>
         {
             var unsaved = UnsavedFiles.Count();
@@ -73,6 +74,85 @@ public sealed partial class ReviewWindow
         return (block, null);
     }
 
+    /// <summary>
+    /// Lets the right side of a diff edit its file when it shows the working tree as the newest content, sharing the
+    /// buffer that <c>,f</c> opens for the same file.
+    /// </summary>
+    private async Task AttachEditableFileAsync(ReviewDocument document, ReviewBrowserItem page)
+    {
+        // Anchors that couldn't read the file mark rows that may not match the disk, so they stay read-only.
+        if (page.Blocks is not [DiffBlock { IsWholeFile: true } block] || (block.File is null && block.Anchors?.Unavailable is not null)
+            || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { IsWorkingTree: true, Worktree: { } worktree } diff
+            || ReviewDiffPaths.SidePath(block, right: true) is not { } path)
+            return;
+
+        bool Shown() => _shownReview == document && document.ActivePage == page;
+        void Detach()
+        {
+            block.DetachFile();
+            if (Shown())
+                Diff.FilesAttached();
+        }
+
+        // A reload replaces the file's buffer; editing the old one would lose the edits.
+        if (block.File is { } attached && (CheckoutPaths.Resolve(worktree, path) is not { } full
+            || !_openFiles.TryGetValue(full, out var registered) || !ReferenceEquals(registered, attached)))
+            Detach();
+
+        try
+        {
+            // The checkout may have moved to another commit since the diff loaded, when its files aren't this diff's.
+            if (!await _reviews.IsCheckedOutAsync(worktree, diff.Head, CancellationToken.None))
+            {
+                if (block.File is not null)
+                    Detach();
+                if (Shown())
+                    Status.Text = "The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.";
+                return;
+            }
+
+            var (code, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, path, null), CancellationToken.None);
+            if (ReferenceEquals(block.File, code))
+                return;
+            block.AttachFile(code);
+            if (Shown())
+            {
+                Diff.FilesAttached();
+                if (notice is not null)
+                    Status.Text = notice;
+            }
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
+        {
+            // The file stays read-only, as when it can't be opened from the palette.
+        }
+    }
+    /// <summary>Highlights an edited diff again; Roslyn reads the disk, so only a saved buffer uses it.</summary>
+    private async Task RehighlightEditedDiffAsync(DiffBlock block)
+    {
+        if (_shownReview is not { } document
+            || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { } diff)
+            return;
+
+        var rows = block.SourceLines;
+        var roslyn = document.EnableRoslyn && block.File is { IsDirty: false };
+        try
+        {
+            var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(_reviews, diff, [block], roslyn, CancellationToken.None));
+            if (ReferenceEquals(block.SourceLines, rows) && highlight.Files.TryGetValue(block, out var spans))
+            {
+                block.Highlight = spans;
+                Diff.RefreshSyntaxHighlighting();
+            }
+        }
+        catch (Exception error) when (error is CommandException or IOException or System.Text.Json.JsonException)
+        {
+        }
+
+        if (CommentsPane.IsVisible && !CommentsPane.IsKeyboardFocusWithin)
+            UpdateCommentsPane(force: true);
+    }
+
     private void UpdateFileTitle()
     {
         if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
@@ -83,7 +163,7 @@ public sealed partial class ReviewWindow
     {
         switch (command.Name)
         {
-            case "write" or "wq" or "xit" when Diff.EditableCode is { } code:
+            case "write" or "wq" or "xit" when Diff.EditableFile is { } code:
                 if (command.Argument.Length > 0)
                 {
                     Status.Text = "Saving to another file isn't supported.";
@@ -96,6 +176,7 @@ public sealed partial class ReviewWindow
                     return true;
                 }
 
+                Diff.RediffNow();
                 _ = SaveAsync([code], command.Bang);
                 return true;
             case "wa" or "wall":
@@ -105,7 +186,7 @@ public sealed partial class ReviewWindow
                 else
                     _ = SaveAsync(unsaved, command.Bang);
                 return true;
-            case "edit" when Diff.EditableCode is { } code:
+            case "edit" when Diff.EditableFile is { } code:
                 if (command.Argument.Length > 0)
                 {
                     Status.Text = "Open files with ,f.";
@@ -157,6 +238,7 @@ public sealed partial class ReviewWindow
 
             _discardUnsaved = false;
             UpdateFileTitle();
+            Diff.InvalidateVisual();
             Status.Text = blocks.Count == 1 ? $"Saved {blocks[0].File!.Path}." : $"Saved {saved} files.";
         }
         finally
@@ -183,6 +265,15 @@ public sealed partial class ReviewWindow
             var block = new CodeBlock(loaded);
             if (_openFiles.TryGetValue(file.FullPath, out var registered) && ReferenceEquals(registered, code))
                 _openFiles[file.FullPath] = block;
+            if (Diff.EditableDiff is { } diff && ReferenceEquals(diff.File, code))
+            {
+                // Other diffs of the file pick up the new buffer when they're shown.
+                diff.AttachFile(block);
+                Diff.FilesAttached();
+                Status.Text = $"Reloaded {file.Path}.";
+                return;
+            }
+
             if (!ReferenceEquals(_shownCheckoutBlock, code) || !Diff.Blocks.Contains(code))
                 return;
             var (_, row) = Diff.CursorPosition;

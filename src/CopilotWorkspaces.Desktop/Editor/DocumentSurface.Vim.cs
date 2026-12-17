@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input.Platform;
 using Avalonia.Media;
+using Avalonia.Threading;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Core.Editing;
 using CopilotWorkspaces.Core.Text;
@@ -41,12 +42,32 @@ public sealed partial class DocumentSurface : IKeySink
     /// <summary>Runs ex commands the engine leaves to its host, such as <c>:w</c>; false reports them as unknown.</summary>
     public Func<VimCommand, bool>? CommandHandler { get; set; }
 
-    /// <summary>Raised after the engine edits <see cref="EditableCode"/>, including by undo and redo.</summary>
+    /// <summary>Raised after the engine edits <see cref="EditableFile"/>, including by undo and redo.</summary>
     public event Action<CodeBlock>? CodeEdited;
 
     /// <summary>The checkout file being edited: the only block, when it's editable and shown in full.</summary>
     internal CodeBlock? EditableCode =>
         _blocks is [CodeBlock { IsEditable: true, IsCollapsed: false, MaximumRows: int.MaxValue } code] ? code : null;
+
+    /// <summary>
+    /// The diff whose right side edits its working-tree file: the only block, read from the right or inline. As in
+    /// Vim's diff mode, the engine then sees the file's lines and skips rows that only show the left side.
+    /// </summary>
+    internal DiffBlock? EditableDiff =>
+        _blocks is [DiffBlock { IsEditable: true, IsCollapsed: false } diff] && ReadSide(diff) != 0 ? diff : null;
+
+    /// <summary>The file buffer the engine edits, shown on its own or as a diff's right side.</summary>
+    internal CodeBlock? EditableFile => EditableCode ?? EditableDiff?.File;
+
+    /// <summary>Raised when an edited diff is diffed again after a pause, which re-pairs its changed lines.</summary>
+    public event Action<DiffBlock>? DiffRediffed;
+
+    // Marks a buffer line that is a line of an editable diff's file; its Offset is the zero-based line number.
+    private const int FileLine = -2;
+    private int[] _editRowLine = [];
+    private DispatcherTimer? _rediffTimer;
+    private DiffBlock? _rediffBlock;
+    private long _rediffDeadline;
 
     private bool InInsertMode => _vim?.Mode is VimMode.Insert or VimMode.Replace;
 
@@ -335,12 +356,62 @@ public sealed partial class DocumentSurface : IKeySink
                 continue;
             }
 
+            if (block is DiffBlock diff && ReferenceEquals(diff, EditableDiff))
+            {
+                AddFileLines(b, diff);
+                continue;
+            }
+
             for (var row = 0; row <= LastRow(b); row++)
                 _lines.Add(new(b, row, 0, -1));
         }
 
         if (_lines.Count == 0)
             _lines.Add(new(0, 0, 0, 0));
+    }
+
+    /// <summary>
+    /// Adds a buffer line per line of an editable diff's file, each shown on the row with its right-side number, or on
+    /// the fold that hides it.
+    /// </summary>
+    private void AddFileLines(int block, DiffBlock diff)
+    {
+        var rows = diff.Lines;
+        var count = diff.File!.Document.LineCount;
+        var rowOfLine = new int[count];
+        var next = 1;
+        var fold = -1;
+        for (var row = 0; row < rows.Count; row++)
+        {
+            if (rows[row].RightNumber is { } number && number <= count)
+            {
+                for (; next < number; next++)
+                    rowOfLine[next - 1] = fold >= 0 ? fold : row;
+                rowOfLine[number - 1] = row;
+                next = number + 1;
+                fold = -1;
+            }
+            else if (rows[row].IsHeader)
+            {
+                fold = row;
+            }
+        }
+
+        for (; next <= count; next++)
+            rowOfLine[next - 1] = fold >= 0 ? fold : Math.Max(0, rows.Count - 1);
+
+        // A row without a right-side line, such as a removed line, puts the cursor on the next line of the file.
+        _editRowLine = new int[Math.Max(1, rows.Count)];
+        var line = 0;
+        for (var row = 0; row < _editRowLine.Length; row++)
+        {
+            while (line < count - 1 && rowOfLine[line] < row)
+                line++;
+            _editRowLine[row] = _lines.Count + line;
+        }
+
+        for (var index = 0; index < count; index++)
+            _lines.Add(new(block, rowOfLine[index], index, FileLine));
     }
 
     private string LineText(int line)
@@ -359,6 +430,8 @@ public sealed partial class DocumentSurface : IKeySink
         {
             case ProseBlock prose:
                 return prose.Document.GetText(entry.Offset, entry.Length);
+            case DiffBlock { File: { } file } when entry.Length == FileLine:
+                return file.GetRow(entry.Offset);
             case DiffBlock diff when diff.Lines.Count > 0 && !diff.Lines[entry.Row].IsHeader:
                 var row = diff.Lines[entry.Row];
                 return ReadSide(diff) switch
@@ -393,6 +466,9 @@ public sealed partial class DocumentSurface : IKeySink
             return new(line, Math.Max(0, column - _lines[line].Offset));
         }
 
+        if (_lines[first].Length == FileLine)
+            return new(_editRowLine[Math.Clamp(position.Row, 0, _editRowLine.Length - 1)], Math.Max(0, column));
+
         return new(Math.Min(first + Math.Clamp(position.Row, 0, LastRow(blockIndex)), _lines.Count - 1), Math.Max(0, column));
     }
 
@@ -401,7 +477,7 @@ public sealed partial class DocumentSurface : IKeySink
         if (_linesStale)
             RebuildLines();
         var entry = _lines[Math.Clamp(position.Line, 0, _lines.Count - 1)];
-        return (new(entry.Block, entry.Row), entry.Offset + position.Column);
+        return (new(entry.Block, entry.Row), entry.Length == FileLine ? position.Column : entry.Offset + position.Column);
     }
 
     /// <summary>Reads the other side of split diffs, keeping the cursor's row.</summary>
@@ -411,6 +487,8 @@ public sealed partial class DocumentSurface : IKeySink
             return false;
 
         _readSide = side;
+        // Reading the right side of an editable diff swaps its rows for its file's lines.
+        _linesStale = true;
         _engineStale = true;
         if (_selectionMode != SelectionMode.Rows)
         {
@@ -551,12 +629,17 @@ public sealed partial class DocumentSurface : IKeySink
     /// <summary>Applies an engine edit to the editable file, keeping the buffer's lines and the surface's extent current.</summary>
     private void EditCode(Action<VimDocumentBuffer> edit)
     {
-        var code = EditableCode ?? throw new InvalidOperationException("The document is read-only.");
+        var diff = EditableCode is null ? EditableDiff : null;
+        var code = EditableCode ?? diff?.File ?? throw new InvalidOperationException("The document is read-only.");
         var document = code.Document;
         if (_editBuffer?.Document != document)
             _editBuffer = new VimDocumentBuffer(document);
+        // The diff's rows must match the text before each edit patches them; pairing them properly can wait.
+        diff?.SyncFile(repair: false);
         // Widen the horizontal extent for the lines each edit (or undo step) touches, without scanning the file.
         document.Changed += Widen;
+        if (diff is not null)
+            document.Changed += diff.ApplyEdit;
         try
         {
             edit(_editBuffer);
@@ -564,6 +647,8 @@ public sealed partial class DocumentSurface : IKeySink
         finally
         {
             document.Changed -= Widen;
+            if (diff is not null)
+                document.Changed -= diff.ApplyEdit;
         }
 
         // The engine is mid-command, so only the line map is rebuilt; resetting the engine would drop its mode.
@@ -573,6 +658,8 @@ public sealed partial class DocumentSurface : IKeySink
             layout.Dispose();
         _lineLayouts.Clear();
         RebuildHeights();
+        if (diff is { NeedsRediff: true })
+            ScheduleRediff(diff);
         CodeEdited?.Invoke(code);
 
         void Widen(DocumentEdit change)
@@ -582,6 +669,88 @@ public sealed partial class DocumentSurface : IKeySink
             for (var line = first; line <= last; line++)
                 code.MaximumColumns = Math.Max(code.MaximumColumns, document.GetLineByNumber(line).Length);
         }
+    }
+
+    /// <summary>
+    /// Diffs an edited diff again once typing pauses, or at least every couple of seconds while it continues, so
+    /// changed lines re-pair without diffing on every key.
+    /// </summary>
+    private void ScheduleRediff(DiffBlock diff)
+    {
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (!ReferenceEquals(_rediffBlock, diff))
+        {
+            _rediffBlock = diff;
+            _rediffDeadline = now + 2 * System.Diagnostics.Stopwatch.Frequency;
+        }
+
+        if (now >= _rediffDeadline)
+        {
+            RediffNow();
+            return;
+        }
+
+        _rediffTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, (_, _) => RediffNow());
+        _rediffTimer.Stop();
+        _rediffTimer.Start();
+    }
+
+    /// <summary>Diffs a pending edited diff now, such as before saving.</summary>
+    internal void RediffNow()
+    {
+        _rediffTimer?.Stop();
+        if (_rediffBlock is not { } diff)
+            return;
+        _rediffBlock = null;
+        if (!diff.NeedsRediff || !_blocks.Contains(diff))
+            return;
+
+        diff.Rediff();
+        foreach (var layout in _lineLayouts.Values)
+            layout.Dispose();
+        _lineLayouts.Clear();
+        RebuildHeights();
+        KeepCaretOnRows();
+        InvalidateVisual();
+        DiffRediffed?.Invoke(diff);
+    }
+
+    /// <summary>Puts the caret back on the rows after they were rebuilt, which can leave fewer rows than before.</summary>
+    private void KeepCaretOnRows()
+    {
+        RebuildLines();
+        if (EditableDiff is not null && _vim is not null && !_engineStale)
+        {
+            // The engine's lines are the file's, which a rediff doesn't change, so its cursor still holds.
+            SyncFromEngine();
+            return;
+        }
+
+        _caret = Clamp(_caret);
+        _cursor = Clamp(_cursor);
+        _anchor = Clamp(_anchor);
+        _engineStale = true;
+
+        Position Clamp(Position position) =>
+            position.Block < _blocks.Count ? position with { Row = Math.Min(position.Row, _blocks[position.Block].RowCount - 1) } : position;
+    }
+
+    private void StopRediff()
+    {
+        _rediffTimer?.Stop();
+        _rediffBlock = null;
+    }
+
+    /// <summary>Picks up files attached to the shown diffs after they were displayed.</summary>
+    internal void FilesAttached()
+    {
+        foreach (var diff in _blocks.OfType<DiffBlock>())
+            diff.SyncFile();
+        LinesChanged();
+        ClearLayouts();
+        RebuildHeights();
+        KeepCaretOnRows();
+        InvalidateVisual();
     }
 
     private sealed class SurfaceBuffer(DocumentSurface owner) : IVimBuffer
@@ -598,17 +767,17 @@ public sealed partial class DocumentSurface : IKeySink
 
         public string GetLine(int line) => owner.LineText(line);
 
-        public bool IsReadOnly => owner.EditableCode is null;
+        public bool IsReadOnly => owner.EditableFile is null;
 
         public void Replace(VimPosition start, VimPosition end, string text) =>
             owner.EditCode(buffer => buffer.Replace(start, end, text));
 
         public IDisposable BeginChange(VimPosition caret) =>
-            owner.EditableCode is { } code ? Editable(code).BeginChange(caret) : new Empty();
+            owner.EditableFile is { } code ? Editable(code).BeginChange(caret) : new Empty();
 
         public void SetChangeCaret(VimPosition caret)
         {
-            if (owner.EditableCode is { } code)
+            if (owner.EditableFile is { } code)
                 Editable(code).SetChangeCaret(caret);
         }
 
@@ -619,7 +788,7 @@ public sealed partial class DocumentSurface : IKeySink
         private bool History(bool redo, out VimPosition? caret)
         {
             caret = null;
-            if (owner.EditableCode is null)
+            if (owner.EditableFile is null)
                 return false;
             var done = false;
             VimPosition? moved = null;
@@ -650,7 +819,7 @@ public sealed partial class DocumentSurface : IKeySink
 
         public void ReadClipboard(Action<string?> received)
         {
-            if (owner.EditableCode is not { } code || TopLevel.GetTopLevel(owner)?.Clipboard is not { } clipboard)
+            if (owner.EditableFile is not { } code || TopLevel.GetTopLevel(owner)?.Clipboard is not { } clipboard)
             {
                 received(null);
                 return;
@@ -671,7 +840,7 @@ public sealed partial class DocumentSurface : IKeySink
                 }
 
                 // The surface may show another file by now; the paste belongs to the one it was asked for.
-                if (!ReferenceEquals(owner.EditableCode, code))
+                if (!ReferenceEquals(owner.EditableFile, code))
                     text = null;
                 owner._engineDepth++;
                 try
@@ -700,7 +869,7 @@ public sealed partial class DocumentSurface : IKeySink
             if (owner.CommandHandler?.Invoke(command) == true)
                 return true;
             owner._commandLineReported = false;
-            if (command.Name is not ("write" or "wq" or "xit") || owner.EditableCode is not null)
+            if (command.Name is not ("write" or "wq" or "xit") || owner.EditableFile is not null)
                 return false;
             ShowMessage("This text is read-only.");
             return true;

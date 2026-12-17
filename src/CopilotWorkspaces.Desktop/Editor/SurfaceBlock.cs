@@ -138,6 +138,178 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         Invalidate();
     }
 
+    private long _fileRevision = -1;
+    private string[] _leftLines = [];
+    private HeadAnchors? _headAnchors;
+    private bool _headAnchorsKnown;
+
+    /// <summary>
+    /// The working-tree file whose text the right side shows, shared with every other view of it, when that side is
+    /// the newest content and can be edited.
+    /// </summary>
+    internal CodeBlock? File { get; private set; }
+
+    /// <summary>Whether the right side edits <see cref="File"/>: it's the whole file, and the rows match its text.</summary>
+    internal bool IsEditable => File is { IsEditable: true } && IsWholeFile;
+
+    /// <summary>Shows <paramref name="file"/>'s buffer on the right, diffing it again when it has edits the rows lack.</summary>
+    internal void AttachFile(CodeBlock file)
+    {
+        if (!IsWholeFile)
+            return;
+
+        File = file;
+        _leftLines = [.. SourceLines.Where(line => line.LeftNumber.HasValue).Select(line => line.Left)];
+        var document = file.Document;
+        var right = SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right).ToList();
+        if (right.Count == document.LineCount && right.Select((text, index) => (text, index)).All(line => line.text == LineText(document, line.index + 1)))
+        {
+            _fileRevision = document.Revision;
+            return;
+        }
+
+        RememberHead();
+        Rediff();
+    }
+
+    /// <summary>
+    /// Diffs again when <see cref="File"/> was edited elsewhere since the rows were made, or with
+    /// <paramref name="repair"/>, when edits await <see cref="Rediff"/>.
+    /// </summary>
+    internal bool SyncFile(bool repair = true)
+    {
+        if (File is not { } file || (_fileRevision == file.Document.Revision && !(repair && NeedsRediff)))
+            return false;
+
+        RememberHead();
+        Rediff();
+        return true;
+    }
+
+    /// <summary>Stops editing <see cref="File"/>, keeping the rows as they are; attaching a file diffs them again.</summary>
+    internal void DetachFile() => File = null;
+
+    /// <summary>Whether edits since the last diff await <see cref="Rediff"/>, which pairs changed lines properly.</summary>
+    internal bool NeedsRediff { get; private set; }
+
+    /// <summary>Patches the rows for one edit of <see cref="File"/>, which has already happened.</summary>
+    internal void ApplyEdit(DocumentEdit edit)
+    {
+        var document = File!.Document;
+        RememberHead();
+        var first = document.GetLineByOffset(Math.Min(edit.Offset, document.TextLength)).Number;
+        var removed = edit.RemovedText.Count(c => c == '\n') + 1;
+        var inserted = new string[edit.InsertedText.Count(c => c == '\n') + 1];
+        for (var line = 0; line < inserted.Length; line++)
+            inserted[line] = LineText(document, first + line);
+
+        if (LineDiff.ReplaceRight(SourceLines, first, removed, inserted) is not { } patched)
+        {
+            Rediff();
+            return;
+        }
+
+        var (rows, start, oldCount, newCount) = patched;
+
+        if (Highlight is { } highlight)
+        {
+            // The left side's text doesn't change, so its spans follow their line; edited right lines wait for a new highlight.
+            var regionLeft = new Dictionary<int, int>();
+            for (var row = start; row < start + newCount; row++)
+            {
+                if (rows[row].LeftNumber is { } number)
+                    regionLeft[number] = row;
+            }
+
+            Highlight = new(Shift(highlight.Left, keepRegion: true), Shift(highlight.Right, keepRegion: false));
+
+            Dictionary<int, List<SyntaxSpan>> Shift(IReadOnlyDictionary<int, List<SyntaxSpan>> spans, bool keepRegion)
+            {
+                var result = new Dictionary<int, List<SyntaxSpan>>(spans.Count);
+                foreach (var (row, value) in spans)
+                {
+                    if (row < start)
+                        result[row] = value;
+                    else if (row >= start + oldCount)
+                        result[row + newCount - oldCount] = value;
+                    else if (keepRegion && SourceLines[row].LeftNumber is { } number && regionLeft.TryGetValue(number, out var moved))
+                        result[moved] = value;
+                }
+
+                return result;
+            }
+        }
+
+        SourceLines = rows;
+        _fileRevision = document.Revision;
+        NeedsRediff = true;
+        Anchors = _headAnchors?.Pending("Still matching your edits to the pull request head. Try again in a moment.");
+        Invalidate();
+    }
+
+    /// <summary>Diffs the base with <see cref="File"/>'s text again, keeping syntax spans for lines that didn't change.</summary>
+    internal void Rediff()
+    {
+        if (File is not { } file)
+            return;
+
+        var document = file.Document;
+        var right = new string[document.LineCount];
+        for (var line = 0; line < right.Length; line++)
+            right[line] = LineText(document, line + 1);
+        var rows = LineDiff.Rows(_leftLines, right);
+        if (Highlight is { } highlight)
+        {
+            var left = new Dictionary<int, List<SyntaxSpan>>();
+            var kept = new Dictionary<int, List<SyntaxSpan>>();
+            var oldLeft = new Dictionary<int, int>();
+            var oldRight = new Dictionary<int, int>();
+            for (var row = 0; row < SourceLines.Count; row++)
+            {
+                if (SourceLines[row].LeftNumber is { } l)
+                    oldLeft[l] = row;
+                if (SourceLines[row].RightNumber is { } r)
+                    oldRight[r] = row;
+            }
+
+            for (var row = 0; row < rows.Count; row++)
+            {
+                if (rows[row].LeftNumber is { } l && oldLeft.TryGetValue(l, out var from) && highlight.Left.TryGetValue(from, out var spans))
+                    left[row] = spans;
+                if (rows[row].RightNumber is { } r && oldRight.TryGetValue(r, out from) && SourceLines[from].Right == rows[row].Right
+                    && highlight.Right.TryGetValue(from, out spans))
+                    kept[row] = spans;
+            }
+
+            Highlight = new(left, kept);
+        }
+
+        SourceLines = rows;
+        _fileRevision = document.Revision;
+        NeedsRediff = false;
+        if (_headAnchorsKnown)
+            Anchors = _headAnchors?.WithLocal(right);
+        Invalidate();
+    }
+
+    /// <summary>Keeps how the unedited file maps to the head, which every later mapping starts from.</summary>
+    private void RememberHead()
+    {
+        if (_headAnchorsKnown)
+            return;
+        _headAnchorsKnown = true;
+        // Without anchors the file matched the head, so its right side is the head's text and its rows the head's diff.
+        _headAnchors = Anchors ?? new HeadAnchors(
+            [.. SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right)],
+            [.. SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right)], SourceLines);
+    }
+
+    private static string LineText(VersionedDocument document, int number)
+    {
+        var line = document.GetLineByNumber(number);
+        return document.GetText(line.Offset, line.Length);
+    }
+
     internal void SetView(DiffViewOptions view)
     {
         if (view != View)

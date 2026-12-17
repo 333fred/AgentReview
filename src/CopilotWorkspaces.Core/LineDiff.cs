@@ -78,6 +78,80 @@ public static class LineDiff
         }
     }
 
+    /// <summary>
+    /// Patches whole-file diff rows after right lines <paramref name="first"/> through
+    /// <paramref name="first"/> + <paramref name="removed"/> - 1 (one-based) became <paramref name="inserted"/>, without
+    /// diffing again. Lines equal at the edges of the edit stay paired; the rest of the edit shows as changed until the
+    /// rows are diffed again. Returns null when the rows don't have those right lines.
+    /// </summary>
+    /// <returns>The new rows, and where the replaced rows start and how many there were before and after.</returns>
+    public static (List<ProjectedDiffLine> Rows, int Start, int OldCount, int NewCount)? ReplaceRight(
+        IReadOnlyList<ProjectedDiffLine> rows, int first, int removed, IReadOnlyList<string> inserted)
+    {
+        var start = -1;
+        var end = -1;
+        for (var row = 0; row < rows.Count; row++)
+        {
+            if (rows[row].RightNumber == first)
+                start = row;
+            if (rows[row].RightNumber == first + removed - 1)
+            {
+                end = row;
+                break;
+            }
+        }
+
+        if (start < 0 || end < start)
+            return null;
+
+        var lefts = new List<(string Text, int Number)>();
+        for (var row = start; row <= end; row++)
+        {
+            if (rows[row].LeftNumber is { } number)
+                lefts.Add((rows[row].Left, number));
+        }
+
+        var prefix = 0;
+        while (prefix < lefts.Count && prefix < inserted.Count && lefts[prefix].Text == inserted[prefix])
+            prefix++;
+        var suffix = 0;
+        while (suffix < lefts.Count - prefix && suffix < inserted.Count - prefix
+            && lefts[lefts.Count - 1 - suffix].Text == inserted[inserted.Count - 1 - suffix])
+            suffix++;
+
+        var result = new List<ProjectedDiffLine>(rows.Count - (end - start + 1) + Math.Max(lefts.Count, inserted.Count));
+        for (var row = 0; row < start; row++)
+            result.Add(rows[row]);
+        for (var k = 0; k < prefix; k++)
+            result.Add(new(lefts[k].Text, inserted[k], lefts[k].Number, first + k, DiffKind.Context, DiffKind.Context));
+        var leftEnd = lefts.Count - suffix;
+        var rightEnd = inserted.Count - suffix;
+        for (var k = 0; k < Math.Max(leftEnd - prefix, rightEnd - prefix); k++)
+        {
+            var hasLeft = prefix + k < leftEnd;
+            var hasRight = prefix + k < rightEnd;
+            result.Add(new(hasLeft ? lefts[prefix + k].Text : "", hasRight ? inserted[prefix + k] : "",
+                hasLeft ? lefts[prefix + k].Number : null, hasRight ? first + prefix + k : null,
+                hasLeft ? DiffKind.Removed : DiffKind.Context, hasRight ? DiffKind.Added : DiffKind.Context));
+        }
+
+        for (var k = 0; k < suffix; k++)
+        {
+            var left = lefts[leftEnd + k];
+            result.Add(new(left.Text, inserted[rightEnd + k], left.Number, first + rightEnd + k, DiffKind.Context, DiffKind.Context));
+        }
+
+        var newCount = result.Count - start;
+        var shift = inserted.Count - removed;
+        for (var row = end + 1; row < rows.Count; row++)
+        {
+            var line = rows[row];
+            result.Add(shift == 0 || line.RightNumber is not { } number ? line : line with { RightNumber = number + shift });
+        }
+
+        return (result, start, end - start + 1, newCount);
+    }
+
     private static void Diff(int[] a, int[] b, int aStart, int aEnd, int bStart, int bEnd,
         List<(int, int)> matches, CancellationToken cancellationToken)
     {

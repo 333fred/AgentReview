@@ -13,15 +13,17 @@ internal sealed class HeadAnchors
     private readonly Dictionary<int, int> _headRows = [];
     private readonly Dictionary<int, int> _leftRows = [];
     private readonly bool[] _changed;
+    private readonly IReadOnlyList<ProjectedDiffLine>? _headDiff;
 
     /// <param name="head">The file at the head, or null when the head doesn't have it.</param>
     /// <param name="local">The file on disk, or null when it was deleted locally.</param>
     /// <param name="headDiff">The file's lines in the pull request's own diff, or null when the pull request doesn't change it.</param>
-    /// <param name="stale">The file on disk no longer matches the displayed diff, so no displayed line can be mapped.</param>
+    /// <param name="unavailable">Why no displayed line can be mapped now, such as the file on disk no longer matching the diff.</param>
     public HeadAnchors(IReadOnlyList<string>? head, IReadOnlyList<string>? local, IReadOnlyList<ProjectedDiffLine>? headDiff,
-        CancellationToken cancellationToken = default, bool stale = false)
+        CancellationToken cancellationToken = default, string? unavailable = null)
     {
-        IsStale = stale;
+        Unavailable = unavailable;
+        _headDiff = headDiff;
         HeadText = head ?? [];
         local ??= [];
         _localToHead = LineDiff.MapRightToLeft(HeadText, local, cancellationToken);
@@ -46,7 +48,14 @@ internal sealed class HeadAnchors
         }
     }
 
-    public bool IsStale { get; }
+    public string? Unavailable { get; }
+
+    /// <summary>The same head mapped to new local lines, after edits.</summary>
+    public HeadAnchors WithLocal(IReadOnlyList<string> local, CancellationToken cancellationToken = default) =>
+        new(HeadText, local, _headDiff, cancellationToken);
+
+    /// <summary>The same head, refusing comments until the local lines are mapped again.</summary>
+    public HeadAnchors Pending(string reason) => new(HeadText, [], _headDiff, default, reason);
 
     /// <summary>The file's lines at the head, which suggested changes replace.</summary>
     public IReadOnlyList<string> HeadText { get; }

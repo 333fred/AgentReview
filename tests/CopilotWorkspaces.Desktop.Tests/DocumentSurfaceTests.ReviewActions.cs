@@ -335,7 +335,7 @@ public sealed partial class DocumentSurfaceTests
             rows.FindIndex(line => line.RightNumber == 11), side: 1);
         StringAssert.Contains(spanning.Refusal, "removed", "Head line 11 was deleted locally, so 10–12 isn't what was selected.");
 
-        gap.Anchors = new HeadAnchors(head, null, headDiff, stale: true);
+        gap.Anchors = new HeadAnchors(head, null, headDiff, unavailable: "Reload the pull request.");
         StringAssert.Contains(ReviewCommentTarget.From(gap, 0, 0, side: 0).Refusal, "Reload");
     }
 

@@ -505,6 +505,7 @@ public sealed partial class ReviewWindow : Window
             && document.ActivePage.Blocks.Any(expanded.ContainsKey))
         {
             Diff.SetBlocks(document.ActivePage.Blocks);
+            _ = AttachEditableFileAsync(document, document.ActivePage);
         }
 
         if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
@@ -541,7 +542,9 @@ public sealed partial class ReviewWindow : Window
         }
 
         return new HeadAnchors(headLines, localLines,
-            headPath is null ? null : headDiffs.GetValueOrDefault(headPath), token, stale);
+            headPath is null ? null : headDiffs.GetValueOrDefault(headPath), token,
+            stale ? "This file on disk no longer matches the diff, or is too large to compare, so its lines can't be matched "
+                + "to the pull request head. Reload the pull request to comment on it." : null);
     }
 
     private void ClearPullRequest()
@@ -704,6 +707,7 @@ public sealed partial class ReviewWindow : Window
             }
 
             Diff.SetBlocks(blocks);
+            _ = AttachEditableFileAsync(document, document.ActivePage);
         }
         else if (!document.ActivePage.IsOverview)
         {
@@ -755,12 +759,17 @@ public sealed partial class ReviewWindow : Window
         string? notice = null;
         foreach (var (diff, blocks) in set.Runs)
         {
+            var before = blocks.ToDictionary(block => block, block => block.SourceLines);
             var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(
                 _reviews, diff, blocks, enableRoslyn, token), token);
             token.ThrowIfCancellationRequested();
             foreach (var (block, spans) in highlight.Files)
             {
-                block.Highlight = spans;
+                // Spans index rows, so a file edited while it was highlighted keeps its own spans.
+                if (ReferenceEquals(block.SourceLines, before[block]))
+                {
+                    block.Highlight = spans;
+                }
             }
 
             notice ??= highlight.Notice;

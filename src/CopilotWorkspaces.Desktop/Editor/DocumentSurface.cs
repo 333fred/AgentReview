@@ -146,6 +146,9 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         _cursorColumn = _anchorColumn = 0;
         _selectionMode = SelectionMode.None;
         _dragging = false;
+        StopRediff();
+        foreach (var diff in _blocks.OfType<DiffBlock>())
+            diff.SyncFile();
         LinesChanged();
         if (!preservePosition)
         {
@@ -582,7 +585,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 context.FillRectangle(HeaderBrush, new Rect(x, section.Y, width, foldHeight));
             }
 
-            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush,
+            var dirty = block is DiffBlock { File.IsDirty: true } ? " [+]" : "";
+            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}{dirty}", AccentBrush,
                 width - 2 * TextInset,
                 prose: activity);
             var titleInset = block.Transcript is null ? 9 : (foldHeight - title.Height) / 2;
@@ -1063,8 +1067,12 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                     : side.HasValue ? _anchor.Block == hit.Block : _anchor == hit);
             _cursor = hit;
             _diffSelectionSide = side;
-            if (side is 0 or 1)
+            if (side is 0 or 1 && _readSide != side)
+            {
                 _readSide = side.Value;
+                // Reading the right side of an editable diff swaps its rows for its file's lines.
+                LinesChanged();
+            }
             if (!extend)
             {
                 _anchor = hit;

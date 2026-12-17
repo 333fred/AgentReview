@@ -39,11 +39,9 @@ internal sealed record ReviewCommentTarget(
         bool inDiff;
         if (block.Anchors is { } anchors)
         {
-            if (anchors.IsStale)
+            if (anchors.Unavailable is { } reason)
             {
-                return new(new(path, null), $"Lines of {path}", null, null, false,
-                    "This file on disk no longer matches the diff, or is too large to compare, so its lines can't be matched to "
-                    + "the pull request head. Reload the pull request to comment on it.");
+                return new(new(path, null), $"Lines of {path}", null, null, false, reason);
             }
 
             // The base side is the same on disk, but right-side numbers are the worktree's rather than the head's.
