@@ -167,6 +167,56 @@ public sealed class FileWatchServiceTests
         }
     }
 
+    [TestMethod]
+    public async Task CheckoutMonitorsReportWorkingTreeAndGitStateOnceChangesPause()
+    {
+        var temp = Directory.CreateTempSubdirectory("checkout").FullName;
+        try
+        {
+            var root = Path.Combine(temp, "pr-1");
+            var gitDirectory = Path.Combine(temp, "main", ".git", "worktrees", "pr-1");
+            Directory.CreateDirectory(root);
+            Directory.CreateDirectory(gitDirectory);
+            var sources = new List<FakeSource>();
+            using var service = new FileWatchService((path, recursive) => Track(sources, new FakeSource(path, recursive)));
+            var reports = new System.Collections.Concurrent.ConcurrentQueue<CheckoutChanges>();
+            using (new CheckoutMonitor(root, gitDirectory, service, reports.Enqueue, TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(5)))
+            {
+                Assert.HasCount(2, sources, "A linked worktree's Git directory is outside its root, so it's watched too.");
+                var tree = sources.Single(source => source.Path == root);
+                var git = sources.Single(source => source.Path == gitDirectory);
+                tree.Raise(new(Path.Combine(root, "a.cs"), FileChangeKind.Changed));
+                tree.Raise(new(Path.Combine(root, "a.cs"), FileChangeKind.Changed));
+                tree.Raise(new(Path.Combine(root, ".git"), FileChangeKind.Changed));
+                git.Raise(new(Path.Combine(gitDirectory, "index.lock"), FileChangeKind.Created));
+                git.Raise(new(Path.Combine(gitDirectory, "objects", "ab", "cdef"), FileChangeKind.Created));
+                await WaitForAsync(() => !reports.IsEmpty);
+                var first = reports.Single();
+                CollectionAssert.AreEqual(new[] { Path.Combine(root, "a.cs") }, first.Files.ToArray());
+                Assert.IsFalse(first.GitState, "Locks and objects don't change what's checked out.");
+
+                git.Raise(new(Path.Combine(gitDirectory, "HEAD"), FileChangeKind.Changed));
+                tree.Overflow();
+                await WaitForAsync(() => reports.Count == 2);
+                var second = reports.Last();
+                Assert.IsTrue(second.GitState);
+                Assert.IsTrue(second.Overflowed);
+                Assert.IsEmpty(second.Files);
+            }
+
+            Assert.IsTrue(sources.All(source => source.Disposed));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void StatusPathsIncludeRenameSources() =>
+        CollectionAssert.AreEquivalent(new[] { "a.cs", "new.cs", "old.cs", "dir/untracked.txt" },
+            ReviewService.ParseStatusPaths(" M a.cs\0R  new.cs\0old.cs\0?? dir/untracked.txt\0").ToArray());
+
     private static async Task WaitForAsync(Func<bool> condition)
     {
         for (var i = 0; i < 200 && !condition(); i++)

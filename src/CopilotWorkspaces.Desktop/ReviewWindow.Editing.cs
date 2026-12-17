@@ -88,8 +88,8 @@ public sealed partial class ReviewWindow
         return (block, null);
     }
 
-    private bool IsBufferShown(CodeBlock block) =>
-        (ReferenceEquals(_shownCheckoutBlock, block) && Diff.Blocks.Contains(block)) || ReferenceEquals(Diff.EditableDiff?.File, block);
+    /// <summary>Whether a view shows the buffer: as a file opened with <c>,f</c> or a review page, or as a diff's right side.</summary>
+    private bool IsBufferShown(CodeBlock block) => Diff.Blocks.Contains(block) || ReferenceEquals(Diff.EditableDiff?.File, block);
 
     /// <summary>Makes <paramref name="block"/> the buffer for a file, in place of any earlier one.</summary>
     private void RegisterBuffer(string full, CodeBlock block)
@@ -98,6 +98,7 @@ public sealed partial class ReviewWindow
             _languages.Untrack(previous);
         _openFiles[full] = block;
         _languages.Track(block);
+        ReconcileMonitors();
     }
 
     /// <summary>
@@ -341,10 +342,11 @@ public sealed partial class ReviewWindow
                 return;
             }
 
-            if (!ReferenceEquals(_shownCheckoutBlock, code) || !Diff.Blocks.Contains(code))
+            if (!Diff.Blocks.Contains(code))
                 return;
             var (_, row) = Diff.CursorPosition;
-            _shownCheckoutBlock = block;
+            if (ReferenceEquals(_shownCheckoutBlock, code))
+                _shownCheckoutBlock = block;
             Diff.SetBlocks([block]);
             CenterSoon(block, Math.Min(row, block.RowCount - 1));
             UpdateFileTitle();

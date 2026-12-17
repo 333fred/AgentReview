@@ -79,6 +79,9 @@ public sealed record PullRequestDiff(
 
     /// <summary>The commit the working tree was at when the diff loaded; edits are safe only while it still is.</summary>
     public string? LocalHead => Checkout?.LocalHead;
+
+    /// <summary>Whether the working tree had uncommitted or untracked changes when the diff loaded.</summary>
+    public bool HasUncommittedChanges { get; init; }
 }
 
 public enum DiffKind { Context, Header, Added, Removed }
@@ -351,7 +354,13 @@ public sealed partial class ReviewService(RunCommand run)
 
                 // Local commits and uncommitted changes both show; comments still anchor to the pull request head.
                 var local = await WorkingTreeRowsAsync(worktree, mergeBase, cancellationToken).ConfigureAwait(false);
-                return new(local, details.Head, worktree, true, null) { IsWorkingTree = true, HeadRows = headRows, Checkout = checkout };
+                return new(local, details.Head, worktree, true, null)
+                {
+                    IsWorkingTree = true,
+                    HeadRows = headRows,
+                    Checkout = checkout,
+                    HasUncommittedChanges = status.Length > 0,
+                };
             }
         }
         catch (CommandException error)
@@ -361,7 +370,7 @@ public sealed partial class ReviewService(RunCommand run)
 
         var rows = await LoadDiffAsync(workspace, number, cancellationToken).ConfigureAwait(false);
         return new(rows, details.Head, checkout is { IsLocal: true } ? checkout.Path : null, false,
-            notice ?? (checkout is { IsLocal: false } ? $"{checkout.Describe(details.Head)} ({checkout.Path})" : null))
+            notice ?? (checkout is { IsLocal: false } ? checkout.Describe(details.Head) : null))
         {
             Checkout = checkout,
         };

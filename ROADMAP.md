@@ -166,10 +166,11 @@ Checkouts change underneath the app: pull requests get new commits, bases move, 
   - Show the checkout's state: at the head, ahead with local commits, behind, or elsewhere. A checkout ahead of the head stays local and editable; one that's behind or elsewhere falls back to the GitHub patch and says why.
   - Fetch the base when it isn't present locally, instead of falling back to the GitHub patch.
   - Offer "Update checkout", which fetches the head and checks it out in a detached checkout or fast-forwards a branch. It refuses when the checkout moved since loading or has commits the head doesn't.
-- [ ] Keep a pull request current:
-  - [x] Reloading its details reloads its diff and iterations together when the head or base moved, keeping the open file, so threads never sit on another revision's lines.
-  - Watch each open checkout's files and Git state. When its head or dirty state changes, reload the diff and iteration bar, re-check what's editable, and reload unedited buffers whose files changed on disk. Changes the app saved itself don't count as external.
-  - Files the pull request doesn't change, and All Files, read the current working tree rather than a snapshot.
+- [x] Keep a pull request current:
+  - Reloading its details reloads its diff and iterations together when the head or base moved, keeping the open file, so threads never sit on another revision's lines.
+  - Watch the shown checkout and the checkouts of open buffers, files and Git state, and probe again when the window is activated. When the head moves, uncommitted changes appear or disappear, or a file in the diff or Git's status changes outside the app, reload the diff and iteration bar, which re-checks what's editable. Unedited buffers whose files changed on disk reload; edited ones say so. Files matching their buffer were saved by the app and don't count.
+  - Files the pull request doesn't change open as their editable working-tree buffer when the head is the working tree. A checkout ahead of the head labels its working-tree iteration "Local".
+- [ ] Follow-ups: a refresh drops the iteration selection; edited buffers on unchanged-file pages don't show `[+]`; a recursive watcher isn't narrowed after its widest consumer leaves; overflows can't be forwarded to language servers, which have no rescan notification.
 
 ### Phase 6: proposed, not started
 

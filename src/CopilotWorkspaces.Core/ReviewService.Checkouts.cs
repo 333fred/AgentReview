@@ -30,8 +30,8 @@ public sealed record PullRequestCheckout(string Path, string LocalHead, string? 
     {
         CheckoutState.AtHead => $"Checkout at head {head[..12]}",
         CheckoutState.Ahead => $"Checkout ahead of head {head[..12]} with local commits",
-        CheckoutState.Behind => $"Checkout behind the head at {LocalHead[..12]}; update it to review and edit locally",
-        _ => $"Checkout at {LocalHead[..12]}, not this pull request's head; showing the GitHub patch",
+        CheckoutState.Behind => $"{System.IO.Path.GetFileName(Path)} is behind the head; update it to edit locally",
+        _ => $"{System.IO.Path.GetFileName(Path)} is at {LocalHead[..12]}, not this pull request's head",
     };
 }
 
@@ -183,6 +183,32 @@ public sealed partial class ReviewService
         {
             return null;
         }
+    }
+
+    /// <summary>A checkout's HEAD and the paths Git reports as changed, untracked, or renamed from.</summary>
+    internal async Task<(string Head, IReadOnlySet<string> Changed)> ProbeCheckoutAsync(string worktree, CancellationToken token)
+    {
+        var head = (await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).Trim();
+        var status = await run(worktree, "git", ["status", "--porcelain", "-z", "--untracked-files=all"], token).ConfigureAwait(false);
+        return (head, ParseStatusPaths(status));
+    }
+
+    internal static HashSet<string> ParseStatusPaths(string status)
+    {
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        var entries = status.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var entry = entries[i];
+            if (entry.Length < 4)
+                continue;
+            paths.Add(entry[3..]);
+            // A rename or copy is followed by the path it came from.
+            if ((entry[0] is 'R' or 'C' || entry[1] is 'R' or 'C') && i + 1 < entries.Length)
+                paths.Add(entries[++i]);
+        }
+
+        return paths;
     }
 
     internal static IEnumerable<ListedWorktree> ParseWorktrees(string listing)

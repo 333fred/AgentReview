@@ -26,7 +26,9 @@ public partial class ReviewWindow
         // Iteration runs reuse the whole pull request's worktree, so wait for it before allowing a selection.
         IterationBar.IsEnabled = document.FileSets[""].Loaded;
 
-        var buttons = (document, document.RangeIterations.Count);
+        // Ahead of the head, the working tree also has commits the pull request doesn't.
+        var ahead = document.Diff is { IsWorkingTree: true, Checkout.State: CheckoutState.Ahead };
+        var buttons = (document, document.RangeIterations.Count, ahead);
         if (!Equals(IterationButtons.Tag, buttons))
         {
             IterationButtons.Children.Clear();
@@ -46,10 +48,10 @@ public partial class ReviewWindow
                 if (iteration.Commit == PullRequestIterations.WorkingTree)
                 {
                     button.Name = "UncommittedIteration";
-                    button.Content = "Uncommitted";
-                    AutomationProperties.SetName(button, iteration.Title);
-                    ToolTip.SetTip(button, $"Uncommitted changes in {document.Diff?.Worktree}{Environment.NewLine}"
-                        + "Click to toggle. Shift-click selects a range.");
+                    button.Content = ahead ? "Local" : "Uncommitted";
+                    AutomationProperties.SetName(button, ahead ? "Local commits and changes" : iteration.Title);
+                    ToolTip.SetTip(button, $"{(ahead ? "Local commits and uncommitted changes" : "Uncommitted changes")} in "
+                        + $"{document.Diff?.Worktree}{Environment.NewLine}Click to toggle. Shift-click selects a range.");
                 }
 
                 var extend = false;

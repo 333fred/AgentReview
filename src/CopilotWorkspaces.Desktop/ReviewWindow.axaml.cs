@@ -55,6 +55,7 @@ public sealed partial class ReviewWindow : Window
 
         Diff.StatusChanged += message => Status.Text = message;
         InitializeEditing();
+        InitializeMonitoring();
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
         Closed += (_, _) =>
@@ -392,6 +393,8 @@ public sealed partial class ReviewWindow : Window
         document.Workspace = workspace;
         document.Diff = diff;
         document.Fingerprints = fingerprints;
+        if (_shownReview == document)
+            ReconcileMonitors();
         var whole = document.FileSets[""];
         whole.Files = files;
         whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
@@ -585,6 +588,7 @@ public sealed partial class ReviewWindow : Window
         UpdateReviewFiles();
         DisplayReviewPage(document);
         UpdateItemMenuButton();
+        ReconcileMonitors();
     }
 
     private void ReviewFileSearchChanged(object? sender, TextChangedEventArgs args) => UpdateReviewFiles();
@@ -822,7 +826,7 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        var origin = diff is { IsWorkingTree: true, Checkout.State: CheckoutState.Ahead } ? $"Working tree ahead of head {diff.Head[..12]}"
+        var origin = diff is { IsWorkingTree: true, Checkout.State: CheckoutState.Ahead } ? $"Working tree at {diff.LocalHead![..12]}, ahead of head {diff.Head[..12]}"
             : diff.HasLocalChanges ? $"Working tree with uncommitted changes · head {diff.Head[..12]}"
             : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);

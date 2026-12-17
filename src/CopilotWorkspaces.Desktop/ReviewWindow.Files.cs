@@ -22,6 +22,43 @@ public sealed partial class ReviewWindow
         await EnsureAllFilesAsync(document);
     }
 
+    private async Task<bool> ShowWorkingTreeFileAsync(ReviewDocument document, ReviewBrowserItem page, string worktree)
+    {
+        using var load = new CancellationTokenSource();
+        _fileLoad = load;
+        CodeBlock block;
+        string? notice;
+        try
+        {
+            (block, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, page.Path, null), load.Token);
+        }
+        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        {
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            // Binary, oversized, and unreadable files show as the read-only view explains them.
+            return false;
+        }
+        finally
+        {
+            if (_fileLoad == load)
+                _fileLoad = null;
+        }
+
+        if (_shownReview == document && document.ActivePage == page)
+        {
+            Diff.SetBlocks([block]);
+            ApplyPendingReveal(page.Path, block);
+            UpdateDiffStatus(document);
+            if (notice is not null)
+                Status.Text = notice;
+        }
+
+        return true;
+    }
+
     private void UpdateReviewBrowserHeading(ReviewDocument document)
     {
         AllFilesToggle.IsChecked = document.ShowAllFiles;
@@ -80,9 +117,16 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>Shows a file the pull request doesn't change, read at the pull request head.</summary>
+    /// <summary>
+    /// Shows a file the pull request doesn't change, read at the pull request head. When the head is the working tree,
+    /// that's the file itself, which opens as its editable buffer.
+    /// </summary>
     private async Task ShowUnchangedFileAsync(ReviewDocument document, ReviewBrowserItem page)
     {
+        if (document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 }
+            && await ShowWorkingTreeFileAsync(document, page, worktree))
+            return;
+
         if (document.FileContents.TryGetValue(page.Path, out var cached))
         {
             Diff.SetBlocks([cached]);
