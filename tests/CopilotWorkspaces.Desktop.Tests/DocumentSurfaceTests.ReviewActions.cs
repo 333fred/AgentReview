@@ -298,6 +298,48 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public void CommentTargetsOnUncommittedChangesAnchorToTheHeadOrRefuse()
+    {
+        var baseLines = Enumerable.Range(1, 20).Select(i => $"l{i}").ToArray();
+        var head = baseLines.Select((line, i) => i == 9 ? "changed" : line).ToArray();
+        string[] local = ["new", .. head];
+        var headDiff = LineDiff.Rows(baseLines, head);
+        var block = new DiffBlock("a.cs", LineDiff.Rows(baseLines, local), ["diff --git a/a.cs b/a.cs", "--- a/a.cs", "+++ b/a.cs"])
+        {
+            Anchors = new HeadAnchors(head, local, headDiff),
+        };
+        int Row(int localLine) => block.Lines.ToList().FindIndex(line => line.RightNumber == localLine);
+
+        var added = ReviewCommentTarget.From(block, Row(1), Row(1), side: 1);
+        StringAssert.Contains(added.Refusal, "uncommitted changes");
+
+        var changed = ReviewCommentTarget.From(block, Row(11), Row(11), side: 1);
+        Assert.IsNull(changed.Refusal);
+        Assert.AreEqual(new ReviewAnchor("a.cs", 10, null, false), changed.Anchor);
+        Assert.AreEqual("Comment on a.cs, line 10 at the pull request head", changed.Description);
+        CollectionAssert.AreEqual(new[] { "changed" }, ReviewCommentTarget.HeadLines(block, 10, 10)!.ToArray());
+
+        var outside = ReviewCommentTarget.From(block, Row(20), Row(20), side: 1);
+        Assert.IsFalse(outside.InDiff, "Head line 19 is outside the pull request's hunks.");
+        Assert.AreEqual(19, outside.Line);
+        Assert.AreEqual(11, block.Anchors.ToLocal(10));
+        Assert.IsNull(block.Anchors.ToHead(1));
+
+        string[] removed = [.. head.Take(10), .. head.Skip(11)];
+        var gap = new DiffBlock("a.cs", LineDiff.Rows(baseLines, removed), ["diff --git a/a.cs b/a.cs", "--- a/a.cs", "+++ b/a.cs"])
+        {
+            Anchors = new HeadAnchors(head, removed, headDiff),
+        };
+        var rows = gap.Lines.ToList();
+        var spanning = ReviewCommentTarget.From(gap, rows.FindIndex(line => line.RightNumber == 10),
+            rows.FindIndex(line => line.RightNumber == 11), side: 1);
+        StringAssert.Contains(spanning.Refusal, "removed", "Head line 11 was deleted locally, so 10–12 isn't what was selected.");
+
+        gap.Anchors = new HeadAnchors(head, null, headDiff, stale: true);
+        StringAssert.Contains(ReviewCommentTarget.From(gap, 0, 0, side: 0).Refusal, "Reload");
+    }
+
+    [TestMethod]
     public Task SuggestedChangesRenderAsReplacementsOfTheCommentedLines() => s_session.Dispatch<bool>(() =>
     {
         static string[] Sides(StackPanel content) => content.GetVisualDescendants().OfType<Border>()

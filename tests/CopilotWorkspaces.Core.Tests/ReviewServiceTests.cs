@@ -314,6 +314,8 @@ public sealed class ReviewServiceTests
                 (worktree, "git", ["diff", "--no-ext-diff", "--no-textconv", .., var a, var b, "--"])
                     when exactHead && hasMergeBase && a == mergeBase && b == head =>
                     Task.FromResult("@@ -0,0 +1 @@\n+local\n"),
+                (worktree, "git", ["status", "--porcelain", "-z", "--untracked-files=all"]) when exactHead && hasMergeBase =>
+                    Task.FromResult(""),
                 ("checkout", "gh", ["pr", "diff", "42", ..]) when !exactHead || !hasMergeBase =>
                     Task.FromResult("@@ -0,0 +1 @@\n+remote\n"),
                 _ => throw new AssertFailedException($"Unexpected command in {directory}: {program} {string.Join(' ', args)}"),
@@ -368,6 +370,63 @@ public sealed class ReviewServiceTests
             new([], head, null, false, null), TestContext.CancellationToken);
         CollectionAssert.AreEqual(new[] { "src/a.cs" }, files.ToArray());
         Assert.IsTrue(truncated);
+    }
+
+    [TestMethod]
+    public async Task WorktreeDiffsShowUncommittedAndUntrackedChangesButKeepTheHeadForComments()
+    {
+        var token = TestContext.CancellationToken;
+        var root = Path.Combine(Path.GetTempPath(), "cw-worktree-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            async Task<string> Git(params string[] args) => (await CommandRunner.RunAsync(root, "git",
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                    "-c", "core.autocrlf=false", .. args], token)).Trim();
+            async Task<string> Commit(string text)
+            {
+                await File.WriteAllTextAsync(Path.Combine(root, "a.txt"), text, token);
+                await Git("add", "a.txt");
+                await Git("commit", "-q", "-m", "change");
+                return await Git("rev-parse", "HEAD");
+            }
+
+            await Git("init", "-q");
+            var baseCommit = await Commit("one\ntwo\n");
+            var head = await Commit("one\nTWO\n");
+            var service = new ReviewService();
+            var workspace = new ReviewWorkspace(root, "origin", "github.com/org/main", [], []);
+            var details = new PullRequestDetails(baseCommit, head, "main", "f", "OPEN", "", null, null, null, null, null, null);
+
+            var clean = await service.LoadPullRequestDiffAsync(workspace, 1, details, token);
+            Assert.IsTrue(clean.IsWorkingTree);
+            Assert.IsFalse(clean.HasLocalChanges);
+
+            await File.WriteAllTextAsync(Path.Combine(root, "a.txt"), "one\nTWO\nthree\n", token);
+            await File.WriteAllTextAsync(Path.Combine(root, "new.txt"), "hi\n", token);
+            await File.WriteAllBytesAsync(Path.Combine(root, "blob.bin"), [1, 0, 2], token);
+            var dirty = await service.LoadPullRequestDiffAsync(workspace, 1, details, token);
+            Assert.IsTrue(dirty.HasLocalChanges);
+            Assert.AreEqual(head, dirty.Head, "Comments still anchor to the pull request head.");
+            CollectionAssert.AreEqual(new[] { "+TWO", "+three", "+hi" }, dirty.Rows.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
+            Assert.IsTrue(dirty.Rows.Any(row => row.Text == "Binary files /dev/null and b/blob.bin differ"));
+            CollectionAssert.AreEqual(new[] { "+TWO" }, dirty.HeadRows!.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
+            Assert.AreEqual("one\nTWO\nthree\n", await ReviewService.ReadWorkingTreeFileAsync(root, "a.txt", token));
+
+            var iterations = PullRequestIterations.WithWorkingTree(
+                [new(1, baseCommit, "base", null, null), new(2, head, "head", null, null)]);
+            var ranges = PullRequestIterations.Ranges(iterations, [3], baseCommit);
+            Assert.AreEqual("uncommitted", PullRequestIterations.Label(ranges));
+            var uncommitted = await service.LoadIterationDiffAsync(workspace, root, ranges.Single(), token);
+            CollectionAssert.AreEqual(new[] { "+three", "+hi" }, uncommitted.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
+            Assert.AreEqual("2–uncommitted", PullRequestIterations.Label(PullRequestIterations.Ranges(iterations, [2, 3], baseCommit)));
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     public TestContext TestContext { get; set; } = null!;

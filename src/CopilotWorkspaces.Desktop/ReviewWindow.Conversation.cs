@@ -177,6 +177,11 @@ public sealed partial class ReviewWindow
     {
         if (_shownReview is not { ActivePage: { IsOverview: false } page } document)
             return;
+        if (document.Diff is { HasLocalChanges: true } && document.SelectedIterations.Count == 0 && !document.FileSets[""].Anchored)
+        {
+            Status.Text = "Still matching your uncommitted changes to the pull request head. Try again in a moment.";
+            return;
+        }
 
         var target = Diff.DiffSelection is { } selection
             ? ReviewCommentTarget.From(selection.Block, selection.StartRow, selection.EndRow, selection.Side)
@@ -314,6 +319,29 @@ public sealed partial class ReviewWindow
         }
 
         var target = comment.Target;
+        if (target.Refusal is { } refusal)
+        {
+            var refused = new StackPanel { Spacing = 6 };
+            var title = CommentSurface.Text(target.Description, 12.5);
+            title.FontWeight = FontWeight.SemiBold;
+            refused.Children.Add(title);
+            refused.Children.Add(CommentSurface.Muted(refusal, 12.5));
+            var retry = new Button { Content = "Comment on selected lines" };
+            ToolTip.SetTip(retry, "Comment on the diff's cursor line or selection (c)");
+            retry.Click += (_, _) => StartNewComment();
+            var dismiss = new Button { Classes = { "ghost" }, Content = "Dismiss" };
+            dismiss.Click += (_, _) =>
+            {
+                document.NewComment = null;
+                UpdateCommentsPane(force: true);
+            };
+            refused.Children.Add(new StackPanel
+            {
+                Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 6, Children = { retry, dismiss },
+            });
+            return new Border { Classes = { "composer-card" }, Child = refused };
+        }
+
         var workspace = (document.Workspace ?? _workspace)!;
         var conversation = document.Conversation!;
         if (conversation.Pending is null && !conversation.PendingKnown)
@@ -391,8 +419,12 @@ public sealed partial class ReviewWindow
             : thread.StartLine is { } start && start != line
                 ? $"Lines {start.ToString(CultureInfo.CurrentCulture)}–{line.Value.ToString(CultureInfo.CurrentCulture)}"
                 : $"Line {line.Value.ToString(CultureInfo.CurrentCulture)}";
+        var anchors = page.Block is DiffBlock { Anchors: { } map } && !thread.IsLeftSide && !thread.IsOutdated ? map : null;
+        var changedLocally = anchors is not null && thread.Line is { } last
+            && Enumerable.Range(thread.StartLine ?? last, Math.Max(1, last - (thread.StartLine ?? last) + 1))
+                .Any(line => anchors.ToLocal(line) is null);
         var states = new[] { thread.IsResolved ? "Resolved" : null, thread.IsOutdated ? "Outdated" : null,
-            thread.IsLeftSide ? "Removed side" : null }.OfType<string>();
+            thread.IsLeftSide ? "Removed side" : null, changedLocally ? "Changed locally" : null }.OfType<string>();
         var header = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 6 };
         var title = CommentSurface.Text(string.Join(" · ", states.Prepend(location)), 12.5);
         title.FontWeight = FontWeight.SemiBold;
@@ -404,7 +436,20 @@ public sealed partial class ReviewWindow
         if (!thread.IsFileLevel && thread.Line is { } current && page.Block is DiffBlock block)
         {
             var go = new Button { Classes = { "ghost", "cardTool" }, Content = "Go to line" };
-            go.Click += (_, _) => RevealLine(block, current, thread.IsLeftSide);
+            go.Click += (_, _) =>
+            {
+                if (anchors is null)
+                {
+                    RevealLine(block, current, thread.IsLeftSide);
+                    return;
+                }
+
+                RevealLine(block, anchors.ToLocal(current) ?? anchors.NearestLocal(current), left: false);
+                if (changedLocally)
+                    Status.Text = "This thread's lines have uncommitted changes; showing where they are now.";
+            };
+            if (changedLocally)
+                ToolTip.SetTip(go, "Your uncommitted changes edited these lines since the pull request head");
             tools.Children.Add(go);
         }
 

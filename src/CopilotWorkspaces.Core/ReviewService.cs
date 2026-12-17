@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -58,8 +59,21 @@ public sealed record ReviewWorkspace(
     string Directory, string Remote, string Repository,
     IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true);
 
+/// <param name="Head">The pull request commit that review comments anchor to.</param>
 public sealed record PullRequestDiff(
-    IReadOnlyList<DiffRow> Rows, string Head, string? Worktree, bool IsLocalPatch, string? Notice);
+    IReadOnlyList<DiffRow> Rows, string Head, string? Worktree, bool IsLocalPatch, string? Notice)
+{
+    /// <summary>The right side is <see cref="Worktree"/>'s files on disk rather than <see cref="Head"/>.</summary>
+    public bool IsWorkingTree { get; init; }
+
+    /// <summary>
+    /// The diff to <see cref="Head"/> when the working tree has uncommitted changes, which is what GitHub anchors
+    /// review comments to; null when <see cref="Rows"/> already matches the head.
+    /// </summary>
+    public IReadOnlyList<DiffRow>? HeadRows { get; init; }
+
+    public bool HasLocalChanges => HeadRows is not null;
+}
 
 public enum DiffKind { Context, Header, Added, Removed }
 
@@ -324,11 +338,18 @@ public sealed partial class ReviewService(RunCommand run)
                     throw new CommandException("Git did not return a valid merge base.");
                 }
 
-                var patch = await run(worktree, "git",
-                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
-                        "--src-prefix=a/", "--dst-prefix=b/", mergeBase, details.Head, "--"],
+                var patch = await run(worktree, "git", [.. DiffArguments, mergeBase, details.Head, "--"], cancellationToken)
+                    .ConfigureAwait(false);
+                var headRows = DiffProjection.Parse(patch, cancellationToken);
+                var status = await run(worktree, "git", ["status", "--porcelain", "-z", "--untracked-files=all"],
                     cancellationToken).ConfigureAwait(false);
-                return new(DiffProjection.Parse(patch, cancellationToken), details.Head, worktree, true, null);
+                if (status.Length == 0)
+                {
+                    return new(headRows, details.Head, worktree, true, null) { IsWorkingTree = true };
+                }
+
+                var local = await WorkingTreeRowsAsync(worktree, mergeBase, cancellationToken).ConfigureAwait(false);
+                return new(local, details.Head, worktree, true, null) { IsWorkingTree = true, HeadRows = headRows };
             }
         }
         catch (CommandException error)
@@ -347,10 +368,18 @@ public sealed partial class ReviewService(RunCommand run)
     internal Task<string> ReadCommitFileAsync(string worktree, string commit, string path, CancellationToken cancellationToken) =>
         run(worktree, "git", ["show", $"{commit}:{path}"], cancellationToken);
 
-    /// <summary>Reads a file at the pull request head, from local objects when present and otherwise from GitHub.</summary>
+    /// <summary>
+    /// Reads a file as the diff's right side shows it: from disk for a working-tree diff, and otherwise at the pull
+    /// request head, from local objects when present and otherwise from GitHub.
+    /// </summary>
     internal async Task<string> ReadPullRequestFileAsync(
         ReviewWorkspace workspace, PullRequestDiff diff, string path, CancellationToken cancellationToken)
     {
+        if (diff is { IsWorkingTree: true, Worktree: { } local })
+        {
+            return await ReadWorkingTreeFileAsync(local, path, cancellationToken).ConfigureAwait(false);
+        }
+
         if (diff.Worktree is not null || workspace.HasCheckout)
         {
             try
@@ -371,10 +400,22 @@ public sealed partial class ReviewService(RunCommand run)
             cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Lists every file at the pull request head, from local objects when present and otherwise from GitHub.</summary>
+    /// <summary>
+    /// Lists every file on the diff's right side: the worktree's tracked and addable files for a working-tree diff, and
+    /// otherwise the pull request head's, from local objects when present and otherwise from GitHub.
+    /// </summary>
     internal async Task<(IReadOnlyList<string> Files, bool Truncated)> ListPullRequestFilesAsync(
         ReviewWorkspace workspace, PullRequestDiff diff, CancellationToken cancellationToken)
     {
+        if (diff is { IsWorkingTree: true, Worktree: { } local })
+        {
+            var files = await run(local, "git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"],
+                cancellationToken).ConfigureAwait(false);
+            var deleted = (await run(local, "git", ["ls-files", "-z", "--deleted"], cancellationToken).ConfigureAwait(false))
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
+            return (files.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(path => !deleted.Contains(path)).ToArray(), false);
+        }
+
         if (diff.Worktree is not null || workspace.HasCheckout)
         {
             try
@@ -413,6 +454,24 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<IReadOnlyList<DiffRow>> LoadIterationDiffAsync(ReviewWorkspace workspace, string? worktree,
         IterationRange range, CancellationToken cancellationToken)
     {
+        if (range.To == PullRequestIterations.WorkingTree && IsObjectId(range.From))
+        {
+            if (worktree is null)
+            {
+                throw new ArgumentException("Uncommitted changes need the pull request's worktree.", nameof(worktree));
+            }
+
+            // Like the three-dot diffs below, a run starting at the base branch diffs from where the branch left it.
+            var mergeBase = (await run(worktree, "git", ["merge-base", range.From, "HEAD"], cancellationToken)
+                .ConfigureAwait(false)).TrimEnd('\r', '\n');
+            if (!IsObjectId(mergeBase))
+            {
+                throw new CommandException("Git did not return a valid merge base.");
+            }
+
+            return await WorkingTreeRowsAsync(worktree, mergeBase, cancellationToken).ConfigureAwait(false);
+        }
+
         if (!IsObjectId(range.From) || !IsObjectId(range.To))
         {
             throw new ArgumentException("Iteration ranges need full commit IDs.", nameof(range));
@@ -423,9 +482,7 @@ public sealed partial class ReviewService(RunCommand run)
             try
             {
                 var patch = await run(worktree ?? workspace.Directory, "git",
-                    ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
-                        "--src-prefix=a/", "--dst-prefix=b/", $"{range.From}...{range.To}", "--"],
-                    cancellationToken).ConfigureAwait(false);
+                    [.. DiffArguments, $"{range.From}...{range.To}", "--"], cancellationToken).ConfigureAwait(false);
                 return DiffProjection.Parse(patch, cancellationToken);
             }
             catch (CommandException) when (!cancellationToken.IsCancellationRequested)
@@ -439,6 +496,61 @@ public sealed partial class ReviewService(RunCommand run)
                 $"repos/{workspace.Repository[(slash + 1)..]}/compare/{range.From}...{range.To}"],
             cancellationToken).ConfigureAwait(false);
         return DiffProjection.Parse(diff, cancellationToken);
+    }
+
+    private static readonly string[] DiffArguments =
+        ["diff", "--no-ext-diff", "--no-textconv", "--color=never", "--find-renames", "--find-copies",
+            "--src-prefix=a/", "--dst-prefix=b/"];
+
+    /// <summary>Diffs <paramref name="from"/> to the files on disk, including untracked files Git would add.</summary>
+    private async Task<IReadOnlyList<DiffRow>> WorkingTreeRowsAsync(string worktree, string from, CancellationToken cancellationToken)
+    {
+        var patch = new StringBuilder(await run(worktree, "git", [.. DiffArguments, from, "--"], cancellationToken)
+            .ConfigureAwait(false));
+        var untracked = await run(worktree, "git", ["ls-files", "--others", "--exclude-standard", "-z"], cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var path in untracked.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (patch.Length > 0 && patch[^1] != '\n')
+            {
+                patch.Append('\n');
+            }
+
+            patch.Append(CultureInfo.InvariantCulture, $"diff --git a/{path} b/{path}\nnew file mode 100644\n");
+            string text;
+            try
+            {
+                text = (await LocalTextFile.LoadAsync(worktree, path, WorkspaceFiles.MaximumFileBytes, cancellationToken)
+                    .ConfigureAwait(false)).Text;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                patch.Append(CultureInfo.InvariantCulture, $"Binary files /dev/null and b/{path} differ\n");
+                continue;
+            }
+
+            var lines = text.Length == 0 ? [] : text.Split('\n');
+            if (lines.Length == 0)
+            {
+                continue;
+            }
+
+            patch.Append(CultureInfo.InvariantCulture, $"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines.Length} @@\n");
+            foreach (var line in lines)
+            {
+                patch.Append('+').Append(line).Append('\n');
+            }
+        }
+
+        return DiffProjection.Parse(patch.ToString(), cancellationToken);
+    }
+
+    /// <summary>Reads a file from a worktree's disk with LF line endings, as <c>git show</c> would print it.</summary>
+    internal static async Task<string> ReadWorkingTreeFileAsync(string worktree, string path, CancellationToken cancellationToken)
+    {
+        var file = await LocalTextFile.LoadAsync(worktree, path, WorkspaceFiles.MaximumFileBytes, cancellationToken).ConfigureAwait(false);
+        return file.HasFinalNewLine ? file.Text + "\n" : file.Text;
     }
 
     private static string? FindWorktree(string listing, string head)

@@ -114,6 +114,9 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
 
     internal DiffHighlight? Highlight { get; set; }
 
+    /// <summary>Maps this diff's right side to the pull request head when it shows a worktree's uncommitted changes.</summary>
+    internal HeadAnchors? Anchors { get; set; }
+
     /// <summary>File-level patch lines (paths, modes, renames) that precede the first hunk and aren't displayed.</summary>
     public IReadOnlyList<string> Metadata { get; } = metadata ?? [];
 

@@ -8,6 +8,13 @@ public sealed record IterationRange(int First, int Last, string From, string To)
 
 public static class PullRequestIterations
 {
+    /// <summary>Stands in for a commit when a range ends at the worktree's uncommitted changes.</summary>
+    public const string WorkingTree = "working-tree";
+
+    /// <summary>Appends an "Uncommitted changes" iteration whose commit is <see cref="WorkingTree"/>.</summary>
+    public static IReadOnlyList<PullRequestIteration> WithWorkingTree(IReadOnlyList<PullRequestIteration> iterations) =>
+        [.. iterations, new(iterations.Count + 1, WorkingTree, "Uncommitted changes", null, null)];
+
     internal static IReadOnlyList<PullRequestIteration> FromDetails(PullRequestDetails details) =>
         (details.Commits ?? []).Select((commit, index) => new PullRequestIteration(index + 1, commit.Oid,
             commit.Headline ?? "", commit.Authors?.FirstOrDefault() is { } author ? author.Login ?? author.Name : null,
@@ -44,6 +51,9 @@ public static class PullRequestIterations
         return ranges;
     }
 
-    public static string Label(IReadOnlyList<IterationRange> ranges) => string.Join(", ",
-        ranges.Select(range => range.First == range.Last ? $"{range.First}" : $"{range.First}–{range.Last}"));
+    public static string Label(IReadOnlyList<IterationRange> ranges) => string.Join(", ", ranges.Select(range =>
+    {
+        var last = range.To == WorkingTree ? "uncommitted" : $"{range.Last}";
+        return range.First == range.Last ? last : $"{range.First}–{last}";
+    }));
 }

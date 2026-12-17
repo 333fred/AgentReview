@@ -26,10 +26,11 @@ public partial class ReviewWindow
         // Iteration runs reuse the whole pull request's worktree, so wait for it before allowing a selection.
         IterationBar.IsEnabled = document.FileSets[""].Loaded;
 
-        if (!ReferenceEquals(IterationButtons.Tag, document))
+        var buttons = (document, document.RangeIterations.Count);
+        if (!Equals(IterationButtons.Tag, buttons))
         {
             IterationButtons.Children.Clear();
-            foreach (var iteration in document.Iterations)
+            foreach (var iteration in document.RangeIterations)
             {
                 var button = new ToggleButton
                 {
@@ -42,6 +43,15 @@ public partial class ReviewWindow
                 button.Classes.Add("ghost");
                 button.Classes.Add("view");
                 AutomationProperties.SetName(button, $"Iteration {iteration.Number}: {iteration.Title}");
+                if (iteration.Commit == PullRequestIterations.WorkingTree)
+                {
+                    button.Name = "UncommittedIteration";
+                    button.Content = "Uncommitted";
+                    AutomationProperties.SetName(button, iteration.Title);
+                    ToolTip.SetTip(button, $"Uncommitted changes in {document.Diff?.Worktree}{Environment.NewLine}"
+                        + "Click to toggle. Shift-click selects a range.");
+                }
+
                 var extend = false;
                 button.AddHandler(PointerReleasedEvent, (_, args) => extend = args.KeyModifiers.HasFlag(KeyModifiers.Shift),
                     RoutingStrategies.Tunnel);
@@ -55,7 +65,7 @@ public partial class ReviewWindow
                 IterationButtons.Children.Add(button);
             }
 
-            IterationButtons.Tag = document;
+            IterationButtons.Tag = buttons;
         }
 
         AllIterationsToggle.IsChecked = document.SelectedIterations.Count == 0;
@@ -127,7 +137,7 @@ public partial class ReviewWindow
     private Task ApplyIterationSelectionAsync(ReviewDocument document)
     {
         // Every iteration together is the whole pull request, which is already loaded.
-        if (document.SelectedIterations.Count == document.Iterations.Count)
+        if (document.SelectedIterations.Count == document.RangeIterations.Count)
         {
             document.SelectedIterations.Clear();
         }
@@ -177,7 +187,7 @@ public partial class ReviewWindow
     private async Task SelectIterationsAsync(ReviewDocument document)
     {
         IReadOnlyList<IterationRange> ranges = document.SelectedIterations.Count == 0 ? []
-            : PullRequestIterations.Ranges(document.Iterations, document.SelectedIterations, document.Details.Base);
+            : PullRequestIterations.Ranges(document.RangeIterations, document.SelectedIterations, document.Details.Base);
         var label = PullRequestIterations.Label(ranges);
         if (!document.FileSets.TryGetValue(label, out var set))
         {
@@ -228,8 +238,9 @@ public partial class ReviewWindow
                 var rows = await _reviews.LoadIterationDiffAsync(workspace, worktree, range, token);
 
                 // Only the head run matches the checkout, which Roslyn highlighting needs.
-                var checkout = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase) ? worktree : null;
-                return (Diff: new PullRequestDiff(rows, range.To, checkout, false, null),
+                var local = range.To == PullRequestIterations.WorkingTree;
+                var checkout = local || string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase) ? worktree : null;
+                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null) { IsWorkingTree = local },
                     Blocks: DocumentComposition.Review(rows, token));
             }));
             return runs;
@@ -300,6 +311,7 @@ public partial class ReviewWindow
     }
 
     private static string IterationsLabel(ReviewFileSet set) =>
-        set.Ranges is [{ First: var first, Last: var last }] && first == last
-            ? $"Iteration {first}" : $"Iterations {set.Label}";
+        set.Ranges is [{ First: var first, Last: var last, To: var to }] && first == last
+            ? to == PullRequestIterations.WorkingTree ? "Uncommitted changes" : $"Iteration {first}"
+            : $"Iterations {set.Label}";
 }

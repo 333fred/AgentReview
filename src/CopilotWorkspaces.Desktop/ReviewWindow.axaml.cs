@@ -374,7 +374,10 @@ public sealed partial class ReviewWindow : Window
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
-            return (diff, files, Fingerprints(files));
+            // Viewed marks track the pull request's changes, which uncommitted edits shouldn't reset.
+            var reviewed = diff.HeadRows is null ? files : DocumentComposition.Review(diff.HeadRows, token)
+                .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))));
+            return (diff, files, Fingerprints(reviewed));
         }, token);
         token.ThrowIfCancellationRequested();
         document.Workspace = workspace;
@@ -434,25 +437,46 @@ public sealed partial class ReviewWindow : Window
         var blocks = set.Runs.SelectMany(run => run.Blocks.Where(block => block.SourceLines.Count > 0)
             .Select(block => (Block: block, run.Diff))).ToArray();
         var expanded = new System.Collections.Concurrent.ConcurrentDictionary<DiffBlock, IReadOnlyList<ProjectedDiffLine>>();
-        await Task.Run(() => Parallel.ForEachAsync(blocks,
+        var anchors = new System.Collections.Concurrent.ConcurrentDictionary<DiffBlock, HeadAnchors>();
+        // Uncommitted changes, whether in the whole pull request or their own iteration, map to the head for threads.
+        var headRows = document.Diff?.HeadRows;
+        var headDiffs = (headRows is null ? [] : DocumentComposition.Review(headRows, token))
+            .GroupBy(block => ReviewDiffPaths.SidePath(block, right: true) ?? ReviewDiffPaths.DisplayPath(block), StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().SourceLines, StringComparer.Ordinal);
+        await Task.Run(() => Parallel.ForEachAsync(set.Runs.SelectMany(run => run.Blocks.Select(block => (Block: block, run.Diff))),
             new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (target, cancel) =>
             {
                 var (block, diff) = target;
+                var path = ReviewDiffPaths.SidePath(block, right: true);
+                string? local = null;
                 try
                 {
-                    // Added and deleted files are already complete in the patch.
-                    var head = ReviewDiffPaths.SidePath(block, right: true) is not { } path ? ""
-                        : ReviewDiffPaths.SidePath(block, right: false) is null
-                            ? string.Concat(block.SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right + '\n'))
-                            : await _reviews.ReadPullRequestFileAsync(workspace, diff, path, cancel);
-                    if (head.Length <= WorkspaceFiles.MaximumFileBytes && !head.Contains('\0')
-                        && DiffProjection.ExpandToFile(block.SourceLines, head, cancel) is { } lines)
+                    if (block.SourceLines.Count > 0)
                     {
-                        expanded[block] = lines;
+                        // Added and deleted files are already complete in the patch.
+                        local = path is null ? ""
+                            : ReviewDiffPaths.SidePath(block, right: false) is null
+                                ? string.Concat(block.SourceLines.Where(line => line.RightNumber.HasValue).Select(line => line.Right + '\n'))
+                                : await _reviews.ReadPullRequestFileAsync(workspace, diff, path, cancel);
+                        if (local.Length <= WorkspaceFiles.MaximumFileBytes && !local.Contains('\0')
+                            && DiffProjection.ExpandToFile(block.SourceLines, local, cancel) is { } lines)
+                        {
+                            expanded[block] = lines;
+                        }
                     }
                 }
-                catch (CommandException) when (!cancel.IsCancellationRequested)
+                catch (Exception error) when (error is CommandException or IOException or InvalidDataException
+                    or UnauthorizedAccessException && !cancel.IsCancellationRequested)
                 {
+                    local = null;
+                }
+
+                // Mapping a read that no longer matches the displayed rows could put a comment on a neighboring head line.
+                var stale = diff.IsWorkingTree && block.SourceLines.Count > 0 && !expanded.ContainsKey(block);
+                if (headRows is not null && diff.IsWorkingTree
+                    && await HeadAnchorsAsync(diff, block, path, stale ? null : local, stale, headDiffs, cancel) is { } map)
+                {
+                    anchors[block] = map;
                 }
             }), token);
         token.ThrowIfCancellationRequested();
@@ -461,8 +485,19 @@ public sealed partial class ReviewWindow : Window
             block.ShowWholeFile(lines);
         }
 
+        foreach (var (block, map) in anchors)
+        {
+            block.Anchors = map;
+        }
+
+        if (!anchors.IsEmpty && _shownReview == document && document.Current == set && !CommentsPane.IsKeyboardFocusWithin)
+        {
+            UpdateCommentsPane(force: true);
+        }
+
         var partial = blocks.Length - expanded.Count;
         set.Expanded = true;
+        set.Anchored = true;
         set.Highlighted &= expanded.IsEmpty;
         set.ExpandNotice = partial == 0 ? null
             : $"{partial:N0} {(partial == 1 ? "file shows" : "files show")} changed lines only.";
@@ -476,6 +511,37 @@ public sealed partial class ReviewWindow : Window
         {
             UpdateDiffStatus(document);
         }
+    }
+
+    /// <summary>
+    /// Maps a file with uncommitted changes to the pull request head, or returns null when the file on disk matches it.
+    /// <paramref name="local"/> is null when the file on disk couldn't be read, which leaves no local line commentable.
+    /// </summary>
+    private async Task<HeadAnchors?> HeadAnchorsAsync(PullRequestDiff diff, DiffBlock block, string? path, string? local,
+        bool stale, IReadOnlyDictionary<string, IReadOnlyList<ProjectedDiffLine>> headDiffs, CancellationToken token)
+    {
+        var headPath = path ?? ReviewDiffPaths.SidePath(block, right: false);
+        string? head = null;
+        if (headPath is not null && diff.Worktree is { } worktree)
+        {
+            try
+            {
+                head = await _reviews.ReadCommitFileAsync(worktree, diff.Head, headPath, token);
+            }
+            catch (CommandException) when (!token.IsCancellationRequested)
+            {
+            }
+        }
+
+        var headLines = head is null ? null : HeadAnchors.Lines(head);
+        var localLines = local is null ? null : HeadAnchors.Lines(local);
+        if (!stale && headLines is not null && localLines is not null && headLines.SequenceEqual(localLines, StringComparer.Ordinal))
+        {
+            return null;
+        }
+
+        return new HeadAnchors(headLines, localLines,
+            headPath is null ? null : headDiffs.GetValueOrDefault(headPath), token, stale);
     }
 
     private void ClearPullRequest()
@@ -721,7 +787,8 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        var origin = diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
+        var origin = diff.HasLocalChanges ? $"Working tree with uncommitted changes · head {diff.Head[..12]}"
+            : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
         Status.Text = string.Join(" · ", new[] { origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
@@ -803,6 +870,11 @@ public sealed partial class ReviewWindow : Window
         public ReviewWorkspace? Workspace { get; set; }
         public IReadOnlyList<PullRequestIteration> Iterations { get; } = PullRequestIterations.FromDetails(Details);
 
+        /// <summary>The iterations the bar offers, ending with uncommitted changes when the worktree has some.</summary>
+        public IReadOnlyList<PullRequestIteration> RangeIterations => Diff is { HasLocalChanges: true }
+            ? _withWorkingTree ??= PullRequestIterations.WithWorkingTree(Iterations) : Iterations;
+        private IReadOnlyList<PullRequestIteration>? _withWorkingTree;
+
         /// <summary>The selected iteration numbers; empty selects the whole pull request.</summary>
         public SortedSet<int> SelectedIterations { get; } = [];
         public Dictionary<string, ReviewFileSet> FileSets { get; } = new(StringComparer.Ordinal) { [""] = new("", []) };
@@ -864,6 +936,9 @@ public sealed partial class ReviewWindow : Window
         public bool Loaded { get; set; }
         public bool Failed { get; set; }
         public bool Expanded { get; set; }
+
+        /// <summary>Whether each block that shows uncommitted changes knows how its lines map to the pull request head.</summary>
+        public bool Anchored { get; set; }
         public bool Highlighted { get; set; }
         public string? ExpandNotice { get; set; }
         public string? HighlightNotice { get; set; }

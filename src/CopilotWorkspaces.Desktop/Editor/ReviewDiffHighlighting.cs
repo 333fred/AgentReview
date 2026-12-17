@@ -72,8 +72,11 @@ internal static class ReviewDiffHighlighting
                         throw new CommandException("The worktree is no longer at the pull request revision.");
                     }
 
-                    var source = (await reviews.ReadCommitFileAsync(worktree, review.Head, path, timeout.Token)
-                        .ConfigureAwait(false)).Replace("\r\n", "\n", StringComparison.Ordinal);
+                    // A working-tree diff shows the files on disk, which Roslyn's workspace also reads.
+                    var source = (review.IsWorkingTree
+                        ? await ReviewService.ReadWorkingTreeFileAsync(worktree, path, timeout.Token).ConfigureAwait(false)
+                        : await reviews.ReadCommitFileAsync(worktree, review.Head, path, timeout.Token).ConfigureAwait(false))
+                        .Replace("\r\n", "\n", StringComparison.Ordinal);
                     if (source.Length <= WorkspaceFiles.MaximumFileBytes && !source.Contains('\0'))
                     {
                         var lines = source.Split('\n');
