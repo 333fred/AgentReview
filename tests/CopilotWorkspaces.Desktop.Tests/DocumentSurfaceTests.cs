@@ -72,12 +72,11 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             surface.Focus();
-            window.KeyPress(Key.J, RawInputModifiers.Shift, default, null);
-            window.KeyPress(Key.J, RawInputModifiers.Shift, default, null);
+            KeyInput.Send(surface, "Vjj");
             Assert.AreEqual(string.Join(Environment.NewLine, "one", "two", "assistant"), surface.GetSelectedText());
             surface.SetBlocks([.. surface.Blocks, new ProseBlock("Another message", "appended")], preservePosition: true);
             Assert.AreEqual(string.Join(Environment.NewLine, "one", "two", "assistant"), surface.GetSelectedText());
-            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            KeyInput.Send(surface, "<Esc>j");
             window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
             window.KeyTextInput("Native draft");
             Assert.AreEqual("Native draft", draft.Document.Text);
@@ -137,7 +136,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             surface.Focus();
-            window.KeyPress(Key.J, RawInputModifiers.Shift, default, null);
+            KeyInput.Send(surface, "Vj");
             Assert.AreEqual(Environment.NewLine + "one", surface.GetSelectedText());
         }
         finally
@@ -164,8 +163,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("markdown", code.Title);
             surface.ScrollToBlock(code);
             surface.Focus();
-            window.KeyPress(Key.J, RawInputModifiers.Shift, default, null);
-            window.KeyPress(Key.J, RawInputModifiers.Shift, default, null);
+            KeyInput.Send(surface, "Vjj");
             Assert.AreEqual(string.Join(Environment.NewLine, "```cs", "  int answer = 42;", "```"),
                 surface.GetSelectedText());
             Assert.AreEqual("And that's it.", surface.Blocks[3].GetRow(0));
@@ -964,7 +962,7 @@ public sealed partial class DocumentSurfaceTests
         void Press(ReviewBrowserItem row)
         {
             browser.SelectedItem = row;
-            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.V, Source = browser });
+            KeyInput.Send(browser, "\\rm");
         }
     }, TestContext.CancellationToken);
 
@@ -1343,16 +1341,10 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(docs.Id, saved.Load().Workspaces.Single().Items[^1].RepositoryId);
 
             requests.SelectedItem = requests.Items.OfType<PullRequest>().Single(request => request.Number == 9);
-            requests.RaiseEvent(new KeyEventArgs
-            {
-                RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Shift, Source = requests,
-            });
+            KeyInput.Send(requests, ",K");
             await WaitFor(() => Order() == "1,9,8");
             Assert.AreEqual(9, (requests.SelectedItem as PullRequest)?.Number, "The moved item stays selected.");
-            requests.RaiseEvent(new KeyEventArgs
-            {
-                RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Shift, Source = requests,
-            });
+            KeyInput.Send(requests, ",K");
             await WaitFor(() => Order() == "9,1,8");
 
             Point Center(int index)

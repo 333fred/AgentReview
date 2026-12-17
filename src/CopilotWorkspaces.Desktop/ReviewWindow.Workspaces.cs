@@ -256,42 +256,6 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void OnWindowKey(object? sender, KeyEventArgs args)
-    {
-        if (!ReviewPage.IsVisible || !WorkspacePage.IsVisible)
-        {
-            return;
-        }
-
-        if (args.KeyModifiers == KeyModifiers.Control)
-        {
-            switch (args.Key)
-            {
-                case Key.B:
-                    SidebarToggle.IsChecked = SidebarToggle.IsChecked != true;
-                    UpdateSidebarVisibility();
-                    args.Handled = true;
-                    return;
-                case Key.H:
-                    FocusSidebar();
-                    args.Handled = true;
-                    return;
-                case Key.L:
-                    if (Prototype.IsVisible)
-                    {
-                        Prototype.FocusDocument();
-                    }
-                    else
-                    {
-                        (_showingChat ? Chat : Diff).Focus();
-                    }
-                    args.Handled = true;
-                    return;
-            }
-        }
-
-    }
-
     private async void ToggleEditorPrototype(object? sender, RoutedEventArgs args)
     {
         UpdateDocumentPane();

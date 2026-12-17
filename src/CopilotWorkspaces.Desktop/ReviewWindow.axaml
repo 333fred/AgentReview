@@ -492,7 +492,7 @@
                          AutomationProperties.LiveSetting="Polite" ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}" />
               <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
                          HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
-                         Text="j/k move · gg/G jump · za fold · p pin · J/K reorder · C-h/C-l pane · C-b sidebar" />
+                         Text="j/k move · Space fold · \ca comment · ,p pin · M-h/l pane · ,? keys" />
             </Grid>
           </Border>
         </Grid>
@@ -590,6 +590,18 @@
         <TextBlock x:Name="SettingsStatus" Grid.Row="2" Margin="0,12,0,0" Classes="muted" TextWrapping="Wrap"
                    AutomationProperties.LiveSetting="Polite" />
       </Grid>
+
+      <!-- Which-key hints for a pending key sequence, or every binding for ,? -->
+      <Border x:Name="KeyHintsPanel" Grid.ColumnSpan="3" Classes="card" IsVisible="False" IsHitTestVisible="False"
+              HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,40" Padding="14,10" MaxWidth="760"
+              BoxShadow="0 6 24 0 #66000000">
+        <StackPanel Spacing="8">
+          <TextBlock x:Name="KeyHintsTitle" Classes="eyebrow" />
+          <ScrollViewer MaxHeight="420" VerticalScrollBarVisibility="Auto">
+            <WrapPanel x:Name="KeyHintsItems" ItemWidth="240" />
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
     </Grid>
   </DockPanel>
 </Window>

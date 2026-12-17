@@ -7,7 +7,7 @@ using CopilotWorkspaces.Core;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
-/// Item tabs keep the order they have in the workspace. They move with Shift+J/K or by dragging.
+/// Item tabs keep the order they have in the workspace. They move with ,J/,K or by dragging.
 /// Workspaces reorder by dragging them in the rail.
 /// </summary>
 public sealed partial class ReviewWindow

@@ -11,6 +11,7 @@ using Avalonia.Media.TextFormatting;
 using Avalonia.Utilities;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Input;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
@@ -68,8 +69,6 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     private int? _diffSelectionSide;
     private bool _showKeyboardCursor;
     private bool _dragging;
-    private bool _pendingG;
-    private bool _pendingZ;
     private bool _followTailOnMeasure;
     private bool _showWhitespace;
 
@@ -80,6 +79,7 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
     {
         Focusable = true;
         ClipToBounds = true;
+        KeyRouter.SetContext(this, "document");
         AddHandler(KeyDownEvent, (_, e) =>
         {
             if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None && IsDraftSource(e.Source))
@@ -147,7 +147,6 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         }
 
         _offset = default;
-        _pendingG = _pendingZ = false;
         foreach (var removed in _drafts.Keys.Where(draft => !_blocks.Contains(draft)).ToArray())
         {
             var controls = _drafts[removed];
@@ -1096,119 +1095,238 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
         base.OnPointerCaptureLost(e);
     }
 
-    protected override async void OnKeyDown(KeyEventArgs e)
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        base.OnKeyDown(e);
-        if (IsDraftSource(e.Source))
+        base.OnAttachedToVisualTree(e);
+        if (TopLevel.GetTopLevel(this) is { } top)
+            KeyRouter.For(top);
+    }
+
+    static DocumentSurface()
+    {
+        const string Context = "document";
+        KeyMap.Map<DocumentSurface>(Context, "j", "Move down", (surface, request) => surface.MoveCursor(request.Count));
+        KeyMap.Map<DocumentSurface>(Context, "<Down>", "Move down", (surface, request) => surface.MoveCursor(request.Count));
+        KeyMap.Map<DocumentSurface>(Context, "k", "Move up", (surface, request) => surface.MoveCursor(-request.Count));
+        KeyMap.Map<DocumentSurface>(Context, "<Up>", "Move up", (surface, request) => surface.MoveCursor(-request.Count));
+        KeyMap.Map<DocumentSurface>(Context, "gg", "Go to the top", (surface, _) => surface.MoveCursorTo(end: false));
+        KeyMap.Map<DocumentSurface>(Context, "G", "Go to the bottom", (surface, _) => surface.MoveCursorTo(end: true));
+        KeyMap.Map<DocumentSurface>(Context, "<C-d>", "Scroll down half a page", (surface, _) => surface.ScrollPage(0.5));
+        KeyMap.Map<DocumentSurface>(Context, "<C-u>", "Scroll up half a page", (surface, _) => surface.ScrollPage(-0.5));
+        KeyMap.Map<DocumentSurface>(Context, "<PageDown>", "Scroll down a page", (surface, _) => surface.ScrollPage(1));
+        KeyMap.Map<DocumentSurface>(Context, "<PageUp>", "Scroll up a page", (surface, _) => surface.ScrollPage(-1));
+        KeyMap.Map<DocumentSurface>(Context, "za", "Toggle fold", (surface, _) => surface.ToggleFoldAtCursor());
+        KeyMap.Map<DocumentSurface>(Context, "<Space>", "Toggle fold", (surface, _) => surface.ToggleFoldAtCursor());
+        KeyMap.Map<DocumentSurface>(Context, "<CR>", "Expand activity or edit draft", (surface, _) => surface.ActivateAtCursor(edit: false));
+        KeyMap.Map<DocumentSurface>(Context, "i", "Edit draft", (surface, _) => surface.ActivateAtCursor(edit: true));
+        KeyMap.Map<DocumentSurface>(Context, "V", "Select lines", (surface, _) => surface.ToggleLineSelection());
+        KeyMap.Map<DocumentSurface>(Context, "<Esc>", "Clear selection", (surface, _) => surface.ClearSelection());
+        KeyMap.Map<DocumentSurface>(Context, "y", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: true));
+        KeyMap.Map<DocumentSurface>(Context, "<C-c>", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: false));
+        KeyMap.Map<DocumentSurface>(Context, "<C-S-c>", "Copy selection", (surface, _) => surface.CopySelection(clearAfter: false));
+        KeyMap.Map<DocumentSurface>(Context, "\\j", "Next change", (surface, request) => surface.MoveToChange(request.Count));
+        KeyMap.Map<DocumentSurface>(Context, "\\k", "Previous change", (surface, request) => surface.MoveToChange(-request.Count));
+    }
+
+    private bool HasRows => _blocks.Count > 0;
+
+    /// <summary>Moves the cursor by display rows; in line selection the selection follows it.</summary>
+    internal bool MoveCursor(int rows)
+    {
+        if (!HasRows)
+            return false;
+
+        for (var i = 0; i < Math.Abs(rows); i++)
+            Move(Math.Sign(rows));
+        CursorMoved();
+        return true;
+    }
+
+    internal bool MoveCursorTo(bool end)
+    {
+        if (!HasRows)
+            return false;
+
+        _cursor = end ? new(_blocks.Count - 1, LastRow(_blocks.Count - 1)) : default;
+        CursorMoved();
+        return true;
+    }
+
+    private bool ScrollPage(double pages)
+    {
+        if (!HasRows)
+            return false;
+
+        Offset += new Vector(0, (Viewport.Height - LineHeight) * pages);
+        return true;
+    }
+
+    private bool ToggleFoldAtCursor()
+    {
+        if (!HasRows || (FoldHeaderHeight(_blocks[_cursor.Block]) <= 0 && _blocks[_cursor.Block] is not ActivityBlock))
+            return false;
+
+        ToggleBlock(_cursor.Block);
+        _showKeyboardCursor = true;
+        RevealCursor();
+        return true;
+    }
+
+    private bool ActivateAtCursor(bool edit)
+    {
+        if (!HasRows)
+            return false;
+
+        switch (_blocks[_cursor.Block])
         {
-            return;
-        }
-
-        if (_blocks.Count == 0)
-        {
-            return;
-        }
-
-        var pendingG = _pendingG;
-        var pendingZ = _pendingZ;
-        _pendingG = _pendingZ = false;
-        if (e.Key == Key.C && e.KeyModifiers == KeyModifiers.Control)
-        {
-            e.Handled = true;
-            var text = GetSelectedText();
-            if (text.Length == 0)
-            {
-                return;
-            }
-
-            if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
-            {
-                try
-                {
-                    await clipboard.SetTextAsync(text);
-                    StatusChanged?.Invoke("Copied selected text.");
-                }
-                catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException)
-                {
-                    StatusChanged?.Invoke($"Couldn't copy text: {error.Message}");
-                }
-            }
-            else
-            {
-                StatusChanged?.Invoke("The clipboard is unavailable.");
-            }
-
-            return;
-        }
-
-        if (e.KeyModifiers is not (KeyModifiers.None or KeyModifiers.Shift))
-        {
-            return;
-        }
-
-        var previousCursor = _cursor;
-        switch (e.Key)
-        {
-            case Key.J or Key.Down:
-                Move(1);
-                break;
-            case Key.K or Key.Up:
-                Move(-1);
-                break;
-            case Key.G when e.KeyModifiers == KeyModifiers.Shift:
-                _cursor = new(_blocks.Count - 1, LastRow(_blocks.Count - 1));
-                break;
-            case Key.G when pendingG:
-                _cursor = default;
-                break;
-            case Key.G:
-                _pendingG = true;
-                e.Handled = true;
-                return;
-            case Key.Z:
-                _pendingZ = true;
-                e.Handled = true;
-                return;
-            case Key.A when pendingZ && FoldHeaderHeight(_blocks[_cursor.Block]) > 0:
-            case Key.Enter when _blocks[_cursor.Block] is ActivityBlock:
-                ToggleBlock(_cursor.Block);
-                _showKeyboardCursor = true;
-                RevealCursor();
-                e.Handled = true;
-                return;
-            case Key.Enter or Key.I when _blocks[_cursor.Block] is DraftBlock draft:
+            case ActivityBlock when !edit:
+                return ToggleFoldAtCursor();
+            case DraftBlock draft:
                 if (draft.IsCollapsed)
-                {
                     ToggleBlock(_cursor.Block);
-                    UpdateLayout();
-                }
-
                 UpdateLayout();
                 _drafts[draft].Editor.Focus();
-                e.Handled = true;
-                return;
-            case Key.PageDown:
-                Offset += new Vector(0, Viewport.Height - LineHeight);
-                e.Handled = true;
-                return;
-            case Key.PageUp:
-                Offset -= new Vector(0, Viewport.Height - LineHeight);
-                e.Handled = true;
-                return;
+                return true;
             default:
-                return;
+                return false;
         }
+    }
 
-        if (e.KeyModifiers == KeyModifiers.Shift && e.Key != Key.G)
+    private bool ToggleLineSelection()
+    {
+        if (!HasRows)
+            return false;
+
+        if (_selectionMode == SelectionMode.Rows)
         {
-            if (_selectionMode != SelectionMode.Rows)
-            {
-                _anchor = previousCursor;
-            }
-
-            _selectionMode = SelectionMode.Rows;
+            _anchor = _cursor;
+            _selectionMode = SelectionMode.None;
         }
         else
+        {
+            _anchor = _cursor;
+            _selectionMode = SelectionMode.Rows;
+        }
+
+        _showKeyboardCursor = true;
+        InvalidateVisual();
+        return true;
+    }
+
+    private bool ClearSelection()
+    {
+        if (_selectionMode == SelectionMode.None)
+            return false;
+
+        _anchor = _cursor;
+        _selectionMode = SelectionMode.None;
+        InvalidateVisual();
+        return true;
+    }
+
+    private bool CopySelection(bool clearAfter)
+    {
+        var text = GetSelectedText();
+        if (text.Length == 0)
+            return !clearAfter;
+
+        _ = CopyAsync(text);
+        if (clearAfter)
+            ClearSelection();
+        return true;
+    }
+
+    private async Task CopyAsync(string text)
+    {
+        if (TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+        {
+            StatusChanged?.Invoke("The clipboard is unavailable.");
+            return;
+        }
+
+        try
+        {
+            await clipboard.SetTextAsync(text);
+            StatusChanged?.Invoke("Copied selected text.");
+        }
+        catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException)
+        {
+            StatusChanged?.Invoke($"Couldn't copy text: {error.Message}");
+        }
+    }
+
+    /// <summary>Moves to the first row of the next (or, for negative counts, previous) run of changed diff lines.</summary>
+    private bool MoveToChange(int count)
+    {
+        if (!HasRows)
+            return false;
+
+        var position = _cursor;
+        var direction = Math.Sign(count);
+        for (var found = 0; found < Math.Abs(count); found++)
+        {
+            if (FindChange(position, direction) is not { } next)
+            {
+                if (found == 0)
+                {
+                    StatusChanged?.Invoke(direction > 0 ? "No later changes." : "No earlier changes.");
+                    return true;
+                }
+
+                break;
+            }
+
+            position = next;
+        }
+
+        _cursor = position;
+        CursorMoved();
+        return true;
+    }
+
+    private Position? FindChange(Position from, int direction)
+    {
+        var position = from;
+        while (Step(ref position, direction))
+        {
+            if (IsChangeStart(position))
+                return position;
+        }
+
+        return null;
+    }
+
+    private bool Step(ref Position position, int direction)
+    {
+        var row = position.Row + direction;
+        if (row >= 0 && row <= LastRow(position.Block))
+        {
+            position = position with { Row = row };
+            return true;
+        }
+
+        var block = position.Block + direction;
+        if (block < 0 || block >= _blocks.Count)
+            return false;
+
+        position = new(block, direction > 0 ? 0 : LastRow(block));
+        return true;
+    }
+
+    private bool IsChangeStart(Position position)
+    {
+        if (_blocks[position.Block] is not DiffBlock { IsCollapsed: false } diff)
+            return false;
+
+        return IsChanged(diff, position.Row) && (position.Row == 0 || !IsChanged(diff, position.Row - 1));
+
+        static bool IsChanged(DiffBlock diff, int row) => row < diff.Lines.Count && diff.Lines[row] is { IsHeader: false } line
+            && (line.LeftKind is DiffKind.Added or DiffKind.Removed || line.RightKind is DiffKind.Added or DiffKind.Removed);
+    }
+
+    private void CursorMoved()
+    {
+        if (_selectionMode != SelectionMode.Rows)
         {
             _anchor = _cursor;
             _selectionMode = SelectionMode.None;
@@ -1216,7 +1334,6 @@ public sealed class DocumentSurface : Control, ILogicalScrollable
 
         _showKeyboardCursor = true;
         RevealCursor();
-        e.Handled = true;
     }
 
     private void RevealCursor()

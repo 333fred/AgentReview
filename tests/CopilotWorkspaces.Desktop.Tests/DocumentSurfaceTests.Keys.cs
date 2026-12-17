@@ -1,0 +1,104 @@
+using Avalonia.Controls;
+using Avalonia.Input;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Editor;
+using CopilotWorkspaces.Desktop.Input;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    [TestMethod]
+    public void KeyPressesNormalizeToVimNotation()
+    {
+        Assert.AreEqual(",", VimKeys.From(Key.OemComma, KeyModifiers.None, null), "Headless input assumes a US layout.");
+        Assert.AreEqual("\\", VimKeys.From(Key.Oem102, KeyModifiers.None, "\\"), "The produced character wins over the key.");
+        Assert.AreEqual("@", VimKeys.From(Key.Q, KeyModifiers.Control | KeyModifiers.Alt, "@"), "AltGr is not Ctrl+Alt.");
+        Assert.AreEqual("<C-S-c>", VimKeys.From(Key.C, KeyModifiers.Control | KeyModifiers.Shift, "\u0003"));
+        Assert.AreEqual("<M-h>", VimKeys.From(Key.H, KeyModifiers.Alt, "h"));
+        Assert.AreEqual("<lt>", VimKeys.From(Key.OemComma, KeyModifiers.Shift, null));
+        Assert.AreEqual("<Space>", VimKeys.From(Key.Space, KeyModifiers.None, " "));
+        Assert.AreEqual("G", VimKeys.From(Key.G, KeyModifiers.Shift, null));
+        Assert.IsNull(VimKeys.From(Key.LeftShift, KeyModifiers.Shift, null));
+        CollectionAssert.AreEqual(new[] { "<C-S-c>", "\\", "c", "a", "<Space>" }, VimKeys.Parse("<c-s-C>\\ca ").ToArray());
+    }
+
+    [TestMethod]
+    public Task RouterRunsSequencesInnermostContextFirst() => s_session.Dispatch(() =>
+    {
+        var runs = new List<string>();
+        KeyMap.Map<Border>("test-outer", "\\t", "Outer", (_, request) => runs.Add($"outer {request.Count}"));
+        KeyMap.Map<Border>("test-inner", "\\t", "Inner refuses", (_, _) => false);
+        KeyMap.Map<Border>("test-inner", "\\u", "Inner", (_, request) => runs.Add($"inner {request.Count}"));
+        KeyMap.Map<Border>("test-inner", "x", "Typing", (_, _) => runs.Add("insert"), KeyMode.Insert);
+        var box = new TextBox();
+        var inner = new Border { Focusable = true, Child = box };
+        var outer = new Border { Child = inner };
+        KeyRouter.SetContext(inner, "test-inner");
+        KeyRouter.SetContext(outer, "test-outer");
+        var window = new Window { Content = outer };
+        window.Show();
+        Pump();
+        try
+        {
+            var router = KeyRouter.For(window);
+            KeyHints? hints = null;
+            router.HintsChanged += shown => hints = shown;
+
+            KeyInput.Send(inner, "\\");
+            Assert.IsNotNull(hints);
+            Assert.AreEqual("Git/review", KeyMap.GroupName(["\\"]));
+            CollectionAssert.IsSubsetOf(new[] { "t", "u" }, hints.Items.Select(item => item.Keys).ToArray());
+            KeyInput.Send(inner, "t");
+            Assert.IsNull(hints, "Completing a sequence hides its hints.");
+            KeyInput.Send(inner, "3\\u");
+            KeyInput.Send(inner, "<Esc>");
+            KeyInput.Send(inner, "\\<Esc>\\u");
+            CollectionAssert.AreEqual(new[] { "outer 1", "inner 3", "inner 1" }, runs, "A refused binding falls through to the outer context.");
+
+            runs.Clear();
+            KeyInput.Send(box, "\\ux");
+            CollectionAssert.AreEqual(new[] { "insert" }, runs, "Text boxes only see Insert-mode bindings.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DocumentKeysTakeCountsAndJumpBetweenChanges() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        ProjectedDiffLine Line(int number, DiffKind kind) => new($"{number}", $"{number}", number, number, kind, kind);
+        var diff = new DiffBlock("f.cs",
+        [
+            Line(1, DiffKind.Context), Line(2, DiffKind.Added), Line(3, DiffKind.Added), Line(4, DiffKind.Context),
+            Line(5, DiffKind.Context), Line(6, DiffKind.Removed), Line(7, DiffKind.Context),
+        ]);
+        surface.SetBlocks([diff]);
+        var window = Show(surface);
+        try
+        {
+            surface.Focus();
+            KeyInput.Send(surface, "3j");
+            Assert.AreEqual((0, 3), surface.CursorPosition);
+            KeyInput.Send(surface, "gg\\j");
+            Assert.AreEqual((0, 1), surface.CursorPosition);
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual((0, 5), surface.CursorPosition, "Changed lines in one run count as one change.");
+            KeyInput.Send(surface, "\\k");
+            Assert.AreEqual((0, 1), surface.CursorPosition);
+            KeyInput.Send(surface, "GVk");
+            var selected = surface.GetSelectedText();
+            Assert.IsTrue(selected.StartsWith("-6", StringComparison.Ordinal) && selected.EndsWith(" 7", StringComparison.Ordinal), selected);
+            KeyInput.Send(surface, "<Esc>");
+            Assert.AreEqual("", surface.GetSelectedText());
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+}

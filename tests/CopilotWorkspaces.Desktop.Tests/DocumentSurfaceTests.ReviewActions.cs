@@ -220,7 +220,7 @@ public sealed partial class DocumentSurfaceTests
             var block = (DiffBlock)diff.Blocks.Single();
             var row = block.Lines.ToList().FindIndex(line => line.RightNumber == 2);
             diff.RestoreCursor((0, row));
-            diff.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.C, Source = diff });
+            KeyInput.Route(window, diff, "\\ca");
 
             var pane = window.FindControl<StackPanel>("CommentsContent")!;
             Assert.IsTrue(window.FindControl<Border>("CommentsPane")!.IsVisible);

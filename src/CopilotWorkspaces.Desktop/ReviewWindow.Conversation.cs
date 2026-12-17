@@ -172,16 +172,6 @@ public sealed partial class ReviewWindow
 
     private void CommentsToggled(object? sender, RoutedEventArgs args) => UpdateCommentsPane(force: true);
 
-    private void OnDiffKeyDown(object? sender, KeyEventArgs args)
-    {
-        if (args.Handled || args.Key != Key.C || args.KeyModifiers != KeyModifiers.None
-            || _shownReview is not { ActivePage.IsOverview: false })
-            return;
-
-        args.Handled = true;
-        StartNewComment();
-    }
-
     /// <summary>Opens a comment composer for the diff's selected lines, or the cursor's line.</summary>
     private void StartNewComment()
     {

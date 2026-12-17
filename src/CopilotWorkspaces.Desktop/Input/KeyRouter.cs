@@ -1,0 +1,273 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CopilotWorkspaces.Desktop.Editor;
+
+namespace CopilotWorkspaces.Desktop.Input;
+
+/// <summary>
+/// Resolves key presses in one window against <see cref="KeyMap"/>, Vim-style: counts, multi-key sequences with a
+/// timeout, and the innermost focused context first. Elements opt in with <see cref="ContextProperty"/>.
+/// </summary>
+internal sealed class KeyRouter
+{
+    /// <summary>Space-separated context names an element provides to the bindings run while focus is inside it.</summary>
+    public static readonly AttachedProperty<string?> ContextProperty =
+        AvaloniaProperty.RegisterAttached<KeyRouter, Control, string?>("Context");
+
+    private static readonly AttachedProperty<KeyRouter?> RouterProperty =
+        AvaloniaProperty.RegisterAttached<KeyRouter, TopLevel, KeyRouter?>("Router");
+
+    /// <summary>Vim's default <c>timeoutlen</c>.</summary>
+    public static TimeSpan Timeout { get; set; } = TimeSpan.FromMilliseconds(1000);
+
+    private readonly List<string> _pending = [];
+    private readonly DispatcherTimer _timer;
+    private IReadOnlyList<(string Context, Control Target)> _pendingScopes = [];
+    private int _count;
+    private bool _showingAll;
+
+    static KeyRouter() =>
+        KeyMap.Map<TopLevel>("global", ",?", "Show available keymaps", (_, request) => request.Router.ShowAll());
+
+    private KeyRouter(TopLevel top)
+    {
+        Top = top;
+        _timer = new DispatcherTimer { Interval = Timeout };
+        _timer.Tick += (_, _) => TimedOut();
+        top.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
+    }
+
+    public TopLevel Top { get; }
+
+    private KeyEventArgs? _lastEvent;
+
+    /// <summary>
+    /// Also routes keys raised under <paramref name="root"/> before it's connected to the window, as happens while a
+    /// window hasn't been shown yet.
+    /// </summary>
+    public void Listen(Control root) => root.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
+
+    /// <summary>Raised with the keys that can follow a pending prefix, the full list for <c>,?</c>, or null to hide.</summary>
+    public event Action<KeyHints?>? HintsChanged;
+
+    public static void SetContext(Control control, string? context) => control.SetValue(ContextProperty, context);
+
+    public static string? GetContext(Control control) => control.GetValue(ContextProperty);
+
+    /// <summary>The window's router, created on first use.</summary>
+    public static KeyRouter For(TopLevel top) => top.GetValue(RouterProperty) ?? Create(top);
+
+    private static KeyRouter Create(TopLevel top)
+    {
+        var router = new KeyRouter(top);
+        top.SetValue(RouterProperty, router);
+        return router;
+    }
+
+    public bool IsPending => _pending.Count > 0 || _count > 0;
+
+    private void OnKeyDown(object? sender, KeyEventArgs args)
+    {
+        if (args.Handled || ReferenceEquals(args, _lastEvent) || VimKeys.From(args) is not { } key)
+            return;
+
+        _lastEvent = args;
+        var source = args.Source as Visual ?? Top;
+        var mode = IsTextEntry(source) ? KeyMode.Insert : KeyMode.Normal;
+        if (mode == KeyMode.Insert && IsPending)
+            Reset();
+
+        if (Handle(key, source, mode))
+            args.Handled = true;
+    }
+
+    /// <summary>Feeds one key; true when it was consumed.</summary>
+    internal bool Handle(string key, Visual source, KeyMode mode)
+    {
+        var scopes = _pending.Count > 0 ? _pendingScopes : Scopes(source);
+        if (_showingAll && _pending.Count == 0)
+        {
+            HideAll();
+            if (key == "<Esc>")
+                return true;
+        }
+
+        if (mode == KeyMode.Normal && _pending.Count == 0 && key.Length == 1 && char.IsAsciiDigit(key[0])
+            && (key[0] != '0' || _count > 0) && !StartsAnyBinding(key, scopes, mode))
+        {
+            _count = Math.Min(_count * 10 + (key[0] - '0'), 99_999);
+            return true;
+        }
+
+        if (key == "<Esc>" && IsPending)
+        {
+            Reset();
+            return true;
+        }
+
+        var sequence = new List<string>(_pending) { key };
+        var candidates = Candidates(sequence, scopes, mode);
+        if (candidates.Count == 0)
+        {
+            if (_pending.Count == 0)
+            {
+                _count = 0;
+                return false;
+            }
+
+            // An unmatched sequence is dropped, as in Vim, and its last key starts over.
+            Reset();
+            return Handle(key, source, mode);
+        }
+
+        if (candidates.Any(candidate => candidate.Binding.Keys.Count > sequence.Count))
+        {
+            _pending.Clear();
+            _pending.AddRange(sequence);
+            _pendingScopes = scopes;
+            _timer.Stop();
+            _timer.Interval = Timeout;
+            _timer.Start();
+            HintsChanged?.Invoke(Continuations(sequence, scopes, mode));
+            return true;
+        }
+
+        return Run(candidates);
+    }
+
+    private void TimedOut()
+    {
+        _timer.Stop();
+        var candidates = Candidates(_pending, _pendingScopes, KeyMode.Normal)
+            .Where(candidate => candidate.Binding.Keys.Count == _pending.Count).ToList();
+        if (candidates.Count > 0)
+            Run(candidates);
+        else
+            Reset();
+    }
+
+    private bool Run(List<(KeyBinding Binding, Control Target)> candidates)
+    {
+        var count = _count;
+        Reset();
+        foreach (var (binding, target) in candidates)
+        {
+            if (binding.Run(new(target, Math.Max(count, 1), count > 0, this)))
+                return true;
+        }
+
+        return false;
+    }
+
+    private void Reset()
+    {
+        _timer.Stop();
+        var hadHints = _pending.Count > 0;
+        _pending.Clear();
+        _pendingScopes = [];
+        _count = 0;
+        if (hadHints && !_showingAll)
+            HintsChanged?.Invoke(null);
+    }
+
+    public bool ShowAll()
+    {
+        var scopes = Scopes(Top.FocusManager?.GetFocusedElement() as Visual ?? Top);
+        var items = new List<KeyHint>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (binding, _) in Candidates([], scopes, KeyMode.Normal)
+            .Concat(Candidates([], scopes, KeyMode.Insert)))
+        {
+            var keys = VimKeys.Display(binding.Keys);
+            if (seen.Add(keys))
+                items.Add(new(keys, binding.Description, false));
+        }
+
+        _showingAll = true;
+        HintsChanged?.Invoke(new("", null, SortHints(items)));
+        return true;
+    }
+
+    public bool HideAll()
+    {
+        if (!_showingAll)
+            return false;
+
+        _showingAll = false;
+        HintsChanged?.Invoke(null);
+        return true;
+    }
+
+    private static KeyHints Continuations(List<string> prefix, IReadOnlyList<(string Context, Control Target)> scopes,
+        KeyMode mode)
+    {
+        var items = new List<KeyHint>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (binding, _) in Candidates(prefix, scopes, mode))
+        {
+            var next = binding.Keys[prefix.Count];
+            if (binding.Keys.Count == prefix.Count + 1)
+            {
+                if (seen.Add(next))
+                    items.Add(new(VimKeys.Display([next]), binding.Description, false));
+            }
+            else if (seen.Add(next))
+            {
+                var group = KeyMap.GroupName([.. prefix, next]);
+                items.Add(new(VimKeys.Display([next]), group ?? "More", true));
+            }
+        }
+
+        return new(VimKeys.Display(prefix), KeyMap.GroupName(prefix), SortHints(items));
+    }
+
+    /// <summary>Which-key order: alphabetical, with a lowercase key before its uppercase one.</summary>
+    private static KeyHint[] SortHints(List<KeyHint> items) => items.OrderBy(item => item.Keys, StringComparer.OrdinalIgnoreCase)
+        .ThenByDescending(item => item.Keys, StringComparer.Ordinal).ToArray();
+
+    /// <summary>Bindings that start with <paramref name="sequence"/>, innermost context first.</summary>
+    private static List<(KeyBinding Binding, Control Target)> Candidates(IReadOnlyList<string> sequence,
+        IReadOnlyList<(string Context, Control Target)> scopes, KeyMode mode)
+    {
+        var bindings = KeyMap.Bindings;
+        var result = new List<(KeyBinding, Control)>();
+        foreach (var (context, target) in scopes)
+        {
+            foreach (var binding in bindings)
+            {
+                if (binding.Context == context && binding.Mode == mode && binding.Keys.Count >= sequence.Count
+                    && binding.Keys.Take(sequence.Count).SequenceEqual(sequence))
+                    result.Add((binding, target));
+            }
+        }
+
+        return result;
+    }
+
+    private static bool StartsAnyBinding(string key, IReadOnlyList<(string Context, Control Target)> scopes, KeyMode mode) =>
+        Candidates([key], scopes, mode).Count > 0;
+
+    /// <summary>The contexts from the focused element outward, ending with the window's global bindings.</summary>
+    private IReadOnlyList<(string Context, Control Target)> Scopes(Visual source)
+    {
+        var scopes = new List<(string, Control)>();
+        for (Visual? visual = source; visual is not null; visual = visual.GetVisualParent())
+        {
+            if (visual is Control control && GetContext(control) is { } contexts)
+            {
+                foreach (var context in contexts.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                    scopes.Add((context, control));
+            }
+        }
+
+        scopes.Add(("global", Top));
+        return scopes;
+    }
+
+    private static bool IsTextEntry(Visual source) =>
+        source is TextBox or DraftEditor || source.FindAncestorOfType<TextBox>() is not null;
+}

@@ -14,8 +14,6 @@ public sealed partial class ReviewWindow : Window
     private readonly ReviewService _reviews;
     private ReviewWorkspace? _workspace;
     private CancellationTokenSource? _load;
-    private ListBox? _pendingG;
-    private ListBox? _pendingZ;
     private ReviewDocument? _shownReview;
     private readonly Dictionary<string, ReviewSnapshot> _reviewCache = new(WorkspaceStore.PathComparer);
     private readonly ListRefresh _requestsRefresh = new();
@@ -43,8 +41,7 @@ public sealed partial class ReviewWindow : Window
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         InitializeComponent();
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
-        ItemTabs.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
-        ReviewFiles.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
+        InitializeKeys();
         foreach (var list in (ListBox[])[ItemTabs, RepositoryList])
         {
             list.AddHandler(ContextRequestedEvent, PrepareItemMenu, RoutingStrategies.Tunnel | RoutingStrategies.Bubble,
@@ -57,7 +54,6 @@ public sealed partial class ReviewWindow : Window
         Deactivated += (_, _) => EndItemDrag();
 
         Diff.StatusChanged += message => Status.Text = message;
-        Diff.KeyDown += OnDiffKeyDown;
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();
         Closed += (_, _) =>
@@ -77,7 +73,6 @@ public sealed partial class ReviewWindow : Window
             _ = Task.Run(_metadataCache.Dispose);
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
-        AddHandler(KeyDownEvent, OnWindowKey, RoutingStrategies.Tunnel);
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)
@@ -788,109 +783,6 @@ public sealed partial class ReviewWindow : Window
         var previous = _load;
         _load = null;
         previous?.Cancel();
-    }
-
-    private async void OnListKey(object? sender, KeyEventArgs args)
-    {
-        if (sender is not ListBox list)
-        {
-            return;
-        }
-
-        var pendingG = _pendingG == list;
-        var pendingZ = _pendingZ == list;
-        _pendingG = null;
-        _pendingZ = null;
-        if (list == ItemTabs && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
-        {
-            args.Handled = true;
-            await OpenItemTabAsync(ItemTabs.SelectedItem);
-            return;
-        }
-
-        if (list == ReviewFiles && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
-        {
-            args.Handled = true;
-            OpenSelectedReviewPage();
-            return;
-        }
-
-        if (list == ReviewFiles && args.KeyModifiers == KeyModifiers.None
-            && (args.Key is Key.H or Key.L
-                || (pendingZ && args.Key == Key.A && ReviewFiles.SelectedItem is ReviewBrowserItem { IsDirectory: true })))
-        {
-            if (args.Key == Key.A)
-            {
-                OpenSelectedReviewPage();
-                args.Handled = true;
-            }
-            else
-            {
-                args.Handled = MoveInReviewTree(expand: args.Key == Key.L);
-            }
-
-            return;
-        }
-
-        if (list == ReviewFiles && args.Key == Key.V && args.KeyModifiers == KeyModifiers.None)
-        {
-            args.Handled = ToggleViewedFromKey();
-            return;
-        }
-
-        if (list == ReviewFiles && args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None)
-        {
-            _pendingZ = list;
-            args.Handled = true;
-            return;
-        }
-
-        if (args.Key == Key.P && args.KeyModifiers == KeyModifiers.None && TogglePinnedFromKey(list))
-        {
-            args.Handled = true;
-            return;
-        }
-
-        if ((args.Key is Key.J or Key.K) && args.KeyModifiers == KeyModifiers.Shift && list == ItemTabs
-            && IsPinned(list.SelectedItem))
-        {
-            args.Handled = true;
-            await MovePinnedAsync(list, list.SelectedItem!, args.Key == Key.J ? 1 : -1);
-            return;
-        }
-
-        var last = list.ItemCount - 1;
-        if (last < 0)
-        {
-            return;
-        }
-
-        int index;
-        switch (args.Key, args.KeyModifiers)
-        {
-            case (Key.J, KeyModifiers.None):
-                index = Math.Min(last, list.SelectedIndex + 1);
-                break;
-            case (Key.K, KeyModifiers.None):
-                index = Math.Max(0, list.SelectedIndex - 1);
-                break;
-            case (Key.G, KeyModifiers.Shift):
-                index = last;
-                break;
-            case (Key.G, KeyModifiers.None) when pendingG:
-                index = 0;
-                break;
-            case (Key.G, KeyModifiers.None):
-                _pendingG = list;
-                args.Handled = true;
-                return;
-            default:
-                return;
-        }
-
-        list.SelectedIndex = index;
-        list.ScrollIntoView(index);
-        args.Handled = true;
     }
 
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
