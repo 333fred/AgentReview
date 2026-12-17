@@ -12,11 +12,18 @@ public readonly record struct FileChange(string Path, FileChangeKind Kind);
 /// <summary>
 /// The process's file watchers. Every consumer, including language servers that delegate watching to the app, asks
 /// here instead of creating its own <see cref="FileSystemWatcher"/>: a directory a recursive watch already covers is
-/// served by it, and a recursive watch absorbs the narrower ones beneath it. Each watcher costs a kernel handle and
-/// buffer on Windows and, on Linux, an inotify watch per directory it covers.
+/// served by it, and a recursive watch absorbs the narrower ones beneath it. When the watch that made a recursive
+/// watcher necessary ends, the watches it still serves move to narrower watchers, unless that takes more than a few.
+/// Each watcher costs a kernel handle and buffer on Windows and, on Linux, an inotify watch per directory it covers.
 /// </summary>
 public sealed class FileWatchService : IDisposable
 {
+    /// <summary>
+    /// The most watchers a recursive one is split into once it's no longer needed as a whole. Past this, one wide
+    /// watcher costs less than many narrow ones, such as a language server's watches of each project directory.
+    /// </summary>
+    internal const int MaximumNarrowedWatchers = 8;
+
     private static readonly StringComparison s_comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
         ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
@@ -52,47 +59,58 @@ public sealed class FileWatchService : IDisposable
     /// </summary>
     public IDisposable Watch(string directory, bool recursive, Action<FileChange> changed, Action? overflowed = null)
     {
-        var path = Normalize(directory);
-        var subscription = new Subscription(this, path, recursive, changed, overflowed);
+        var subscription = new Subscription(this, Normalize(directory), recursive, changed, overflowed);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var host = _watchers.FirstOrDefault(watcher => watcher.Covers(path, recursive));
-            if (host is null)
-            {
-                var target = path;
-                var targetRecursive = recursive;
-                while (!Directory.Exists(target) && Path.GetDirectoryName(target) is { } parent)
-                {
-                    target = parent;
-                    targetRecursive = true;
-                }
-
-                host = _watchers.FirstOrDefault(watcher => watcher.Covers(target, targetRecursive));
-                if (host is null)
-                {
-                    host = new Watcher(target, targetRecursive);
-                    if (targetRecursive)
-                    {
-                        // Narrower watchers beneath the new one would report the same changes twice.
-                        foreach (var absorbed in _watchers.Where(watcher => watcher.Path.Equals(target, s_comparison)
-                            || IsUnder(watcher.Path, target)).ToArray())
-                        {
-                            host.Adopt(absorbed);
-                            _watchers.Remove(absorbed);
-                            absorbed.Close();
-                        }
-                    }
-
-                    host.Open(_create);
-                    _watchers.Add(host);
-                }
-            }
-
-            host.Add(subscription);
+            Place(subscription);
         }
 
         return subscription;
+    }
+
+    private void Place(Subscription subscription)
+    {
+        var host = _watchers.FirstOrDefault(watcher => watcher.Covers(subscription.Path, subscription.Recursive));
+        if (host is null)
+        {
+            var (target, targetRecursive) = Target(subscription);
+            host = _watchers.FirstOrDefault(watcher => watcher.Covers(target, targetRecursive));
+            if (host is null)
+            {
+                host = new Watcher(target, targetRecursive);
+                if (targetRecursive)
+                {
+                    // Narrower watchers beneath the new one would report the same changes twice.
+                    foreach (var absorbed in _watchers.Where(watcher => watcher.Path.Equals(target, s_comparison)
+                        || IsUnder(watcher.Path, target)).ToArray())
+                    {
+                        host.Adopt(absorbed);
+                        _watchers.Remove(absorbed);
+                        absorbed.Close();
+                    }
+                }
+
+                host.Open(_create);
+                _watchers.Add(host);
+            }
+        }
+
+        host.Add(subscription);
+    }
+
+    /// <summary>The directory a watch needs a watcher on: itself, or its nearest existing ancestor, recursively.</summary>
+    private static (string Path, bool Recursive) Target(Subscription subscription)
+    {
+        var target = subscription.Path;
+        var recursive = subscription.Recursive;
+        while (!Directory.Exists(target) && Path.GetDirectoryName(target) is { } parent)
+        {
+            target = parent;
+            recursive = true;
+        }
+
+        return (target, recursive);
     }
 
     private void Release(Subscription subscription)
@@ -107,9 +125,53 @@ public sealed class FileWatchService : IDisposable
                 _watchers.Remove(host);
                 host.Close();
             }
+            else if (host.Recursive)
+            {
+                Narrow(host);
+            }
         }
     }
 
+    /// <summary>
+    /// Moves a recursive watcher's watches to narrower watchers when none of them needs all of it. The new watchers
+    /// open before the old one closes, so no change is missed, though one may briefly be reported twice.
+    /// </summary>
+    private void Narrow(Watcher host)
+    {
+        var remaining = host.Subscriptions;
+        var targets = remaining.Select(Target).ToArray();
+        // A watch of a directory that's since been deleted may now need a wider watcher, not a narrower one.
+        if (targets.Any(target => !target.Path.Equals(host.Path, s_comparison) && !IsUnder(target.Path, host.Path))
+            || targets.Any(target => target.Recursive && target.Path.Equals(host.Path, s_comparison)))
+            return;
+
+        var others = _watchers.Where(watcher => !ReferenceEquals(watcher, host)).ToArray();
+        var needed = new List<(string Path, bool Recursive)>();
+        foreach (var target in Ordered(targets, target => target))
+        {
+            if (!others.Any(watcher => watcher.Covers(target.Path, target.Recursive))
+                && !needed.Any(watcher => Covers(watcher, target.Path, target.Recursive)))
+                needed.Add(target);
+        }
+
+        if (needed.Count > MaximumNarrowedWatchers)
+            return;
+
+        _watchers.Remove(host);
+        foreach (var subscription in Ordered(remaining, subscription => (subscription.Path, subscription.Recursive)))
+            Place(subscription);
+        host.Clear();
+        host.Close();
+
+        // Wide watches first, so narrower ones land in them instead of being absorbed after opening.
+        static IEnumerable<T> Ordered<T>(IEnumerable<T> items, Func<T, (string Path, bool Recursive)> key) =>
+            items.OrderByDescending(item => key(item).Recursive).ThenBy(item => key(item).Path.Length);
+    }
+
+    private static bool Covers((string Path, bool Recursive) watcher, string directory, bool recursive) =>
+        watcher.Path.Equals(directory, s_comparison)
+            ? watcher.Recursive || !recursive
+            : watcher.Recursive && IsUnder(directory, watcher.Path);
     public void Dispose()
     {
         lock (_gate)
@@ -133,11 +195,12 @@ public sealed class FileWatchService : IDisposable
         Action? overflowed) : IDisposable
     {
         public string Path { get; } = path;
+        public bool Recursive { get; } = recursive;
         public Action<FileChange> Changed { get; } = changed;
         public Action? Overflowed { get; } = overflowed;
         public Watcher? Host { get; set; }
 
-        public bool Wants(string changed) => recursive
+        public bool Wants(string changed) => Recursive
             ? IsUnder(changed, Path)
             : System.IO.Path.GetDirectoryName(changed) is { } parent && parent.Equals(Path, s_comparison);
 
@@ -152,8 +215,9 @@ public sealed class FileWatchService : IDisposable
         public string Path { get; } = path;
         public bool Recursive { get; } = recursive;
 
-        public bool Covers(string directory, bool recursive) =>
-            Path.Equals(directory, s_comparison) ? Recursive || !recursive : Recursive && IsUnder(directory, Path);
+        public Subscription[] Subscriptions => Volatile.Read(ref _subscriptions);
+
+        public bool Covers(string directory, bool recursive) => FileWatchService.Covers((Path, Recursive), directory, recursive);
 
         public void Open(Func<string, bool, WatchSource> create)
         {
@@ -184,6 +248,9 @@ public sealed class FileWatchService : IDisposable
             _subscriptions = [.. _subscriptions.Where(existing => !ReferenceEquals(existing, subscription))];
             return _subscriptions.Length == 0;
         }
+
+        /// <summary>Stops delivering to subscriptions that moved to other watchers.</summary>
+        public void Clear() => _subscriptions = [];
 
         public void Adopt(Watcher other)
         {

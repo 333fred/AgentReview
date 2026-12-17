@@ -158,7 +158,7 @@ Checkouts change underneath the app: pull requests get new commits, bases move, 
 
 - Roslyn registers globs over `workspace/didChangeWatchedFiles` when the client supports dynamic registration, and then opens no watchers of its own. Its registrations are already consolidated to at most 1,000 directories. Otherwise it falls back to its own `FileSystemWatcher`s, so every session would duplicate the app's watches.
 - .NET 11 shares one inotify instance across a process's watchers on Linux (dotnet/runtime#117148). That removes the 128-instance limit within a process, but not between processes, and each recursive watch still costs an inotify watch per directory.
-- The service serves a directory from any recursive watch that covers it, and a new recursive watch absorbs the narrower ones beneath it. A directory that doesn't exist yet is watched from its nearest existing ancestor. Overflows tell consumers to rescan.
+- The service serves a directory from any recursive watch that covers it, and a new recursive watch absorbs the narrower ones beneath it. When the watch that needed a recursive watcher ends, its remaining watches move to narrower watchers, up to eight; past that, one wide watcher is cheaper. A directory that doesn't exist yet is watched from its nearest existing ancestor. Overflows tell consumers to rescan.
 
 - [x] Shared file watch service, with language servers' watched-file registrations served from it. Verified against the Roslyn daemon: its registrations shared the app's watchers, and it saw a file created on disk.
 - [x] Find a pull request's checkout by association, not only by an exact head match:
@@ -170,7 +170,7 @@ Checkouts change underneath the app: pull requests get new commits, bases move, 
   - Reloading its details reloads its diff and iterations together when the head or base moved, keeping the open file, so threads never sit on another revision's lines.
   - Watch the shown checkout and the checkouts of open buffers, files and Git state, and probe again when the window is activated. When the head moves, uncommitted changes appear or disappear, or a file in the diff or Git's status changes outside the app, reload the diff and iteration bar, which re-checks what's editable. Unedited buffers whose files changed on disk reload; edited ones say so. Files matching their buffer were saved by the app and don't count.
   - Files the pull request doesn't change open as their editable working-tree buffer when the head is the working tree. A checkout ahead of the head labels its working-tree iteration "Local".
-- [ ] Follow-ups: a refresh drops the iteration selection; edited buffers on unchanged-file pages don't show `[+]`; a recursive watcher isn't narrowed after its widest consumer leaves; overflows can't be forwarded to language servers, which have no rescan notification.
+- [ ] Follow-ups: a refresh drops the iteration selection; edited buffers on unchanged-file pages don't show `[+]`; overflows can't be forwarded to language servers, which have no rescan notification.
 
 ### Phase 6: proposed, not started
 

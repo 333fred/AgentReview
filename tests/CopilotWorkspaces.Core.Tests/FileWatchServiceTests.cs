@@ -224,6 +224,98 @@ public sealed class FileWatchServiceTests
         Assert.IsTrue(condition());
     }
 
+    [TestMethod]
+    public void RecursiveWatchersNarrowOnceTheWatchThatNeededThemEnds()
+    {
+        var sources = new List<FakeSource>();
+        using var service = new FileWatchService((path, recursive) => Track(sources, new FakeSource(path, recursive)));
+        var temp = Directory.CreateTempSubdirectory("watch").FullName;
+        try
+        {
+            var src = Directory.CreateDirectory(Path.Combine(temp, "src")).FullName;
+            var tests = Directory.CreateDirectory(Path.Combine(temp, "tests")).FullName;
+            var seen = new List<string>();
+            using var a = service.Watch(src, recursive: true, change => seen.Add("src " + Path.GetFileName(change.Path)));
+            using var b = service.Watch(tests, recursive: false, change => seen.Add("tests " + Path.GetFileName(change.Path)));
+            var wide = service.Watch(temp, recursive: true, _ => { });
+            Assert.AreEqual(1, service.WatcherCount);
+            var root = sources.Single(source => source.Path == temp && !source.Disposed);
+
+            wide.Dispose();
+            Assert.IsTrue(root.Disposed);
+            Assert.AreEqual(2, service.WatcherCount);
+            var narrowed = sources.Where(source => !source.Disposed).ToArray();
+            CollectionAssert.AreEquivalent(new[] { (src, true), (tests, false) },
+                narrowed.Select(source => (source.Path, source.Recursive)).ToArray());
+
+            // The old watcher no longer delivers; the new ones do.
+            root.Raise(new(Path.Combine(src, "stale.cs"), FileChangeKind.Changed));
+            narrowed.Single(source => source.Path == src).Raise(new(Path.Combine(src, "deep", "a.cs"), FileChangeKind.Changed));
+            narrowed.Single(source => source.Path == tests).Raise(new(Path.Combine(tests, "b.cs"), FileChangeKind.Changed));
+            CollectionAssert.AreEqual(new[] { "src a.cs", "tests b.cs" }, seen);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void ARecursiveWatcherStaysWhenNarrowingWouldTakeTooManyWatchers()
+    {
+        var sources = new List<FakeSource>();
+        using var service = new FileWatchService((path, recursive) => Track(sources, new FakeSource(path, recursive)));
+        var temp = Directory.CreateTempSubdirectory("watch").FullName;
+        try
+        {
+            var wide = service.Watch(temp, recursive: true, _ => { });
+            var narrow = Enumerable.Range(0, FileWatchService.MaximumNarrowedWatchers + 1)
+                .Select(i => service.Watch(Directory.CreateDirectory(Path.Combine(temp, $"p{i}")).FullName, recursive: false, _ => { }))
+                .ToArray();
+            wide.Dispose();
+            Assert.AreEqual(1, service.WatcherCount);
+            Assert.IsFalse(sources.Single().Disposed);
+
+            // Once few enough remain, the next release narrows it.
+            narrow[^1].Dispose();
+            Assert.AreEqual(FileWatchService.MaximumNarrowedWatchers, service.WatcherCount);
+            Assert.IsTrue(sources[0].Disposed);
+            foreach (var lease in narrow)
+                lease.Dispose();
+            Assert.AreEqual(0, service.WatcherCount);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void AWatchOfAMissingDirectoryKeepsItsAncestorWatcher()
+    {
+        var sources = new List<FakeSource>();
+        using var service = new FileWatchService((path, recursive) => Track(sources, new FakeSource(path, recursive)));
+        var temp = Directory.CreateTempSubdirectory("watch").FullName;
+        try
+        {
+            var wide = service.Watch(temp, recursive: true, _ => { });
+            using var missing = service.Watch(Path.Combine(temp, "obj"), recursive: false, _ => { });
+            wide.Dispose();
+            Assert.AreEqual(1, service.WatcherCount);
+            Assert.IsFalse(sources.Single().Disposed, "The missing directory still needs its parent watched recursively.");
+
+            // Once it exists, the next release moves its watch to the directory itself.
+            Directory.CreateDirectory(Path.Combine(temp, "obj"));
+            service.Watch(temp, recursive: false, _ => { }).Dispose();
+            Assert.AreEqual(1, service.WatcherCount);
+            Assert.AreEqual((Path.Combine(temp, "obj"), false), (sources[^1].Path, sources[^1].Recursive));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
     private static FakeSource Track(List<FakeSource> sources, FakeSource source)
     {
         sources.Add(source);
