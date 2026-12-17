@@ -130,8 +130,12 @@ Bindings follow the user's Neovim configuration:
 - [x] Comment composers move to the modal editor before file editing, since they exercise Insert and Normal mode, Ctrl+S, and IME without file I/O.
 - [x] Edit checkout files opened from the palette: `:w`, `:wa`, `:e!`, dirty state, unsaved buffers kept across navigation, a prompt before closing with unsaved changes, refusing to overwrite external changes, and preserving encoding, BOM, line endings, and Unix permissions.
 - [ ] Editable diffs:
-  - Make the working-tree side of any diff opened from a local checkout editable, including a checkout that has moved past or away from the PR head. Edits always write the working-tree file.
-  - Keep the editable working tree separate from the review comparison. When the working tree differs from the reviewed revision (local edits, or a checkout that isn't at the PR head), show that in the diff header. Map each review comment anchor through the local changes, and mark anchors that can't be mapped as stale. Never make the file read-only because of an anchor; only block sending a comment whose anchor is stale.
+  - A workspace has one or more checkouts. Any editor view whose text is the real source in one of the workspace's worktrees is editable, and edits write that working-tree file. A file open in several views shares one buffer.
+  - Diffs compare the base with the working tree. The iteration bar gains an "Uncommitted changes" iteration for local changes that aren't committed; the same bar will later show agent edit turns.
+  - The right side is editable only on the latest iteration: "Uncommitted changes" when there are any, otherwise the last commit. Older selections stay read-only.
+  - The left side, removed rows in inline view, and deleted, binary, and submodule changes stay read-only. Renamed files edit the new path. Editing near a changed-only fold leaves it folded.
+  - Rows and change markers are recomputed after an idle pause, at least every couple of seconds while typing, and on save. Until then, edited lines are marked as modified locally.
+  - Map local lines to PR-head lines for comments. Lines that exist only locally can't take new comments, and say why. Existing threads and drafts follow the edits on screen, keep their head-line anchors when sent, and are marked stale when their line changed locally. Never make text read-only because of an anchor; only block new comments on stale lines.
 - [x] Go-to-anything palette, centered over the window, which the `,` leader's pickers open:
   - Sources: files in the current workspace, issues, pull requests, and symbols. Filters scope a search to one source or a sensible combination, for example `,,` across everything, `,f` for files, and other `,` keys for the other sources.
   - Fuzzy matching that filters live as you type and stays fast on large workspaces. Typing never waits on the network or the file system; results stream in as sources finish.
