@@ -62,6 +62,8 @@ internal static class CommandRunner
             startInfo.ArgumentList.Add(argument);
         }
 
+        var output = OutputChannels.Shared.Get(ChannelName(executable));
+        var started = Stopwatch.GetTimestamp();
         using var process = new Process { StartInfo = startInfo };
         try
         {
@@ -69,6 +71,7 @@ internal static class CommandRunner
         }
         catch (Win32Exception error)
         {
+            output.Write($"> {Describe(executable, arguments)} in {directory}{Environment.NewLine}Couldn't start: {error.Message}");
             throw new CommandException($"Couldn't start {executable} in {directory}: {error.Message}", error);
         }
 
@@ -93,12 +96,16 @@ internal static class CommandRunner
             }
 
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            output.Write($"> {Describe(executable, arguments)} canceled after {Elapsed(started)}");
             throw;
         }
 
+        var errors = (await stderr.ConfigureAwait(false)).Trim();
+        output.Write($"> {Describe(executable, arguments)} [{Elapsed(started)}, exit {process.ExitCode}]"
+            + (errors.Length == 0 ? "" : Environment.NewLine + errors));
         if (process.ExitCode != 0)
         {
-            var detail = (await stderr.ConfigureAwait(false)).Trim();
+            var detail = errors;
             throw new CommandException(detail.Length == 0
                 ? $"{executable} exited with code {process.ExitCode}."
                 : detail.StartsWith($"{executable}: ", StringComparison.Ordinal) ? detail : $"{executable}: {detail}");
@@ -106,6 +113,27 @@ internal static class CommandRunner
 
         return await stdout.ConfigureAwait(false);
     }
+
+    /// <summary>The output channel a tool's commands are logged to.</summary>
+    internal static string ChannelName(string executable) => Path.GetFileNameWithoutExtension(executable) switch
+    {
+        "git" => "Git",
+        "gh" => "GitHub CLI",
+        "tree-sitter" => "Tree-sitter",
+        var name => name,
+    };
+
+    /// <summary>A command line for the log, with long arguments, such as comment bodies, shortened.</summary>
+    private static string Describe(string executable, IReadOnlyList<string> arguments) =>
+        string.Join(' ', arguments.Select(argument =>
+        {
+            var shown = argument.Length > 120 ? argument[..117] + "..." : argument;
+            shown = shown.ReplaceLineEndings("⏎");
+            return shown.Length == 0 || shown.Any(char.IsWhiteSpace) ? $"\"{shown}\"" : shown;
+        }).Prepend(executable));
+
+    private static string Elapsed(long started) =>
+        $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} ms";
 
     private static async Task<string> ReadLinesAsync(
         StreamReader reader, Action<string> onLine, CancellationToken cancellationToken)

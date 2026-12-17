@@ -25,21 +25,25 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
     private readonly string _workspaceUri;
     private int _nextId;
 
-    public LanguageServerConnection(Process process, string workspaceUri)
-        : this(process.StandardInput.BaseStream, process.StandardOutput.BaseStream, workspaceUri)
+    public LanguageServerConnection(Process process, string workspaceUri, OutputChannel? log = null)
+        : this(process.StandardInput.BaseStream, process.StandardOutput.BaseStream, workspaceUri, log)
     {
         _process = process;
-        _stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        _stderr = ReadErrorsAsync(process.StandardError);
     }
 
     /// <summary>A connection over streams to a server the caller runs; disposing it closes <paramref name="toServer"/>.</summary>
-    public LanguageServerConnection(Stream toServer, Stream fromServer, string workspaceUri)
+    public LanguageServerConnection(Stream toServer, Stream fromServer, string workspaceUri, OutputChannel? log = null)
     {
         _workspaceUri = workspaceUri;
         _input = toServer;
         _output = new BufferedStream(fromServer);
+        Log = log;
         _reader = ReadMessagesAsync();
     }
+
+    /// <summary>Where the server's standard error, log messages, and the connection's failures are written.</summary>
+    public OutputChannel? Log { get; }
 
     /// <summary>
     /// Raised on the reader thread for each notification, and for refresh requests such as
@@ -149,6 +153,8 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
                 {
                     var name = method.GetString() ?? throw new JsonException("Missing language server method.");
                     root.TryGetProperty("params", out var parameters);
+                    if (name is "window/logMessage" or "window/showMessage" or "window/showMessageRequest")
+                        LogMessage(parameters);
                     if (hasId)
                         await RespondAsync(name, id, parameters).ConfigureAwait(false);
                     else
@@ -174,10 +180,27 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
         }
         finally
         {
+            if (!_lifetime.IsCancellationRequested)
+                Log?.Write($"[client] Disconnected: {failure.Message}");
             await _lifetime.CancelAsync().ConfigureAwait(false);
             foreach (var request in _pending.Values)
                 request.TrySetException(failure);
         }
+    }
+
+    private void LogMessage(JsonElement parameters)
+    {
+        if (Log is null || parameters.ValueKind != JsonValueKind.Object
+            || !parameters.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.String)
+            return;
+        var level = parameters.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.Number ? type.GetInt32() : 4;
+        Log.Write($"[{level switch { 1 => "error", 2 => "warning", 3 => "info", 5 => "debug", _ => "log" }}] {message.GetString()}");
+    }
+
+    private async Task ReadErrorsAsync(StreamReader errors)
+    {
+        while (await errors.ReadLineAsync().ConfigureAwait(false) is { } line)
+            Log?.Write($"[stderr] {line}");
     }
 
     private Task RespondAsync(string method, JsonElement id, JsonElement parameters)

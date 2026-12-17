@@ -377,6 +377,21 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public void TreeSitterBefore027WritesATableRowPerLine()
+    {
+        // Tree-sitter 0.26's document: a non-XML head, and each line's markup with its line break in a row.
+        var document = "\n<!doctype HTML>\n<head>\n  <title>Tree-sitter Highlighting</title>\n  <style>\n  </style>\n</head>\n<body>\n"
+            + "<table>\n"
+            + "<tr><td class=line-number>1</td><td class=line><span class='keyword'>if</span> <span class='string'>&quot;a&lt;b&quot;</span>\n</td></tr>\n"
+            + "<tr><td class=line-number>2</td><td class=line><span class='comment'>// x</span>\n</td></tr>\n"
+            + "</table>\n\n</body>\n";
+        var spans = SyntaxHighlighting.ParseLegacyTreeSitterMarkup(document, "if \"a<b\"\n// x\n");
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 2, SyntaxKind.Keyword), new(3, 5, SyntaxKind.String) }, spans[0]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 4, SyntaxKind.Comment) }, spans[1]);
+        Assert.ThrowsExactly<InvalidDataException>(() => SyntaxHighlighting.ParseLegacyTreeSitterMarkup("<html></html>", "x"));
+    }
+
+    [TestMethod]
     public void RoslynTokenOffsetsResetOnTheNextLine()
     {
         var spans = CopilotWorkspaces.Core.Language.SemanticTokens.Decode([1, 4, 5, 0, 0, 0, 6, 2, 1, 0, 2, 1, 3, 0, 0], ["class", "method"]);

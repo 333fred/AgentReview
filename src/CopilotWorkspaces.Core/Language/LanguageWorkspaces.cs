@@ -124,6 +124,8 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
         if (OperatingSystem.IsWindows())
             start.Environment["NoDefaultCurrentDirectoryInExePath"] = "1";
 
+        var log = OutputChannels.Shared.Get(ChannelName(server, root));
+        log.Write($"[client] Starting {server.Executable} {server.Arguments} for {root}");
         Process process;
         try
         {
@@ -131,10 +133,11 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
         }
         catch (Win32Exception error)
         {
+            log.Write($"[client] Couldn't start {server.Executable}: {error.Message}");
             throw new CommandException($"Couldn't start {server.Executable}: {error.Message}", error);
         }
 
-        var connection = new LanguageServerConnection(process, uri);
+        var connection = new LanguageServerConnection(process, uri, log);
         // Servers that can delegate file watching, as Roslyn does, then share the app's watchers instead of opening their own.
         var watched = new WatchedFileRegistrations(watchers, root,
             changes => connection.NotifyAsync(WatchedFileRegistrations.Method, changes, CancellationToken.None));
@@ -144,8 +147,8 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
         {
             connection.Notification += (method, _) =>
             {
-                if (method == readyNotification)
-                    ready.TrySetResult();
+                if (method == readyNotification && ready.TrySetResult())
+                    log.Write($"[client] {server.Name} loaded the workspace.");
             };
             _ = connection.Disconnected.ContinueWith(_ => ready.TrySetException(
                 new EndOfStreamException($"{server.Name} disconnected before it loaded the workspace.")), TaskScheduler.Default);
@@ -168,16 +171,22 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             await connection.NotifyAsync("initialized", new JsonObject(), token).ConfigureAwait(false);
             if (server.ReadyNotification is null)
                 ready.TrySetResult();
+            log.Write($"[client] Initialized; waiting for {server.Name} to load the workspace.");
             return new(connection, root, capabilities, ready.Task, watched);
         }
-        catch
+        catch (Exception error)
         {
+            log.Write($"[client] Initialization failed: {error.Message}");
             ready.TrySetCanceled(CancellationToken.None);
             watched.Dispose();
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
+
+    /// <summary>Each server session writes to its own channel, named for the server and checkout.</summary>
+    internal static string ChannelName(LanguageServerDefinition server, string root) =>
+        $"{server.Name} · {Path.GetFileName(root)}";
 
     public async ValueTask DisposeAsync()
     {
