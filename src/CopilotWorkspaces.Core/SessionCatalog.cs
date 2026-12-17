@@ -49,10 +49,10 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
     public static SessionCatalog CreateDefault() => new(Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".copilot", "session-state"));
 
-    /// <param name="roots">The workspace checkout and any linked worktrees.</param>
+    /// <param name="roots">The workspace checkout and any linked worktrees, or null to discover all local sessions.</param>
     /// <param name="pinned">Session IDs to include wherever they ran.</param>
     public async Task<IReadOnlyList<CopilotSession>> ListAsync(
-        IReadOnlyCollection<string> roots, CancellationToken cancellationToken, IReadOnlySet<string>? pinned = null)
+        IReadOnlyCollection<string>? roots, CancellationToken cancellationToken, IReadOnlySet<string>? pinned = null)
     {
         string[] directories;
         try
@@ -82,7 +82,7 @@ public sealed class SessionCatalog(string stateDirectory, Func<int, bool> isProc
 
             var values = ParseTopLevel(text);
             if (!values.TryGetValue("id", out var id) || !values.TryGetValue("cwd", out var cwd)
-                || !(pinned?.Contains(id) == true
+                || !(roots is null || pinned?.Contains(id) == true
                     || roots.Any(root => IsWithin(values.GetValueOrDefault("git_root") ?? cwd, root))))
             {
                 continue;

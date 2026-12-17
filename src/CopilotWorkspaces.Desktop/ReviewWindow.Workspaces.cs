@@ -14,7 +14,6 @@ public sealed partial class ReviewWindow
     private readonly WorkspaceCatalogStore _store;
     private readonly SessionCatalog _sessionCatalog;
     private CancellationTokenSource? _sessionLoad;
-    private ToggleButton? _pendingZExpander;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
     private WorkspaceEntry? _activeWorkspace;
@@ -124,41 +123,11 @@ public sealed partial class ReviewWindow
     private void UpdateSidebarVisibility() =>
         Sidebar.IsVisible = SidebarSplitter.IsVisible = !SettingsPage.IsVisible && _activeWorkspace is not null && SidebarToggle.IsChecked == true;
 
-    private void SectionToggled(object? sender, RoutedEventArgs args) => UpdateSections();
-
-    /// <summary>Expanded sections share the sidebar height; collapsed ones shrink to their header.</summary>
-    private void UpdateSections()
-    {
-        var anyExpanded = false;
-        foreach (var (row, expander, body) in SidebarSections())
-        {
-            var expanded = expander.IsChecked == true;
-            body.IsVisible = expanded;
-            Sections.RowDefinitions[row].Height = expanded ? GridLength.Star : GridLength.Auto;
-            anyExpanded |= expanded;
-        }
-
-        Sections.RowDefinitions[^1].Height = anyExpanded ? new GridLength(0) : GridLength.Star;
-    }
-
-    private (int Row, ToggleButton Expander, Panel Body)[] SidebarSections() =>
-    [
-        (0, IssuesExpander, IssuesBody),
-        (1, RequestsExpander, RequestsBody),
-        (2, SessionsExpander, SessionsBody),
-    ];
-
-    private ToggleButton? SectionExpander(ListBox list) =>
-        list == Sessions ? SessionsExpander : list == Requests ? RequestsExpander : list == Issues ? IssuesExpander : null;
-
-    private ListBox SectionList(ToggleButton expander) =>
-        expander == SessionsExpander ? Sessions : expander == RequestsExpander ? Requests : Issues;
-
     private static void FocusList(ListBox list)
     {
         if (list.SelectedIndex < 0 && list.ItemCount > 0)
         {
-            list.SelectedIndex = SelectableIndex(list, 0, 1);
+            list.SelectedIndex = 0;
         }
 
         if (list.SelectedIndex >= 0)
@@ -194,43 +163,34 @@ public sealed partial class ReviewWindow
     {
         SidebarToggle.IsChecked = true;
         UpdateSidebarVisibility();
-        var sections = SidebarSections();
-        var target = sections.FirstOrDefault(section =>
-                section.Expander.IsChecked == true && SectionList(section.Expander).SelectedIndex >= 0)
-            .Expander ?? sections.FirstOrDefault(section => section.Expander.IsChecked == true).Expander;
-        if (target is null)
-        {
-            SessionsExpander.Focus(NavigationMethod.Directional);
-        }
-        else
-        {
-            FocusList(SectionList(target));
-        }
+        FocusList(ItemTabs);
     }
 
-    private async void RefreshSessions(object? sender, RoutedEventArgs args)
-    {
-        if (_activeWorkspace is not null)
-        {
-            await LoadSessionsAsync(SessionRoots());
-        }
-    }
-
-    /// <summary>Lists the sessions that ran in the given checkouts or their worktrees, and the pinned sessions.</summary>
+    /// <summary>Loads pinned sessions and resolves their checkout roots for repository linking.</summary>
     private async Task LoadSessionsAsync(IReadOnlyList<string> directories)
     {
         var previous = _sessionLoad;
         previous?.Cancel();
         _sessionRoots = directories;
         var pinned = PinnedSessionIds().ToHashSet(StringComparer.Ordinal);
+        _sessionPins = pinned;
+        _sessionFailure = null;
+        if (pinned.Count == 0)
+        {
+            _sessionLoad = null;
+            _sessionRootRepositories.Clear();
+            _listedSessions = [];
+            DisplayItemTabs();
+            return;
+        }
+
         using var load = new CancellationTokenSource();
         _sessionLoad = load;
-        _listedSessions = [];
-        Sessions.ItemsSource = null;
-        SessionsCount.Text = "–";
-        SessionsHint.Text = "Loading sessions...";
-        _sessionFailure = null;
-        SessionsHint.IsVisible = true;
+        if (ItemTabs.ItemCount == 0)
+        {
+            ItemTabsHint.Text = "Loading chats...";
+            ItemTabsHint.IsVisible = true;
+        }
         try
         {
             var repositories = directories.ToDictionary(directory => directory,
@@ -253,7 +213,7 @@ public sealed partial class ReviewWindow
                     }
                 }
 
-                return (await _sessionCatalog.ListAsync(roots.Keys, load.Token, pinned), roots);
+                return (await _sessionCatalog.ListAsync([], load.Token, pinned), roots);
             }, load.Token);
             if (_sessionLoad != load)
             {
@@ -270,7 +230,10 @@ public sealed partial class ReviewWindow
             }
 
             _listedSessions = sessions;
-            RefreshLinks();
+            foreach (var session in sessions)
+                _startingChats.Remove(session.Id);
+            _sessionLoad = null;
+            DisplayItemTabs();
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {
@@ -279,7 +242,9 @@ public sealed partial class ReviewWindow
         {
             if (_sessionLoad == load)
             {
-                SessionsHint.Text = _sessionFailure = $"Couldn't read Copilot sessions: {error.Message}";
+                _sessionLoad = null;
+                _sessionFailure = $"Couldn't read Copilot sessions: {error.Message}";
+                DisplayItemTabs();
             }
         }
         finally
@@ -325,39 +290,6 @@ public sealed partial class ReviewWindow
             }
         }
 
-        if (args.Source is ToggleButton expander && SidebarSections().Any(section => section.Expander == expander)
-            && args.KeyModifiers == KeyModifiers.None)
-        {
-            var pendingZ = _pendingZExpander == expander;
-            _pendingZExpander = null;
-            switch (args.Key)
-            {
-                case Key.Z:
-                    _pendingZExpander = expander;
-                    args.Handled = true;
-                    break;
-                case Key.A when pendingZ:
-                    expander.IsChecked = expander.IsChecked != true;
-                    UpdateSections();
-                    args.Handled = true;
-                    break;
-                case Key.L or Key.Enter when expander.IsChecked == true:
-                    FocusList(SectionList(expander));
-                    args.Handled = true;
-                    break;
-                case Key.J or Key.K:
-                    var sections = SidebarSections();
-                    var index = Array.FindIndex(sections, section => section.Expander == expander)
-                        + (args.Key == Key.J ? 1 : -1);
-                    if (index >= 0 && index < sections.Length)
-                    {
-                        sections[index].Expander.Focus(NavigationMethod.Directional);
-                    }
-
-                    args.Handled = true;
-                    break;
-            }
-        }
     }
 
     private async void ToggleEditorPrototype(object? sender, RoutedEventArgs args)
@@ -567,7 +499,7 @@ public sealed partial class ReviewWindow
         var canChange = _settingsReady && !_changingSettings;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
-        AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
+        CreateWorkspaceButton.IsEnabled = AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;
         WorkspaceName.IsEnabled = RemoveWorkspaceButton.IsEnabled;
         RenameWorkspaceButton.IsEnabled = WorkspaceName.IsEnabled

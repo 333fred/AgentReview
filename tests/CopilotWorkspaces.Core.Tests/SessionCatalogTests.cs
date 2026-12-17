@@ -66,6 +66,10 @@ public sealed class SessionCatalogTests
             CollectionAssert.Contains(pinned.Select(session => session.Id).ToArray(), "sibling",
                 "Pinned sessions are listed wherever they ran.");
             CollectionAssert.DoesNotContain(pinned.Select(session => session.Id).ToArray(), "tree");
+
+            var discovered = await catalog.ListAsync(null, TestContext.CancellationToken);
+            CollectionAssert.Contains(discovered.Select(session => session.Id).ToArray(), "sibling",
+                "The chat picker can discover sessions outside the workspace checkout.");
         }
         finally
         {

@@ -2,41 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="CopilotWorkspaces.Desktop.Editor.ReviewOverviewView">
   <UserControl.Styles>
-    <Style Selector="SelectableTextBlock.markdown">
-      <Setter Property="Foreground" Value="{StaticResource Base05}" />
-    </Style>
-    <Style Selector="SelectableTextBlock.markdown.heading">
-      <Setter Property="Foreground" Value="{StaticResource Base06}" />
-    </Style>
-    <Style Selector="SelectableTextBlock.markdown.code">
-      <Setter Property="FontFamily" Value="{StaticResource CodeFont}" />
-    </Style>
-    <Style Selector="Border.markdown-code">
-      <Setter Property="Background" Value="{StaticResource Sidebar}" />
-      <Setter Property="CornerRadius" Value="5" />
-      <Setter Property="Padding" Value="10,8" />
-    </Style>
-    <Style Selector="Border.markdown-quote">
-      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
-      <Setter Property="BorderThickness" Value="3,0,0,0" />
-      <Setter Property="Padding" Value="10,0,0,0" />
-    </Style>
-    <Style Selector="Border.markdown-rule">
-      <Setter Property="Background" Value="{StaticResource Base02}" />
-      <Setter Property="Height" Value="1" />
-    </Style>
-    <Style Selector="Border.markdown-cell">
-      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
-      <Setter Property="BorderThickness" Value="0,0,1,1" />
-      <Setter Property="Padding" Value="8,5" />
-    </Style>
-    <Style Selector="Border.markdown-cell.header">
-      <Setter Property="Background" Value="{StaticResource Base01}" />
-    </Style>
-    <Style Selector="Border.markdown-table">
-      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
-      <Setter Property="BorderThickness" Value="1,1,0,0" />
-    </Style>
+    <StyleInclude Source="avares://CopilotWorkspaces.Desktop/Editor/MarkdownStyles.axaml" />
     <Style Selector="Border.comment">
       <Setter Property="BoxShadow" Value="0 2 8 0 #59000000" />
     </Style>

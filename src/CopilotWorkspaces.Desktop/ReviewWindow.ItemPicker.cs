@@ -1,0 +1,375 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Templates;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using CopilotWorkspaces.Core;
+
+namespace CopilotWorkspaces.Desktop;
+
+public sealed partial class ReviewWindow
+{
+    internal Window? WorkspaceItemPicker { get; private set; }
+
+    private async void CreateFromRail(object? sender, RoutedEventArgs args)
+    {
+        var previous = _activeWorkspace?.Id;
+        await CreateWorkspaceAsync(null);
+        if (_activeWorkspace is { } workspace && workspace.Id != previous)
+        {
+            ShowSettings(false);
+            await ShowItemPickerAsync(workspace.Id);
+        }
+    }
+
+    private async void AddWorkspaceItems(object? sender, RoutedEventArgs args)
+    {
+        if (_activeWorkspace is { } workspace)
+            await ShowItemPickerAsync(workspace.Id);
+    }
+
+    private async Task<(WorkspaceCatalog Catalog, string? Warning)> AddItemWithLinksAsync(
+        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target)
+    {
+        if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repositoryId)
+            catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repositoryId));
+        catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
+
+        if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id, Number: { } number }
+            || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
+            return (catalog, null);
+
+        try
+        {
+            var linked = _shownReview is { } review && review.Request.Number == number
+                && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
+                && review.Details.LinkedIssues is { } known
+                ? known
+                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(catalog.FindRepository(id)?.LocalPath ?? Path.GetTempPath(),
+                    repository, number, CancellationToken.None));
+            foreach (var reference in linked)
+            {
+                if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
+                    continue;
+
+                var parts = slug.Split('/');
+                var (updated, issueRepository) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(),
+                    parts[0], parts[1], parts[2]));
+                catalog = updated.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository.Id))
+                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository.Id, issue));
+            }
+            return (catalog, null);
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
+        {
+            if (error is GitHubAuthException auth)
+                ShowAuthExpired(auth.Host);
+            return (catalog, $" Couldn't add linked issues: {OneLine(error.Message)}");
+        }
+    }
+
+    private sealed record PickerRow(string Detail, ItemTarget Target, ReviewWorkspace? Source = null);
+
+    private async Task ShowItemPickerAsync(Guid workspaceId)
+    {
+        if (WorkspaceItemPicker is not null)
+            return;
+
+        var dialog = new WorkspaceItemPickerWindow();
+        RepositoryEntry[] repositories = [];
+        var repository = dialog.PickerRepository;
+        WorkspaceRecord Current() => _catalog.Workspaces.First(workspace => workspace.Id == workspaceId);
+        dialog.PickerWorkspaceName.Text = Current().Name;
+        WorkspaceItemKind[] categories = [WorkspaceItemKind.Repository, WorkspaceItemKind.Issue, WorkspaceItemKind.PullRequest, WorkspaceItemKind.Session];
+        var existingKinds = Current().Items.Select(item => item.Kind).ToHashSet();
+        var initialCategory = Array.FindIndex(categories, category => !existingKinds.Contains(category));
+        var kind = dialog.PickerKind;
+        kind.ItemsSource = new[] { "Repositories", "Issues", "Pull requests", "Chats" };
+        kind.SelectedIndex = initialCategory >= 0 ? initialCategory : categories.Length - 1;
+        WorkspaceItemKind Category() => categories[kind.SelectedIndex < 0 ? 0 : kind.SelectedIndex];
+        var search = dialog.PickerSearch;
+        var rows = dialog.PickerItems;
+        rows.ItemTemplate = new FuncDataTemplate<PickerRow>((row, _) =>
+        {
+            if (row is null)
+                return null;
+            var content = new StackPanel
+            {
+                Spacing = 2,
+                Children = { new TextBlock { Text = row.Target.WorkspaceName, TextTrimming = TextTrimming.CharacterEllipsis } },
+            };
+            if (row.Detail.Length > 0)
+                content.Children.Add(new TextBlock { Text = row.Detail, Classes = { "pickerDetail" } });
+            ToolTip.SetTip(content, row.Target.WorkspaceName + (row.Detail.Length > 0 ? $"\n{row.Detail}" : ""));
+            Avalonia.Automation.AutomationProperties.SetName(content, row.Target.WorkspaceName);
+            return content;
+        });
+        var hint = dialog.PickerHint;
+        var add = dialog.PickerAdd;
+        var worktree = dialog.PickerWorktree;
+        var chat = dialog.PickerChat;
+        var done = dialog.PickerDone;
+        var checkout = dialog.PickerCheckout;
+        using var lifetime = new CancellationTokenSource();
+        dialog.Closed += (_, _) => lifetime.Cancel();
+        CancellationTokenSource? discovery = null;
+        PickerRow[] candidates = [];
+        var working = false;
+        string? chatDirectory = null;
+        RepositoryRecord? SelectedRepository() => repository.SelectedIndex is var index && index >= 0 && index < repositories.Length
+            ? repositories[index].Repository : null;
+
+        void SetRepositories(Guid? selected)
+        {
+            repositories = RepositoryEntry.From(_catalog);
+            repository.ItemsSource = repositories.Select(RepositoryLabel).ToArray();
+            repository.SelectedIndex = selected is { } id ? Array.FindIndex(repositories, entry => entry.Id == id) : -1;
+            if (repository.SelectedIndex < 0 && repositories.Length > 0)
+                repository.SelectedIndex = 0;
+        }
+
+        void Buttons()
+        {
+            var category = Category();
+            var selected = rows.SelectedItem as PickerRow;
+            var alreadyAdded = selected is not null && Contains(Current(), selected.Target.Item);
+            add.Content = alreadyAdded ? "Already added" : "Add selected";
+            add.IsEnabled = !working && selected is not null && !alreadyAdded;
+            worktree.IsVisible = category is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest;
+            worktree.IsEnabled = !working && selected?.Source is { HasCheckout: true, Remote.Length: > 0 };
+            var isPr = category == WorkspaceItemKind.PullRequest;
+            worktree.Content = isPr
+                ? (alreadyAdded ? "Check out PR in worktree…" : "Check out PR in worktree and add…")
+                : (alreadyAdded ? "Start issue branch in worktree…" : "Start issue branch in worktree and add…");
+            ToolTip.SetTip(worktree, selected is null ? "Select an item first."
+                : selected.Source is not { HasCheckout: true, Remote.Length: > 0 }
+                    ? "Register an existing Git checkout for this repository first."
+                    : isPr ? "Check out the PR's changes in a separate folder."
+                    : "Create a branch for this issue in a separate folder, starting at the local checkout's current commit.");
+            chat.IsVisible = category == WorkspaceItemKind.Session;
+            chat.IsEnabled = !working && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux());
+            repository.IsVisible = category != WorkspaceItemKind.Repository;
+            ToolTip.SetTip(repository, category == WorkspaceItemKind.Session ? "Checkout for a new chat" : "Repository to browse");
+            repository.IsEnabled = !working;
+            search.PlaceholderText = category is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest
+                ? "Filter by title or number" : category == WorkspaceItemKind.Session ? "Filter chats" : "Filter repositories";
+            kind.IsEnabled = checkout.IsEnabled = !working;
+            done.IsEnabled = !working;
+        }
+
+        void Filter()
+        {
+            var selected = rows.SelectedItem;
+            var query = search.Text?.Trim();
+            rows.ItemsSource = string.IsNullOrEmpty(query) ? candidates : candidates.Where(row =>
+                row.Target.WorkspaceName.Contains(query, StringComparison.CurrentCultureIgnoreCase)
+                || row.Detail.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
+            rows.SelectedItem = rows.Items.Contains(selected) ? selected : rows.Items.Cast<object>().FirstOrDefault();
+            Buttons();
+        }
+
+        async Task DiscoverAsync()
+        {
+            if (lifetime.IsCancellationRequested)
+                return;
+            discovery?.Cancel();
+            using var load = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            discovery = load;
+            var selectedKind = Category();
+            var selected = SelectedRepository();
+            candidates = [];
+            Filter();
+            hint.Text = "Loading…";
+            try
+            {
+                if (selectedKind == WorkspaceItemKind.Session)
+                {
+                    var sessions = await Task.Run(() => _sessionCatalog.ListAsync(null, load.Token), load.Token);
+                    load.Token.ThrowIfCancellationRequested();
+                    candidates = [.. sessions.Select(session =>
+                    {
+                        var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
+                        if (sessionRepository is null && session.Repository is { } name)
+                            sessionRepository = _catalog.FindRepositoryBySlug("github.com/" + name)?.Id;
+                        return new PickerRow(session.Directory,
+                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title));
+                    })];
+                }
+                else if (selectedKind == WorkspaceItemKind.Repository)
+                {
+                    candidates = [.. repositories.Select(entry => new PickerRow(entry.Repository.Slug ?? entry.Repository.LocalPath ?? "",
+                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title)))];
+                }
+                else if (selected is not null)
+                {
+                    var listing = ListingFor(selected.Id) ?? await Task.Run(() => selected.LocalPath is { } local
+                        ? _reviews.OpenAsync(local, load.Token)
+                        : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
+                    load.Token.ThrowIfCancellationRequested();
+                    candidates = selectedKind == WorkspaceItemKind.PullRequest
+                        ? [.. listing.PullRequests.Select(pr => new PickerRow(pr.Summary,
+                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), listing))]
+                        : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
+                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), listing))];
+                }
+                hint.Text = candidates.Length != 0 ? "" : selectedKind switch
+                {
+                    WorkspaceItemKind.Repository => "No repositories yet. Register an existing Git folder, then select its repository to add it to this workspace.",
+                    WorkspaceItemKind.Session => "No existing chats. Start a new chat in your terminal.",
+                    _ when selected is null => "Choose a repository to browse its GitHub items.",
+                    _ => "No items found.",
+                };
+                Filter();
+            }
+            catch (OperationCanceledException) when (load.IsCancellationRequested) { }
+            catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or JsonException or FormatException)
+            {
+                if (!load.IsCancellationRequested)
+                    hint.Text = $"Couldn't find items: {OneLine(error.Message)}";
+            }
+            finally
+            {
+                if (discovery == load)
+                    discovery = null;
+            }
+        }
+
+        async Task ApplyAsync(Func<Task> action)
+        {
+            if (working)
+                return;
+            working = true;
+            Buttons();
+            try { await action(); }
+            catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+                or InvalidOperationException or ArgumentException or FormatException or System.ComponentModel.Win32Exception)
+            {
+                hint.Text = OneLine(error.Message);
+            }
+            finally
+            {
+                working = false;
+                if (!lifetime.IsCancellationRequested)
+                    Buttons();
+            }
+        }
+
+        repository.SelectionChanged += async (_, _) =>
+        {
+            if (Category() is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest)
+                await DiscoverAsync();
+        };
+        kind.SelectionChanged += async (_, _) => await DiscoverAsync();
+        rows.SelectionChanged += (_, _) => Buttons();
+        search.TextChanged += (_, _) => Filter();
+        done.Click += (_, _) => dialog.Close();
+        dialog.Closing += (_, e) => e.Cancel = working;
+        add.Click += async (_, _) => await ApplyAsync(async () =>
+        {
+            if (rows.SelectedItem is PickerRow row && !Contains(Current(), row.Target.Item))
+            {
+                await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
+                if (row.Target.Item.Kind == WorkspaceItemKind.Repository)
+                    repository.SelectedIndex = Array.FindIndex(repositories, entry => entry.Id == row.Target.Repository);
+                hint.Text = Status.Text;
+            }
+        });
+        checkout.Click += async (_, _) => await ApplyAsync(async () =>
+        {
+            var folder = await PickFolderAsync(dialog, "Choose an existing local Git folder");
+            if (folder is null)
+                return;
+            if (!await RunSettingsChangeAsync(() => AddRepositoryAsync(folder)))
+            {
+                hint.Text = SettingsStatus.Text;
+                return;
+            }
+            SetRepositories((RepositoryList.SelectedItem as RepositoryEntry)?.Id);
+            await DiscoverAsync();
+            if (string.IsNullOrEmpty(hint.Text))
+                hint.Text = $"{SettingsStatus.Text} Use Add selected to add an item to this workspace.";
+        });
+        worktree.Click += async (_, _) => await ApplyAsync(async () =>
+        {
+            if (rows.SelectedItem is not PickerRow { Source: { } source } row
+                || row.Target.Item is not { Number: { } number, RepositoryId: { } id })
+                return;
+            var isPr = row.Target.Item.Kind == WorkspaceItemKind.PullRequest;
+            var name = $"{(isPr ? "pr" : "issue")}-{number}";
+            var parent = await PickFolderAsync(dialog, $"Choose the parent folder for {name}");
+            if (parent is null)
+                return;
+            var path = Path.Combine(parent, name);
+            if (Path.Exists(path))
+                throw new IOException($"The worktree destination already exists: {path}");
+            await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, lifetime.Token));
+            chatDirectory = path;
+            if (!await RunSettingsChangeAsync(async () =>
+            {
+                var entry = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
+                var catalog = _catalog.ReplaceRepository(entry with
+                {
+                    OtherCheckouts = [.. entry.OtherCheckouts, RepositoryRecord.NormalizePath(path)],
+                });
+                await SaveCatalogAsync(catalog, workspaceId, workspaceId);
+            }))
+                throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {SettingsStatus.Text}");
+            await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
+            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+            hint.Text = $"Worktree created at {path}. {Status.Text}";
+        });
+        chat.Click += async (_, _) => await ApplyAsync(async () =>
+        {
+            var selected = SelectedRepository();
+            var directory = chatDirectory ?? selected?.LocalPath ?? _activeWorkspace?.Directory
+                ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var id = Guid.NewGuid().ToString();
+            StartCopilotChat(directory, id);
+            _startingChats.Add(id, new CopilotSession(id, "New chat", directory, null, DateTimeOffset.UtcNow, true));
+            Guid? repositoryId = _catalog.FindRepositoryByPath(directory)?.Id;
+            var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat");
+            await SetWorkspaceItemAsync(workspaceId, target, include: true);
+            hint.Text = Contains(Current(), target.Item)
+                ? "Chat opened in your terminal. Refresh chats after Copilot finishes starting."
+                : $"Chat opened, but couldn't be added to the workspace: {Status.Text}";
+        });
+        SetRepositories(_activeWorkspace?.Repository?.Id);
+        dialog.Opened += async (_, _) => await DiscoverAsync();
+        WorkspaceItemPicker = dialog;
+        try { await dialog.ShowDialog(this); }
+        finally
+        {
+            WorkspaceItemPicker = null;
+            if (_activeWorkspace?.Id == workspaceId && _startingChats.Count > 0)
+                _ = LoadSessionsAsync(SessionRoots());
+        }
+
+        static string RepositoryLabel(RepositoryEntry entry) =>
+            entry.Repository.Host is { } host ? $"{entry.Title} ({host})" : entry.Title;
+    }
+
+    private static async Task<string?> PickFolderAsync(Window owner, string title)
+    {
+        var folders = await owner.StorageProvider.OpenFolderPickerAsync(new() { Title = title });
+        return folders.Count == 0 ? null : folders[0].TryGetLocalPath()
+            ?? throw new IOException("Choose a folder on the local filesystem.");
+    }
+
+    private static void StartCopilotChat(string directory, string id)
+    {
+        var start = new ProcessStartInfo(OperatingSystem.IsWindows() ? "wt.exe" : "x-terminal-emulator")
+        {
+            WorkingDirectory = directory,
+        };
+        foreach (var argument in OperatingSystem.IsWindows()
+            ? new[] { "new-tab", "--startingDirectory", ".", "copilot.exe", $"--session-id={id}" }
+            : ["-e", "copilot", $"--session-id={id}"])
+            start.ArgumentList.Add(argument);
+
+        using var terminal = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start a terminal for Copilot.");
+    }
+}

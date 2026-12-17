@@ -39,12 +39,6 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Shows links in both lists once sessions or a repository's pull requests have loaded.</summary>
-    private void RefreshLinks()
-    {
-        DisplayRequests(_workspace);
-        DisplaySessions();
-    }
-
     /// <summary>Menu entries that open the pull request or sessions linked to an item.</summary>
     private IEnumerable<Control> LinkMenuEntries(object? item)
     {
@@ -53,27 +47,14 @@ public sealed partial class ReviewWindow
             case PullRequest request:
                 foreach (var session in LinkedSessions(request))
                 {
-                    yield return MenuAction($"Open session: {session.Title}", () => OpenLinkedSessionAsync(session));
+                    yield return MenuAction($"Open session: {session.Title}", () => OpenSessionAsync(session));
                 }
 
                 break;
             case CopilotSession session when LinkedPullRequest(session) is { } request:
-                yield return MenuAction($"Open pull request #{request.Number}", () => OpenLinkedPullRequestAsync(request));
+                yield return MenuAction($"Open pull request #{request.Number}", () => OpenItemTabAsync(request));
                 break;
         }
-    }
-
-    private Task OpenLinkedSessionAsync(CopilotSession session)
-    {
-        Sessions.SelectedItem = Sessions.Items.OfType<CopilotSession>().FirstOrDefault(listed => listed.Id == session.Id);
-        return OpenSelectedSessionAsync();
-    }
-
-    private Task OpenLinkedPullRequestAsync(PullRequest request)
-    {
-        Requests.SelectedItem = Requests.Items.OfType<PullRequest>().FirstOrDefault(listed =>
-            listed.Number == request.Number && listed.Repository == request.Repository);
-        return OpenSelectedDiffAsync();
     }
 
     private static MenuItem MenuAction(string header, Func<Task> run)

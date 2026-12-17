@@ -1,0 +1,5 @@
+scripts:
+  - name: Run
+    command: dotnet run --project src/CopilotWorkspaces.Desktop
+
+auto_open_in_browser: false

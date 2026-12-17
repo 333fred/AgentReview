@@ -12,7 +12,8 @@ public sealed partial class ReviewOverviewView : UserControl
         InitializeComponent();
     }
 
-    internal void Display(PullRequest request, PullRequestDetails details, string repository)
+    internal void Display(PullRequest request, PullRequestDetails details, string repository,
+        Func<string, Func<Task>?>? resolveLink = null)
     {
         var state = request.IsDraft ? "Draft" : FormatState(details.State);
         StateText.Text = state;
@@ -21,8 +22,19 @@ public sealed partial class ReviewOverviewView : UserControl
         RepositoryText.Text = repository;
         TitleText.Text = $"{request.Title}  #{request.Number}";
         BranchText.Text = $"Opened by {request.Author} · {details.HeadBranch} → {details.BaseBranch}";
-        DescriptionBody.Content = MarkdownContent.Render(
-            string.IsNullOrWhiteSpace(details.Body) ? "No description provided." : details.Body);
+        var description = MarkdownContent.Render(
+            string.IsNullOrWhiteSpace(details.Body) ? "No description provided." : details.Body, resolveLink);
+        foreach (var reference in details.LinkedIssues ?? [])
+        {
+            if (reference.Url is { } href && resolveLink?.Invoke(href) is { } open
+                && ReviewWindow.TryIssueReference(href, repository, out var issueRepository, out var number))
+            {
+                var button = new Button { Content = $"Linked issue: {issueRepository[(issueRepository.IndexOf('/') + 1)..]} #{number}" };
+                button.Click += async (_, _) => await open();
+                description.Children.Add(button);
+            }
+        }
+        DescriptionBody.Content = description;
 
         var checks = details.Checks ?? [];
         var passed = checks.Count(check => IsPassing(CheckState(check)));
@@ -141,7 +153,7 @@ public sealed partial class ReviewOverviewView : UserControl
                         TextWrapping = Avalonia.Media.TextWrapping.Wrap,
                     },
                 });
-                var body = MarkdownContent.Render(entry.Body!);
+                var body = MarkdownContent.Render(entry.Body!, resolveLink);
                 body.Margin = new Thickness(14, 12);
                 item.Children.Add(body);
                 ActivityItems.Children.Add(new Border

@@ -128,9 +128,9 @@ public sealed partial class ReviewWindow
                 : row.Change is not null && IsViewed(document, row.Path);
         }
 
-        var viewed = document.Fingerprints.Keys.Count(path => IsViewed(document, path));
-        ViewedCount.Text = document.Fingerprints.Count == 0 || !document.StateLoaded ? ""
-            : $"✓ {viewed}/{document.Fingerprints.Count}";
+        var changed = document.Files.Where(file => document.Fingerprints.ContainsKey(file.Path)).ToArray();
+        ViewedCount.Text = changed.Length == 0 || !document.StateLoaded ? ""
+            : $"✓ {changed.Count(file => IsViewed(document, file.Path))}/{changed.Length}";
     }
 
     /// <summary>Toggles the selected file, or every changed file under the selected folder.</summary>

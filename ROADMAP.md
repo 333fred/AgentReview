@@ -32,6 +32,8 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 ### Window layout
 
 - [x] Support resizable windows. Drag the right edge of the workspace sidebar or file browser to resize it.
+- [x] Show each workspace issue, pull request, and chat as its own vertical tab.
+- [ ] Add a horizontal layout option for workspace item tabs.
 
 ### Review comments
 
@@ -42,6 +44,7 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 ### Later
 
 - [ ] Natively read and write the thread metadata CodeFlow puts into GitHub PRs.
+- [ ] Add language-aware rendering for Markdown, JSON, XML (including MSBuild extensions such as `.csproj`, `.props`, and `.targets`), YAML, and INI in file and diff views.
 
 ## Workspace restructure
 
@@ -61,16 +64,17 @@ The app knows a set of repositories. A workspace is a named, composable collecti
 - [x] Replace `WorkspaceStore` in `ReviewWindow` with the catalog store. Load it off the UI thread at startup, since loading the native SQLite library dominates the cold load. Keep the rail showing workspaces, and keep the legacy file read-only until the catalog is saved.
 - [x] Add a repositories view for adding, locating, and removing repositories independent of workspaces. Removing a repository that items still reference requires confirmation.
 - [x] Let a repository hold several checkouts, such as worktrees of one remote. Adding or launching from another checkout of a known remote attaches it to that repository and opens a workspace that has it. Reviews run in the repository's primary checkout, chosen from its menu in Settings, and sessions are listed from every checkout.
-- [x] Make a workspace's sidebar sections come from its items. Pinned PRs, issues, and sessions lead their sections in workspace order, including closed PRs and issues and sessions that ran elsewhere. Query results (open PRs and issues, recent sessions) stay below them as unpinned suggestions. Pin with `p` or an item's context menu.
+- [x] Show saved items, including closed PRs and issues and sessions that ran elsewhere. Keep discovery in the Add items dialog.
 
 ### Phase 3: composing workspaces
 
 - [x] Add and remove items from the sidebar and Settings ("Add to workspace"), including creating a new workspace from an item.
+- [x] Create blank workspaces from the rail and use an add-items dialog for discovery, starting a chat, and creating an issue or PR worktree. Keep only added items in the sidebar.
+- [x] Open issues locally with a GitHub escape hatch. Add GitHub's linked closing issues to the workspace when adding a PR.
 - [x] Offer "Add to workspace" from the PR overview and the session view.
-- [x] Give each repository in a workspace its own group in the pull request and issue sections, with its pinned items and open lists loaded from that repository's checkout or remote. Sessions come from every checkout.
 - [x] Allow empty workspaces.
 - [x] Allow workspaces whose items span several repositories. Pick each item's checkout from its repository record, and fall back to remote-only review when no checkout exists.
-- [x] Order pinned items within their group by dragging or with Shift+J/K, and persist the order.
+- [x] Reorder tabs by dragging or with Shift+J/K, and persist the order.
 - [x] Reorder workspaces in the rail by dragging. A press on the rail selects on release, so dragging a workspace doesn't switch to it.
 - [x] Show where else an item appears ("also in: …") so shared items stay discoverable.
 

@@ -7,8 +7,8 @@ using CopilotWorkspaces.Core;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
-/// Pinned items keep the order they have in the workspace. They move with Shift+J/K or by dragging, within their
-/// repository's group. Workspaces reorder by dragging them in the rail.
+/// Item tabs keep the order they have in the workspace. They move with Shift+J/K or by dragging.
+/// Workspaces reorder by dragging them in the rail.
 /// </summary>
 public sealed partial class ReviewWindow
 {
@@ -29,8 +29,8 @@ public sealed partial class ReviewWindow
 
     private static bool IsDraggable(object? item) => IsPinned(item) || item is WorkspaceEntry;
 
-    private bool CanDropOn(object item, object target) => !ReferenceEquals(target, item) &&
-        (item is WorkspaceEntry ? target is WorkspaceEntry : IsPinned(target) && SameGroup(item, target));
+    private static bool CanDropOn(object item, object target) => !ReferenceEquals(target, item) &&
+        (item is WorkspaceEntry ? target is WorkspaceEntry : IsPinned(target));
 
     /// <summary>Moves a workspace to just before or after another in the rail.</summary>
     internal async Task MoveWorkspaceAsync(WorkspaceEntry workspace, WorkspaceEntry target, bool after)
@@ -78,8 +78,7 @@ public sealed partial class ReviewWindow
     {
         var index = list.Items.IndexOf(item);
         var neighbor = index + direction;
-        if (IsPinned(item) && neighbor >= 0 && neighbor < list.ItemCount && IsPinned(list.Items[neighbor])
-            && SameGroup(item, list.Items[neighbor]!))
+        if (IsPinned(item) && neighbor >= 0 && neighbor < list.ItemCount && IsPinned(list.Items[neighbor]))
         {
             await MoveItemAsync(item, list.Items[neighbor]!, after: direction > 0);
         }
@@ -123,10 +122,6 @@ public sealed partial class ReviewWindow
             Status.Text = $"Moved {moving.Label} {(after ? "after" : "before")} {anchor.Label}.";
         }
     }
-
-    /// <summary>Pinned pull requests and issues reorder within their repository; sessions reorder freely.</summary>
-    private bool SameGroup(object item, object other) => item is CopilotSession && other is CopilotSession
-        || item.GetType() == other.GetType() && DescribeItem(item)?.Repository == DescribeItem(other)?.Repository;
 
     private void StartItemDrag(object? sender, PointerPressedEventArgs args)
     {
@@ -194,15 +189,15 @@ public sealed partial class ReviewWindow
             if (pressed is { Item: WorkspaceEntry chosen } && sender == WorkspaceRail)
             {
                 args.Handled = true;
-                if (RowAt(WorkspaceRail, args)?.DataContext == chosen)
+                if (RowAt(WorkspaceRail, args)?.DataContext is WorkspaceEntry hovered && hovered.Id == chosen.Id)
                 {
-                    if (WorkspaceRail.SelectedItem == chosen)
+                    if (WorkspaceRail.SelectedItem is WorkspaceEntry selected && selected.Id == chosen.Id)
                     {
                         ShowSettings(false);
                     }
                     else
                     {
-                        WorkspaceRail.SelectedItem = chosen;
+                        WorkspaceRail.SelectedItem = hovered;
                     }
                 }
             }

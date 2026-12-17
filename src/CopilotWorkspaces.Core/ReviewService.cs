@@ -181,6 +181,67 @@ public sealed class ReviewService(RunCommand run)
             issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State) { Repository = repository };
     }
 
+    internal async Task<GitHubIssue> LoadIssueDocumentAsync(
+        string directory, string repository, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(directory, repository,
+            ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
+                "number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"],
+            cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
+            ?? throw new JsonException("GitHub CLI returned no issue.");
+    }
+
+    internal async Task<GitHubReview?> FindViewerReviewAsync(ReviewWorkspace workspace, PullRequestDetails details,
+        CancellationToken cancellationToken)
+    {
+        var reviews = (details.Reviews ?? []).Where(review => review.SubmittedAt is not null
+            && review.State is "APPROVED" or "CHANGES_REQUESTED" or "COMMENTED" or "DISMISSED").ToArray();
+        if (reviews.Length == 0)
+            return null;
+
+        var host = workspace.Repository.Split('/')[0];
+        var output = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["api", "--hostname", host, "user", "--jq", ".login"], cancellationToken).ConfigureAwait(false);
+        var login = output.Trim();
+        if (login.Length == 0)
+            throw new JsonException("GitHub CLI returned no signed-in username.");
+        return reviews.Where(review => string.Equals(review.Author?.Login, login, StringComparison.OrdinalIgnoreCase))
+            .MaxBy(review => review.SubmittedAt);
+    }
+
+    internal async Task<GitHubIssueReference[]> LoadLinkedIssuesAsync(
+        string directory, string repository, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(directory, repository,
+            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
+                "closingIssuesReferences"], cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueReferences)?.Issues
+            ?? throw new JsonException("GitHub CLI returned no linked issues field.");
+    }
+
+    internal async Task CreateWorktreeAsync(ReviewWorkspace workspace, string path, int number, bool pullRequest,
+        CancellationToken cancellationToken)
+    {
+        if (!workspace.HasCheckout || number <= 0)
+            throw new ArgumentException("A local checkout and a positive item number are required.");
+
+        var item = number.ToString(CultureInfo.InvariantCulture);
+        if (pullRequest)
+        {
+            var reference = $"refs/copilot-workspaces/pull/{item}";
+            await run(workspace.Directory, "git",
+                ["fetch", "--", workspace.Remote, $"+refs/pull/{item}/head:{reference}"], cancellationToken).ConfigureAwait(false);
+            await run(workspace.Directory, "git", ["worktree", "add", "--detach", "--", path, reference],
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await run(workspace.Directory, "git", ["worktree", "add", "-b", $"issue-{item}", "--", path, "HEAD"],
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
@@ -210,7 +271,7 @@ public sealed class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits"],
+                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -393,7 +454,8 @@ internal sealed record PullRequestDetails(
     [property: JsonPropertyName("latestReviews")] GitHubReview[]? LatestReviews,
     [property: JsonPropertyName("reviewDecision")] string? ReviewDecision,
     [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks,
-    [property: JsonPropertyName("commits")] GitHubCommit[]? Commits = null);
+    [property: JsonPropertyName("commits")] GitHubCommit[]? Commits = null,
+    [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? LinkedIssues = null);
 
 internal sealed record GitHubCommit(
     [property: JsonPropertyName("oid")] string Oid,
@@ -409,13 +471,19 @@ internal sealed record GitHubComment(
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("body")] string Body,
     [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt,
-    [property: JsonPropertyName("isMinimized")] bool IsMinimized);
+    [property: JsonPropertyName("isMinimized")] bool IsMinimized,
+    [property: JsonPropertyName("authorAssociation")] string? AuthorAssociation = null,
+    [property: JsonPropertyName("includesCreatedEdit")] bool Edited = false,
+    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null);
 
 internal sealed record GitHubReview(
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("state")] string State,
     [property: JsonPropertyName("body")] string Body,
-    [property: JsonPropertyName("submittedAt")] DateTimeOffset? SubmittedAt);
+    [property: JsonPropertyName("submittedAt")] DateTimeOffset? SubmittedAt,
+    [property: JsonPropertyName("commit")] GitHubReviewCommit? Commit = null);
+
+internal sealed record GitHubReviewCommit([property: JsonPropertyName("oid")] string? Oid);
 
 internal sealed record GitHubCheck(
     [property: JsonPropertyName("name")] string? Name,
@@ -451,7 +519,26 @@ internal sealed record GitHubIssue(
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("labels")] GitHubLabel[]? Labels,
-    [property: JsonPropertyName("state")] string? State = null);
+    [property: JsonPropertyName("state")] string? State = null,
+    [property: JsonPropertyName("body")] string? Body = null,
+    [property: JsonPropertyName("comments")] GitHubComment[]? Comments = null,
+    [property: JsonPropertyName("stateReason")] string? StateReason = null,
+    [property: JsonPropertyName("createdAt")] DateTimeOffset? CreatedAt = null,
+    [property: JsonPropertyName("closedAt")] DateTimeOffset? ClosedAt = null,
+    [property: JsonPropertyName("assignees")] GitHubAuthor[]? Assignees = null,
+    [property: JsonPropertyName("milestone")] GitHubMilestone? Milestone = null,
+    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null);
+
+internal sealed record GitHubMilestone([property: JsonPropertyName("title")] string? Title);
+internal sealed record GitHubReaction(
+    [property: JsonPropertyName("content")] string Content,
+    [property: JsonPropertyName("users")] GitHubReactionUsers? Users);
+internal sealed record GitHubReactionUsers([property: JsonPropertyName("totalCount")] int TotalCount);
+
+internal sealed record GitHubIssueReference([property: JsonPropertyName("url")] string? Url);
+
+internal sealed record GitHubIssueReferences(
+    [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? Issues);
 
 internal sealed record GitHubLabel([property: JsonPropertyName("name")] string Name);
 
@@ -467,6 +554,7 @@ internal sealed record GitHubTreeEntry(
 [JsonSerializable(typeof(GitHubPullRequest))]
 [JsonSerializable(typeof(GitHubIssue))]
 [JsonSerializable(typeof(GitHubIssue[]))]
+[JsonSerializable(typeof(GitHubIssueReferences))]
 [JsonSerializable(typeof(PullRequestDetails))]
 [JsonSerializable(typeof(GitHubTree))]
 internal sealed partial class GitHubJsonContext : JsonSerializerContext;

@@ -7,15 +7,16 @@ using CopilotWorkspaces.Core;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
-/// Pinned pull requests, issues, and sessions are the shown workspace's items. They lead their sidebar section, and
-/// the open lists and recent sessions below them are suggestions.
+/// The sidebar shows the pull requests, issues, and sessions added to the workspace.
 /// </summary>
 public sealed partial class ReviewWindow
 {
     private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object> _pinnedDetails = [];
     private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
+    private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
     private string? _sessionFailure;
+    private WorkspaceItem? _activeItemTab;
 
     private WorkspaceRecord? ShownWorkspaceRecord =>
         _activeWorkspace is { } shown ? _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id) : null;
@@ -48,20 +49,20 @@ public sealed partial class ReviewWindow
                 { IsPinned = true, Repository = workspace.Repository },
             (review, number, token) => _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token));
 
-    /// <summary>Lists a repository's pinned items in workspace order, then its listed items that aren't pinned.</summary>
+    /// <summary>Resolves a repository's pinned items without showing unrelated listings.</summary>
     private List<T> ComposePinned<T>(ReviewWorkspace workspace, Guid? repositoryId, IReadOnlyList<T> listed,
         WorkspaceItemKind kind, Func<T, int> number, Func<T, T> pin, Func<int, T> loading, Func<int, T> failed,
         Func<ReviewWorkspace, int, CancellationToken, Task<T>> load) where T : class
     {
         if (repositoryId is not { } repository)
         {
-            return [.. listed];
+            return [];
         }
 
         var pinned = PinnedNumbers(kind, repository);
         var byNumber = listed.ToDictionary(number);
         var missing = new List<int>();
-        var items = new List<T>(listed.Count + pinned.Length);
+        var items = new List<T>(pinned.Length);
         foreach (var pinnedNumber in pinned)
         {
             if (byNumber.TryGetValue(pinnedNumber, out var item))
@@ -82,7 +83,6 @@ public sealed partial class ReviewWindow
             }
         }
 
-        items.AddRange(listed.Where(item => !pinned.Contains(number(item))));
         if (missing.Count > 0)
         {
             _ = LoadPinnedAsync(workspace, repository, kind, missing, failed, load);
@@ -119,7 +119,7 @@ public sealed partial class ReviewWindow
 
         if (cached.Count > 0)
         {
-            ShowPinned(repository, kind);
+            ShowPinned(repository);
         }
 
         var results = await Task.WhenAll(fetches);
@@ -140,21 +140,14 @@ public sealed partial class ReviewWindow
                 "Couldn't update the metadata cache");
         }
 
-        ShowPinned(repository, kind);
+        ShowPinned(repository);
     }
 
-    private void ShowPinned(Guid repository, WorkspaceItemKind kind)
+    private void ShowPinned(Guid repository)
     {
-        if (_activeWorkspace?.Repository?.Id == repository || _otherReviews.ContainsKey(repository))
+        if (_activeWorkspace?.Repository?.Id == repository || OtherRepositories().Any(record => record.Id == repository))
         {
-            if (kind == WorkspaceItemKind.PullRequest)
-            {
-                DisplayRequests(_workspace);
-            }
-            else
-            {
-                DisplayIssues(_workspace);
-            }
+            DisplayItemTabs();
         }
     }
 
@@ -167,34 +160,83 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void DisplaySessions()
+    private void DisplayItemTabs()
     {
-        if (_sessionLoad is not null && _listedSessions.Count == 0)
+        var selected = (ItemTabs.SelectedItem is { } current ? DescribeItem(current) : null)?.Item;
+        var remoteItems = new Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object>();
+        if (_activeWorkspace?.Repository is { } primary && (_workspace ?? ItemSource(primary)) is { } review)
+            AddRemoteItems(primary.Id, review);
+        foreach (var repository in OtherRepositories())
+            if ((_otherReviews.GetValueOrDefault(repository.Id) ?? ItemSource(repository)) is { } source)
+                AddRemoteItems(repository.Id, source);
+        var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
+        var tabs = (ShownWorkspaceRecord?.Items ?? []).Select(Resolve).OfType<object>().ToArray();
+        if (!ItemTabs.Items.Cast<object>().SequenceEqual(tabs))
         {
-            // The load shows the sessions once they're read.
-            return;
+            var focused = ItemTabs.IsKeyboardFocusWithin;
+            ItemTabs.ItemsSource = tabs;
+            ItemTabs.SelectedItem = tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
+            if (focused)
+                RestoreFocus(ItemTabs);
         }
 
-        var selected = (Sessions.SelectedItem as CopilotSession)?.Id;
-        var focused = Sessions.IsKeyboardFocusWithin;
-        var pinned = PinnedSessionIds();
-        var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
-        CopilotSession[] sessions =
-        [
-            .. pinned.Where(byId.ContainsKey).Select(id => byId[id] with { IsPinned = true }),
-            .. _listedSessions.Where(session => !pinned.Contains(session.Id, StringComparer.Ordinal)),
-        ];
-        sessions = [.. sessions.Select(session => session with { PullRequest = LinkedPullRequest(session)?.Number })];
-        Sessions.ItemsSource = sessions;
-        Sessions.SelectedItem = sessions.FirstOrDefault(session => session.Id == selected);
-        if (focused)
+        ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null && tabs.Length == 0
+            ? "Loading chats..." : "Use Add items to build this workspace.");
+        ItemTabsHint.IsVisible = tabs.Length == 0 || _sessionFailure is not null;
+
+        void AddRemoteItems(Guid repository, ReviewWorkspace source)
         {
-            RestoreFocus(Sessions);
+            foreach (var request in ComposeRequests(source, repository))
+                remoteItems[(repository, WorkspaceItemKind.PullRequest, request.Number)] = request;
+            foreach (var issue in ComposeIssues(source, repository))
+                remoteItems[(repository, WorkspaceItemKind.Issue, issue.Number)] = issue;
         }
-        SessionsCount.Text = sessions.Length.ToString(System.Globalization.CultureInfo.CurrentCulture);
-        SessionsHint.Text = _sessionFailure ?? "No Copilot sessions have run in this workspace yet.";
-        SessionsHint.IsVisible = sessions.Length == 0;
+
+        object? Resolve(WorkspaceItem item)
+        {
+            if (item.SessionId is { } id && (byId.GetValueOrDefault(id) ?? _startingChats.GetValueOrDefault(id)) is { } session)
+                return session with { IsPinned = true, PullRequest = LinkedPullRequest(session)?.Number };
+
+            return item.RepositoryId is { } repository && item.Number is { } number
+                ? remoteItems.GetValueOrDefault((repository, item.Kind, number)) : null;
+        }
     }
+
+    private bool MatchesTab(object? row, WorkspaceItem? item) => (row, item) switch
+    {
+        (PullRequest request, { Kind: WorkspaceItemKind.PullRequest }) =>
+            request.Number == item.Number && RepositoryIdFor(request.Repository) == item.RepositoryId,
+        (Issue issue, { Kind: WorkspaceItemKind.Issue }) =>
+            issue.Number == item.Number && RepositoryIdFor(issue.Repository) == item.RepositoryId,
+        (CopilotSession session, { Kind: WorkspaceItemKind.Session }) => session.Id == item.SessionId,
+        _ => false,
+    };
+
+    private void MarkActiveTab(Control container, object? item) =>
+        container.Classes.Set("activeTab", MatchesTab(item, _activeItemTab));
+
+    private void SelectItemTab(object item)
+    {
+        _activeItemTab = DescribeItem(item)?.Item;
+        ItemTabs.SelectedItem = ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
+        foreach (var row in ItemTabs.GetVisualDescendants().OfType<ListBoxItem>())
+            MarkActiveTab(row, row.DataContext);
+    }
+
+    private async void ItemTabTapped(object? sender, TappedEventArgs args)
+    {
+        if (args.Source is Avalonia.Visual visual
+            && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { } row)
+            await OpenItemTabAsync(row.DataContext);
+    }
+
+    private Task OpenItemTabAsync(object? item) => item switch
+    {
+        PullRequest request when ReviewFor(request.Repository) is { } workspace => OpenPullRequestAsync(workspace, request),
+        Issue issue => OpenIssueAsync(issue),
+        CopilotSession session => OpenSessionAsync(session),
+        _ => Task.CompletedTask,
+    };
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName);
@@ -303,12 +345,13 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
-    /// when the workspace doesn't have it, so the item has a section to appear in.
+    /// when the workspace doesn't have it, so the item can be opened from that repository.
     /// </summary>
     internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var changed = false;
+        string? linkWarning = null;
         WorkspaceEntry? previouslyShown = null;
 
         // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
@@ -320,13 +363,7 @@ public sealed partial class ReviewWindow
                 var catalog = _catalog;
                 if (include && existing is null)
                 {
-                    if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repository
-                        && !current.Items.Any(item => item.Kind == WorkspaceItemKind.Repository && item.RepositoryId == repository))
-                    {
-                        catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repository));
-                    }
-
-                    catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
+                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target);
                 }
                 else if (!include && existing is not null)
                 {
@@ -369,27 +406,21 @@ public sealed partial class ReviewWindow
             }
         }
 
-        Status.Text = SettingsStatus.Text = (include, pin) switch
+        Status.Text = SettingsStatus.Text = ((include, pin) switch
         {
             (true, true) => $"Pinned {target.Label} to {name}.",
             (false, true) => $"Unpinned {target.Label} from {name}.",
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
-        };
+        }) + linkWarning;
     }
 
     private void RefreshShownItems()
     {
-        if (_activeWorkspace?.Repository is null)
-        {
-            return;
-        }
-
         LoadOtherRepositories();
-        DisplayRequests(_workspace);
-        DisplayIssues(_workspace);
-        DisplaySessions();
-        if (_activeWorkspace is not null && !SessionRoots().SequenceEqual(_sessionRoots, WorkspaceStore.PathComparer))
+        DisplayItemTabs();
+        if (_activeWorkspace is not null && (!SessionRoots().SequenceEqual(_sessionRoots, WorkspaceStore.PathComparer)
+            || !_sessionPins.SetEquals(PinnedSessionIds())))
         {
             _ = LoadSessionsAsync(SessionRoots());
         }
@@ -404,14 +435,14 @@ public sealed partial class ReviewWindow
                 var name = UniqueWorkspaceName(target?.WorkspaceName is { Length: > 0 } title
                     ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
                     : "New workspace");
-                WorkspaceItem[] items = target is null ? []
-                    : target.Item.Kind == WorkspaceItemKind.Repository || target.Repository is not { } repository
-                        ? [target.Item with { Id = Guid.NewGuid() }]
-                        : [WorkspaceItem.ForRepository(repository), target.Item with { Id = Guid.NewGuid() }];
-                var workspace = new WorkspaceRecord(Guid.NewGuid(), name, items);
-                await SaveCatalogAsync(_catalog.AddWorkspace(workspace), workspace.Id, workspace.Id);
+                var workspace = new WorkspaceRecord(Guid.NewGuid(), name, []);
+                var catalog = _catalog.AddWorkspace(workspace);
+                string? linkWarning = null;
+                if (target is not null)
+                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspace.Id, target);
+                await SaveCatalogAsync(catalog, workspace.Id, workspace.Id);
                 created = workspace.Id;
-                SettingsStatus.Text = Status.Text = $"Created {name}.";
+                SettingsStatus.Text = Status.Text = $"Created {name}." + linkWarning;
             }))
         {
             Status.Text = $"Couldn't create a workspace: {SettingsStatus.Text}";
@@ -444,7 +475,7 @@ public sealed partial class ReviewWindow
     }
     private bool TogglePinnedFromKey(ListBox list)
     {
-        if (list != Requests && list != Issues && list != Sessions || list.SelectedItem is not { } item)
+        if (list != ItemTabs || list.SelectedItem is not { } item)
         {
             return false;
         }

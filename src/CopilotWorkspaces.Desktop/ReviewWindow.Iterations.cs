@@ -3,6 +3,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
+using Avalonia.Input;
 using Avalonia.Layout;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Desktop.Editor;
@@ -11,10 +12,12 @@ namespace CopilotWorkspaces.Desktop;
 
 public partial class ReviewWindow
 {
+    private CancellationTokenSource? _viewerReviewLoad;
+
     private void UpdateIterationBar()
     {
         var document = DiffPane.IsVisible ? _shownReview : null;
-        IterationBar.IsVisible = document is { Iterations.Count: > 1 };
+        IterationBar.IsVisible = document is { Iterations.Count: > 0 };
         if (document is null || !IterationBar.IsVisible)
         {
             return;
@@ -39,7 +42,16 @@ public partial class ReviewWindow
                 button.Classes.Add("ghost");
                 button.Classes.Add("view");
                 AutomationProperties.SetName(button, $"Iteration {iteration.Number}: {iteration.Title}");
-                button.Click += IterationToggled;
+                var extend = false;
+                button.AddHandler(PointerReleasedEvent, (_, args) => extend = args.KeyModifiers.HasFlag(KeyModifiers.Shift),
+                    RoutingStrategies.Tunnel);
+                button.AddHandler(KeyDownEvent, (_, _) => extend = false, RoutingStrategies.Tunnel);
+                button.Click += async (_, _) =>
+                {
+                    var range = extend;
+                    extend = false;
+                    await ToggleIterationAsync(iteration.Number, range);
+                };
                 IterationButtons.Children.Add(button);
             }
 
@@ -47,6 +59,8 @@ public partial class ReviewWindow
         }
 
         AllIterationsToggle.IsChecked = document.SelectedIterations.Count == 0;
+        SinceReviewButton.IsEnabled = document.ReviewIterations.Count > 0;
+        ToolTip.SetTip(SinceReviewButton, document.ReviewIterationHint);
         foreach (var button in IterationButtons.Children.OfType<ToggleButton>())
         {
             button.IsChecked = button.Tag is int number && document.SelectedIterations.Contains(number);
@@ -68,7 +82,7 @@ public partial class ReviewWindow
                     iteration.CommittedAt?.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
                 }.OfType<string>()),
                 isNew ? "New since your last visit." : null,
-                "Click to add or remove this iteration from the selection.",
+                "Click to toggle. Shift-click selects a range.",
             }.OfType<string>());
     }
 
@@ -77,29 +91,86 @@ public partial class ReviewWindow
         if (_shownReview is { } document)
         {
             document.SelectedIterations.Clear();
+            document.IterationAnchor = null;
             await SelectIterationsAsync(document);
         }
     }
 
-    private async void IterationToggled(object? sender, RoutedEventArgs args)
+    private async void SinceReviewClicked(object? sender, RoutedEventArgs args)
     {
-        if (_shownReview is not { } document || sender is not ToggleButton { Tag: int number })
-        {
+        if (_shownReview is not { } document || document.ReviewIterations.Count == 0)
             return;
-        }
+        document.IterationAnchor = null;
+        document.SelectedIterations.Clear();
+        document.SelectedIterations.UnionWith(document.ReviewIterations);
+        await ApplyIterationSelectionAsync(document);
+    }
 
-        if (!document.SelectedIterations.Remove(number))
+    private async Task ToggleIterationAsync(int number, bool extend)
+    {
+        if (_shownReview is not { } document)
+            return;
+        if (extend && document.IterationAnchor is { } anchor)
         {
-            document.SelectedIterations.Add(number);
+            document.SelectedIterations.Clear();
+            document.SelectedIterations.UnionWith(Enumerable.Range(Math.Min(anchor, number), Math.Abs(anchor - number) + 1));
         }
+        else
+        {
+            document.IterationAnchor = number;
+            if (!document.SelectedIterations.Remove(number))
+                document.SelectedIterations.Add(number);
+        }
+        await ApplyIterationSelectionAsync(document);
+    }
 
+    private Task ApplyIterationSelectionAsync(ReviewDocument document)
+    {
         // Every iteration together is the whole pull request, which is already loaded.
         if (document.SelectedIterations.Count == document.Iterations.Count)
         {
             document.SelectedIterations.Clear();
         }
 
-        await SelectIterationsAsync(document);
+        return SelectIterationsAsync(document);
+    }
+
+    private async Task LoadViewerReviewAsync(ReviewWorkspace workspace, ReviewDocument document)
+    {
+        using var load = new CancellationTokenSource();
+        _viewerReviewLoad = load;
+        var token = load.Token;
+        try
+        {
+            var review = await Task.Run(() => _reviews.FindViewerReviewAsync(workspace, document.Details, token), token);
+            token.ThrowIfCancellationRequested();
+            if (review is null)
+                document.ReviewIterationHint = "You haven't submitted a review for this pull request.";
+            else if (review.Commit?.Oid is not { } oid)
+                document.ReviewIterationHint = "GitHub didn't report a commit for your last review.";
+            else if (string.Equals(oid, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+                document.ReviewIterationHint = "No commits since your last review.";
+            else if (document.Iterations.FirstOrDefault(i => string.Equals(i.Commit, oid, StringComparison.OrdinalIgnoreCase)) is { } baseline)
+            {
+                document.ReviewIterations = [.. document.Iterations.Skip(baseline.Number).Select(i => i.Number)];
+                document.ReviewIterationHint = $"Select {document.ReviewIterations.Count} new iteration(s) since your last review.";
+            }
+            else
+                document.ReviewIterationHint = "Your last reviewed commit isn't in the available iteration history.";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
+        }
+        finally
+        {
+            if (_viewerReviewLoad == load)
+                _viewerReviewLoad = null;
+        }
+
+        if (!token.IsCancellationRequested && _shownReview == document)
+            UpdateIterationBar();
     }
 
     /// <summary>Shows the files changed in the selected iterations, loading each contiguous run's diff the first time.</summary>

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -44,24 +43,16 @@ public sealed partial class ReviewWindow : Window
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         InitializeComponent();
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
-        Requests.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
-        Sessions.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
-        Issues.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
+        ItemTabs.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
         ReviewFiles.AddHandler(KeyDownEvent, OnListKey, RoutingStrategies.Tunnel);
-        foreach (var list in (ListBox[])[Requests, Issues, Sessions, RepositoryList])
+        foreach (var list in (ListBox[])[ItemTabs, RepositoryList])
         {
             list.AddHandler(ContextRequestedEvent, PrepareItemMenu, RoutingStrategies.Tunnel | RoutingStrategies.Bubble,
                 handledEventsToo: true);
         }
-        foreach (var list in (ListBox[])[Requests, Issues])
-        {
-            list.ContainerPrepared += (_, args) => args.Container.IsEnabled = list.Items[args.Index] is not RepositoryHeading;
-        }
-
-        foreach (var list in (ListBox[])[Requests, Issues, Sessions, WorkspaceRail])
-        {
-            RegisterItemDrag(list);
-        }
+        ItemTabs.ContainerPrepared += (_, args) => MarkActiveTab(args.Container, ItemTabs.Items[args.Index]);
+        RegisterItemDrag(ItemTabs);
+        RegisterItemDrag(WorkspaceRail);
 
         Deactivated += (_, _) => EndItemDrag();
 
@@ -71,6 +62,7 @@ public sealed partial class ReviewWindow : Window
         Closed += (_, _) =>
         {
             CancelLoad();
+            _viewerReviewLoad?.Cancel();
             CancelListRefreshes();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
@@ -109,7 +101,7 @@ public sealed partial class ReviewWindow : Window
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
-                _workspace, Requests.SelectedItem is PullRequest selected && ReviewFor(selected.Repository) == _workspace
+                _workspace, ItemTabs.SelectedItem is PullRequest selected && ReviewFor(selected.Repository) == _workspace
                     ? selected.Number : null,
                 _shownReview is { Diff: not null } review ? review : null,
                 Diff.CursorPosition, ++_accessOrder);
@@ -125,7 +117,14 @@ public sealed partial class ReviewWindow : Window
         CancelTranscript();
         Chat.SetBlocks([]);
         _showingChat = false;
+        _shownIssue = null;
         _shownSession = null;
+        _activeItemTab = null;
+        _sessionLoad?.Cancel();
+        _sessionLoad = null;
+        _listedSessions = [];
+        _sessionFailure = null;
+        ItemTabs.ItemsSource = null;
         UpdateDocumentPane();
         _activeWorkspace = target;
         WorkspacePage.IsVisible = target is not null;
@@ -143,8 +142,9 @@ public sealed partial class ReviewWindow : Window
         {
             if (target.Repository?.Slug is null)
             {
-                _sessionLoad?.Cancel();
-                ShowWithoutCheckout();
+                LoadOtherRepositories();
+                DisplayItemTabs();
+                _ = LoadSessionsAsync(SessionRoots());
                 return;
             }
 
@@ -162,11 +162,12 @@ public sealed partial class ReviewWindow : Window
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
             DisplayReview(cached.Workspace);
-            Requests.SelectedItem = Requests.Items.OfType<PullRequest>().FirstOrDefault(request =>
+            ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
             if (cached.Document is { } document)
             {
                 DisplayPullRequest(document);
+                SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
@@ -185,36 +186,31 @@ public sealed partial class ReviewWindow : Window
         }
     }
 
-    /// <summary>Shows a workspace that has no repository with a checkout or remote, which has nothing to list.</summary>
-    private void ShowWithoutCheckout()
+    private async void RefreshWorkspaceItems(object? sender, RoutedEventArgs args)
     {
-        var hint = _activeWorkspace?.Repository is null
-            ? "This workspace is empty. Add a repository from Settings, or add items from another workspace's sidebar."
-            : "Locate this workspace's repository in Settings to list its items.";
-        RemoteBadge.Text = "";
-        RequestsHint.Text = IssuesHint.Text = SessionsHint.Text = hint;
-        _listedSessions = [];
-        Sessions.ItemsSource = null;
-        SessionsCount.Text = "–";
-        SessionsHint.IsVisible = true;
+        if (_activeWorkspace is not null)
+            await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
     }
 
-    private async void RefreshRequests(object? sender, RoutedEventArgs args)
+    private async Task RefreshRepositoryItemsAsync()
     {
         ForgetPinnedDetails(WorkspaceItemKind.PullRequest);
-        RefreshOtherRepositories();
-        await RefreshListAsync(_requestsRefresh, RequestsCount, "pull requests",
-            (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
-            (workspace, items) => workspace with { PullRequests = items }, DisplayRequests);
-    }
-
-    private async void RefreshIssues(object? sender, RoutedEventArgs args)
-    {
         ForgetPinnedDetails(WorkspaceItemKind.Issue);
         RefreshOtherRepositories();
-        await RefreshListAsync(_issuesRefresh, IssuesCount, "issues",
-            (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
-            (workspace, items) => workspace with { Issues = items }, DisplayIssues);
+        if (_workspace is null)
+        {
+            if (_activeWorkspace is { } shown && (shown.Directory is not null || shown.Repository?.Slug is not null))
+                await LoadPrimaryAsync(shown);
+            return;
+        }
+
+        await Task.WhenAll(
+            RefreshListAsync(_requestsRefresh, "pull requests",
+                (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
+                (workspace, items) => workspace with { PullRequests = items }),
+            RefreshListAsync(_issuesRefresh, "issues",
+                (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
+                (workspace, items) => workspace with { Issues = items }));
     }
 
     /// <summary>Lists the other repositories again. Their current items stay visible until the new lists arrive.</summary>
@@ -232,25 +228,18 @@ public sealed partial class ReviewWindow : Window
     }
 
     /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
-    private async Task RefreshListAsync<T>(ListRefresh refresh, TextBlock count, string noun,
+    private async Task RefreshListAsync<T>(ListRefresh refresh, string noun,
         Func<ReviewWorkspace, CancellationToken, Task<T>> fetch,
-        Func<ReviewWorkspace, T, ReviewWorkspace> update, Action<ReviewWorkspace> display)
+        Func<ReviewWorkspace, T, ReviewWorkspace> update)
     {
         if (_workspace is not { } workspace)
         {
-            if (_activeWorkspace is { } shown)
-            {
-                await LoadPrimaryAsync(shown);
-            }
-
             return;
         }
 
         refresh.Load?.Cancel();
         using var load = new CancellationTokenSource();
         refresh.Load = load;
-        var shownCount = count.Text;
-        count.Text = "…";
         try
         {
             var items = await Task.Run(() => fetch(workspace, load.Token), load.Token);
@@ -259,7 +248,7 @@ public sealed partial class ReviewWindow : Window
                 && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             {
                 _workspace = update(current, items);
-                display(_workspace);
+                DisplayItemTabs();
                 CacheListing(_activeWorkspace?.Directory, _workspace);
                 UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
@@ -272,7 +261,6 @@ public sealed partial class ReviewWindow : Window
         {
             if (refresh.Load == load)
             {
-                count.Text = shownCount;
                 Status.Text = error is GitHubAuthException
                     ? $"Couldn't refresh {noun}: GitHub sign-in expired."
                     : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
@@ -302,31 +290,20 @@ public sealed partial class ReviewWindow : Window
         CancelListRefreshes();
         CancelPrimaryRefresh();
         ResetOtherRepositories();
-        _primaryFailure = null;
         _workspace = null;
-        Requests.ItemsSource = null;
-        Issues.ItemsSource = null;
-        RequestsCount.Text = "–";
-        IssuesCount.Text = "–";
-        RequestsHint.Text = "Loading pull requests...";
-        IssuesHint.Text = "Loading issues...";
-        RequestsHint.IsVisible = true;
-        IssuesHint.IsVisible = true;
         RemoteBadge.Text = "";
         ClearPullRequest();
         UpdateHeaderControls();
         Diff.SetBlocks([]);
         DiffTitle.Text = "Diff";
-        DiffHint.Text = "Open a pull request or Copilot session from the sidebar.";
+        DiffHint.Text = "Open a workspace item from the sidebar.";
         DiffHint.IsVisible = true;
     }
 
     private void DisplayReview(ReviewWorkspace workspace)
     {
         _workspace = workspace;
-        DisplayRequests(workspace);
-        DisplayIssues(workspace);
-        DisplaySessions();
+        DisplayItemTabs();
         RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
             ? $"{workspace.Repository} and {others.Length} more"
             : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
@@ -335,50 +312,6 @@ public sealed partial class ReviewWindow : Window
         ClearAuthExpired(workspace.Repository);
         LoadOtherRepositories();
         _ = RecordRepositoryIdentityAsync(workspace);
-    }
-
-    private void DisplayRequests(ReviewWorkspace? workspace)
-    {
-        var selected = Requests.SelectedItem as PullRequest;
-        var focused = Requests.IsKeyboardFocusWithin;
-        var rows = ComposeSections(workspace, ComposeRequests);
-        var count = rows.Count(row => row is PullRequest);
-        Requests.ItemsSource = rows;
-        Requests.SelectedItem = rows.OfType<PullRequest>().FirstOrDefault(request =>
-            request.Number == selected?.Number && request.Repository == selected.Repository);
-        if (focused)
-        {
-            RestoreFocus(Requests);
-        }
-        RequestsCount.Text = CountText(count);
-        if (workspace is not null)
-        {
-            RequestsHint.Text = "No open pull requests.";
-        }
-
-        RequestsHint.IsVisible = rows.Count == 0;
-    }
-
-    private void DisplayIssues(ReviewWorkspace? workspace)
-    {
-        var selected = Issues.SelectedItem as Issue;
-        var focused = Issues.IsKeyboardFocusWithin;
-        var rows = ComposeSections(workspace, ComposeIssues);
-        var count = rows.Count(row => row is Issue);
-        Issues.ItemsSource = rows;
-        Issues.SelectedItem = rows.OfType<Issue>().FirstOrDefault(issue =>
-            issue.Number == selected?.Number && issue.Repository == selected.Repository);
-        if (focused)
-        {
-            RestoreFocus(Issues);
-        }
-        IssuesCount.Text = CountText(count);
-        if (workspace is not null)
-        {
-            IssuesHint.Text = "No open issues.";
-        }
-
-        IssuesHint.IsVisible = rows.Count == 0;
     }
 
     private void UpdateReviewStatus()
@@ -394,24 +327,6 @@ public sealed partial class ReviewWindow : Window
 
     private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
-    // The list commands are capped at 100 items.
-    private static string CountText(int count) =>
-        count >= 100 ? "100+" : count.ToString(CultureInfo.CurrentCulture);
-
-    private async void RequestTapped(object? sender, TappedEventArgs args)
-    {
-        if (args.Source is Avalonia.Visual visual
-            && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is not null)
-        {
-            await OpenSelectedDiffAsync();
-        }
-    }
-
-    private Task OpenSelectedDiffAsync() =>
-        Requests.SelectedItem is PullRequest request && ReviewFor(request.Repository) is { } workspace
-            ? OpenPullRequestAsync(workspace, request)
-            : Task.CompletedTask;
-
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request)
     {
         var title = $"#{request.Number} {request.Title}";
@@ -422,6 +337,7 @@ public sealed partial class ReviewWindow : Window
         DiffHint.IsVisible = true;
         Diff.SetBlocks([]);
         ShowDocument(chat: false);
+        SelectItemTab(request);
         Diff.Focus();
         await LoadAsync($"Loading pull request #{request.Number}...", async token =>
         {
@@ -446,7 +362,8 @@ public sealed partial class ReviewWindow : Window
                 _shownReview.FileSets[""].Failed = true;
                 UpdateReviewFiles();
             }
-        }, (document, token) => LoadReviewFilesAsync(workspace, request.Number, document, token));
+        }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(workspace, request.Number, document, token),
+            LoadViewerReviewAsync(workspace, document)));
     }
 
     private async Task LoadReviewFilesAsync(
@@ -565,6 +482,7 @@ public sealed partial class ReviewWindow : Window
 
     private void ClearPullRequest()
     {
+        _viewerReviewLoad?.Cancel();
         CancelFileLoad();
         _shownReview?.AllFilesLoad?.Cancel();
         _shownReview = null;
@@ -586,8 +504,9 @@ public sealed partial class ReviewWindow : Window
         ReviewFileSearch.Text = document.Filter;
         UpdateReviewBrowserHeading(document);
         _ = EnsureAllFilesAsync(document);
-        ReviewOverview.Display(document.Request, document.Details,
-            document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request");
+        var repository = document.Workspace?.Repository ?? _workspace?.Repository;
+        ReviewOverview.Display(document.Request, document.Details, repository ?? "Pull request",
+            href => repository is null ? null : IssueLink(href, repository));
         UpdateReviewFiles();
         DisplayReviewPage(document);
         UpdateItemMenuButton();
@@ -881,17 +800,10 @@ public sealed partial class ReviewWindow : Window
         var pendingZ = _pendingZ == list;
         _pendingG = null;
         _pendingZ = null;
-        if (list == Requests && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
+        if (list == ItemTabs && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
         {
             args.Handled = true;
-            await OpenSelectedDiffAsync();
-            return;
-        }
-
-        if (list == Sessions && args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.None)
-        {
-            args.Handled = true;
-            await OpenSelectedSessionAsync();
+            await OpenItemTabAsync(ItemTabs.SelectedItem);
             return;
         }
 
@@ -932,30 +844,13 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        if (args.Key == Key.Z && args.KeyModifiers == KeyModifiers.None && SectionExpander(list) is not null)
-        {
-            _pendingZ = list;
-            args.Handled = true;
-            return;
-        }
-
-        if (pendingZ && args.Key == Key.A && args.KeyModifiers == KeyModifiers.None
-            && SectionExpander(list) is { } expander)
-        {
-            expander.IsChecked = false;
-            UpdateSections();
-            expander.Focus();
-            args.Handled = true;
-            return;
-        }
-
         if (args.Key == Key.P && args.KeyModifiers == KeyModifiers.None && TogglePinnedFromKey(list))
         {
             args.Handled = true;
             return;
         }
 
-        if ((args.Key is Key.J or Key.K) && args.KeyModifiers == KeyModifiers.Shift && SectionExpander(list) is not null
+        if ((args.Key is Key.J or Key.K) && args.KeyModifiers == KeyModifiers.Shift && list == ItemTabs
             && IsPinned(list.SelectedItem))
         {
             args.Handled = true;
@@ -973,16 +868,16 @@ public sealed partial class ReviewWindow : Window
         switch (args.Key, args.KeyModifiers)
         {
             case (Key.J, KeyModifiers.None):
-                index = SelectableIndex(list, Math.Min(last, list.SelectedIndex + 1), 1);
+                index = Math.Min(last, list.SelectedIndex + 1);
                 break;
             case (Key.K, KeyModifiers.None):
-                index = SelectableIndex(list, Math.Max(0, list.SelectedIndex - 1), -1);
+                index = Math.Max(0, list.SelectedIndex - 1);
                 break;
             case (Key.G, KeyModifiers.Shift):
-                index = SelectableIndex(list, last, -1);
+                index = last;
                 break;
             case (Key.G, KeyModifiers.None) when pendingG:
-                index = SelectableIndex(list, 0, 1);
+                index = 0;
                 break;
             case (Key.G, KeyModifiers.None):
                 _pendingG = list;
@@ -1026,6 +921,9 @@ public sealed partial class ReviewWindow : Window
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public bool StateLoaded { get; set; }
         public HashSet<int> NewIterations { get; set; } = [];
+        public int? IterationAnchor { get; set; }
+        public HashSet<int> ReviewIterations { get; set; } = [];
+        public string ReviewIterationHint { get; set; } = "Looking up your last submitted review…";
         public string? VisitNotice { get; set; }
 
         /// <summary>The whole pull request's diff, which also locates its head for unchanged files.</summary>

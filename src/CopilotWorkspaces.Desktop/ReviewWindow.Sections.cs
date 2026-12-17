@@ -1,25 +1,19 @@
 using System.Text.Json;
-using Avalonia.Controls;
 using CopilotWorkspaces.Core;
 
 namespace CopilotWorkspaces.Desktop;
 
-/// <summary>A row that starts one repository's items in a sidebar section. It can't be selected.</summary>
-public sealed record RepositoryHeading(string Title, string Detail);
-
 /// <summary>
-/// A workspace's repositories beyond the one it opens each get a group in the pull request and issue sections, listed
-/// from their checkout, or from GitHub when they have none.
+/// Loads the workspace's additional repositories from their checkouts or from GitHub.
 /// </summary>
 public sealed partial class ReviewWindow
 {
     private readonly Dictionary<Guid, ReviewWorkspace> _otherReviews = [];
-    private readonly Dictionary<Guid, string> _otherFailures = [];
     private readonly Dictionary<Guid, RepositoryRecord> _otherSources = [];
     private readonly HashSet<Guid> _otherLoading = [];
     private CancellationTokenSource? _otherLoad;
-    private string? _primaryFailure;
     private IReadOnlyList<string> _sessionRoots = [];
+    private HashSet<string> _sessionPins = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Guid> _sessionRootRepositories = new(WorkspaceStore.PathComparer);
 
     /// <summary>The shown workspace's repositories other than the one its review opens, in item order.</summary>
@@ -40,7 +34,6 @@ public sealed partial class ReviewWindow
         _otherLoad?.Cancel();
         _otherLoad = null;
         _otherReviews.Clear();
-        _otherFailures.Clear();
         _otherSources.Clear();
         _otherLoading.Clear();
     }
@@ -57,7 +50,6 @@ public sealed partial class ReviewWindow
             if (!current.Contains(source))
             {
                 _otherReviews.Remove(id);
-                _otherFailures.Remove(id);
                 _otherSources.Remove(id);
             }
         }
@@ -81,9 +73,7 @@ public sealed partial class ReviewWindow
             && OtherRepositories().Contains(repository) && !_otherReviews.ContainsKey(repository.Id))
         {
             _otherReviews[repository.Id] = cached.Workspace;
-            DisplayRequests(_workspace);
-            DisplayIssues(_workspace);
-            DisplaySessions();
+            DisplayItemTabs();
         }
 
         try
@@ -123,64 +113,17 @@ public sealed partial class ReviewWindow
         if (review is not null)
         {
             _otherReviews[repository.Id] = review;
-            _otherFailures.Remove(repository.Id);
             ClearAuthExpired(review.Repository);
             CacheListing(repository.LocalPath, review);
         }
-        else
+        DisplayItemTabs();
+        if (!ShowingDocumentStatus)
         {
-            _otherFailures[repository.Id] = failure!;
+            if (failure is not null)
+                Status.Text = $"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}";
+            else
+                UpdateReviewStatus();
         }
-
-        DisplayRequests(_workspace);
-        DisplayIssues(_workspace);
-        DisplaySessions();
-        if (_shownReview is null)
-        {
-            UpdateReviewStatus();
-        }
-    }
-    /// <summary>
-    /// Lists the primary repository's items, then a heading and the items of each other repository. A workspace with one
-    /// repository has no headings.
-    /// </summary>
-    private List<object> ComposeSections<T>(ReviewWorkspace? primary, Func<ReviewWorkspace, Guid?, IReadOnlyList<T>> compose)
-        where T : class
-    {
-        var rows = new List<object>();
-        var others = OtherRepositories();
-        if (others.Length > 0 && _activeWorkspace?.Repository is { } primaryRepository)
-        {
-            rows.Add(Heading(primaryRepository, primary is not null ? null
-                : _primaryFailure is { } failure ? $"Couldn't load: {failure}" : "Loading…"));
-        }
-
-        if (primary is not null)
-        {
-            rows.AddRange(compose(primary, _activeWorkspace?.Repository?.Id));
-        }
-
-        foreach (var repository in others)
-        {
-            _otherReviews.TryGetValue(repository.Id, out var review);
-            var failed = _otherFailures.TryGetValue(repository.Id, out var failure);
-            rows.Add(Heading(repository, review is not null ? failed ? $"Showing cached items: {failure}" : null
-                : failed ? $"Couldn't load: {failure}" : "Loading…"));
-            if (review is not null)
-            {
-                rows.AddRange(compose(review, repository.Id));
-            }
-        }
-
-        return rows;
-    }
-
-    private static RepositoryHeading Heading(RepositoryRecord repository, string? state)
-    {
-        var title = repository is { Owner: { } owner, Name: { } name } ? $"{owner}/{name}"
-            : Path.GetFileName(repository.LocalPath) is { Length: > 0 } folder ? folder : "Repository";
-        var detail = repository.LocalPath ?? $"{repository.Slug} · no local checkout";
-        return state is null ? new(title, detail) : new($"{title} · {state}", state);
     }
 
     /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
@@ -193,8 +136,14 @@ public sealed partial class ReviewWindow
         }
 
         return _otherReviews.Values.FirstOrDefault(review =>
-            string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase));
+            string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
+            ?? ItemSource(repository is null ? _activeWorkspace?.Repository : _catalog.FindRepositoryBySlug(repository));
     }
+
+    private static ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
+        repository?.Slug is { } slug
+            ? new(repository.LocalPath ?? Path.GetTempPath(), "", slug, [], [], repository.LocalPath is not null)
+            : null;
 
     /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>
     private Guid? RepositoryIdFor(string? repository)
@@ -209,10 +158,10 @@ public sealed partial class ReviewWindow
                 }
             }
 
-            if (_workspace is { } primary && !string.Equals(primary.Repository, repository, StringComparison.OrdinalIgnoreCase))
-            {
-                return _catalog.FindRepositoryBySlug(repository)?.Id;
-            }
+            if (_catalog.FindRepositoryBySlug(repository) is { } known)
+                return known.Id;
+            if (!string.Equals(_workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase))
+                return null;
         }
 
         return _activeWorkspace?.Repository?.Id;
@@ -243,20 +192,9 @@ public sealed partial class ReviewWindow
             }
         }
 
-        return best ?? _catalog.FindRepositoryByPath(session.Directory)?.Id ?? _activeWorkspace?.Repository?.Id;
+        return best ?? _catalog.FindRepositoryByPath(session.Directory)?.Id
+            ?? ShownWorkspaceRecord?.Items.FirstOrDefault(item =>
+                item.Kind == WorkspaceItemKind.Session && item.SessionId == session.Id)?.RepositoryId;
     }
 
-    /// <summary>The nearest selectable row from <paramref name="index"/>, moving by <paramref name="step"/>.</summary>
-    private static int SelectableIndex(ListBox list, int index, int step)
-    {
-        for (; index >= 0 && index < list.ItemCount; index += step)
-        {
-            if (list.Items[index] is not RepositoryHeading)
-            {
-                return index;
-            }
-        }
-
-        return list.SelectedIndex;
-    }
 }

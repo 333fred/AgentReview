@@ -5,12 +5,13 @@ using Avalonia.Controls;
 using Avalonia.Controls.Documents;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using CopilotWorkspaces.Core;
 using HtmlAgilityPack;
 using Markdig;
 
 namespace CopilotWorkspaces.Desktop.Editor;
 
-internal static partial class MarkdownContent
+internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences)
 {
     private static readonly MarkdownPipeline s_pipeline = new MarkdownPipelineBuilder()
         .UseEmphasisExtras(Markdig.Extensions.EmphasisExtras.EmphasisExtraOptions.Strikethrough)
@@ -19,14 +20,15 @@ internal static partial class MarkdownContent
         .UseAutoLinks()
         .Build();
 
-    internal static StackPanel Render(string markdown)
+    internal static StackPanel Render(string markdown, Func<string, Func<Task>?>? resolveLink = null,
+        List<MarkdownCodeFence>? fences = null)
     {
         var document = new HtmlDocument();
         document.LoadHtml(Markdig.Markdown.ToHtml(markdown, s_pipeline));
-        return RenderFlow(document.DocumentNode.ChildNodes);
+        return new MarkdownContent(resolveLink, fences).RenderFlow(document.DocumentNode.ChildNodes);
     }
 
-    private static StackPanel RenderFlow(IEnumerable<HtmlNode> nodes, int spacing = 8)
+    private StackPanel RenderFlow(IEnumerable<HtmlNode> nodes, int spacing = 8)
     {
         var panel = new StackPanel { Spacing = spacing };
         SelectableTextBlock? text = null;
@@ -53,21 +55,12 @@ internal static partial class MarkdownContent
         return panel;
     }
 
-    private static Control? RenderBlock(HtmlNode node) => node.Name switch
+    private Control? RenderBlock(HtmlNode node) => node.Name switch
     {
         "p" => RenderText(node),
         "div" or "section" or "article" => RenderFlow(node.ChildNodes),
         "h1" or "h2" or "h3" or "h4" or "h5" or "h6" => RenderHeading(node),
-        "pre" => new Border
-        {
-            Classes = { "markdown-code" },
-            Child = new SelectableTextBlock
-            {
-                Classes = { "markdown", "code" },
-                Text = WebUtility.HtmlDecode(node.InnerText).ReplaceLineEndings("\n").TrimEnd('\n'),
-                TextWrapping = TextWrapping.Wrap,
-            },
-        },
+        "pre" => RenderCode(node),
         "blockquote" => new Border { Classes = { "markdown-quote" }, Child = RenderFlow(node.ChildNodes) },
         "ol" or "ul" => RenderList(node),
         "table" => RenderTable(node),
@@ -76,7 +69,26 @@ internal static partial class MarkdownContent
         _ => null,
     };
 
-    private static SelectableTextBlock RenderText(HtmlNode node)
+    private Border RenderCode(HtmlNode node)
+    {
+        var source = WebUtility.HtmlDecode(node.InnerText).ReplaceLineEndings("\n");
+        // Markdig terminates the code element with a newline; preserve any intentional blank lines before it.
+        if (source.EndsWith('\n'))
+            source = source[..^1];
+        var text = new SelectableTextBlock
+        {
+            Classes = { "markdown", "code" },
+            Text = source,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var language = node.Element("code")?.GetAttributeValue("class", "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault(name => name.StartsWith("language-", StringComparison.Ordinal))?["language-".Length..];
+        if (fences is not null && MarkdownCodeFence.PathFor(language) is { } path && source.Length is > 0 and <= 65_536)
+            fences.Add(new(path, source, text));
+        return new Border { Classes = { "markdown-code" }, Child = text };
+    }
+
+    private SelectableTextBlock RenderText(HtmlNode node)
     {
         var text = Text();
         foreach (var child in node.ChildNodes)
@@ -84,7 +96,7 @@ internal static partial class MarkdownContent
         return text;
     }
 
-    private static SelectableTextBlock RenderHeading(HtmlNode node)
+    private SelectableTextBlock RenderHeading(HtmlNode node)
     {
         var text = RenderText(node);
         text.Classes.Add("heading");
@@ -93,7 +105,7 @@ internal static partial class MarkdownContent
         return text;
     }
 
-    private static Expander RenderDetails(HtmlNode node)
+    private Expander RenderDetails(HtmlNode node)
     {
         var summary = node.ChildNodes.FirstOrDefault(child => child.Name == "summary");
         return new Expander
@@ -106,7 +118,7 @@ internal static partial class MarkdownContent
         };
     }
 
-    private static StackPanel RenderList(HtmlNode list)
+    private StackPanel RenderList(HtmlNode list)
     {
         var panel = new StackPanel { Spacing = 3 };
         var number = list.GetAttributeValue("start", 1);
@@ -129,7 +141,7 @@ internal static partial class MarkdownContent
         return panel;
     }
 
-    private static Border RenderTable(HtmlNode table)
+    private Border RenderTable(HtmlNode table)
     {
         var grid = new Grid();
         var rows = table.ChildNodes.SelectMany<HtmlNode, HtmlNode>(child => child.Name is "thead" or "tbody" or "tfoot"
@@ -164,7 +176,7 @@ internal static partial class MarkdownContent
     private static bool Ignore(HtmlNode node) => node.Depth > 128 || node.NodeType == HtmlNodeType.Comment ||
         node.Name is "script" or "style" or "iframe" or "object" or "embed" or "template" or "svg" or "input";
 
-    private static void AppendInline(HtmlNode node, InlineCollection target)
+    private void AppendInline(HtmlNode node, InlineCollection target)
     {
         if (Ignore(node))
             return;
@@ -180,6 +192,18 @@ internal static partial class MarkdownContent
         if (node.Name == "br")
         {
             target.Add(new LineBreak());
+            return;
+        }
+
+        if (node.Name == "a" && resolveLink?.Invoke(WebUtility.HtmlDecode(node.GetAttributeValue("href", ""))) is { } open)
+        {
+            var link = new Button
+            {
+                Classes = { "ghost" }, Content = WebUtility.HtmlDecode(node.InnerText),
+                Padding = new Avalonia.Thickness(2, 0), MinHeight = 0,
+            };
+            link.Click += async (_, _) => await open();
+            target.Add(new InlineUIContainer { Child = link });
             return;
         }
 

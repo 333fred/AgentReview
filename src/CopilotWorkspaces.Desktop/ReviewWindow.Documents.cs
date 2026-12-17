@@ -1,8 +1,5 @@
 using System.Text.Json;
-using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Input;
-using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Desktop.Editor;
 
@@ -14,32 +11,26 @@ public sealed partial class ReviewWindow
     private bool _showingChat;
     private CopilotSession? _shownSession;
 
-    private async void SessionTapped(object? sender, TappedEventArgs args)
+    private async Task OpenSessionAsync(CopilotSession session)
     {
-        if (args.Source is Visual visual
-            && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is not null)
-        {
-            await OpenSelectedSessionAsync();
-        }
-    }
-
-    private async Task OpenSelectedSessionAsync()
-    {
-        if (Sessions.SelectedItem is not CopilotSession session)
-        {
-            return;
-        }
-
         CancelTranscript();
         using var load = new CancellationTokenSource();
         _transcriptLoad = load;
         _shownSession = session;
         ChatTitle.Text = $"Chat / {session.Title}";
         Chat.SetBlocks([]);
-        ChatHint.Text = "Loading transcript...";
+        ChatHint.Text = _startingChats.ContainsKey(session.Id)
+            ? "Chat opened in your terminal. Refresh sessions after Copilot finishes starting."
+            : "Loading transcript...";
         ChatHint.IsVisible = true;
         ShowDocument(chat: true);
+        SelectItemTab(session);
         Chat.Focus();
+        if (_startingChats.ContainsKey(session.Id))
+        {
+            _transcriptLoad = null;
+            return;
+        }
         try
         {
             var blocks = await Task.Run(async () =>
@@ -82,6 +73,7 @@ public sealed partial class ReviewWindow
 
     private void ShowDocument(bool chat)
     {
+        _shownIssue = null;
         _showingChat = chat;
         PrototypeToggle.IsChecked = false;
         UpdateDocumentPane();
@@ -91,16 +83,21 @@ public sealed partial class ReviewWindow
     {
         var lab = PrototypeToggle.IsChecked == true;
         Prototype.IsVisible = lab;
-        DiffPane.IsVisible = !lab && !_showingChat;
+        var issue = _shownIssue is not null;
+        DiffPane.IsVisible = !lab && !_showingChat && !issue;
         UpdateHeaderControls();
         ChatPane.IsVisible = !lab && _showingChat;
-        DiffTitle.IsVisible = !_showingChat;
+        DiffTitle.IsVisible = !_showingChat && !issue;
         ChatTitle.IsVisible = _showingChat;
+        IssuePane.IsVisible = !lab && issue;
+        IssueTitle.IsVisible = issue;
+        OpenIssueOnGitHubButton.IsVisible = !lab && issue;
         UpdatePullRequestView();
     }
 
     /// <summary>The pull request or session the document pane shows, if any.</summary>
     private object? ShownItem => PrototypeToggle.IsChecked == true ? null
+        : _shownIssue is { } issue ? issue
         : _showingChat ? _shownSession
         : _shownReview?.Request;
 

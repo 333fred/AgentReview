@@ -1,0 +1,71 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CopilotWorkspaces.Desktop.WorkspaceItemPickerWindow"
+        Title="Add workspace items" Width="720" Height="540" MinWidth="490" MinHeight="390"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource Base00}" Foreground="{StaticResource Base05}">
+  <Window.Styles>
+    <Style Selector="ListBox.pickerList">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="ListBox.pickerList ListBoxItem">
+      <Setter Property="Padding" Value="10,7" />
+      <Setter Property="Margin" Value="0,1" />
+      <Setter Property="CornerRadius" Value="6" />
+    </Style>
+    <Style Selector="ListBox.pickerList ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ListBox.pickerList ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <Style Selector="TextBlock.pickerDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+  </Window.Styles>
+  <Grid RowDefinitions="Auto,*,Auto">
+    <Border Background="{StaticResource Float}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1"
+            Padding="18,14">
+      <StackPanel Spacing="3">
+        <TextBlock Text="Add workspace items" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+        <SelectableTextBlock x:Name="PickerWorkspaceName" Foreground="{StaticResource Base04}" FontSize="12"
+                             TextTrimming="CharacterEllipsis" />
+      </StackPanel>
+    </Border>
+    <Grid Grid.Row="1" ColumnDefinitions="148,*">
+      <Border Background="{StaticResource Sidebar}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0"
+              Padding="8,12">
+        <DockPanel>
+          <TextBlock DockPanel.Dock="Top" Text="SOURCES" Foreground="{StaticResource Base04}" FontSize="11"
+                     FontWeight="SemiBold" LetterSpacing="1.1" Margin="10,0,0,6" />
+          <ListBox x:Name="PickerKind" Classes="pickerList" AutomationProperties.Name="Workspace item categories" />
+        </DockPanel>
+      </Border>
+      <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8" Margin="14,12">
+        <TextBox x:Name="PickerSearch" AutomationProperties.Name="Filter items" />
+        <ComboBox x:Name="PickerRepository" Grid.Row="1" PlaceholderText="Choose a repository"
+                  MinWidth="170" AutomationProperties.Name="Repository" />
+        <ListBox x:Name="PickerItems" Grid.Row="2" Classes="pickerList" AutomationProperties.Name="Available items" />
+        <SelectableTextBlock x:Name="PickerHint" Grid.Row="3" TextWrapping="Wrap" Foreground="{StaticResource Base04}"
+                             FontSize="12" />
+      </Grid>
+    </Grid>
+    <Border Grid.Row="2" Background="{StaticResource Float}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
+            Padding="14,10">
+      <DockPanel>
+        <Button x:Name="PickerDone" DockPanel.Dock="Right" Content="Done" IsCancel="True" Margin="8,0,0,0"
+                VerticalAlignment="Center" />
+        <WrapPanel ItemSpacing="8" LineSpacing="6">
+          <Button x:Name="PickerAdd" Content="Add selected" Classes="accent" />
+          <Button x:Name="PickerWorktree" ToolTip.ShowOnDisabled="True" />
+          <Button x:Name="PickerChat" Content="New chat in terminal" />
+          <Button x:Name="PickerCheckout" Content="Register local repository…"
+                  ToolTip.Tip="Choose an existing Git folder so its repository can be selected here. This does not clone it or add it to this workspace." />
+        </WrapPanel>
+      </DockPanel>
+    </Border>
+  </Grid>
+</Window>

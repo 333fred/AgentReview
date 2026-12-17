@@ -531,6 +531,48 @@ public sealed class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task HighlightedMarkdownFencePreservesSelectableCode() => s_session.Dispatch(() =>
+    {
+        List<MarkdownCodeFence> fences = [];
+        var body = MarkdownContent.Render("""
+            ```csharp
+            string value = "<&>";
+
+            return value;
+            ```
+
+            ```unknown
+            leave plain
+            ```
+            """, fences: fences);
+        var window = new Window { Content = body };
+        window.Show();
+        try
+        {
+            Assert.HasCount(1, fences);
+            var fence = fences[0];
+            const string expected = "string value = \"<&>\";\n\nreturn value;";
+            Assert.AreEqual(expected, fence.Text.Text);
+            fence.Text.SelectionStart = 0;
+            fence.Text.SelectionEnd = 6;
+            fence.Apply(new Dictionary<int, List<SyntaxSpan>>
+            {
+                [0] = [new(0, 6, SyntaxKind.Type), new(15, 5, SyntaxKind.String)],
+                [2] = [new(0, 6, SyntaxKind.Keyword)],
+            });
+            Assert.AreEqual(expected, fence.Text.Inlines!.Text);
+            Assert.AreEqual("string", fence.Text.SelectedText);
+            var runs = fence.Text.Inlines.OfType<Avalonia.Controls.Documents.Run>().ToArray();
+            Assert.AreNotEqual(runs.Single(run => run.Text == "string").Foreground,
+                runs.Single(run => run.Text == "return").Foreground);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task MarkdownRendersCopilotTableInsideHtmlDisclosure() => s_session.Dispatch(() =>
     {
         var body = MarkdownContent.Render("""
@@ -618,6 +660,7 @@ public sealed class DocumentSurfaceTests
                 +new
                 """,
             ("gh", ["pr", "diff", "42", ..]) => throw new CommandException("GitHub patch unavailable."),
+            ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => "dev",
             ("git", ["show", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:src/app.txt"]) =>
                 throw new CommandException("Not a local object."),
             ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw",
@@ -750,8 +793,13 @@ public sealed class DocumentSurfaceTests
                  "state":"OPEN","body":"","commits":[
                    {"oid":"{{Sha('1')}}","messageHeadline":"One"},
                    {"oid":"{{Sha('2')}}","messageHeadline":"Two"},
-                   {"oid":"{{Sha('3')}}","messageHeadline":"Three"}]}
+                   {"oid":"{{Sha('3')}}","messageHeadline":"Three"}],
+                 "reviews":[
+                   {"author":{"login":"viewer"},"state":"COMMENTED","submittedAt":"2026-12-15T01:00:00Z","commit":{"oid":"{{Sha('1')}}"} },
+                   {"author":{"login":"other"},"state":"APPROVED","submittedAt":"2026-12-15T03:00:00Z","commit":{"oid":"{{Sha('3')}}"} },
+                   {"author":{"login":"VIEWER"},"state":"CHANGES_REQUESTED","submittedAt":"2026-12-15T02:00:00Z","commit":{"oid":"{{Sha('2')}}"} }]}
                 """),
+            ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("viewer\n"),
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(Patch("app.txt", "zero", "three")),
             ("gh", ["api", "--hostname", "github.com", var tree]) when tree.StartsWith("repos/org/main/git/trees/", StringComparison.Ordinal) =>
@@ -760,16 +808,22 @@ public sealed class DocumentSurfaceTests
                 Task.FromResult(url[(url.LastIndexOf('/') + 1)..] switch
                 {
                     var range when range == $"{Sha('a')}...{Sha('1')}" => Patch("app.txt", "zero", "one"),
+                    var range when range == $"{Sha('1')}...{Sha('3')}" => Patch("app.txt", "one", "three"),
                     var range when range == $"{Sha('2')}...{Sha('3')}" =>
                         Patch("app.txt", "two", "three") + Patch("other.txt", "x", "y"),
                     var range => throw new AssertFailedException($"Unexpected range {range}"),
                 }),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
         {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
@@ -808,6 +862,24 @@ public sealed class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { "M", "", "" }, browser.Items.Cast<ReviewBrowserItem>()
                 .Where(item => !item.IsOverview).Select(item => item.Marker).ToArray());
             Assert.AreSame(whole, App());
+
+            var since = window.FindControl<Button>("SinceReviewButton")!;
+            Assert.IsTrue(since.IsEnabled);
+            since.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "three" && line.Left == "two")) == true);
+            Assert.IsFalse(buttons[0].IsChecked);
+            Assert.IsFalse(buttons[1].IsChecked);
+            Assert.IsTrue(buttons[2].IsChecked);
+
+            await Click(all, () => ReferenceEquals(whole, App()));
+            await Click(buttons[2], () => Files().Contains("other.txt"));
+            window.UpdateLayout();
+            var point = buttons[1].TranslatePoint(new Point(buttons[1].Bounds.Width / 2, buttons[1].Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseUp(point, MouseButton.Left, RawInputModifiers.Shift);
+            await WaitFor(() => buttons[1].IsChecked == true && buttons[2].IsChecked == true
+                && App()?.Blocks.Any(block => block.Lines.Any(line => line.Left == "one")) == true);
+            Assert.IsFalse(buttons[0].IsChecked);
             return true;
         }
         finally
@@ -929,16 +1001,16 @@ public sealed class DocumentSurfaceTests
         });
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
-        var requests = window.FindControl<ListBox>("Requests")!;
+        var requests = window.FindControl<ListBox>("ItemTabs")!;
         var status = window.FindControl<TextBlock>("Status")!;
         try
         {
             window.Show();
             await WaitFor(() => status.Text?.StartsWith("Couldn't refresh", StringComparison.Ordinal) == true
                 && requests.Items.OfType<PullRequest>().First().Title == "Old fix");
-            CollectionAssert.AreEqual(new[] { "Old fix", "Cached guide" },
+            CollectionAssert.AreEqual(new[] { "Old fix" },
                 requests.Items.OfType<PullRequest>().Select(request => request.Title).ToArray(),
-                "A pinned item that can't be fetched keeps its cached details.");
+                "Only saved items belong in the sidebar, even when discovery results are cached.");
             StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
             StringAssert.Contains(status.Text, "offline. Showing the lists from 3 hours ago.");
         }
@@ -949,13 +1021,13 @@ public sealed class DocumentSurfaceTests
 
         online = true;
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
-        requests = window.FindControl<ListBox>("Requests")!;
+        requests = window.FindControl<ListBox>("ItemTabs")!;
         try
         {
             window.Show();
-            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(request => request.Number == 6)
-                && requests.Items.OfType<PullRequest>().First().Title == "Old fix, renamed");
-            Assert.AreEqual(2, requests.Items.OfType<PullRequest>().Count());
+            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix, renamed"
+                && window.FindControl<TextBlock>("Status")!.Text?.StartsWith("1 open pull request", StringComparison.Ordinal) == true);
+            Assert.AreEqual(1, requests.Items.OfType<PullRequest>().Count());
         }
         finally
         {
@@ -1020,7 +1092,7 @@ public sealed class DocumentSurfaceTests
             await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs · no local checkout");
             Assert.AreEqual("GITHUB", window.FindControl<TextBlock>("RemoteBadge")!.Text,
                 "A repository without a checkout is listed from GitHub.");
-            Assert.AreEqual("No open pull requests.", window.FindControl<TextBlock>("RequestsHint")!.Text);
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
 
             var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
             settings.SelectedIndex = 1;
@@ -1204,7 +1276,7 @@ public sealed class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task EachRepositoryInAWorkspaceGetsItsOwnGroup() => s_session.Dispatch<bool>(async () =>
+    public Task TabsCanOpenAndReorderItemsAcrossRepositories() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-groups");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
@@ -1212,7 +1284,8 @@ public sealed class DocumentSurfaceTests
             new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
         (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both", [
-            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
+            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id),
+            WorkspaceItem.ForPullRequest(main.Id, 1), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1233,6 +1306,7 @@ public sealed class DocumentSurfaceTests
                      {"number":9,"title":"Docs open","author":{"login":"c"},"isDraft":false}]
                     """),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "9", ..]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "8", "--repo", "github.com/org/docs", "--json", ..]) => Task.FromResult("""
                 {"baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                  "baseRefName":"main","headRefName":"topic","state":"OPEN","body":""}
@@ -1245,34 +1319,26 @@ public sealed class DocumentSurfaceTests
         window.Show();
         try
         {
-            var requests = window.FindControl<ListBox>("Requests")!;
-            await WaitFor(() => requests.Items.OfType<PullRequest>().Count() == 3);
-            CollectionAssert.AreEqual(new[] { "org/main", "#1", "org/docs", "#8", "#9" },
-                requests.Items.Cast<object>().Select(row => row switch
-                {
-                    RepositoryHeading heading => heading.Title,
-                    PullRequest request => $"#{request.Number}",
-                    _ => "?",
-                }).ToArray());
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(pr => pr.Title == "Docs pinned"));
+            Assert.AreEqual(2, requests.ItemCount);
+            Assert.AreEqual("1,8", Order());
             Assert.IsTrue(requests.Items.OfType<PullRequest>().Single(request => request.Number == 8).IsPinned,
                 "Pins match the repository they were made in.");
-            Assert.AreEqual("3", window.FindControl<TextBlock>("RequestsCount")!.Text);
-
-            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("RequestsExpander")!,
-                () => requests.ContainerFromIndex(0) is not null);
-            Assert.IsFalse(requests.ContainerFromIndex(0)!.IsEnabled, "Headings can't be selected.");
-            requests.SelectedIndex = 1;
+            await WaitFor(() => requests.ContainerFromIndex(0) is not null);
+            requests.SelectedIndex = 0;
             requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
-            Assert.AreEqual(8, (requests.SelectedItem as PullRequest)?.Number, "j skips the heading between repositories.");
+            Assert.AreEqual(8, (requests.SelectedItem as PullRequest)?.Number);
             requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
             var itemMenu = window.FindControl<Button>("ItemMenuButton")!;
             await WaitFor(() => itemMenu.IsVisible);
             Assert.AreEqual("github.com/org/docs", window.FindControl<ReviewOverviewView>("ReviewOverview")!
                 .FindControl<SelectableTextBlock>("RepositoryText")!.Text, "The pull request opens against its own repository.");
 
-            var nine = window.DescribeItem(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9))!;
+            var available = new PullRequest(9, "Docs open", "c", false) { Repository = "github.com/org/docs" };
+            var nine = window.DescribeItem(available)!;
             Assert.AreEqual(docs.Id, nine.Repository);
-            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(request => request.Number == 9));
+            await window.TogglePinnedAsync(available);
             using var saved = new WorkspaceCatalogStore(database);
             Assert.AreEqual(docs.Id, saved.Load().Workspaces.Single().Items[^1].RepositoryId);
 
@@ -1287,7 +1353,7 @@ public sealed class DocumentSurfaceTests
             {
                 RoutedEvent = InputElement.KeyDownEvent, Key = Key.K, KeyModifiers = KeyModifiers.Shift, Source = requests,
             });
-            Assert.AreEqual("1,9,8", Order(), "Pinned items don't move past their repository's heading.");
+            await WaitFor(() => Order() == "9,1,8");
 
             Point Center(int index)
             {
@@ -1295,15 +1361,15 @@ public sealed class DocumentSurfaceTests
                 return row.TranslatePoint(new Point(20, row.Bounds.Height / 4), window)!.Value;
             }
 
-            var from = Center(4);
-            var to = Center(3);
+            var from = Center(0);
+            var to = Center(2);
             window.MouseDown(from, MouseButton.Left);
             window.MouseMove(from + new Point(0, -8), RawInputModifiers.LeftMouseButton);
             window.MouseMove(to, RawInputModifiers.LeftMouseButton);
             window.MouseUp(to, MouseButton.Left);
-            await WaitFor(() => Order() == "1,8,9");
+            await WaitFor(() => Order() == "1,9,8");
             using var reordered = new WorkspaceCatalogStore(database);
-            CollectionAssert.AreEqual(new int?[] { null, null, 8, 9 },
+            CollectionAssert.AreEqual(new int?[] { null, null, 1, 9, 8 },
                 reordered.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
 
             string Order() => string.Join(',', requests.Items.OfType<PullRequest>().Select(request => request.Number));
@@ -1317,7 +1383,7 @@ public sealed class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task PinnedItemsLeadTheirSidebarSections() => s_session.Dispatch<bool>(async () =>
+    public Task OnlyWorkspaceItemsAppearAsTabsInWorkspaceOrder() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
@@ -1347,27 +1413,27 @@ public sealed class DocumentSurfaceTests
                 """),
             ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
                 """{"number":5,"title":"Old fix","author":{"login":"e"},"isDraft":false,"state":"MERGED"}"""),
+            ("gh", ["pr", "view", "1" or "2", ..]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         window.Show();
         try
         {
-            var requests = window.FindControl<ListBox>("Requests")!;
-            var issues = window.FindControl<ListBox>("Issues")!;
-            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix");
-            CollectionAssert.AreEqual(new[] { 5, 1, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
-            CollectionAssert.AreEqual(new[] { true, false, false }, requests.Items.OfType<PullRequest>().Select(pr => pr.IsPinned).ToArray());
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix"
+                && requests.Items.OfType<Issue>().Any(issue => issue.Number == 4));
+            Assert.AreEqual(2, requests.ItemCount);
+            CollectionAssert.AreEqual(new[] { 5 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
             StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
-            CollectionAssert.AreEqual(new[] { 4, 3 }, issues.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
+            CollectionAssert.AreEqual(new[] { 4 }, requests.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
 
-            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2));
-            CollectionAssert.AreEqual(new[] { 5, 2, 1 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false) { Repository = "github.com/org/main" });
+            CollectionAssert.AreEqual(new[] { 5, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
             Assert.AreEqual("Pinned pull request #2 to Main.", window.FindControl<TextBlock>("Status")!.Text);
 
             await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 5));
-            CollectionAssert.AreEqual(new[] { 2, 1 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray(),
-                "An unpinned pull request that isn't open leaves the list.");
+            CollectionAssert.AreEqual(new[] { 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
 
             using (var store = new WorkspaceCatalogStore(database))
             {
@@ -1375,9 +1441,13 @@ public sealed class DocumentSurfaceTests
                     store.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
             }
 
-            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("RequestsExpander")!,
-                () => requests.ContainerFromIndex(0) is not null);
-            var row = requests.ContainerFromIndex(0)!.GetVisualDescendants().OfType<Control>()
+            Assert.IsInstanceOfType<Issue>(requests.Items[0]);
+            Assert.IsInstanceOfType<PullRequest>(requests.Items[1]);
+            requests.SelectedIndex = 0;
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
+            Assert.AreEqual(2, ((PullRequest)requests.SelectedItem!).Number);
+            await WaitFor(() => requests.ContainerFromIndex(1) is not null);
+            var row = requests.ContainerFromIndex(1)!.GetVisualDescendants().OfType<Control>()
                 .First(control => control.ContextMenu is not null);
             row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
             CollectionAssert.AreEqual(new[] { "Unpin from workspace", "Add to workspace" },
@@ -1385,7 +1455,7 @@ public sealed class DocumentSurfaceTests
                 "Right-clicking a row builds its menu from the row's item.");
             row.ContextMenu.Close();
 
-            var one = window.DescribeItem(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1))!;
+            var one = window.DescribeItem(new PullRequest(1, "One", "a", false) { Repository = "github.com/org/main" })!;
             var menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
             CollectionAssert.AreEqual(new[] { "Pin to workspace", "Add to workspace" }, menu.Select(item => item.Header).ToArray());
             CollectionAssert.AreEqual(new[] { "New workspace from this item…" },
@@ -1394,7 +1464,7 @@ public sealed class DocumentSurfaceTests
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             await window.CreateWorkspaceAsync(null);
             Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
-            StringAssert.Contains(window.FindControl<TextBlock>("RequestsHint")!.Text, "This workspace is empty.");
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
             var created = ((WorkspaceEntry)rail.SelectedItem!).Id;
             rail.SelectedIndex = 0;
             await WaitFor(() => requests.ItemCount == 2);
@@ -1405,16 +1475,16 @@ public sealed class DocumentSurfaceTests
             Assert.AreEqual("Also in New workspace", menu[^1].Header);
             Assert.IsTrue(menu[1].Items.OfType<MenuItem>().First().IsChecked);
 
-            await window.CreateWorkspaceAsync(window.DescribeItem(issues.Items.OfType<Issue>().Single(issue => issue.Number == 3)));
+            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", []) { Repository = "github.com/org/main" }));
             Assert.AreEqual("Three", ((WorkspaceEntry)rail.SelectedItem!).Name);
 
             await window.CreateWorkspaceAsync(null);
             var empty = ((WorkspaceEntry)rail.SelectedItem!).Id;
             var repository = window.DescribeItem(window.FindControl<ListBox>("RepositoryList")!.Items.OfType<RepositoryEntry>().Single())!;
             await window.SetWorkspaceItemAsync(empty, repository, include: true);
-            await WaitFor(() => requests.ItemCount == 2);
+            Assert.AreEqual(0, requests.ItemCount);
             await window.SetWorkspaceItemAsync(empty, repository, include: false);
-            await WaitFor(() => window.FindControl<TextBlock>("RequestsHint")!.Text?.Contains("This workspace is empty.") == true);
+            await WaitFor(() => window.FindControl<TextBlock>("ItemTabsHint")!.Text?.Contains("Use Add items") == true);
             Assert.AreEqual(0, requests.ItemCount, "Removing the shown workspace's checkout stops listing its pull requests.");
 
             using var saved = new WorkspaceCatalogStore(database);
@@ -1483,14 +1553,25 @@ public sealed class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(checkout, service, new WorkspaceCatalogStore(database),
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Links",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
+                    WorkspaceItem.ForPullRequest(repository.Id, 2), WorkspaceItem.ForSession("topic", repository.Id),
+                    WorkspaceItem.ForSession("other", repository.Id)])));
+        }
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
             sessions: new SessionCatalog(state, _ => false));
         window.Show();
         try
         {
-            var requests = window.FindControl<ListBox>("Requests")!;
-            var sessions = window.FindControl<ListBox>("Sessions")!;
-            await WaitFor(() => sessions.Items.Count == 3 && requests.Items.Count == 2);
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var sessions = requests;
+            await WaitFor(() => sessions.Items.OfType<CopilotSession>().Count() == 2
+                && requests.Items.OfType<PullRequest>().Any(pr => pr.Number == 1 && pr.SessionCount == 1));
             var topic = requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1);
             Assert.AreEqual(1, topic.SessionCount);
             Assert.AreEqual(0, requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2).SessionCount,
@@ -1517,6 +1598,141 @@ public sealed class DocumentSurfaceTests
         {
             window.Close();
             Directory.Delete(state, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RailCreatesWorkspaceAndPickerAddsPullRequestWithLocalIssueLinks() => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        const string issueUrl = "https://github.com/org/docs/issues/7";
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", "--repo", slug, ..]) => Task.FromResult("""
+                [{"number":2,"title":"Fix rendering","author":{"login":"dev"}},
+                 {"number":4,"title":"Unrelated","author":{"login":"dev"}}]
+                """),
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult(
+                $$"""{"closingIssuesReferences":[{"url":"{{issueUrl}}"},{"url":"{{issueUrl}}"}]}"""),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}","state":"OPEN",
+                 "body":"See [Rendering bug]({{issueUrl}}).","closingIssuesReferences":[{"url":"{{issueUrl}}"}]}
+                """),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            ("gh", ["issue", "view", "7", "--repo", "github.com/org/docs", ..]) => Task.FromResult("""
+                {"number":7,"title":"Rendering bug","author":{"login":"reporter"},"state":"OPEN",
+                 "labels":[{"name":"bug"}], "assignees":[{"login":"dev"}], "milestone":{"title":"v2"},
+                 "body":"**Steps to reproduce**","comments":[{"author":{"login":"dev"},"body":"Confirmed",
+                    "authorAssociation":"MEMBER","includesCreatedEdit":true},
+                   {"author":{"login":"hidden"},"body":"Hidden comment","isMinimized":true}]}
+                """),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var create = window.FindControl<Button>("CreateWorkspaceButton")!;
+            await WaitFor(() => create.IsEnabled);
+            create.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
+            using (var store = new WorkspaceCatalogStore(database))
+                Assert.IsEmpty(store.Load().Workspaces.Single().Items, "The rail creates an empty workspace before showing discovery.");
+            var kind = FindPickerControl<ListBox>(picker, "PickerKind");
+            Assert.AreEqual("Repositories", kind.SelectedItem);
+            var repoRows = FindPickerControl<ListBox>(picker, "PickerItems");
+            await WaitFor(() => repoRows.ItemCount == 1);
+            var addRepository = FindPickerControl<Button>(picker, "PickerAdd");
+            addRepository.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !addRepository.IsEnabled && picker.GetVisualDescendants().OfType<Button>()
+                .Any(button => Equals(button.Content, "Done") && button.IsEnabled));
+            Assert.AreEqual("Already added", addRepository.Content);
+            await ClosePicker(picker);
+
+            picker = await ReopenPicker();
+            kind = FindPickerControl<ListBox>(picker, "PickerKind");
+            Assert.AreEqual("Issues", kind.SelectedItem, "A workspace with a repository starts on issues.");
+            kind.SelectedItem = "Pull requests";
+            var rows = picker.GetVisualDescendants().OfType<ListBox>().Single(control => control.Name == "PickerItems");
+            await WaitFor(() => rows.ItemCount == 2);
+            rows.SelectedIndex = 0;
+            var add = picker.GetVisualDescendants().OfType<Button>().Single(control => control.Name == "PickerAdd");
+            Assert.IsTrue(add.IsEnabled, "An unadded pull request can be added when selected.");
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await ClosePicker(picker);
+
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var items = saved.Workspaces.Single().Items;
+                CollectionAssert.AreEqual(new int?[] { null, 2, null, 7 }, items.Select(item => item.Number).ToArray());
+                Assert.AreEqual(repository.Id, items.Single(item => item.Number == 2).RepositoryId);
+                Assert.AreEqual(saved.FindRepositoryBySlug("github.com/org/docs")!.Id, items.Single(item => item.Number == 7).RepositoryId);
+            }
+
+            picker = await ReopenPicker();
+            Assert.AreEqual("Chats", FindPickerControl<ListBox>(picker, "PickerKind").SelectedItem,
+                "A workspace with a repository, issue, and pull request starts on chats.");
+            await ClosePicker(picker);
+
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering");
+            requests.SelectedItem = requests.Items.OfType<PullRequest>().Single();
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            await WaitFor(() => overview.GetVisualDescendants().OfType<Button>().Any(button => Equals(button.Content, "Linked issue: org/docs #7")));
+            var link = overview.GetVisualDescendants().OfType<Button>().First(button =>
+                Equals(button.Content, "Rendering bug") || Equals(button.Content, "Linked issue: org/docs #7"));
+            link.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Rendering bug");
+            Assert.AreEqual(7, ((Issue)requests.SelectedItem!).Number, "Opening a linked issue activates its workspace tab.");
+            Assert.IsTrue(window.FindControl<Button>("OpenIssueOnGitHubButton")!.IsVisible);
+            var content = window.FindControl<StackPanel>("IssueContent")!;
+            Assert.HasCount(2, content.Children.OfType<Border>().Where(card => card.Classes.Contains("issue-post")).ToArray());
+            var issueText = content.GetVisualDescendants().OfType<SelectableTextBlock>().Select(block => block.Text).ToArray();
+            Assert.IsTrue(issueText.Any(text => text?.Contains("Assignees: dev · Milestone: v2", StringComparison.Ordinal) == true));
+            Assert.IsTrue(issueText.Any(text => text?.Contains("Member · Edited", StringComparison.Ordinal) == true));
+            Assert.IsFalse(issueText.Contains("Hidden comment"));
+            Assert.IsTrue(content.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(block => block.Inlines?.Text == "Steps to reproduce"));
+            Assert.IsTrue(content.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(block => block.Inlines?.Text == "Confirmed"));
+
+            async Task<Window> ReopenPicker()
+            {
+                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                return window.WorkspaceItemPicker!;
+            }
+
+            async Task ClosePicker(Window openPicker)
+            {
+                await WaitFor(() => openPicker.GetVisualDescendants().OfType<Button>()
+                    .Any(button => Equals(button.Content, "Done") && button.IsEnabled));
+                openPicker.Close();
+                await WaitFor(() => window.WorkspaceItemPicker is null);
+            }
+
+            static T FindPickerControl<T>(Window openPicker, string name) where T : Control =>
+                openPicker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
         }
 
         return true;

@@ -151,8 +151,7 @@ public sealed partial class ReviewWindow
         }
         else
         {
-            RefreshRequests(null, new RoutedEventArgs());
-            RefreshIssues(null, new RoutedEventArgs());
+            _ = RefreshRepositoryItemsAsync();
         }
     }
 }

@@ -76,7 +76,8 @@ public sealed partial class ReviewWindow
         var slug = target.Repository?.Slug;
         if (directory is null && slug is null)
         {
-            ShowWithoutCheckout();
+            LoadOtherRepositories();
+            DisplayItemTabs();
             return;
         }
 
@@ -97,10 +98,8 @@ public sealed partial class ReviewWindow
                 CacheListing(directory, workspace);
             }, () =>
             {
-                _primaryFailure = Status.Text;
-                RequestsHint.Text = "Couldn't load pull requests.";
-                IssuesHint.Text = "Couldn't load issues.";
                 LoadOtherRepositories();
+                DisplayItemTabs();
             });
             return;
         }
@@ -167,7 +166,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private bool ShowingDocumentStatus => _shownReview is not null || _load is not null;
+    private bool ShowingDocumentStatus => _shownIssue is not null || _shownReview is not null || _load is not null;
 
     private void CancelPrimaryRefresh()
     {
