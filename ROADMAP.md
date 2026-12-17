@@ -99,11 +99,16 @@ These need review before work starts.
 - [ ] Quick open across a workspace's items (PRs, issues, sessions, files) from the keyboard.
 - [ ] Hide merged and closed pinned items on request, without removing them from the workspace.
 - [ ] Measure cold start with the catalog and caches under NativeAOT, and set a budget for first paint with cached lists.
-- [ ] Decide the open questions below, especially per-workspace checkout choice now that repositories hold several checkouts.
+- [ ] Decide how workspaces choose among a repository's checkouts.
+
+### Scope decisions
+
+- Sessions can belong to a workspace without a repository.
+- Resolve a fork checkout to its upstream repository when configured. Use `origin` only when there is no upstream; don't resolve or register the fork as a second repository by default.
+- Cross-machine sync is out of scope for now. Keep workspace and item identities independent of machine-local checkout paths so sync can be added later.
+- Defer fast checkout work that depends on repository-specific build or artifact reuse. Builds and their outputs remain the repository's responsibility.
 
 ### Open questions
 
 - Whether a workspace should own a default checkout, or always derive it from its first repository item. Repositories now hold several checkouts and review in their primary one; a workspace might instead choose its checkout per repository item.
-- Whether sessions without a repository (chat-only) belong in workspaces.
-- Whether workspaces sync across machines. If they do, the catalog needs stable remote identities and must not persist local paths in shared data.
-- Whether a fork checkout should also record its `origin` fork as a second repository, for PRs opened from the fork.
+- Whether to use app-managed bare Git repositories with linked worktrees under a standard location. This is separate from build artifact reuse.
