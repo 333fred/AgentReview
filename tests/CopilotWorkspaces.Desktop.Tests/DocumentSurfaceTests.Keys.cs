@@ -21,6 +21,7 @@ public sealed partial class DocumentSurfaceTests
         Assert.AreEqual("<Space>", VimKeys.From(Key.Space, KeyModifiers.None, " "));
         Assert.AreEqual("G", VimKeys.From(Key.G, KeyModifiers.Shift, null));
         Assert.IsNull(VimKeys.From(Key.LeftShift, KeyModifiers.Shift, null));
+        Assert.IsNull(VimKeys.From(Key.Down, KeyModifiers.Meta, null), "Meta chords stay with the system.");
         CollectionAssert.AreEqual(new[] { "<C-S-c>", "\\", "c", "a", "<Space>" }, VimKeys.Parse("<c-s-C>\\ca ").ToArray());
     }
 
@@ -32,6 +33,7 @@ public sealed partial class DocumentSurfaceTests
         KeyMap.Map<Border>("test-inner", "\\t", "Inner refuses", (_, _) => false);
         KeyMap.Map<Border>("test-inner", "\\u", "Inner", (_, request) => runs.Add($"inner {request.Count}"));
         KeyMap.Map<Border>("test-inner", "x", "Typing", (_, _) => runs.Add("insert"), KeyMode.Insert);
+        KeyMap.Map<Button>("test-inner", "\\v", "Only for buttons", (_, _) => runs.Add("button"));
         var box = new TextBox();
         var inner = new Border { Focusable = true, Child = box };
         var outer = new Border { Child = inner };
@@ -50,12 +52,19 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsNotNull(hints);
             Assert.AreEqual("Git/review", KeyMap.GroupName(["\\"]));
             CollectionAssert.IsSubsetOf(new[] { "t", "u" }, hints.Items.Select(item => item.Keys).ToArray());
+            CollectionAssert.DoesNotContain(hints.Items.Select(item => item.Keys).ToArray(), "v", "Bindings for other element types aren't offered.");
             KeyInput.Send(inner, "t");
             Assert.IsNull(hints, "Completing a sequence hides its hints.");
             KeyInput.Send(inner, "3\\u");
             KeyInput.Send(inner, "<Esc>");
             KeyInput.Send(inner, "\\<Esc>\\u");
             CollectionAssert.AreEqual(new[] { "outer 1", "inner 3", "inner 1" }, runs, "A refused binding falls through to the outer context.");
+
+            KeyInput.Send(inner, "2\\");
+            box.Focus();
+            inner.Focus();
+            KeyInput.Send(inner, "u");
+            Assert.AreEqual(3, runs.Count, "Moving focus abandons a pending count and sequence.");
 
             runs.Clear();
             KeyInput.Send(box, "\\ux");

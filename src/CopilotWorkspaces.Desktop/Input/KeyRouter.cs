@@ -39,6 +39,10 @@ internal sealed class KeyRouter
         _timer = new DispatcherTimer { Interval = Timeout };
         _timer.Tick += (_, _) => TimedOut();
         top.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
+        // A sequence or count belongs to the element it was typed in; moving focus abandons it.
+        top.AddHandler(InputElement.GotFocusEvent, (_, _) => Reset(), RoutingStrategies.Bubble, handledEventsToo: true);
+        if (top is Window window)
+            window.Deactivated += (_, _) => Reset();
     }
 
     public TopLevel Top { get; }
@@ -77,6 +81,11 @@ internal sealed class KeyRouter
 
         _lastEvent = args;
         var source = args.Source as Visual ?? Top;
+        // Focused buttons keep their native Enter and Space activation.
+        if (key is "<CR>" or "<Space>" && _pending.Count == 0 && _count == 0
+            && (source as Control)?.FindAncestorOfType<Button>(includeSelf: true) is not null)
+            return;
+
         var mode = IsTextEntry(source) ? KeyMode.Insert : KeyMode.Normal;
         if (mode == KeyMode.Insert && IsPending)
             Reset();
@@ -239,7 +248,8 @@ internal sealed class KeyRouter
         {
             foreach (var binding in bindings)
             {
-                if (binding.Context == context && binding.Mode == mode && binding.Keys.Count >= sequence.Count
+                if (binding.Context == context && binding.Mode == mode && binding.TargetType.IsInstanceOfType(target)
+                    && binding.Keys.Count >= sequence.Count
                     && binding.Keys.Take(sequence.Count).SequenceEqual(sequence))
                     result.Add((binding, target));
             }

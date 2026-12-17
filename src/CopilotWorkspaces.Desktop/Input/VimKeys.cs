@@ -20,6 +20,10 @@ internal static class VimKeys
             or Key.LWin or Key.RWin or Key.None or Key.ImeProcessed or Key.DeadCharProcessed)
             return null;
 
+        // Meta chords belong to the system and the app's native shortcuts, not to Vim bindings.
+        if (modifiers.HasFlag(KeyModifiers.Meta))
+            return null;
+
         var printable = symbol is { Length: > 0 } && !char.IsControl(symbol, 0) ? symbol : null;
         // AltGr reports Ctrl+Alt; the character it produced is the key the user meant.
         if (printable is not null && modifiers.HasFlag(KeyModifiers.Control) && modifiers.HasFlag(KeyModifiers.Alt))

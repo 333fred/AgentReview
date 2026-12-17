@@ -15,8 +15,9 @@ internal readonly record struct KeyRequest(Avalonia.Controls.Control Target, int
 
 /// <param name="Context">The <see cref="KeyRouter.ContextProperty"/> name the binding applies in.</param>
 /// <param name="Run">Runs the command; false means it doesn't apply here, and outer contexts are tried.</param>
+/// <param name="TargetType">The element type the binding runs against; other elements with the context don't see it.</param>
 internal sealed record KeyBinding(string Context, KeyMode Mode, IReadOnlyList<string> Keys, string Description,
-    Func<KeyRequest, bool> Run);
+    Type TargetType, Func<KeyRequest, bool> Run);
 
 /// <summary>One entry in a which-key list.</summary>
 internal sealed record KeyHint(string Keys, string Description, bool IsGroup);
@@ -63,7 +64,7 @@ internal static class KeyMap
         KeyMode mode = KeyMode.Normal) where T : Avalonia.Controls.Control
     {
         var parsed = VimKeys.Parse(keys);
-        var binding = new KeyBinding(context, mode, parsed, description,
+        var binding = new KeyBinding(context, mode, parsed, description, typeof(T),
             request => request.Target is T target && run(target, request));
         lock (s_gate)
         {

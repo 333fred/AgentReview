@@ -10,9 +10,7 @@ public sealed partial class ReviewWindow
     static ReviewWindow()
     {
         KeyMap.Map<ListBox>("list", "j", "Next item", (list, request) => MoveList(list, request.Count));
-        KeyMap.Map<ListBox>("list", "<Down>", "Next item", (list, request) => MoveList(list, request.Count));
         KeyMap.Map<ListBox>("list", "k", "Previous item", (list, request) => MoveList(list, -request.Count));
-        KeyMap.Map<ListBox>("list", "<Up>", "Previous item", (list, request) => MoveList(list, -request.Count));
         KeyMap.Map<ListBox>("list", "gg", "First item", (list, _) => SelectListIndex(list, 0));
         KeyMap.Map<ListBox>("list", "G", "Last item", (list, _) => SelectListIndex(list, list.ItemCount - 1));
 
@@ -29,7 +27,7 @@ public sealed partial class ReviewWindow
         KeyMap.Map<ListBox>("review-files", "\\rm", "Mark file viewed", (_, request) => WindowOf(request)?.ToggleViewedFromKey() ?? false);
 
         KeyMap.Map<Control>("diff", "\\ca", "Add comment", (_, request) => WindowOf(request)?.StartNewCommentFromKey() ?? false);
-        KeyMap.Map<Control>("diff", "\\rm", "Mark file viewed", (_, request) => WindowOf(request)?.ToggleViewedFromKey() ?? false);
+        KeyMap.Map<Control>("diff", "\\rm", "Mark file viewed", (_, request) => WindowOf(request) is { } window && window.ToggleViewed(window._shownReview?.ActivePage));
 
         foreach (var mode in (KeyMode[])[KeyMode.Normal, KeyMode.Insert])
         {
@@ -266,12 +264,14 @@ public sealed partial class ReviewWindow
                 break;
             default:
                 if (Prototype.IsVisible)
+                {
                     Prototype.FocusDocument();
-                else if (IssuePane.IsVisible)
-                    IssuePane.Focus(NavigationMethod.Directional);
-                else
-                    (_showingChat ? Chat : Diff).Focus();
-                break;
+                    return true;
+                }
+
+                Control target = IssuePane.IsVisible ? IssuePane : _showingChat ? Chat : ReviewOverview.IsVisible ? ReviewOverview : Diff;
+                target.Focusable = true;
+                return target.Focus(NavigationMethod.Directional);
         }
 
         return true;
