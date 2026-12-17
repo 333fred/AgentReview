@@ -516,7 +516,11 @@ public sealed partial class ReviewWindow : Window
         if (_shownReview == document && document.Current == set
             && document.ActivePage.Blocks.Any(expanded.ContainsKey))
         {
+            // Whole files have other rows, so a cursor still on the first change moves to it in the expanded file.
+            var atFirstChange = Diff.FirstChange() is { } first && first == Diff.CursorPosition;
             Diff.SetBlocks(document.ActivePage.Blocks);
+            if (atFirstChange)
+                Diff.FocusFirstChange();
             _ = AttachEditableFileAsync(document, document.ActivePage);
         }
 
@@ -721,6 +725,7 @@ public sealed partial class ReviewWindow : Window
             }
 
             Diff.SetBlocks(blocks);
+            Diff.FocusFirstChange();
             _ = AttachEditableFileAsync(document, document.ActivePage);
             HighlightSemantically(document);
         }

@@ -1301,6 +1301,38 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         return true;
     }
 
+    /// <summary>The first row of the first run of changed lines, or null when the shown diffs change nothing.</summary>
+    internal (int Block, int Row)? FirstChange()
+    {
+        for (var block = 0; block < _blocks.Count; block++)
+        {
+            if (_blocks[block] is not DiffBlock { IsCollapsed: false })
+                continue;
+            for (var row = 0; row <= LastRow(block); row++)
+            {
+                if (IsChangeStart(new(block, row)))
+                    return (block, row);
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Puts the cursor on the first change, scrolled to show a few lines of context above it.</summary>
+    internal void FocusFirstChange()
+    {
+        if (FirstChange() is not { } change)
+            return;
+
+        _cursor = _anchor = new(change.Block, change.Row);
+        _cursorColumn = _anchorColumn = 0;
+        _selectionMode = SelectionMode.None;
+        _showKeyboardCursor = true;
+        SurfaceMoved();
+        Offset = new(Offset.X, RowExtent(change.Block, change.Row).Top - ScrollOffLines * LineHeight);
+        InvalidateVisual();
+    }
+
     private bool IsChangeStart(Position position)
     {
         if (_blocks[position.Block] is not DiffBlock { IsCollapsed: false } diff)

@@ -126,6 +126,29 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task OpeningAFileForReviewFocusesItsFirstChange() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var lines = Enumerable.Range(1, 120)
+            .Select(n => new ProjectedDiffLine($"{n}", $"{n}", n, n, n is 60 or 61 ? DiffKind.Added : DiffKind.Context,
+                n is 60 or 61 ? DiffKind.Added : DiffKind.Context))
+            .ToArray();
+        var diff = new DiffBlock("f.cs", lines);
+        surface.SetBlocks([diff]);
+        var window = Show(surface);
+        try
+        {
+            surface.FocusFirstChange();
+            Assert.AreEqual((0, 59), surface.CursorPosition);
+            Assert.AreEqual(surface.RowExtent(0, 59).Top - 5 * 21, surface.Offset.Y, 0.5, "A few lines of context show above it.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task DocumentKeysTakeCountsAndJumpBetweenChanges() => s_session.Dispatch(() =>
     {
         var surface = new DocumentSurface();
