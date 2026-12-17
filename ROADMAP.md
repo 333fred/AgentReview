@@ -140,6 +140,7 @@ Bindings follow the user's Neovim configuration:
 - [x] Command line: `;`/`:` with `:w`, `:q`, `:noh`, `:s`, `:g`, and a few `:set` options. Document the supported regex subset.
 - [x] Open the current file and line in Neovim as an escape hatch for edits the engine doesn't support yet.
 - [ ] Performance gate for every step: p99 time from keystroke to rendered frame under 4 ms on a 10k-line file and a 50k-line diff, with no steady-state allocation per motion, measured under NativeAOT.
+  - `tools/measure-editor.cs` measures headlessly. Key handling is under 0.4 ms at p99 for motions, typing, and undo on both documents, but allocates 3–18 KB per key, mostly in key routing. Headless frames take 7–13 ms, dominated by software compositing and the framebuffer copy, so the frame half of the gate still needs measuring in a real window under NativeAOT.
 - [ ] Revisit a Neovim-backed adapter for editable buffers only if dogfooding shows recurring editing gaps the engine can't close cheaply. Measure the interactive path first: `nvim_input` through the buffer event, with conversion and rope updates, under UI load.
 
 ### Phase 6: proposed, not started

@@ -4,6 +4,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Media;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Core.Editing;
+using CopilotWorkspaces.Core.Text;
 using CopilotWorkspaces.Desktop.Input;
 
 namespace CopilotWorkspaces.Desktop.Editor;
@@ -548,17 +549,23 @@ public sealed partial class DocumentSurface : IKeySink
     }
 
     /// <summary>Applies an engine edit to the editable file, keeping the buffer's lines and the surface's extent current.</summary>
-    private void EditCode(Action<VimDocumentBuffer> edit, int firstLine = 0, int lines = -1)
+    private void EditCode(Action<VimDocumentBuffer> edit)
     {
         var code = EditableCode ?? throw new InvalidOperationException("The document is read-only.");
-        if (_editBuffer?.Document != code.Document)
-            _editBuffer = new VimDocumentBuffer(code.Document);
-        edit(_editBuffer);
-
         var document = code.Document;
-        var last = lines < 0 ? document.LineCount - 1 : Math.Min(document.LineCount - 1, firstLine + lines);
-        for (var line = Math.Max(0, lines < 0 ? 0 : firstLine); line <= last; line++)
-            code.MaximumColumns = Math.Max(code.MaximumColumns, document.GetLineByNumber(line + 1).Length);
+        if (_editBuffer?.Document != document)
+            _editBuffer = new VimDocumentBuffer(document);
+        // Widen the horizontal extent for the lines each edit (or undo step) touches, without scanning the file.
+        document.Changed += Widen;
+        try
+        {
+            edit(_editBuffer);
+        }
+        finally
+        {
+            document.Changed -= Widen;
+        }
+
         // The engine is mid-command, so only the line map is rebuilt; resetting the engine would drop its mode.
         _linesStale = true;
         // Row layouts are cached by row number, which an edit shifts.
@@ -567,6 +574,14 @@ public sealed partial class DocumentSurface : IKeySink
         _lineLayouts.Clear();
         RebuildHeights();
         CodeEdited?.Invoke(code);
+
+        void Widen(DocumentEdit change)
+        {
+            var first = document.GetLineByOffset(Math.Min(change.Offset, document.TextLength)).Number;
+            var last = Math.Min(document.LineCount, first + change.InsertedText.Count(c => c == '\n'));
+            for (var line = first; line <= last; line++)
+                code.MaximumColumns = Math.Max(code.MaximumColumns, document.GetLineByNumber(line).Length);
+        }
     }
 
     private sealed class SurfaceBuffer(DocumentSurface owner) : IVimBuffer
@@ -586,7 +601,7 @@ public sealed partial class DocumentSurface : IKeySink
         public bool IsReadOnly => owner.EditableCode is null;
 
         public void Replace(VimPosition start, VimPosition end, string text) =>
-            owner.EditCode(buffer => buffer.Replace(start, end, text), start.Line, text.Count(c => c == '\n'));
+            owner.EditCode(buffer => buffer.Replace(start, end, text));
 
         public IDisposable BeginChange(VimPosition caret) =>
             owner.EditableCode is { } code ? Editable(code).BeginChange(caret) : new Empty();
