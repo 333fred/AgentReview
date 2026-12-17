@@ -101,7 +101,7 @@ internal static class CommandRunner
             var detail = (await stderr.ConfigureAwait(false)).Trim();
             throw new CommandException(detail.Length == 0
                 ? $"{executable} exited with code {process.ExitCode}."
-                : $"{executable}: {detail}");
+                : detail.StartsWith($"{executable}: ", StringComparison.Ordinal) ? detail : $"{executable}: {detail}");
         }
 
         return await stdout.ConfigureAwait(false);

@@ -70,7 +70,7 @@ public sealed record DiffRow(string Text, DiffKind Kind)
     public bool IsHeader => Kind == DiffKind.Header;
 }
 
-public sealed class ReviewService(RunCommand run)
+public sealed partial class ReviewService(RunCommand run)
 {
     public ReviewService() : this(CommandRunner.RunAsync)
     {
@@ -186,7 +186,7 @@ public sealed class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(directory, repository,
             ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"],
+                "id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"],
             cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
@@ -271,7 +271,7 @@ public sealed class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
+                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -455,7 +455,8 @@ internal sealed record PullRequestDetails(
     [property: JsonPropertyName("reviewDecision")] string? ReviewDecision,
     [property: JsonPropertyName("statusCheckRollup")] GitHubCheck[]? Checks,
     [property: JsonPropertyName("commits")] GitHubCommit[]? Commits = null,
-    [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? LinkedIssues = null);
+    [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? LinkedIssues = null,
+    [property: JsonPropertyName("id")] string? Id = null);
 
 internal sealed record GitHubCommit(
     [property: JsonPropertyName("oid")] string Oid,
@@ -474,14 +475,17 @@ internal sealed record GitHubComment(
     [property: JsonPropertyName("isMinimized")] bool IsMinimized,
     [property: JsonPropertyName("authorAssociation")] string? AuthorAssociation = null,
     [property: JsonPropertyName("includesCreatedEdit")] bool Edited = false,
-    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null);
+    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null,
+    [property: JsonPropertyName("id")] string? Id = null,
+    [property: JsonPropertyName("viewerDidAuthor")] bool ViewerDidAuthor = false);
 
 internal sealed record GitHubReview(
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("state")] string State,
     [property: JsonPropertyName("body")] string Body,
     [property: JsonPropertyName("submittedAt")] DateTimeOffset? SubmittedAt,
-    [property: JsonPropertyName("commit")] GitHubReviewCommit? Commit = null);
+    [property: JsonPropertyName("commit")] GitHubReviewCommit? Commit = null,
+    [property: JsonPropertyName("id")] string? Id = null);
 
 internal sealed record GitHubReviewCommit([property: JsonPropertyName("oid")] string? Oid);
 
@@ -527,7 +531,8 @@ internal sealed record GitHubIssue(
     [property: JsonPropertyName("closedAt")] DateTimeOffset? ClosedAt = null,
     [property: JsonPropertyName("assignees")] GitHubAuthor[]? Assignees = null,
     [property: JsonPropertyName("milestone")] GitHubMilestone? Milestone = null,
-    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null);
+    [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null,
+    [property: JsonPropertyName("id")] string? Id = null);
 
 internal sealed record GitHubMilestone([property: JsonPropertyName("title")] string? Title);
 internal sealed record GitHubReaction(

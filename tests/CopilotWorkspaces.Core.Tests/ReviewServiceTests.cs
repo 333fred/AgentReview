@@ -214,6 +214,75 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task ReviewThreadOutsideTheDiffFailsInsteadOfSucceedingSilently()
+    {
+        string? body = null;
+        IReadOnlyList<string>? arguments = null;
+        var service = new ReviewService((_, _, args, _) =>
+        {
+            arguments = args;
+            var file = args[args.ToList().FindIndex(arg => arg.StartsWith("body=@", StringComparison.Ordinal))]["body=@".Length..];
+            body = File.ReadAllText(file);
+            // GitHub's response when the line is outside every hunk: no thread, and no error.
+            return Task.FromResult("""{"data":{"addPullRequestReviewThread":{"thread":null}}}""");
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() => service.AddReviewThreadAsync("checkout",
+            "github.com/org/main", "PRR_1", new("src/a.cs", 20, 18), "Line \"20\"\n@mention", TestContext.CancellationToken));
+
+        StringAssert.Contains(error.Message, "line 20");
+        Assert.AreEqual("Line \"20\"\n@mention", body, "The body is passed verbatim through a file.");
+        CollectionAssert.IsSubsetOf(new[] { "review=PRR_1", "path=src/a.cs", "line=20", "start=18" }, arguments!.ToArray());
+        Assert.IsTrue(arguments!.Single(arg => arg.StartsWith("query=", StringComparison.Ordinal))
+            .Contains("startSide: RIGHT", StringComparison.Ordinal));
+        Assert.IsFalse(Directory.EnumerateFiles(Path.GetTempPath(), "copilotui-body-*").Any(path =>
+            path.EndsWith(Path.GetFileName(arguments!.Single(arg => arg.StartsWith("body=@", StringComparison.Ordinal))), StringComparison.Ordinal)),
+            "The body file is removed.");
+    }
+
+    [TestMethod]
+    public async Task RepliesJoinThePendingReviewAndReactionsKeepViewerState()
+    {
+        var queries = new List<IReadOnlyList<string>>();
+        var service = new ReviewService((_, _, args, _) =>
+        {
+            queries.Add(args);
+            var query = args.Single(arg => arg.StartsWith("query=", StringComparison.Ordinal));
+            return Task.FromResult(query switch
+            {
+                _ when query.Contains("addPullRequestReviewThreadReply", StringComparison.Ordinal) =>
+                    """{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"PRRC_9"}}}}""",
+                _ when query.Contains("reviews(states: PENDING", StringComparison.Ordinal) =>
+                    """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"id":"PRR_other","viewerDidAuthor":false,"comments":{"totalCount":4}},{"id":"PRR_mine","viewerDidAuthor":true,"comments":{"totalCount":2}}]}}}}}""",
+                _ => """{"data":{"nodes":[{"id":"IC_1","reactionGroups":[{"content":"HEART","viewerHasReacted":true,"reactors":{"totalCount":3}}]},{}]}}""",
+            });
+        });
+        var token = TestContext.CancellationToken;
+
+        Assert.AreEqual(new PendingReview("PRR_mine", 2), await service.LoadPendingReviewAsync("checkout", "github.com/org/main", 5, token));
+        await service.ReplyAsync("checkout", "github.com/org/main", "PRRT_1", "PRR_mine", "Agreed.", token);
+        await service.ReplyAsync("checkout", "github.com/org/main", "PRRT_1", null, "Agreed.", token);
+        var reactions = await service.LoadReactionsAsync("checkout", "github.com/org/main", ["IC_1", "IC_1", "IC_2"], token);
+
+        CollectionAssert.Contains(queries[1].ToArray(), "review=PRR_mine");
+        Assert.IsFalse(queries[2].Any(arg => arg.StartsWith("review=", StringComparison.Ordinal)));
+        CollectionAssert.AreEqual(new[] { "ids[]=IC_1", "ids[]=IC_2" }, queries[3].Where(arg => arg.StartsWith("ids[]=", StringComparison.Ordinal)).ToArray());
+        Assert.AreEqual(new ReactionState("HEART", 3, true), reactions["IC_1"].Single());
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() =>
+            service.SetReactionAsync("checkout", "github.com/org/main", "IC_1", "BOGUS", true, token));
+    }
+
+    [TestMethod]
+    public void LineCommentsStayWithinThreeLinesOfAChange()
+    {
+        bool[] changed = [false, false, false, false, false, true, false, false, false, false, false];
+        Assert.IsFalse(ReviewService.IsInHunk(changed, 1));
+        Assert.IsTrue(ReviewService.IsInHunk(changed, 2));
+        Assert.IsTrue(ReviewService.IsInHunk(changed, 8));
+        Assert.IsFalse(ReviewService.IsInHunk(changed, 9));
+    }
+
+    [TestMethod]
     public async Task EmptyDiffHasNoRows()
     {
         var service = new ReviewService((_, _, _, _) => Task.FromResult(""));

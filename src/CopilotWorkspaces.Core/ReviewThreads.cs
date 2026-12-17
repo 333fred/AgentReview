@@ -4,14 +4,26 @@ using System.Text.Json.Serialization;
 
 namespace CopilotWorkspaces.Core;
 
-public sealed record ReviewThreadComment(long Id, string Author, string Body, DateTimeOffset CreatedAt);
+public sealed record ReviewThreadComment(long Id, string Author, string Body, DateTimeOffset CreatedAt)
+{
+    public string? NodeId { get; init; }
+    public bool ViewerDidAuthor { get; init; }
+
+    /// <summary>Whether the comment belongs to the viewer's unsubmitted review.</summary>
+    public bool IsPending { get; init; }
+}
 
 /// <summary>
 /// A review thread anchored to a file. <see cref="Line"/> is null for file-level threads and for threads whose line
 /// no longer exists at the PR head; <see cref="OriginalLine"/> still locates those in the commit they were written on.
 /// </summary>
 public sealed record ReviewThread(string Id, string Path, bool IsResolved, bool IsOutdated, bool IsFileLevel,
-    bool IsLeftSide, int? StartLine, int? Line, int? OriginalLine, IReadOnlyList<ReviewThreadComment> Comments);
+    bool IsLeftSide, int? StartLine, int? Line, int? OriginalLine, IReadOnlyList<ReviewThreadComment> Comments)
+{
+    public bool ViewerCanReply { get; init; }
+    public bool ViewerCanResolve { get; init; }
+    public bool ViewerCanUnresolve { get; init; }
+}
 
 public static class ReviewThreads
 {
@@ -22,8 +34,8 @@ public static class ReviewThreads
               reviewThreads(first: 100, after: $after) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
-                  id path isResolved isOutdated subjectType diffSide startLine line originalLine
-                  comments(first: 100) { nodes { databaseId author { login } body createdAt } }
+                  id path isResolved isOutdated subjectType diffSide startLine line originalLine viewerCanReply viewerCanResolve viewerCanUnresolve
+                  comments(first: 100) { nodes { id databaseId author { login } body createdAt viewerDidAuthor state } }
                 }
               }
             }
@@ -55,7 +67,17 @@ public static class ReviewThreads
                 node.Id, node.Path, node.IsResolved, node.IsOutdated, node.SubjectType == "FILE",
                 node.DiffSide == "LEFT", node.StartLine, node.Line, node.OriginalLine,
                 (node.Comments?.Nodes ?? []).Select(comment => new ReviewThreadComment(comment.DatabaseId,
-                    comment.Author?.Login ?? "[deleted]", comment.Body, comment.CreatedAt)).ToArray())));
+                    comment.Author?.Login ?? "[deleted]", comment.Body, comment.CreatedAt)
+                {
+                    NodeId = comment.Id,
+                    ViewerDidAuthor = comment.ViewerDidAuthor,
+                    IsPending = comment.State == "PENDING",
+                }).ToArray())
+            {
+                ViewerCanReply = node.ViewerCanReply,
+                ViewerCanResolve = node.ViewerCanResolve,
+                ViewerCanUnresolve = node.ViewerCanUnresolve,
+            }));
             after = page.PageInfo is { HasNextPage: true, EndCursor: { } cursor } ? cursor : null;
         }
         while (after is not null);
@@ -90,7 +112,10 @@ internal sealed record ThreadNode(
     [property: JsonPropertyName("startLine")] int? StartLine,
     [property: JsonPropertyName("line")] int? Line,
     [property: JsonPropertyName("originalLine")] int? OriginalLine,
-    [property: JsonPropertyName("comments")] ThreadComments? Comments);
+    [property: JsonPropertyName("comments")] ThreadComments? Comments,
+    [property: JsonPropertyName("viewerCanReply")] bool ViewerCanReply = false,
+    [property: JsonPropertyName("viewerCanResolve")] bool ViewerCanResolve = false,
+    [property: JsonPropertyName("viewerCanUnresolve")] bool ViewerCanUnresolve = false);
 
 internal sealed record ThreadComments([property: JsonPropertyName("nodes")] ThreadComment[]? Nodes);
 
@@ -98,7 +123,10 @@ internal sealed record ThreadComment(
     [property: JsonPropertyName("databaseId")] long DatabaseId,
     [property: JsonPropertyName("author")] GitHubAuthor? Author,
     [property: JsonPropertyName("body")] string Body,
-    [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt);
+    [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt,
+    [property: JsonPropertyName("id")] string? Id = null,
+    [property: JsonPropertyName("viewerDidAuthor")] bool ViewerDidAuthor = false,
+    [property: JsonPropertyName("state")] string? State = null);
 
 [JsonSerializable(typeof(ThreadResponse))]
 internal sealed partial class ReviewThreadJsonContext : JsonSerializerContext;
