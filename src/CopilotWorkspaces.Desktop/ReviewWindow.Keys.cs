@@ -25,6 +25,9 @@ public sealed partial class ReviewWindow
         KeyMap.Map<ListBox>("review-files", "za", "Toggle directory", (_, request) => WindowOf(request)?.ToggleReviewDirectory() ?? false);
         KeyMap.Map<ListBox>("review-files", "<Space>", "Toggle directory", (_, request) => WindowOf(request)?.ToggleReviewDirectory() ?? false);
         KeyMap.Map<ListBox>("review-files", "\\rm", "Mark file viewed", (_, request) => WindowOf(request)?.ToggleViewedFromKey() ?? false);
+        // The file list has no changes of its own, so the change keys go to the diff, where its cursor already is.
+        KeyMap.Map<ListBox>("review-files", "\\j", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
+        KeyMap.Map<ListBox>("review-files", "\\k", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
 
         KeyMap.Map<Control>("diff", "\\ca", "Add comment", (_, request) => WindowOf(request)?.StartNewCommentFromKey() ?? false);
         KeyMap.Map<Control>("diff", "\\rm", "Mark file viewed", (_, request) => WindowOf(request) is { } window && window.ToggleViewed(window._shownReview?.ActivePage));
