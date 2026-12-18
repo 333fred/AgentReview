@@ -114,6 +114,13 @@ internal static partial class SyntaxHighlighting
         }
     }
 
+    /// <summary>Highlights C# and Visual Basic with Roslyn, and everything else with Tree-sitter.</summary>
+    public static Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> HighlightAsync(
+        string path, string text, CancellationToken cancellationToken) =>
+        RoslynHighlighting.Supports(path)
+            ? Task.FromResult(RoslynHighlighting.Highlight(path, text, cancellationToken))
+            : TreeSitterAsync(path, text, cancellationToken);
+
     public static async Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> TreeSitterAsync(
         string path, string text, CancellationToken cancellationToken)
     {

@@ -19,6 +19,12 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
         string? notice = null;
         foreach (var fence in fences)
         {
+            if (RoslynHighlighting.Supports(fence.Path))
+            {
+                fence.Apply(RoslynHighlighting.Highlight(fence.Path, fence.Source, token));
+                continue;
+            }
+
             if (unavailable.Contains(fence.Path))
                 continue;
             try
@@ -29,12 +35,18 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
-                return "Some code fences are plain text because syntax highlighting timed out.";
+                notice = "Some code fences are plain text because syntax highlighting timed out.";
+                unavailable.UnionWith(fences.Select(other => other.Path));
             }
             catch (CommandException error)
             {
                 if (error.InnerException is System.ComponentModel.Win32Exception)
-                    return "Tree-sitter is unavailable; code fences are shown as plain text.";
+                {
+                    notice = "Tree-sitter is unavailable; code fences other than C# and Visual Basic are plain text.";
+                    unavailable.UnionWith(fences.Select(other => other.Path));
+                    continue;
+                }
+
                 unavailable.Add(fence.Path);
                 notice = "Some code fences are plain text because Tree-sitter could not highlight their language.";
             }
@@ -49,6 +61,7 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
     internal static string? PathFor(string? language) => language?.ToLowerInvariant() switch
     {
         "c#" or "cs" or "csharp" or "c-sharp" => "snippet.cs",
+        "vb" or "vbnet" or "vb.net" or "visualbasic" => "snippet.vb",
         "js" or "javascript" => "snippet.js",
         "ts" or "typescript" => "snippet.ts",
         "py" or "python" => "snippet.py",

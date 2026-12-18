@@ -68,11 +68,11 @@ internal static class ReviewDiffHighlighting
                     var lines = source.Split('\n');
                     if (source.Length > WorkspaceFiles.MaximumFileBytes || source.Contains('\0'))
                     {
-                        notices.Add($"A file exceeds the {server.Name} highlighting limit; using Tree-sitter for its lines.");
+                        notices.Add($"A file exceeds the {server.Name} highlighting limit; using syntax highlighting for its lines.");
                     }
                     else if (!rows.All(row => row.Number is > 0 && row.Number <= lines.Length && lines[row.Number.Value - 1] == row.Text))
                     {
-                        notices.Add($"The diff does not match the local source; using Tree-sitter for {Path.GetFileName(path)}.");
+                        notices.Add($"The diff does not match the local source; using syntax highlighting for {Path.GetFileName(path)}.");
                     }
                     else
                     {
@@ -81,21 +81,21 @@ internal static class ReviewDiffHighlighting
                             .ConfigureAwait(false);
                         if (semantic is null)
                         {
-                            notices.Add($"{Path.GetFileName(path)} is open with other text; using Tree-sitter for this version.");
+                            notices.Add($"{Path.GetFileName(path)} is open with other text; using syntax highlighting for this version.");
                         }
                         else
                         {
                             var projected = Project(rows.Select(row => (row.Index, row.Number!.Value - 1, row.Text)), semantic);
                             if (projected.Count > 0)
                                 return projected;
-                            notices.Add($"{server.Name} returned no semantic tokens; using Tree-sitter where available.");
+                            notices.Add($"{server.Name} returned no semantic tokens; using syntax highlighting where available.");
                         }
                     }
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
                     semanticUnavailable = true;
-                    notices.Add($"{server.Name} highlighting timed out; using Tree-sitter where available.");
+                    notices.Add($"{server.Name} highlighting timed out; using syntax highlighting where available.");
                 }
                 catch (Exception error) when (error is CommandException or IOException or JsonException or InvalidDataException
                     or UnauthorizedAccessException)
@@ -103,6 +103,25 @@ internal static class ReviewDiffHighlighting
                     semanticUnavailable = true;
                     notices.Add($"{server.Name} highlighting unavailable: {FirstLine(error.Message)}");
                 }
+            }
+
+            if (RoslynHighlighting.Supports(path))
+            {
+                // Each run of adjacent lines parses alone, so a string or #if left open where a hunk ends can't color the next.
+                var highlighted = new Dictionary<int, List<SyntaxSpan>>();
+                for (var first = 0; first < rows.Length;)
+                {
+                    var end = first + 1;
+                    while (end < rows.Length && rows[end].Number == rows[end - 1].Number + 1)
+                        end++;
+                    var run = rows[first..end];
+                    var spans = RoslynHighlighting.Highlight(path, string.Join('\n', run.Select(row => row.Text)), token);
+                    foreach (var (row, spansOfRow) in Project(run.Select((row, line) => (row.Index, line, row.Text)), spans))
+                        highlighted[row] = spansOfRow;
+                    first = end;
+                }
+
+                return highlighted;
             }
 
             if (treeSitterUnavailable || unsupported.Contains(languageKey))
