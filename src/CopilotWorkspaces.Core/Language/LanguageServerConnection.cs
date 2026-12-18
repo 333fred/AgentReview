@@ -262,8 +262,7 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
             case "window/workDoneProgress/create" or "window/showMessageRequest" or "window/showDocument":
                 response["result"] = null;
                 break;
-            case "workspace/semanticTokens/refresh" or "workspace/diagnostic/refresh" or "workspace/inlayHint/refresh"
-                or "workspace/codeLens/refresh":
+            case "workspace/semanticTokens/refresh" or "workspace/diagnostic/refresh" or "workspace/inlayHint/refresh":
                 response["result"] = null;
                 Notification?.Invoke(method, default);
                 break;

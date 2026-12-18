@@ -9,17 +9,15 @@ using CopilotWorkspaces.Desktop.Input;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
-/// The rest of a language server's services in a trusted checkout: code lenses and inlay hints shown in the file,
-/// call and type hierarchies, formatting, and snippet completions with tabstops.
+/// The rest of a language server's services in a trusted checkout: inlay hints, call and type hierarchies,
+/// formatting, and snippet completions with tabstops.
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private const string LensLayer = "lenses";
     private const string SnippetLayer = "snippet";
 
     private readonly HashSet<CodeBlock> _annotationsDue = [];
     private readonly Dictionary<CodeBlock, CancellationTokenSource> _annotationRequests = [];
-    private readonly Dictionary<CodeBlock, Lenses> _lenses = [];
     private readonly Dictionary<CodeBlock, Action<DocumentEdit>> _annotationTrackers = [];
     private DispatcherTimer? _annotationsTimer;
     private CancellationTokenSource? _typeFormatting;
@@ -33,7 +31,6 @@ public sealed partial class ReviewWindow
         void Map(string keys, string description, Func<ReviewWindow, bool> run) =>
             KeyMap.Map<Avalonia.Controls.Control>("code", keys, description, (_, request) => WindowOf(request) is { } window && run(window));
 
-        Map(",cc", "Run code lens", window => window.RunCodeLens());
         Map(",cf", "Format document", window => window.FormatDocument());
         Map("<S-A-f>", "Format document", window => window.FormatDocument());
         Map(",ci", "Incoming calls", window => window.ShowHierarchy(calls: true, up: true));
@@ -43,19 +40,20 @@ public sealed partial class ReviewWindow
         Map(",ch", "Toggle inlay hints", window => window.ToggleInlayHints());
     }
 
-    // ---- Code lenses and inlay hints ----
-
-    /// <summary>A file's code lenses, moved with edits since the revision the server sent them for.</summary>
-    private sealed record Lenses(long Revision, IReadOnlyList<CodeLensInfo> Items);
+    // ---- Inlay hints ----
 
     private void AnnotateSoon(CodeBlock buffer)
     {
+        if (!_showInlayHints)
+            return;
         _annotationsDue.Add(buffer);
         Restart(ref _annotationsTimer, 700, AnnotateDue);
     }
 
     private void AnnotateShown()
     {
+        if (!_showInlayHints)
+            return;
         foreach (var buffer in ShownBuffers())
             _annotationsDue.Add(buffer);
         AnnotateDue();
@@ -65,9 +63,11 @@ public sealed partial class ReviewWindow
     {
         var due = _annotationsDue.ToList();
         _annotationsDue.Clear();
+        if (!_showInlayHints)
+            return;
         foreach (var buffer in due)
         {
-            // Lenses and hints draw in files' own views, not in diffs.
+            // Hints draw in files' own views, not in diffs.
             if (buffer.File is not { } file || !_languages.IsTrusted(file.Root) || LanguageServerDefinition.For(file.FullPath) is null
                 || !EditorSurfaces.Any(surface => surface.Blocks.Contains(buffer)))
                 continue;
@@ -75,7 +75,6 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>Asks for a file's code lenses, and its inlay hints when they're shown, replacing what it showed.</summary>
     private async Task AnnotateAsync(CodeBlock buffer, string root, string full)
     {
         if (_annotationRequests.Remove(buffer, out var previous))
@@ -88,39 +87,17 @@ public sealed partial class ReviewWindow
             if (await _languages.WorkspaceAsync(root, full, token) is not { } workspace)
                 return;
             Bind(new(workspace, full, Loose: false));
-            // Before the projects load, every reference count would be zero.
-            if (!workspace.Ready.IsCompletedSuccessfully)
+            if (!_showInlayHints || !workspace.Ready.IsCompletedSuccessfully || !LanguageFeatures.Supports(workspace, "inlayHintProvider"))
                 return;
-            var revision = buffer.Document.Revision;
             var document = buffer.Document;
+            var revision = document.Revision;
             var last = document.GetLineByNumber(document.LineCount);
             var range = new TextRange(new(0, 0), new(document.LineCount - 1, last.Length));
             TrackAnnotations(buffer);
-            // Each shows as soon as it's answered, so slow reference counts don't hold up hints.
-            await Task.WhenAll(
-                _showInlayHints && LanguageFeatures.Supports(workspace, "inlayHintProvider")
-                    ? Publish(LanguageFeatures.InlayHintsAsync(workspace, full, range, token),
-                        hints => { if (_showInlayHints) ShowInlayHints(buffer, hints); })
-                    : Task.CompletedTask,
-                LanguageFeatures.Supports(workspace, "codeLensProvider")
-                    ? Publish(ResolvedLensesAsync(workspace, full, token), lenses => ShowLenses(buffer, new(revision, KeepTitles(buffer, lenses))))
-                    : Task.CompletedTask);
-
-            async Task Publish<T>(Task<T> answer, Action<T> show)
-            {
-                try
-                {
-                    var result = await answer;
-                    // An edit since asking marks the file due again, and that pass's answers are the ones to show.
-                    if (!token.IsCancellationRequested && buffer.Document.Revision == revision && !_closed)
-                        show(result);
-                }
-                catch (Exception error) when (error is OperationCanceledException or CommandException or IOException or JsonException
-                    or InvalidDataException or ObjectDisposedException)
-                {
-                    // The next edit or refresh asks again.
-                }
-            }
+            var hints = await LanguageFeatures.InlayHintsAsync(workspace, full, range, token);
+            // An edit since asking marks the file due again, and that pass's answer is the one to show.
+            if (_showInlayHints && !token.IsCancellationRequested && document.Revision == revision && !_closed)
+                ShowInlayHints(buffer, hints);
         }
         catch (Exception error) when (error is OperationCanceledException or CommandException or IOException or JsonException
             or InvalidDataException or ObjectDisposedException)
@@ -132,57 +109,6 @@ public sealed partial class ReviewWindow
             if (_annotationRequests.TryGetValue(buffer, out var current) && ReferenceEquals(current, request))
                 _annotationRequests.Remove(buffer);
         }
-    }
-
-    /// <summary>Resolves a file's lenses several at a time, since each counts references across the solution.</summary>
-    private static async Task<IReadOnlyList<CodeLensInfo>> ResolvedLensesAsync(LanguageWorkspace workspace, string full, CancellationToken token)
-    {
-        var lenses = await LanguageFeatures.CodeLensesAsync(workspace, full, token);
-        var resolved = lenses.ToArray();
-        using var gate = new SemaphoreSlim(8);
-        await Task.WhenAll(lenses.Select(async (lens, index) =>
-        {
-            await gate.WaitAsync(token);
-            try
-            {
-                resolved[index] = await LanguageFeatures.ResolveCodeLensAsync(workspace, lens, token);
-            }
-            catch (Exception error) when (error is CommandException or JsonException or InvalidDataException)
-            {
-                // It keeps the title it had, if any.
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }));
-        return resolved;
-    }
-
-    /// <summary>Lenses that couldn't be resolved keep the title they showed at the same place, rather than blinking out.</summary>
-    private IReadOnlyList<CodeLensInfo> KeepTitles(CodeBlock buffer, IReadOnlyList<CodeLensInfo> lenses)
-    {
-        if (!_lenses.TryGetValue(buffer, out var previous))
-            return lenses;
-        // Only the title: the old command may point at where the symbol was before an edit.
-        return [.. lenses.Select(lens => lens.Command is not null || lens.Title is not null ? lens
-            : previous.Items.FirstOrDefault(old => old.Range == lens.Range && old.Title is not null) is { } old ? lens with { Title = old.Title } : lens)];
-    }
-
-    private void ShowLenses(CodeBlock buffer, Lenses lenses)
-    {
-        _lenses[buffer] = lenses;
-        var lines = new Dictionary<int, List<LineDecoration>>();
-        foreach (var lens in lenses.Items)
-        {
-            if (lens.Title is not { Length: > 0 } title)
-                continue;
-            if (!lines.TryGetValue(lens.Range.Start.Line, out var list))
-                lines[lens.Range.Start.Line] = list = [];
-            list.Add(new(0, 0, DecorationKind.Lens, title));
-        }
-
-        SetDecorationsEverywhere(buffer, LensLayer, lines);
     }
 
     private void ShowInlayHints(CodeBlock buffer, IReadOnlyList<InlayHintInfo> hints)
@@ -197,7 +123,7 @@ public sealed partial class ReviewWindow
         SetInlaysEverywhere(buffer, lines);
     }
 
-    /// <summary>Moves a file's lenses and hints with its edits until the server's next answer replaces them.</summary>
+    /// <summary>Moves a file's inlay hints with its edits until the server's next answer replaces them.</summary>
     private void TrackAnnotations(CodeBlock buffer)
     {
         if (_annotationTrackers.ContainsKey(buffer))
@@ -216,13 +142,12 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Where an annotation on line <paramref name="at"/> goes after an edit starting on <paramref name="line"/> that
-    /// removed and added line breaks: null when the edit took its line, or changed it unless <paramref name="keepEdited"/>.
+    /// removed and added line breaks: null when the edit removed or changed its line.
     /// </summary>
     /// <param name="wholeLines">Whether the edit replaced whole lines starting at <paramref name="line"/>, leaving the rest intact.</param>
-    internal static int? MovedLine(int at, int line, int removed, int added, bool wholeLines, bool keepEdited) =>
+    internal static int? MovedLine(int at, int line, int removed, int added, bool wholeLines) =>
         at < line ? at
         : wholeLines ? at < line + removed ? null : at + added - removed
-        : at == line ? keepEdited ? at : null
         : at <= line + removed ? null
         : at + added - removed;
 
@@ -256,28 +181,12 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        int? Moved(int at, bool keepEdited) => MovedLine(at, line, removed, added, wholeLines, keepEdited);
-
-        if (_lenses.TryGetValue(buffer, out var lenses))
-        {
-            var moved = new List<CodeLensInfo>();
-            foreach (var lens in lenses.Items)
-            {
-                if (Moved(lens.Range.Start.Line, keepEdited: true) is not { } to)
-                    continue;
-                var delta = to - lens.Range.Start.Line;
-                moved.Add(lens with { Range = new(lens.Range.Start with { Line = to }, lens.Range.End with { Line = lens.Range.End.Line + delta }) });
-            }
-
-            ShowLenses(buffer, lenses with { Items = moved });
-        }
-
         if (InlaysOf(buffer) is { } hints)
         {
             var moved = new Dictionary<int, IReadOnlyList<Inlay>>();
             foreach (var (at, inlays) in hints)
             {
-                if (Moved(at, keepEdited: false) is { } to)
+                if (MovedLine(at, line, removed, added, wholeLines) is { } to)
                     moved[to] = inlays;
             }
 
@@ -301,98 +210,6 @@ public sealed partial class ReviewWindow
         }
 
         return true;
-    }
-
-    private bool RunCodeLens()
-    {
-        if (CodeTargetAtCaret() is not { Buffer: { } buffer } target)
-            return false;
-        if (target.Caret.Block is not CodeBlock)
-        {
-            Status.Text = "Code lenses show in files opened from the checkout.";
-            return true;
-        }
-
-        if (!LensesCurrent(buffer))
-            return true;
-        var revision = buffer.Document.Revision;
-        var lenses = _lenses.GetValueOrDefault(buffer)?.Items.Where(lens => lens.Range.Start.Line == target.Caret.Line && lens.Command is not null)
-            .ToList() ?? [];
-        if (lenses.Count == 0)
-        {
-            Status.Text = "No code lenses on this line.";
-            return true;
-        }
-
-        _ = RunCodeAsync("run the code lens", async token =>
-        {
-            var lens = lenses[0];
-            if (lenses.Count > 1)
-            {
-                if (await Prompt.SelectAsync("Code lenses", [.. lenses.Select(each => each.Title ?? "")], FocusRestorer()) is not { } choice)
-                    return;
-                lens = lenses[choice];
-            }
-
-            // These lenses were for the text when the key was pressed.
-            if (buffer.Document.Revision != revision)
-            {
-                Status.Text = "The file changed; run the code lens again.";
-                return;
-            }
-
-            var command = lens.Command!.Value;
-            var name = command.TryGetProperty("command", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            if (name == "roslyn.client.peekReferences")
-            {
-                // As roslyn.nvim does: references of the symbol the lens is on.
-                var at = LensPosition(command) ?? lens.Range.Start;
-                ActiveEditor.MoveCaretTo(target.Caret.Block, at.Line, at.Character);
-                GoToCode("textDocument/references", "references");
-                return;
-            }
-
-            if (name is null || name.StartsWith("roslyn.client.", StringComparison.Ordinal))
-            {
-                Status.Text = $"{lens.Title} needs an editor command that isn't supported.";
-                return;
-            }
-
-            if (await SessionAsync(target, ask: false, token) is not { } session)
-            {
-                Status.Text = NoServer(target);
-                return;
-            }
-
-            await LanguageFeatures.ExecuteCommandAsync(session.Workspace, command, token);
-            Status.Text = lens.Title;
-        });
-        return true;
-    }
-
-    /// <summary>Whether a file's lenses were sent for its current text, so their commands still point at the right symbols.</summary>
-    private bool LensesCurrent(CodeBlock buffer)
-    {
-        if (!_lenses.TryGetValue(buffer, out var lenses) || lenses.Revision == buffer.Document.Revision)
-            return true;
-        Status.Text = "The code lenses are catching up with an edit; try again in a moment.";
-        AnnotateSoon(buffer);
-        return false;
-    }
-
-    private static TextPoint? LensPosition(JsonElement command)
-    {
-        if (!command.TryGetProperty("arguments", out var arguments) || arguments.ValueKind != JsonValueKind.Array)
-            return null;
-        foreach (var argument in arguments.EnumerateArray())
-        {
-            if (argument.ValueKind == JsonValueKind.Object && argument.TryGetProperty("line", out var line)
-                && argument.TryGetProperty("character", out var character) && line.TryGetInt32(out var lineNumber)
-                && character.TryGetInt32(out var column))
-                return new(lineNumber, column);
-        }
-
-        return null;
     }
 
     // ---- Call and type hierarchies ----

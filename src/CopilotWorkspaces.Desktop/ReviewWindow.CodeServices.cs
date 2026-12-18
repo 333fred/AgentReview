@@ -328,7 +328,7 @@ public sealed partial class ReviewWindow
             workspace.ApplyEdit = changes => Dispatcher.UIThread.InvokeAsync(() => ApplyChangesAsync(changes, session));
             workspace.Notification += (method, parameters) =>
             {
-                if (method is "workspace/codeLens/refresh" or "workspace/inlayHint/refresh")
+                if (method == "workspace/inlayHint/refresh")
                 {
                     Dispatcher.UIThread.Post(() =>
                     {

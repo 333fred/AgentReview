@@ -229,7 +229,7 @@ public sealed partial class ReviewWindow
         BufferEdited(buffer, except: null);
     }
 
-    /// <summary>Sets a layer of decorations, such as diagnostics or lenses, on a file wherever it's shown.</summary>
+    /// <summary>Sets a layer of decorations, such as diagnostics, on a file wherever it's shown.</summary>
     private void SetDecorationsEverywhere(object key, string layer, IReadOnlyDictionary<int, List<LineDecoration>>? lines)
     {
         foreach (var surface in EditorSurfaces)

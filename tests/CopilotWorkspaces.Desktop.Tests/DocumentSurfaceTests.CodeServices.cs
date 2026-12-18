@@ -122,23 +122,22 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
-    public void AnnotationsMoveWithTheLinesAroundThem()
+    public void InlayHintsMoveWithTheLinesAroundThem()
     {
-        // A line break typed on line 3 moves what's below it down, keeping line 3's lens and dropping its hints.
-        Assert.AreEqual(2, ReviewWindow.MovedLine(2, 3, removed: 0, added: 1, wholeLines: false, keepEdited: true));
-        Assert.AreEqual(3, ReviewWindow.MovedLine(3, 3, removed: 0, added: 1, wholeLines: false, keepEdited: true));
-        Assert.IsNull(ReviewWindow.MovedLine(3, 3, removed: 0, added: 1, wholeLines: false, keepEdited: false));
-        Assert.AreEqual(6, ReviewWindow.MovedLine(5, 3, removed: 0, added: 1, wholeLines: false, keepEdited: true));
+        // A line break typed on line 3 moves what's below it down and drops line 3's hints.
+        Assert.AreEqual(2, ReviewWindow.MovedLine(2, 3, removed: 0, added: 1, wholeLines: false));
+        Assert.IsNull(ReviewWindow.MovedLine(3, 3, removed: 0, added: 1, wholeLines: false));
+        Assert.AreEqual(6, ReviewWindow.MovedLine(5, 3, removed: 0, added: 1, wholeLines: false));
 
         // A line opened above line 3 (Vim's O) pushes line 3 down intact.
-        Assert.AreEqual(4, ReviewWindow.MovedLine(3, 3, removed: 0, added: 1, wholeLines: true, keepEdited: false));
+        Assert.AreEqual(4, ReviewWindow.MovedLine(3, 3, removed: 0, added: 1, wholeLines: true));
 
         // Undoing that, deleting lines 3 to 6 whole, drops what was on them and moves the rest up.
-        Assert.IsNull(ReviewWindow.MovedLine(3, 3, removed: 4, added: 0, wholeLines: true, keepEdited: true));
-        Assert.AreEqual(3, ReviewWindow.MovedLine(7, 3, removed: 4, added: 0, wholeLines: true, keepEdited: true));
+        Assert.IsNull(ReviewWindow.MovedLine(3, 3, removed: 4, added: 0, wholeLines: true));
+        Assert.AreEqual(3, ReviewWindow.MovedLine(7, 3, removed: 4, added: 0, wholeLines: true));
 
         // Deleting lines 4 and 5 into line 3 drops what was on them and moves the rest up.
-        Assert.IsNull(ReviewWindow.MovedLine(5, 3, removed: 2, added: 0, wholeLines: false, keepEdited: true));
-        Assert.AreEqual(4, ReviewWindow.MovedLine(6, 3, removed: 2, added: 0, wholeLines: false, keepEdited: true));
+        Assert.IsNull(ReviewWindow.MovedLine(5, 3, removed: 2, added: 0, wholeLines: false));
+        Assert.AreEqual(4, ReviewWindow.MovedLine(6, 3, removed: 2, added: 0, wholeLines: false));
     }
 }
