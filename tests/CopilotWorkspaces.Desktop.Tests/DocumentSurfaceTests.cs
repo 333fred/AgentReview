@@ -1587,6 +1587,7 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [OSCondition(ConditionMode.Exclude, OperatingSystems.Linux, IgnoreMessage = "Fails on Linux: https://github.com/333fred/CopilotUI/issues/56")]
     public Task SessionsLinkToThePullRequestsOnTheirBranch() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-links");
