@@ -159,7 +159,7 @@ internal sealed class WatchedFileRegistrations : IDisposable
             _flushScheduled = false;
             if (_disposed || _pending.Count == 0)
                 return;
-            changes = [.. _pending.Select(change => new JsonObject { ["uri"] = change.Key, ["type"] = change.Value })];
+            changes = new JsonArray([.. _pending.Select(JsonNode? (change) => new JsonObject { ["uri"] = change.Key, ["type"] = change.Value })]);
             _pending.Clear();
         }
 

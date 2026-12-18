@@ -3,3 +3,11 @@
 ## UI
 
 - Render read-only content (descriptions, comments, transcripts, overviews) as selectable text. Prefer `SelectableTextBlock` or a text surface with native selection. A click must not select or highlight the whole block or row. Do not make read-only text behave like a button; reserve click and hover affordances for controls that actually do something, such as navigation items and fold headings. Cards may group content, but their text must remain selectable and non-interactive.
+
+## Validation
+
+- Before declaring a change or iteration done, all three must pass with no warnings:
+  - `dotnet build src/CopilotWorkspaces.Desktop -c Release -warnaserror`
+  - `dotnet test CopilotWorkspaces.slnx -c Release -warnaserror`
+  - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -warnaserror -o <temp dir>`
+- The Desktop app ships with NativeAOT, and some trim and AOT problems surface only when ILC compiles the publish, not in `dotnet build`. A failing publish blocks the change even if the error is in code it didn't touch.
