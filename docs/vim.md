@@ -24,7 +24,7 @@ path. CI only replays the recorded results.
 
 ## Insert mode
 
-Typing, Enter with autoindent, Backspace (removing a soft tab of spaces at once), Delete, Tab, `Ctrl+W`, `Ctrl+U`,
+Typing, Enter with autoindent, Backspace (removing a soft tab of spaces at once), Delete, Tab, `Ctrl+W` (or Ctrl+Backspace), `Ctrl+U`,
 `Ctrl+R x`, and the arrow, Home, and End keys. Counts repeat the insert (`3ix`, `2o`).
 
 ## Visual mode
@@ -47,7 +47,7 @@ classes, and `.` `*` `\+` `\=` `\?` `^` `$`. Searches wrap around the buffer. Pa
 
 `:` opens the command line, and so does `;` in Normal mode, as in the user's configuration (`,` and `;` still repeat
 `f`/`t` in other modes). A count gives a range (`3:` is `.,.+2`), and Visual mode gives `'<,'>`. Up and Down recall
-earlier commands that start with what's typed; Ctrl+U and Ctrl+W delete; Esc cancels.
+earlier commands that start with what's typed; Ctrl+U and Ctrl+W (or Ctrl+Backspace) delete; Esc cancels.
 
 - Ranges: line numbers, `.`, `$`, `%`, marks (`'a`, `'<`, `'>`), `/pattern/` and `?pattern?`, `+n`/`-n` offsets, and
   `,` or `;` between two addresses. A range alone goes to its last line.

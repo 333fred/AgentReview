@@ -166,7 +166,7 @@ public sealed partial class VimEngine
                     break;
                 }
 
-            case "<C-w>":
+            case "<C-w>" or "<C-BS>":
                 DeleteBefore(word: true);
                 Record(false, key);
                 break;

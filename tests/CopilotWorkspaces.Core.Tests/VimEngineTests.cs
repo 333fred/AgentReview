@@ -39,6 +39,18 @@ public sealed class VimEngineTests
     }
 
     [TestMethod]
+    public void CtrlBackspaceDeletesTheWordBeforeTheCursor()
+    {
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("")), new TestHost());
+        Feed(engine, "ifoo bar.baz<C-BS>");
+        Assert.AreEqual("foo bar.", ((VimDocumentBuffer)engine.Buffer).Document.Text);
+        Feed(engine, "<C-BS><C-BS>");
+        Assert.AreEqual("foo ", ((VimDocumentBuffer)engine.Buffer).Document.Text);
+        Feed(engine, "<Esc>/abc def<C-BS>");
+        Assert.AreEqual("/abc ", engine.CommandLine);
+    }
+
+    [TestMethod]
     public void CommandLineHandsUnknownCommandsToTheHost()
     {
         var host = new TestHost();

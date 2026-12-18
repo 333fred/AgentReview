@@ -229,7 +229,7 @@ public sealed partial class VimEngine
             case "<Up>" or "<Down>" or "<S-Up>" or "<S-Down>" or "<C-p>" or "<C-n>":
                 RecallHistory(key is "<Up>" or "<S-Up>" or "<C-p>" ? -1 : 1);
                 break;
-            case "<C-w>":
+            case "<C-w>" or "<C-BS>":
                 {
                     var typed = search.ToString();
                     var start = typed.Length;
