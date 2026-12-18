@@ -88,7 +88,6 @@ public sealed partial class ReviewWindow
         ChatTitle.IsVisible = _showingChat;
         IssuePane.IsVisible = issue;
         IssueTitle.IsVisible = issue;
-        OpenIssueOnGitHubButton.IsVisible = issue;
         UpdatePullRequestView();
     }
 

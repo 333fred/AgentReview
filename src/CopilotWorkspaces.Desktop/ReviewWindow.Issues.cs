@@ -57,7 +57,22 @@ public sealed partial class ReviewWindow
                 IssueContent.Children.Clear();
                 var heading = IssueText($"{details.Title} #{issue.Number}", 24);
                 heading.FontWeight = FontWeight.SemiBold;
-                IssueContent.Children.Add(heading);
+                var open = new Button
+                {
+                    Classes = { "ghost" },
+                    Padding = new Avalonia.Thickness(4, 2),
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top,
+                    Margin = new Avalonia.Thickness(0, 8, 0, 0),
+                    Content = new TextBlock { Text = "Open on GitHub ↗", FontSize = 12 },
+                };
+                open[!Avalonia.Controls.Primitives.TemplatedControl.ForegroundProperty] = new DynamicResourceExtension("Base03");
+                ToolTip.SetTip(open, "Open this issue in your browser");
+                open.Click += OpenIssueOnGitHub;
+                var top = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 16 };
+                top.Children.Add(heading);
+                Grid.SetColumn(open, 1);
+                top.Children.Add(open);
+                IssueContent.Children.Add(top);
                 var comments = (details.Comments ?? []).Where(comment => !comment.IsMinimized).ToArray();
                 var state = details.State switch
                 {

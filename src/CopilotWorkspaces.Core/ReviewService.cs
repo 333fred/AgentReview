@@ -335,7 +335,7 @@ public sealed partial class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences"],
+                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -612,6 +612,12 @@ internal sealed record PullRequestDetails(
     /// <summary>Whether the head branch is in a fork, where its name doesn't identify a local branch.</summary>
     [JsonPropertyName("isCrossRepository")]
     public bool IsCrossRepository { get; init; }
+
+    [JsonPropertyName("createdAt")]
+    public DateTimeOffset? CreatedAt { get; init; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; init; }
 }
 
 internal sealed record GitHubCommit(

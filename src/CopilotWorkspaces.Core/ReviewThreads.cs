@@ -11,6 +11,12 @@ public sealed record ReviewThreadComment(long Id, string Author, string Body, Da
 
     /// <summary>Whether the comment belongs to the viewer's unsubmitted review.</summary>
     public bool IsPending { get; init; }
+
+    /// <summary>The review the comment was written in.</summary>
+    public string? ReviewId { get; init; }
+
+    /// <summary>The diff around the commented lines, ending with the last of them, as GitHub shows above a thread.</summary>
+    public string? DiffHunk { get; init; }
 }
 
 /// <summary>
@@ -35,7 +41,7 @@ public static class ReviewThreads
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   id path isResolved isOutdated subjectType diffSide startLine line originalLine viewerCanReply viewerCanResolve viewerCanUnresolve
-                  comments(first: 100) { nodes { id databaseId author { login } body createdAt viewerDidAuthor state } }
+                  comments(first: 100) { nodes { id databaseId author { login } body createdAt viewerDidAuthor state diffHunk pullRequestReview { id } } }
                 }
               }
             }
@@ -72,6 +78,8 @@ public static class ReviewThreads
                     NodeId = comment.Id,
                     ViewerDidAuthor = comment.ViewerDidAuthor,
                     IsPending = comment.State == "PENDING",
+                    ReviewId = comment.Review?.Id,
+                    DiffHunk = comment.DiffHunk,
                 }).ToArray())
             {
                 ViewerCanReply = node.ViewerCanReply,
@@ -126,7 +134,11 @@ internal sealed record ThreadComment(
     [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt,
     [property: JsonPropertyName("id")] string? Id = null,
     [property: JsonPropertyName("viewerDidAuthor")] bool ViewerDidAuthor = false,
-    [property: JsonPropertyName("state")] string? State = null);
+    [property: JsonPropertyName("state")] string? State = null,
+    [property: JsonPropertyName("diffHunk")] string? DiffHunk = null,
+    [property: JsonPropertyName("pullRequestReview")] ThreadCommentReview? Review = null);
+
+internal sealed record ThreadCommentReview([property: JsonPropertyName("id")] string? Id);
 
 [JsonSerializable(typeof(ThreadResponse))]
 internal sealed partial class ReviewThreadJsonContext : JsonSerializerContext;

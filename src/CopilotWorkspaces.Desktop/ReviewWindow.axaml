@@ -398,8 +398,6 @@
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
               <TextBlock x:Name="IssueTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
-              <Button x:Name="OpenIssueOnGitHubButton" Grid.Column="2" Classes="ghost" IsVisible="False"
-                      Content="Open on GitHub" Click="OpenIssueOnGitHub" />
               <StackPanel x:Name="DiffViewBar" Grid.Column="2" Orientation="Horizontal" Spacing="2" IsVisible="False">
                 <ToggleButton x:Name="ChangedOnlyToggle" Classes="ghost view" Content="Changed lines" Click="DiffViewToggled"
                               ToolTip.Tip="Show only changed lines and nearby context"

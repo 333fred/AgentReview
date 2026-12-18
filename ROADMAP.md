@@ -16,7 +16,7 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 
 - [x] Put a searchable changed-file browser on the left for the current PR diff.
 - [x] Make the PR overview the root of the browser. Show the PR description, discussion not attached to files, statuses and checks, approvals, and labels.
-- [x] Structure the overview around a compact readiness summary, activity timeline, and reviewer/label/check sidebar.
+- [x] Lay the overview out like GitHub's conversation page: a timeline with file comments under their reviews, then the merge box, with reviewers, labels, and linked issues beside it.
 - [x] Add a toggle between all repository files and files changed in the selected iterations. Have the search narrow either view.
 - [x] Show files in an expandable directory tree.
 - [x] Mark files as modified, added, deleted, or renamed.

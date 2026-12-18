@@ -751,9 +751,11 @@ public sealed partial class DocumentSurfaceTests
             var surface = window.FindControl<DocumentSurface>("Diff")!;
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
             Assert.AreEqual("Overview", ((ReviewBrowserItem)browser.SelectedItem!).Label);
-            Assert.AreEqual("Fix the build  #42", overview.FindControl<SelectableTextBlock>("TitleText")!.Text);
-            var description = (StackPanel)overview.FindControl<ContentControl>("DescriptionBody")!.Content!;
-            Assert.AreEqual("Fixes the build.", ((SelectableTextBlock)description.Children.Single()).Inlines!.Text);
+            Assert.AreEqual("Fix the build  #42", overview.FindControl<SelectableTextBlock>("TitleText")!.Inlines!.Text);
+            var timeline = overview.FindControl<StackPanel>("TimelineItems")!;
+            string[] TimelineText() => timeline.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Select(block => block.Text ?? block.Inlines?.Text ?? "").ToArray();
+            CollectionAssert.Contains(TimelineText(), "Fixes the build.");
             var labels = overview.FindControl<WrapPanel>("LabelItems")!;
             var sidebarSize = new Size(250, double.PositiveInfinity);
             labels.Measure(sidebarSize);
@@ -762,15 +764,13 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("build", ((SelectableTextBlock)label.Child!).Text);
             Assert.IsGreaterThan(0.0, label.Bounds.Width);
             Assert.IsGreaterThan(0.0, label.Bounds.Height);
-            StringAssert.Contains(string.Join('\n', overview.FindControl<StackPanel>("ReviewerItems")!
-                .Children.OfType<SelectableTextBlock>().Select(block => block.Text)), "dev: approved");
-            StringAssert.Contains(string.Join('\n', overview.FindControl<StackPanel>("CheckItems")!
-                .Children.OfType<SelectableTextBlock>().Select(block => block.Text)), "CI / Build · success");
-            StringAssert.Contains(string.Join('\n', overview.FindControl<StackPanel>("CheckItems")!
-                .Children.OfType<SelectableTextBlock>().Select(block => block.Text)), "external-ci · pending");
-            var activity = overview.FindControl<StackPanel>("ActivityItems")!.GetVisualDescendants()
-                .OfType<SelectableTextBlock>().Select(block => block.Text ?? block.Inlines?.Text).ToArray();
-            CollectionAssert.IsSubsetOf(new[] { "Please review.", "Looks good." }, activity);
+            var reviewer = overview.FindControl<StackPanel>("ReviewerItems")!.Children.OfType<Grid>().Single();
+            Assert.AreEqual("dev", reviewer.Children.OfType<SelectableTextBlock>().Single().Text);
+            Assert.AreEqual("Approved", ToolTip.GetTip(reviewer.Children.OfType<TextBlock>().Single(block => block is not SelectableTextBlock)));
+            var shown = string.Join('\n', TimelineText());
+            StringAssert.Contains(shown, "CI / Build · success");
+            StringAssert.Contains(shown, "external-ci · pending");
+            CollectionAssert.IsSubsetOf(new[] { "Please review.", "Looks good." }, TimelineText());
             Assert.IsTrue(overview.IsVisible);
 
             if (!patchAvailable)
@@ -1761,14 +1761,14 @@ public sealed partial class DocumentSurfaceTests
             requests.SelectedItem = requests.Items.OfType<PullRequest>().Single();
             requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
-            await WaitFor(() => overview.GetVisualDescendants().OfType<Button>().Any(button => Equals(button.Content, "Linked issue: org/docs #7")));
-            var link = overview.GetVisualDescendants().OfType<Button>().First(button =>
-                Equals(button.Content, "Rendering bug") || Equals(button.Content, "Linked issue: org/docs #7"));
+            static bool IsLinkedIssue(Button button) => button.Content is TextBlock { Text: "org/docs #7" };
+            await WaitFor(() => overview.GetVisualDescendants().OfType<Button>().Any(IsLinkedIssue));
+            var link = overview.GetVisualDescendants().OfType<Button>().First(IsLinkedIssue);
             link.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Rendering bug");
             Assert.AreEqual(7, ((Issue)requests.SelectedItem!).Number, "Opening a linked issue activates its workspace tab.");
-            Assert.IsTrue(window.FindControl<Button>("OpenIssueOnGitHubButton")!.IsVisible);
             var content = window.FindControl<StackPanel>("IssueContent")!;
+            Assert.IsTrue(content.GetVisualDescendants().OfType<Button>().Any(button => button.Content is TextBlock { Text: "Open on GitHub ↗" }));
             Assert.HasCount(2, content.Children.OfType<Border>().Where(card => card.Classes.Contains("issue-post")).ToArray());
             var issueText = content.GetVisualDescendants().OfType<SelectableTextBlock>().Select(block => block.Text).ToArray();
             Assert.IsTrue(issueText.Any(text => text?.Contains("Assignees: dev · Milestone: v2", StringComparison.Ordinal) == true));

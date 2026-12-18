@@ -226,7 +226,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
-            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("ActivityItems")!;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");
             var browser = window.FindControl<ListBox>("ReviewFiles")!;
             browser.SelectedIndex = browser.Items.Cast<ReviewBrowserItem>().ToList().FindIndex(item => item.Path == "src/app.txt");

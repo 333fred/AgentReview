@@ -46,7 +46,44 @@ public sealed partial class ReviewWindow
                 document.ConversationError);
         }
 
-        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions);
+        var threads = document.Conversation?.Threads is { } loaded
+            ? new OverviewThreads(loaded, thread => _ = OpenThreadInDiffAsync(document, thread))
+            : null;
+        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads);
+    }
+
+    /// <summary>Shows a thread open in its file's diff, as the overview's links to it ask.</summary>
+    private async Task OpenThreadInDiffAsync(ReviewDocument document, ReviewThread thread)
+    {
+        // Threads are anchored to the pull request head, which only the whole pull request's diff shows.
+        if (document.SelectedIterations.Count > 0)
+            await SelectIterationsAsync(document, []);
+        if (_shownReview != document)
+            return;
+
+        var page = document.Files.FirstOrDefault(item => !item.IsDirectory && !item.IsOverview && item.Path == thread.Path)
+            ?? document.Files.FirstOrDefault(item => !item.IsDirectory && !item.IsOverview && item.Block is DiffBlock block
+                && ReviewDiffPaths.SidePath(block, right: false) == thread.Path);
+        if (page is null)
+        {
+            Status.Text = $"{thread.Path} isn't in the files this pull request shows.";
+            return;
+        }
+
+        if (!IsThreadOpen(document, thread) && !document.ToggledThreads.Remove(thread.Id))
+            document.ToggledThreads.Add(thread.Id);
+        _inlineCommentsVersion++;
+        document.ActivePage = page;
+        UpdateReviewFiles();
+        DisplayReviewPage(document);
+        UpdateInlineComments(force: true);
+        if (page.Block is DiffBlock diff)
+        {
+            var (line, left) = ThreadLocation(diff, thread);
+            Diff.RevealRow(diff, line is { } shown ? Math.Max(0, diff.RowOf(shown, left)) : 0);
+        }
+
+        FocusPane(Pane.Document);
     }
 
     private CommentSurface PullRequestComments(ReviewDocument document)
