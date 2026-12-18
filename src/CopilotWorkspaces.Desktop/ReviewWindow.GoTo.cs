@@ -4,6 +4,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Core.Layout;
 using CopilotWorkspaces.Core.Search;
 using CopilotWorkspaces.Desktop.Editor;
 using CopilotWorkspaces.Desktop.Input;
@@ -352,6 +353,8 @@ public sealed partial class ReviewWindow
     /// <summary>The file the document pane shows, for document symbols.</summary>
     private GoToFile? CurrentGoToFile()
     {
+        if (EditorOf(ActiveEditor) is { } side)
+            return CheckoutFileIn(side.Surface)?.File;
         if (!DocumentShown)
             return null;
         if (_shownReview is { ActivePage: { IsOverview: false, IsDirectory: false } page, Workspace: { } review } document
@@ -503,8 +506,27 @@ public sealed partial class ReviewWindow
 
     private IBrush ThemeBrush(string key) => this.FindResource(key) as IBrush ?? Brushes.Gray;
 
-    private async Task OpenGoToItemAsync(GoToItem item)
+    private async Task OpenGoToItemAsync(GoToItem item, GoToPlacement placement = GoToPlacement.Here)
     {
+        // Files from a checkout can open in a new editor beside the current one; anything else opens in place.
+        var side = placement switch { GoToPlacement.Right => DockSide.Right, GoToPlacement.Below => DockSide.Bottom, _ => (DockSide?)null };
+        if (side is { } beside)
+        {
+            var (file, line) = item.Target switch
+            {
+                GoToFile target => (target, (int?)null),
+                GoToSymbol symbol => (symbol.File, symbol.Symbol.Line),
+                GoToLocation location => (location.File, location.Line),
+                _ => (null, null),
+            };
+            if (file is { Root: not null })
+            {
+                PushJump();
+                await OpenBesideAsync(file, line, beside);
+                return;
+            }
+        }
+
         switch (item.Target)
         {
             case GoToFile file:
@@ -535,22 +557,19 @@ public sealed partial class ReviewWindow
             return;
         }
 
+        // From an editor beside the document, files open in that editor, as in the current Vim window.
+        if (EditorOf(ActiveEditor) is { } editor)
+        {
+            await ShowInEditorAsync(editor, file, line);
+            return;
+        }
+
         var navigation = _navigation;
         SurfaceBlock block;
         string? notice = null;
         try
         {
-            try
-            {
-                (block, notice) = await LoadCheckoutFileAsync(file, _goToLifetime.Token);
-            }
-            catch (InvalidDataException error)
-            {
-                var text = await LoadGoToTextAsync(file, _goToLifetime.Token);
-                block = text.Contains('\0') ? new ProseBlock(file.Path, "Binary file.")
-                    : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n')) { LanguagePath = file.Path };
-                notice = $"{error.Message} It's open read-only.";
-            }
+            (block, notice) = await LoadGoToBlockAsync(file, _goToLifetime.Token);
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {
@@ -645,13 +664,30 @@ public sealed partial class ReviewWindow
             CenterSoon(code, reveal.Line);
     }
 
-    private void CenterSoon(CodeBlock block, int line)
+    /// <summary>A checkout file's editable buffer, or its text read-only when it can't be edited.</summary>
+    private async Task<(SurfaceBlock Block, string? Notice)> LoadGoToBlockAsync(GoToFile file, CancellationToken cancellationToken)
     {
-        Diff.CenterRow(block, line);
+        try
+        {
+            return await LoadCheckoutFileAsync(file, cancellationToken);
+        }
+        catch (InvalidDataException error)
+        {
+            var text = await LoadGoToTextAsync(file, cancellationToken);
+            SurfaceBlock block = text.Contains('\0') ? new ProseBlock(file.Path, "Binary file.")
+                : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n')) { LanguagePath = file.Path };
+            return (block, $"{error.Message} It's open read-only.");
+        }
+    }
+
+    private void CenterSoon(CodeBlock block, int line, DocumentSurface? surface = null)
+    {
+        var target = surface ?? Diff;
+        target.CenterRow(block, line);
         Dispatcher.UIThread.Post(() =>
         {
-            if (Diff.Blocks.Contains(block))
-                Diff.CenterRow(block, line);
+            if (target.Blocks.Contains(block))
+                target.CenterRow(block, line);
         }, DispatcherPriority.Loaded);
     }
 
@@ -725,7 +761,7 @@ public sealed partial class ReviewWindow
         public Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken) =>
             window.GoToPreviewAsync(item, cancellationToken);
 
-        public Task OpenAsync(GoToItem item) => window.OpenGoToItemAsync(item);
+        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.OpenGoToItemAsync(item, placement);
 
         public IReadOnlyList<GoToItem> DocumentSymbols()
         {

@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Core.Layout;
 using CopilotWorkspaces.Desktop.Docking;
+using CopilotWorkspaces.Desktop.Editor;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace CopilotWorkspaces.Desktop.Tests;
@@ -75,8 +76,8 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
-    [TestMethod]
-    public Task WindowKeysRearrangePanesAndEachWorkspaceKeepsItsLayout() => s_session.Dispatch<bool>(async () =>
+    /// <summary>A window showing a workspace of one repository, checked out in a new temporary directory.</summary>
+    private static (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow()
     {
         var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
@@ -101,6 +102,76 @@ public sealed partial class DocumentSurfaceTests
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
         window.Show();
+        return (window, checkout, database, workspace);
+    }
+
+    [TestMethod]
+    public Task EditorsBesideTheDocumentShareBuffersAndCloseAway() => s_session.Dispatch<bool>(async () =>
+    {
+        var (window, checkout, _, _) = DockWindow();
+        try
+        {
+            File.WriteAllText(Path.Combine(checkout, "notes.txt"), "one\ntwo\nthree\n");
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await window.OpenCheckoutFileAsync(checkout, "notes.txt");
+            await WaitFor(() => diff.Blocks is [CodeBlock]);
+            var buffer = (CodeBlock)diff.Blocks[0];
+
+            // :vsplit opens the file again to the right, sharing its buffer, with its own caret.
+            KeyInput.Send(diff, "j:vs<CR>");
+            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal));
+            var pane = dock.FocusedPane!;
+            var side = window.EditorSurface(pane)!;
+            Assert.AreSame(buffer, side.Blocks.Single());
+            Assert.AreEqual(dock.Layout.GroupOf(ReviewWindow.Panes.Document)!.Id, dock.Neighbor(dock.Layout.GroupOf(pane)!.Id, DockSide.Left)?.Id,
+                "The new editor is to the right of the document.");
+            Assert.AreEqual("notes.txt", dock.TitleOf(pane));
+
+            // Typing in one editor shows in the other, and both mark the file unsaved.
+            KeyInput.Send(side, "ggI");
+            KeyInput.Type(side, "zero ");
+            KeyInput.Send(side, "<Esc>");
+            Assert.AreEqual("zero one", buffer.GetRow(0));
+            Assert.AreEqual("notes.txt [+]", dock.TitleOf(pane));
+            Assert.AreEqual("notes.txt [+]", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            KeyInput.Send(diff, "x");
+            Assert.AreEqual("zero one", buffer.GetRow(0), "The document's caret stayed on the second line.");
+            Assert.AreEqual("wo", buffer.GetRow(1));
+
+            // Leaving an editor mid-insert ends its undo step, so the other's edits undo on their own.
+            Assert.IsTrue(dock.FocusPane(pane));
+            KeyInput.Send(side, "A");
+            KeyInput.Type(side, "!");
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            Assert.IsFalse(side.IsInsertMode);
+            KeyInput.Send(diff, "x");
+            Assert.AreEqual("o", buffer.GetRow(1));
+            KeyInput.Send(diff, "u");
+            Assert.AreEqual("wo", buffer.GetRow(1));
+            Assert.AreEqual("zero one!", buffer.GetRow(0));
+            // Closing it takes it out of the layout; the buffer and its edits stay.
+            KeyInput.Send(side, ":q<CR>");
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+            Assert.IsFalse(dock.Panes.Contains(pane));
+            Assert.IsNull(dock.Layout.GroupOf(pane));
+            Assert.IsTrue(buffer.IsDirty);
+        }
+        finally
+        {
+            window.Close();
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task WindowKeysRearrangePanesAndEachWorkspaceKeepsItsLayout() => s_session.Dispatch<bool>(async () =>
+    {
+        var (window, checkout, database, workspace) = DockWindow();
         try
         {
             var dock = window.FindControl<DockHost>("Dock")!;

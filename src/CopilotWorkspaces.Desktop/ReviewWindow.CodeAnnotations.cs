@@ -31,7 +31,7 @@ public sealed partial class ReviewWindow
     private static void MapAnnotationKeys()
     {
         void Map(string keys, string description, Func<ReviewWindow, bool> run) =>
-            KeyMap.Map<Avalonia.Controls.Control>("diff", keys, description, (_, request) => WindowOf(request) is { } window && run(window));
+            KeyMap.Map<Avalonia.Controls.Control>("code", keys, description, (_, request) => WindowOf(request) is { } window && run(window));
 
         Map(",cc", "Run code lens", window => window.RunCodeLens());
         Map(",cf", "Format document", window => window.FormatDocument());
@@ -69,7 +69,7 @@ public sealed partial class ReviewWindow
         {
             // Lenses and hints draw in files' own views, not in diffs.
             if (buffer.File is not { } file || !_languages.IsTrusted(file.Root) || LanguageServerDefinition.For(file.FullPath) is null
-                || !Diff.Blocks.Contains(buffer))
+                || !EditorSurfaces.Any(surface => surface.Blocks.Contains(buffer)))
                 continue;
             _ = AnnotateAsync(buffer, file.Root, file.FullPath);
         }
@@ -182,7 +182,7 @@ public sealed partial class ReviewWindow
             list.Add(new(0, 0, DecorationKind.Lens, title));
         }
 
-        Diff.SetDecorations(buffer, LensLayer, lines);
+        SetDecorationsEverywhere(buffer, LensLayer, lines);
     }
 
     private void ShowInlayHints(CodeBlock buffer, IReadOnlyList<InlayHintInfo> hints)
@@ -194,7 +194,7 @@ public sealed partial class ReviewWindow
                 (hint.PaddingLeft ? " " : "") + hint.Label + (hint.PaddingRight ? " " : "")))];
         }
 
-        Diff.SetInlays(buffer, lines);
+        SetInlaysEverywhere(buffer, lines);
     }
 
     /// <summary>Moves a file's lenses and hints with its edits until the server's next answer replaces them.</summary>
@@ -251,8 +251,8 @@ public sealed partial class ReviewWindow
             && (removedText.Length == 0 || removedText.EndsWith('\n')) && (insertedText.Length == 0 || insertedText.EndsWith('\n'));
         if (removed == added && !wholeLines)
         {
-            if (Diff.Inlays(buffer) is { } edited && edited.Keys.Any(at => at >= line && at <= line + removed))
-                Diff.SetInlays(buffer, edited.Where(entry => entry.Key < line || entry.Key > line + removed).ToDictionary());
+            if (InlaysOf(buffer) is { } edited && edited.Keys.Any(at => at >= line && at <= line + removed))
+                SetInlaysEverywhere(buffer, edited.Where(entry => entry.Key < line || entry.Key > line + removed).ToDictionary());
             return;
         }
 
@@ -272,7 +272,7 @@ public sealed partial class ReviewWindow
             ShowLenses(buffer, lenses with { Items = moved });
         }
 
-        if (Diff.Inlays(buffer) is { } hints)
+        if (InlaysOf(buffer) is { } hints)
         {
             var moved = new Dictionary<int, IReadOnlyList<Inlay>>();
             foreach (var (at, inlays) in hints)
@@ -281,7 +281,7 @@ public sealed partial class ReviewWindow
                     moved[to] = inlays;
             }
 
-            Diff.SetInlays(buffer, moved);
+            SetInlaysEverywhere(buffer, moved);
         }
     }
 
@@ -290,14 +290,14 @@ public sealed partial class ReviewWindow
         _showInlayHints = !_showInlayHints;
         if (_showInlayHints)
         {
-            Status.Text = Diff.Blocks.Any(block => block is DiffBlock) ? "Inlay hints on; they show in files opened from the checkout." : "Inlay hints on.";
+            Status.Text = ActiveEditor.Blocks.Any(block => block is DiffBlock) ? "Inlay hints on; they show in files opened from the checkout." : "Inlay hints on.";
             AnnotateShown();
         }
         else
         {
             Status.Text = "Inlay hints off.";
             foreach (var buffer in _openFiles.Values.Concat(ShownBuffers()).Distinct())
-                Diff.SetInlays(buffer, null);
+                SetInlaysEverywhere(buffer, null);
         }
 
         return true;
@@ -347,7 +347,7 @@ public sealed partial class ReviewWindow
             {
                 // As roslyn.nvim does: references of the symbol the lens is on.
                 var at = LensPosition(command) ?? lens.Range.Start;
-                Diff.MoveCaretTo(target.Caret.Block, at.Line, at.Character);
+                ActiveEditor.MoveCaretTo(target.Caret.Block, at.Line, at.Character);
                 GoToCode("textDocument/references", "references");
                 return;
             }
@@ -568,18 +568,15 @@ public sealed partial class ReviewWindow
 
         if (spans.Count == 0)
             return null;
-        int? caret = Diff.CaretInCode() is { } at && ReferenceEquals(at.File, buffer) ? MapOffset(CaretOffset(document, at), spans) : null;
-        Diff.EditFile(buffer, edited =>
+        int? caret = ActiveEditor.CaretInCode() is { } at && ReferenceEquals(at.File, buffer) ? MapOffset(CaretOffset(document, at), spans) : null;
+        EditBuffer(buffer, edited =>
         {
             for (var index = spans.Count - 1; index >= 0; index--)
                 edited.Replace(spans[index].Start, spans[index].End - spans[index].Start, spans[index].NewText);
-        }, caret);
-        if (!ReferenceEquals(buffer, Diff.EditableFile))
-            Diff.ContentChanged(buffer);
+        }, caret is null ? null : () => caret);
         _diagnosticsDue.Add(buffer);
         Restart(ref _diagnosticsTimer, 600, PullDueDiagnostics);
-        if (_shownCheckoutBlock is { } shown && ReferenceEquals(buffer, shown))
-            UpdateFileTitle();
+        UpdateFileTitles();
         return null;
     }
 
@@ -603,7 +600,7 @@ public sealed partial class ReviewWindow
     /// <summary>Formats after typing a character the server asks to format on, such as Roslyn's <c>;</c> and <c>}</c>.</summary>
     private void FormatOnType(string typed)
     {
-        if (CodeTargetAtCaret() is not { Buffer: { } buffer } target || !ReferenceEquals(Diff.EditableFile, buffer)
+        if (CodeTargetAtCaret() is not { Buffer: { } buffer } target || !ReferenceEquals(ActiveEditor.EditableFile, buffer)
             || LanguageServerDefinition.For(target.Path) is null)
             return;
         _typeFormatting?.Cancel();
@@ -624,8 +621,8 @@ public sealed partial class ReviewWindow
                 var edits = await LanguageFeatures.FormatOnTypeAsync(session.Workspace, session.Path, At(target), typed,
                     tabSize, insertSpaces, request.Token);
                 // Typing on means the edits were for older text; the next trigger formats again.
-                if (!request.IsCancellationRequested && buffer.Document.Revision == revision && Diff.IsInsertMode
-                    && ReferenceEquals(Diff.EditableFile, buffer))
+                if (!request.IsCancellationRequested && buffer.Document.Revision == revision && ActiveEditor.IsInsertMode
+                    && ReferenceEquals(ActiveEditor.EditableFile, buffer))
                     ApplyFormatting(buffer, edits, revision);
             }
             catch (Exception error) when (error is OperationCanceledException or CommandException or IOException or JsonException
@@ -766,14 +763,14 @@ public sealed partial class ReviewWindow
         var mark = session.CurrentMark;
         if (!session.Fresh || mark.End <= mark.Start)
         {
-            Diff.SetDecorations(key, SnippetLayer, null);
+            ActiveEditor.SetDecorations(key, SnippetLayer, null);
             return;
         }
 
         var document = session.Buffer.Document;
         var lines = new Dictionary<int, List<LineDecoration>>();
         AddRange(lines, new TextRange(PointOf(document, mark.Start), PointOf(document, mark.End)), DecorationKind.Placeholder, null);
-        Diff.SetDecorations(key, SnippetLayer, lines);
+        ActiveEditor.SetDecorations(key, SnippetLayer, lines);
     }
 
     /// <param name="sync">Whether to copy the tabstops being filled in to their mirrors first; not when the window is closing or another snippet starts.</param>
@@ -786,7 +783,7 @@ public sealed partial class ReviewWindow
         _snippet = null;
         session.Buffer.Document.Changed -= session.Tracker;
         session.EndedAt = session.Buffer.Document.Revision;
-        Diff.SetDecorations(DocumentSurface.DecorationKey(session.Block), SnippetLayer, null);
+        ActiveEditor.SetDecorations(DocumentSurface.DecorationKey(session.Block), SnippetLayer, null);
     }
 
     /// <summary>Keys a snippet being filled in takes: Tab and Shift+Tab, and typing over a placeholder.</summary>
@@ -794,7 +791,7 @@ public sealed partial class ReviewWindow
     {
         if (_snippet is not { } session)
             return false;
-        if (!Diff.IsInsertMode || !ReferenceEquals(Diff.EditableFile, session.Buffer))
+        if (!ActiveEditor.IsInsertMode || !ReferenceEquals(ActiveEditor.EditableFile, session.Buffer))
         {
             EndSnippet();
             return false;
@@ -827,7 +824,7 @@ public sealed partial class ReviewWindow
     /// <summary>Text from an input method replaces a fresh placeholder too, as typed keys do.</summary>
     private void SnippetTextTyped()
     {
-        if (_snippet is { Fresh: true } session && ReferenceEquals(Diff.EditableFile, session.Buffer)
+        if (_snippet is { Fresh: true } session && ReferenceEquals(ActiveEditor.EditableFile, session.Buffer)
             && session.CurrentMark is { } mark && mark.End > mark.Start)
             ClearPlaceholder(session);
     }
@@ -839,7 +836,7 @@ public sealed partial class ReviewWindow
         session.Moving = true;
         try
         {
-            Diff.EditFile(session.Buffer, document => document.Replace(mark.Start, mark.End - mark.Start, ""), mark.Start);
+            ActiveEditor.EditFile(session.Buffer, document => document.Replace(mark.Start, mark.End - mark.Start, ""), mark.Start);
         }
         finally
         {
@@ -872,7 +869,7 @@ public sealed partial class ReviewWindow
             session.Current = next;
             session.Fresh = true;
             var point = PointOf(session.Buffer.Document, session.CurrentMark.Start);
-            Diff.MoveCaretTo(session.Block, point.Line, point.Character);
+            ActiveEditor.MoveCaretTo(session.Block, point.Line, point.Character);
         }
         finally
         {
@@ -912,7 +909,7 @@ public sealed partial class ReviewWindow
             && !sources.Contains(mark) && Stale(source, mark))))
             return;
         // The caret stays in the current tabstop by its place within it, and elsewhere moves with the copies before it.
-        var caretAt = Diff.CaretInCode() is { } at && ReferenceEquals(at.File, session.Buffer) ? CaretOffset(document, at) : (int?)null;
+        var caretAt = ActiveEditor.CaretInCode() is { } at && ReferenceEquals(at.File, session.Buffer) ? CaretOffset(document, at) : (int?)null;
         var within = caretAt is { } offset && offset >= current.Start && offset <= current.End ? offset - current.Start : (int?)null;
         var caretMark = caretAt is { } outside && within is null ? new SnippetMark(-1, outside, outside) { Sequence = int.MaxValue } : null;
         if (caretMark is not null)
@@ -923,7 +920,7 @@ public sealed partial class ReviewWindow
         session.Moving = true;
         try
         {
-            Diff.EditFile(session.Buffer, edited =>
+            ActiveEditor.EditFile(session.Buffer, edited =>
             {
                 foreach (var source in sources)
                 {
@@ -962,7 +959,7 @@ public sealed partial class ReviewWindow
         if (_snippet is not { Moving: false } session)
             return;
         var mark = session.CurrentMark;
-        if (!Diff.IsInsertMode || Diff.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, session.Buffer)
+        if (!ActiveEditor.IsInsertMode || ActiveEditor.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, session.Buffer)
             || CaretOffset(session.Buffer.Document, caret) is var offset && (offset < mark.Start || offset > mark.End))
         {
             // Copying now would edit from inside whatever moved the caret; the copy posted after the last edit still runs.

@@ -24,15 +24,8 @@ public sealed partial class ReviewWindow
 
     private void InitializeEditing()
     {
-        Diff.CommandHandler = RunFileCommand;
-        Diff.CodeEdited += code =>
-        {
-            // Highlighting started before the edit is for text that's gone; the rediff after a pause starts another.
-            _shownDiffHighlight?.Cancel();
-            _discardUnsaved = false;
-            if (ReferenceEquals(code, _shownCheckoutBlock))
-                UpdateFileTitle();
-        };
+        AttachEditing(Diff);
+        Diff.CodeEdited += _ => _shownDiffHighlight?.Cancel();
         Diff.DiffRediffed += block => _ = HighlightShownDiffAsync([block]);
         Closed += async (_, _) =>
         {
@@ -50,6 +43,17 @@ public sealed partial class ReviewWindow
             Status.Text = unsaved == 1
                 ? $"{UnsavedFiles.First().File!.Path} has unsaved changes. Save with :w, or close again to discard them."
                 : $"{unsaved} files have unsaved changes. Save them with :wa, or close again to discard them.";
+        };
+    }
+
+    /// <summary>Lets an editor surface save and reload the files it edits.</summary>
+    private void AttachEditing(DocumentSurface surface)
+    {
+        surface.CommandHandler = command => RunFileCommand(surface, command);
+        surface.CodeEdited += _ =>
+        {
+            _discardUnsaved = false;
+            UpdateFileTitles();
         };
     }
 
@@ -89,7 +93,7 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Whether a view shows the buffer: as a file opened with <c>,f</c> or a review page, or as a diff's right side.</summary>
-    private bool IsBufferShown(CodeBlock block) => Diff.Blocks.Contains(block) || ReferenceEquals(Diff.EditableDiff?.File, block);
+    private bool IsBufferShown(CodeBlock block) => EditorSurfaces.Any(surface => ShowsBuffer(surface, block));
 
     /// <summary>Makes <paramref name="block"/> the buffer for a file, in place of any earlier one.</summary>
     private void RegisterBuffer(string full, CodeBlock block)
@@ -226,11 +230,11 @@ public sealed partial class ReviewWindow
             DiffTitle.Text = block.IsDirty ? $"{file.Path} [+]" : block.IsEditable ? file.Path : $"{file.Path} [RO]";
     }
 
-    private bool RunFileCommand(VimCommand command)
+    private bool RunFileCommand(DocumentSurface surface, VimCommand command)
     {
         switch (command.Name)
         {
-            case "write" or "wq" or "xit" when Diff.EditableFile is { } code:
+            case "write" or "wq" or "xit" when surface.EditableFile is { } code:
                 if (command.Argument.Length > 0)
                 {
                     Status.Text = "Saving to another file isn't supported.";
@@ -240,11 +244,15 @@ public sealed partial class ReviewWindow
                 if (command.Name == "xit" && !code.IsDirty)
                 {
                     Status.Text = "No changes to save.";
+                    CloseEditorFor(surface, command);
                     return true;
                 }
 
-                Diff.RediffNow();
-                _ = SaveAsync([code], command.Bang);
+                surface.RediffNow();
+                if (command.Name == "write")
+                    _ = SaveAsync([code], command.Bang);
+                else
+                    _ = SaveAndCloseAsync(surface, code, command);
                 return true;
             case "wa" or "wall":
                 var unsaved = UnsavedFiles.ToList();
@@ -253,7 +261,7 @@ public sealed partial class ReviewWindow
                 else
                     _ = SaveAsync(unsaved, command.Bang);
                 return true;
-            case "edit" when Diff.EditableFile is { } code:
+            case "edit" when surface.EditableFile is { } code:
                 if (command.Argument.Length > 0)
                 {
                     Status.Text = "Open files with ,f.";
@@ -268,12 +276,57 @@ public sealed partial class ReviewWindow
 
                 _ = ReloadAsync(code);
                 return true;
+            case "split" or "vsplit":
+                var side = command.Name == "split" ? Core.Layout.DockSide.Bottom : Core.Layout.DockSide.Right;
+                var shown = CheckoutFileIn(surface)?.File;
+                int? line = surface.CaretInCode()?.Line;
+                // A pull request's file opens from its checkout, at the line the caret is on there.
+                if (shown is null && surface == Diff && CurrentLocalFile() is { } local)
+                    (shown, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
+                if (command.Argument.Length == 0)
+                {
+                    if (shown is not { Root: not null })
+                    {
+                        Status.Text = "Only files from a checkout open to the side.";
+                        return true;
+                    }
+
+                    _ = OpenBesideAsync(shown, line, side);
+                    return true;
+                }
+
+                if (shown?.Root is not { } root)
+                {
+                    Status.Text = "Open a file from a checkout first, to open others relative to it.";
+                    return true;
+                }
+
+                _ = OpenBesideAsync(new GoToFile(root, command.Argument.Replace('\\', '/'), shown?.Repository), null, side);
+                return true;
+            case "quit" when EditorOf(surface) is { } view:
+                Dock.Close(view.Pane);
+                return true;
             default:
                 return false;
         }
     }
 
-    private async Task SaveAsync(IReadOnlyList<CodeBlock> blocks, bool force)
+    /// <summary>Closes an editor beside the document after <c>:wq</c> or <c>:x</c>; the document itself stays.</summary>
+    private void CloseEditorFor(DocumentSurface surface, VimCommand command)
+    {
+        if (command.Name is "wq" or "xit" && EditorOf(surface) is { } view)
+            Dock.Close(view.Pane);
+    }
+
+    /// <summary>Saves for <c>:wq</c> or <c>:x</c>, closing the editor only once its file saved with nothing newer to save.</summary>
+    private async Task SaveAndCloseAsync(DocumentSurface surface, CodeBlock code, VimCommand command)
+    {
+        if (await SaveAsync([code], command.Bang) && !code.IsDirty && ReferenceEquals(surface.EditableFile, code))
+            CloseEditorFor(surface, command);
+    }
+
+    /// <returns>Whether every file saved.</returns>
+    private async Task<bool> SaveAsync(IReadOnlyList<CodeBlock> blocks, bool force)
     {
         await _fileWrites.WaitAsync();
         try
@@ -296,19 +349,21 @@ public sealed partial class ReviewWindow
                 catch (LocalFileChangedException)
                 {
                     Status.Text = $"{file.Path} changed on disk since it was opened. :w! overwrites it; :e! reloads it.";
-                    return;
+                    return false;
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     Status.Text = $"Couldn't save {file.Path}: {OneLine(error.Message)}";
-                    return;
+                    return false;
                 }
             }
 
             _discardUnsaved = false;
-            UpdateFileTitle();
-            Diff.InvalidateVisual();
+            UpdateFileTitles();
+            foreach (var surface in EditorSurfaces)
+                surface.InvalidateVisual();
             Status.Text = blocks.Count == 1 ? $"Saved {blocks[0].File!.Path}." : $"Saved {saved} files.";
+            return true;
         }
         finally
         {
@@ -334,24 +389,37 @@ public sealed partial class ReviewWindow
             var block = new CodeBlock(loaded);
             if (_openFiles.TryGetValue(file.FullPath, out var registered) && ReferenceEquals(registered, code))
                 RegisterBuffer(file.FullPath, block);
-            if (Diff.EditableDiff is { } diff && ReferenceEquals(diff.File, code))
+            var reloaded = false;
+            foreach (var surface in EditorSurfaces)
             {
-                // Other diffs of the file pick up the new buffer when they're shown.
-                diff.AttachFile(block);
-                Diff.FilesAttached();
-                _ = HighlightShownDiffAsync([diff]);
-                Status.Text = $"Reloaded {file.Path}.";
-                return;
+                // Diffs of the file shown elsewhere pick up the new buffer when they're shown again.
+                var diffs = surface.Blocks.OfType<DiffBlock>().Where(diff => ReferenceEquals(diff.File, code)).ToList();
+                if (diffs.Count > 0)
+                {
+                    foreach (var diff in diffs)
+                        diff.AttachFile(block);
+                    surface.FilesAttached();
+                    if (surface == Diff)
+                        _ = HighlightShownDiffAsync(diffs);
+                    reloaded = true;
+                    continue;
+                }
+
+                if (!surface.Blocks.Contains(code))
+                    continue;
+                var (_, row) = surface.CursorPosition;
+                if (surface == Diff && ReferenceEquals(_shownCheckoutBlock, code))
+                    _shownCheckoutBlock = block;
+                if (EditorOf(surface) is { } view && ReferenceEquals(view.Block, code))
+                    view.Block = block;
+                surface.SetBlocks([block]);
+                CenterSoon(block, Math.Min(row, block.RowCount - 1), surface);
+                reloaded = true;
             }
 
-            if (!Diff.Blocks.Contains(code))
+            if (!reloaded)
                 return;
-            var (_, row) = Diff.CursorPosition;
-            if (ReferenceEquals(_shownCheckoutBlock, code))
-                _shownCheckoutBlock = block;
-            Diff.SetBlocks([block]);
-            CenterSoon(block, Math.Min(row, block.RowCount - 1));
-            UpdateFileTitle();
+            UpdateFileTitles();
             Status.Text = $"Reloaded {file.Path}.";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)

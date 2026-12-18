@@ -137,8 +137,24 @@ public sealed partial class ReviewWindow
             }
         }
 
-        Dock.SetLayout((saved ?? DefaultLayout()).Reconcile(Dock.Panes, DefaultLayout()));
+        Dock.SetLayout(Fitted(saved ?? DefaultLayout()));
         SyncDockedPanes();
+    }
+
+    /// <summary>
+    /// Fits a layout to the panes the window has: the fixed ones where the default layout has those it lacks, and
+    /// editors opened beside the document as tabs with it.
+    /// </summary>
+    private DockLayout Fitted(DockLayout layout)
+    {
+        var fitted = layout.Reconcile([.. Dock.Panes.Where(pane => EditorFor(pane) is null)], DefaultLayout());
+        foreach (var view in _editors)
+        {
+            if (fitted.GroupOf(Panes.Document) is { } home)
+                fitted = fitted.Add(view.Pane, home.Id);
+        }
+
+        return fitted;
     }
 
     private void DockLayoutChanged(DockLayout layout)
@@ -146,6 +162,8 @@ public sealed partial class ReviewWindow
         SyncDockedPanes();
         if (_activeWorkspace is not { } workspace)
             return;
+        // Editors beside the document close with the workspace, so the arrangement kept is the one without them.
+        layout = _editors.Aggregate(layout, (current, view) => current.Remove(view.Pane));
         _unsavedLayout = (workspace.Id, layout);
         _arrangedLayouts[workspace.Id] = layout;
         _lastArrangedLayout = layout;
@@ -215,13 +233,21 @@ public sealed partial class ReviewWindow
             case Panes.Output:
                 return OutputView.Focus(NavigationMethod.Directional);
             default:
-                return false;
+                return EditorFor(pane) is { } editor && editor.Surface.Focus(NavigationMethod.Directional);
         }
     }
 
     /// <summary>The header and the keys follow whichever of the pull request, chat, or issue was focused last.</summary>
     private void PaneFocused(string pane)
     {
+        var focused = pane == Panes.Document ? Diff : EditorFor(pane)?.Surface;
+        if (focused is not null)
+        {
+            if (ActiveEditor != focused)
+                LeaveEditor();
+            _activeEditor = focused;
+        }
+
         var (chat, issue) = pane switch
         {
             Panes.Document => (false, false),
@@ -277,6 +303,9 @@ public sealed partial class ReviewWindow
     private bool SplitPane(DockSide side)
     {
         var pane = CurrentPane();
+        // In an editor, as in Vim, the file splits: it opens again beside, with its own caret.
+        if ((pane == Panes.Document || EditorFor(pane) is not null) && SplitFile(side))
+            return true;
         if (Dock.Layout.GroupOf(pane) is not { } group || Dock.VisiblePanes(group).Count < 2)
         {
             Status.Text = "Only panes that share their group with others can split off.";
@@ -285,6 +314,20 @@ public sealed partial class ReviewWindow
 
         Dock.Commit(Dock.Layout.MoveBeside(pane, group.Id, side));
         Dispatcher.UIThread.Post(() => Dock.FocusPane(pane), DispatcherPriority.Loaded);
+        return true;
+    }
+
+    /// <summary>Opens the current editor's local file beside it, at the caret's line, if it shows one.</summary>
+    private bool SplitFile(DockSide side)
+    {
+        var surface = ActiveEditor;
+        int? line = surface.CaretInCode()?.Line;
+        GoToFile? file = CheckoutFileIn(surface)?.File;
+        if (file is null && surface == Diff && DocumentShown && CurrentLocalFile() is { } local)
+            (file, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
+        if (file is not { Root: not null })
+            return false;
+        _ = OpenBesideAsync(file, line, side);
         return true;
     }
 
@@ -329,7 +372,7 @@ public sealed partial class ReviewWindow
 
     private bool ReopenPane()
     {
-        var closed = Dock.Panes.Where(pane => Dock.Layout.IsClosed(pane) && Dock.IsAvailable(pane)).ToList();
+        var closed = Dock.Panes.Where(pane => Dock.Layout.IsClosed(pane) && Dock.IsAvailable(pane) && EditorFor(pane) is null).ToList();
         if (closed.Count == 0)
         {
             Status.Text = "No panes are closed.";
@@ -349,7 +392,7 @@ public sealed partial class ReviewWindow
     private bool ResetLayout()
     {
         var pane = CurrentPane();
-        Dock.Commit(DefaultLayout().Reconcile(Dock.Panes, DefaultLayout()));
+        Dock.Commit(Fitted(DefaultLayout()));
         Dispatcher.UIThread.Post(() =>
         {
             if (!Dock.FocusPane(pane))

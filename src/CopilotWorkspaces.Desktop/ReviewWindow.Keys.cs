@@ -80,7 +80,7 @@ public sealed partial class ReviewWindow
     {
         KeyRouter.SetContext(ItemTabs, "list item-tabs");
         KeyRouter.SetContext(ReviewFiles, "list review-files");
-        KeyRouter.SetContext(Diff, "document diff");
+        KeyRouter.SetContext(Diff, "document diff code");
         KeyRouter.SetContext(OutputView, "document output");
         InitializeOutput();
         InitializeGoTo();

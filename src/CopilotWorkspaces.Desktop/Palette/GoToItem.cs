@@ -53,5 +53,13 @@ internal interface IGoToProvider
 
     Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken);
 
-    Task OpenAsync(GoToItem item);
+    Task OpenAsync(GoToItem item, GoToPlacement placement);
+}
+
+/// <summary>Where an item opens: in place of what's shown, or in a new editor beside it.</summary>
+public enum GoToPlacement
+{
+    Here,
+    Right,
+    Below,
 }

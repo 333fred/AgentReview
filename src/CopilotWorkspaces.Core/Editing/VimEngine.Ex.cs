@@ -182,6 +182,8 @@ public sealed partial class VimEngine
             : name == "wq" ? "wq"
             : Abbreviates(name, "xit", 1) || Abbreviates(name, "exit", 3) ? "xit"
             : Abbreviates(name, "edit", 1) ? "edit"
+            : Abbreviates(name, "split", 2) ? "split"
+            : Abbreviates(name, "vsplit", 2) ? "vsplit"
             : name;
         // The host's commands act on the whole text, so a range or :global can't narrow them.
         if (range is not null || _batchDepth > 0)

@@ -83,12 +83,17 @@ workspace keeps its own arrangement. Drag a tab onto another group to join it, o
 the window's edge to dock it across the window; right-click a tab to split it, dock it, move its group's tabs to the
 bottom, maximize it, or close it.
 
+Editors open checkout files beside the document. Each has its own cursor, Vim state, and IDE services, and edits to a
+file show in every view of it. `:vs` and `:sp` open the current file (or a path relative to the checkout) to the right
+or below, `:q` closes an editor, and `Ctrl+Enter` or `Ctrl+Shift+Enter` in go-to-anything opens a file to the right
+or below.
+
 | Keys | Action |
 | --- | --- |
 | Ctrl+W `h` `j` `k` `l`, `Alt+H` `Alt+J` `Alt+K` `Alt+L` | Focus the pane to the left, below, above, or right |
 | Ctrl+W `w` `W` | Focus the next or previous pane |
 | Ctrl+W `H` `J` `K` `L` | Move the pane to the window's left, bottom, top, or right edge |
-| Ctrl+W `s` `v` | Split the pane out of its tabs, below or to the right |
+| Ctrl+W `s` `v` | Open the file in an editor below or to the right; in other panes, split the pane out of its tabs |
 | Ctrl+W `c` `q` | Close the pane (the document stays) |
 | Ctrl+W `o` | Maximize the pane's group, or restore it |
 | Ctrl+W `=`, Ctrl+W `<` `>` `+` `-` | Even out sizes; narrow, widen, heighten, or shorten (with counts) |

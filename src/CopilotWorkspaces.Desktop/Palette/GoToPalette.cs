@@ -56,7 +56,7 @@ internal sealed class GoToPalette : Border, IKeySink
     private int _version;
     private int _lastVersion = -1;
     private bool _updatingChips;
-    private bool _openWhenRanked;
+    private GoToPlacement? _openWhenRanked;
     private string? _rankedText;
 
     public GoToPalette()
@@ -128,7 +128,7 @@ internal sealed class GoToPalette : Border, IKeySink
         Avalonia.Automation.AutomationProperties.SetName(_results, "Results");
         ScrollViewer.SetHorizontalScrollBarVisibility(_results, ScrollBarVisibility.Disabled);
         _results.SelectionChanged += (_, _) => SchedulePreview();
-        _results.DoubleTapped += async (_, _) => await OpenSelectedAsync();
+        _results.DoubleTapped += async (_, _) => await OpenSelectedAsync(GoToPlacement.Here);
         _empty = new SelectableTextBlock
         {
             Foreground = Resource("Base03"),
@@ -170,7 +170,7 @@ internal sealed class GoToPalette : Border, IKeySink
 
         var footer = new TextBlock
         {
-            Text = "Enter open   Esc close   C-n/C-p move   C-d/C-u scroll preview   M-key toggle a source",
+            Text = "Enter open   C-Enter open beside   Esc close   C-n/C-p move   C-d/C-u scroll preview   M-key toggle a source",
             Foreground = Resource("Base03"),
             FontSize = 11,
             Margin = new(14, 6),
@@ -260,7 +260,7 @@ internal sealed class GoToPalette : Border, IKeySink
         _chipPanel.IsVisible = sources != GoToSources.Results;
         _query.Text = "";
         _lastMatches = null;
-        _openWhenRanked = false;
+        _openWhenRanked = null;
         _rankedText = null;
         _version++;
         _code.SetBlocks([]);
@@ -284,7 +284,7 @@ internal sealed class GoToPalette : Border, IKeySink
         IsVisible = false;
         _rank?.Cancel();
         _rank = null;
-        _openWhenRanked = false;
+        _openWhenRanked = null;
         _preview?.Cancel();
         _previewDelay.Stop();
         if (_provider is not null)
@@ -345,15 +345,17 @@ internal sealed class GoToPalette : Border, IKeySink
             case "<Esc>" or "<C-c>":
                 Close(restoreFocus: true);
                 return true;
-            case "<CR>":
+            case "<CR>" or "<C-CR>" or "<C-S-CR>":
+                // Ctrl opens files in a new editor beside the current one: to the right, or with Shift, below.
+                var placement = key switch { "<C-CR>" => GoToPlacement.Right, "<C-S-CR>" => GoToPlacement.Below, _ => GoToPlacement.Here };
                 // Results from an earlier query may still be shown; open once the current one is ranked.
                 if (_rank is null && _query.Text == _rankedText)
                 {
-                    _ = OpenSelectedAsync();
+                    _ = OpenSelectedAsync(placement);
                 }
                 else
                 {
-                    _openWhenRanked = true;
+                    _openWhenRanked = placement;
                     if (_rank is null)
                         Refilter();
                 }
@@ -438,13 +440,13 @@ internal sealed class GoToPalette : Border, IKeySink
             _rich.Offset += new Vector(0, _rich.Viewport.Height * pages);
     }
 
-    private async Task OpenSelectedAsync()
+    private async Task OpenSelectedAsync(GoToPlacement placement)
     {
         if (_provider is not { } provider || _results.SelectedItem is not GoToItem item)
             return;
 
         Close(restoreFocus: false);
-        await provider.OpenAsync(item);
+        await provider.OpenAsync(item, placement);
     }
 
     /// <summary>
@@ -485,10 +487,10 @@ internal sealed class GoToPalette : Border, IKeySink
             _lastMatches = matches;
             _lastVersion = version;
             ShowResults(ranked, matches.Count, total);
-            if (_openWhenRanked)
+            if (_openWhenRanked is { } placement)
             {
-                _openWhenRanked = false;
-                _ = OpenSelectedAsync();
+                _openWhenRanked = null;
+                _ = OpenSelectedAsync(placement);
             }
         }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.FromCurrentSynchronizationContext());
     }

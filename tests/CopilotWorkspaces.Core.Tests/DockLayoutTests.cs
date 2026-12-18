@@ -104,6 +104,23 @@ public sealed class DockLayoutTests
     }
 
     [TestMethod]
+    public void PanesCanBeAddedBesideAGroupAndRemovedEntirely()
+    {
+        var layout = Default();
+        var beside = layout.Add("editor-1", "g3", DockSide.Right);
+        Assert.AreEqual("row(1 [items*], 4 column(3 row(1 [files*], 2 [document*, chat], 2 [editor-1*]), 1 [output*~]))", beside.Describe());
+        Assert.AreEqual("row(1 [items*], 4 column(3 row(1 [files*], 4 [document, chat, editor-1*]), 1 [output*~]))",
+            layout.Add("editor-1", "g3").Describe());
+        Assert.AreSame(beside, beside.Add("editor-1", "g1"), "A pane is only in the layout once.");
+
+        var removed = beside.Close("editor-1").Remove("editor-1");
+        Assert.AreEqual(layout.Describe(), removed.Describe(), "Removing the pane gives its share back.");
+        Assert.IsFalse(removed.IsClosed("editor-1"));
+        StringAssert.Contains(beside.MoveToEdge("editor-1", DockSide.Right).Describe(), "row(1 [files*], 4 [document*, chat])",
+            "Moving the pane away gives its share back too.");
+    }
+
+    [TestMethod]
     public void LayoutsRoundTripThroughJsonAndRejectMalformedOnes()
     {
         var layout = Default().MoveToGroup("items", "g2").SetTabs("g2", DockTabs.Bottom);

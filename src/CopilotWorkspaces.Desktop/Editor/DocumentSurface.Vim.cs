@@ -782,6 +782,40 @@ public sealed partial class DocumentSurface : IKeySink
         _rediffBlock = null;
     }
 
+    /// <summary>
+    /// Brings the surface up to date after a buffer it shows, on its own or as a diff's right side, was edited through
+    /// another surface.
+    /// </summary>
+    internal void BufferEditedElsewhere(CodeBlock buffer)
+    {
+        var shown = _blocks.Contains(buffer);
+        var rediffed = _blocks.OfType<DiffBlock>().Where(diff => ReferenceEquals(diff.File, buffer) && diff.SyncFile()).ToList();
+        if (!shown && rediffed.Count == 0)
+            return;
+
+        _linesStale = true;
+        _engineStale = true;
+        // Row layouts are cached by row number, which the edit may have shifted.
+        ClearLayouts();
+        RebuildHeights();
+        KeepCaretOnRows();
+        InvalidateMeasure();
+        InvalidateVisual();
+        foreach (var diff in rediffed)
+            DiffRediffed?.Invoke(diff);
+    }
+
+    /// <summary>Ends Insert or Replace mode, closing its undo step, as when another editor takes over the buffer.</summary>
+    internal void StopInserting()
+    {
+        if (_vim is { Mode: VimMode.Insert or VimMode.Replace } engine)
+        {
+            engine.Reset();
+            if (!_engineStale)
+                SyncFromEngine();
+        }
+    }
+
     /// <summary>Picks up files attached to the shown diffs after they were displayed.</summary>
     internal void FilesAttached()
     {

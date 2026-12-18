@@ -66,16 +66,37 @@ public sealed class DockHost : Panel
     /// <summary>The groups on screen, in layout order.</summary>
     public IReadOnlyList<DockGroup> ShownGroups => [.. _groups.Select(view => view.Group)];
 
-    public void Register(string id, string title, Control content, bool closable = true)
+    /// <param name="transient">
+    /// Whether closing the pane removes it, as for an editor opened beside the others, rather than leaving it to reopen.
+    /// </param>
+    public void Register(string id, string title, Control content, bool closable = true, bool transient = false)
     {
         Detach(content);
-        var pane = new DockPane(id, title, content, closable);
+        var pane = new DockPane(id, title, content, closable, transient);
         _panes[id] = pane;
-        content.PropertyChanged += (_, args) =>
+        pane.VisibilityChanged = (_, args) =>
         {
             if (args.Property == IsVisibleProperty)
                 Refresh();
         };
+        content.PropertyChanged += pane.VisibilityChanged;
+    }
+
+    /// <summary>Raised when a transient pane closes, after it's gone from the layout and the host.</summary>
+    public event Action<string>? PaneRemoved;
+
+    /// <summary>Forgets a pane, taking it out of the layout without raising <see cref="LayoutChanged"/>.</summary>
+    public void Unregister(string id)
+    {
+        if (!_panes.Remove(id, out var pane))
+            return;
+        pane.Content.PropertyChanged -= pane.VisibilityChanged;
+        Detach(pane.Frame);
+        pane.Frame.Child = null;
+        if (_focusedPane == id)
+            _focusedPane = null;
+        Layout = Layout.Remove(id);
+        Refresh();
     }
 
     public string? TitleOf(string id) => _panes.TryGetValue(id, out var pane) ? pane.Title : null;
@@ -170,7 +191,17 @@ public sealed class DockHost : Panel
         // Focus outside every pane, as on a tab's close button, still belongs to the pane it was last in.
         var hadFocus = (focusedPane ?? _focusedPane) == id;
         var group = Layout.GroupOf(id)?.Id;
-        Commit(Layout.Close(id));
+        if (_panes[id].Transient)
+        {
+            Commit(Layout.Remove(id));
+            Unregister(id);
+            PaneRemoved?.Invoke(id);
+        }
+        else
+        {
+            Commit(Layout.Close(id));
+        }
+
         if (!hadFocus)
             return;
         var next = group is not null && Layout.Group(group) is { } after ? ShownPane(after) : null;
@@ -726,12 +757,13 @@ public sealed class DockHost : Panel
 
     private sealed class DockPane
     {
-        public DockPane(string id, string title, Control content, bool closable)
+        public DockPane(string id, string title, Control content, bool closable, bool transient)
         {
             Id = id;
             Title = title;
             Content = content;
             Closable = closable;
+            Transient = transient;
             Frame = new Border { Child = content, Tag = this };
         }
 
@@ -742,6 +774,10 @@ public sealed class DockHost : Panel
         public Control Content { get; }
 
         public bool Closable { get; }
+
+        public bool Transient { get; }
+
+        public EventHandler<AvaloniaPropertyChangedEventArgs>? VisibilityChanged { get; set; }
 
         public Border Frame { get; }
 

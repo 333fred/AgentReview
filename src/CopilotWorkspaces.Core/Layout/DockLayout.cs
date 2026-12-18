@@ -133,6 +133,19 @@ public sealed record DockLayout(DockNode Root)
     public DockLayout SetTabs(string groupId, DockTabs placement) =>
         Group(groupId) is { } group ? Replace(group, group with { Tabs = placement }) : this;
 
+    /// <summary>Adds a pane the layout doesn't have as a tab of a group, shown, or beside it when <paramref name="side"/> is given.</summary>
+    public DockLayout Add(string pane, string groupId, DockSide? side = null)
+    {
+        if (GroupOf(pane) is not null || Group(groupId) is not { } group)
+            return this;
+        var added = Replace(group, group with { Panes = [.. group.Panes, pane], Active = pane }) with { Closed = Without(Closed, pane) };
+        return side is { } beside ? added.MoveBeside(pane, groupId, beside) : added;
+    }
+
+    /// <summary>Takes a pane out of the layout entirely, as when what it showed is gone.</summary>
+    public DockLayout Remove(string pane) =>
+        GroupOf(pane) is null ? this : RemovePane(pane) with { Closed = Without(Closed, pane) };
+
     /// <summary>Sets the weights of the split at <paramref name="path"/>, the child indexes leading to it from the root.</summary>
     public DockLayout WithWeights(IReadOnlyList<int> path, IReadOnlyList<double> weights)
     {
@@ -399,11 +412,22 @@ public sealed record DockLayout(DockNode Root)
     {
         if (GroupOf(pane) is not { } group)
             return this;
+        var root = Root;
+        // A group the pane leaves empty gives its share to its neighbor, so opening a pane beside one and moving or
+        // removing it again restores the sizes.
+        if (group.Panes.Count == 1 && PathOf(group.Id) is { Count: > 0 } path && At([.. path.Take(path.Count - 1)]) is DockSplit split)
+        {
+            var index = path[^1];
+            var weights = split.Weights.ToList();
+            weights[index > 0 ? index - 1 : index + 1] += weights[index];
+            root = WithWeights([.. path.Take(path.Count - 1)], weights).Root;
+        }
+
         var panes = group.Panes.Where(other => other != pane).ToList();
         var active = group.Active == pane
             ? panes.FirstOrDefault(other => !Closed.Contains(other)) ?? panes.FirstOrDefault()
             : group.Active;
-        return Normalized(ReplaceGroup(Root, group.Id, group with { Panes = panes, Active = active }), Closed);
+        return Normalized(ReplaceGroup(root, group.Id, group with { Panes = panes, Active = active }), Closed);
     }
 
     private static DockNode ReplaceGroup(DockNode node, string id, DockGroup replacement) => node switch

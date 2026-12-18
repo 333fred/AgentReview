@@ -44,6 +44,7 @@ public sealed partial class ReviewWindow : Window
         _layouts = layouts ?? new WorkspaceLayoutStore(Path.ChangeExtension(store.FilePath, ".layouts.db"));
         InitializeComponent();
         InitializeDocking();
+        InitializeEditors();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         InitializeKeys();
@@ -134,6 +135,7 @@ public sealed partial class ReviewWindow : Window
         SetLoading(false);
         ResetReview();
         CancelTranscript();
+        CloseEditors();
         Chat.SetBlocks([]);
         _showingChat = false;
         _showingIssue = false;

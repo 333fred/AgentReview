@@ -57,7 +57,11 @@ public sealed partial class ReviewWindow
     /// <param name="Root">The checkout the file is in, when it's a checkout file.</param>
     /// <param name="FullPath">The file on disk, or <paramref name="Path"/> when it's only in a pull request.</param>
     /// <param name="Buffer">The file's editable buffer, when it has one.</param>
-    private sealed record CodeTarget(CodeCaret Caret, string Path, string? Root, string FullPath, CodeBlock? Buffer, string? Repository);
+    private sealed record CodeTarget(CodeCaret Caret, string Path, string? Root, string FullPath, CodeBlock? Buffer, string? Repository)
+    {
+        /// <summary>The editor the caret is in, whose answers only apply while it's still the current one.</summary>
+        public DocumentSurface? Surface { get; init; }
+    }
 
     /// <summary>A language server session for a target, and the path it knows the file by.</summary>
     /// <param name="Loose">Whether this is Roslyn's project-less workspace, which knows only the one file.</param>
@@ -92,7 +96,7 @@ public sealed partial class ReviewWindow
     private static void MapCodeKeys()
     {
         void Map(string keys, string description, Func<ReviewWindow, bool> run) =>
-            KeyMap.Map<Control>("diff", keys, description, (_, request) => WindowOf(request) is { } window && run(window));
+            KeyMap.Map<Control>("code", keys, description, (_, request) => WindowOf(request) is { } window && run(window));
 
         Map("K", "Hover information", window => window.ShowHover());
         Map("gd", "Go to definition", window => window.GoToCode("textDocument/definition", "definitions"));
@@ -120,19 +124,7 @@ public sealed partial class ReviewWindow
 
     private void InitializeCodeServices()
     {
-        Diff.KeyFilter = CodeKey;
-        Diff.FormatRequested = FormatLines;
-        Diff.TypingText = SnippetTextTyped;
-        Diff.CaretMoved += CaretMovedInCode;
-        Diff.InsertKeyHandled += InsertKeyInCode;
-        Diff.BlocksChanged += () => Dispatcher.UIThread.Post(ShownCodeChanged, DispatcherPriority.Background);
-        Diff.CodeEdited += code =>
-        {
-            _diagnosticsDue.Add(code);
-            Restart(ref _diagnosticsTimer, 600, PullDueDiagnostics);
-            Restart(ref _outlineTimer, 400, UpdateOutline);
-            AnnotateSoon(code);
-        };
+        AttachCodeServices(Diff);
         Closed += (_, _) =>
         {
             _codeRequest?.Cancel();
@@ -160,6 +152,33 @@ public sealed partial class ReviewWindow
         };
     }
 
+    /// <summary>Gives an editor surface IDE services, which act on it while it's <see cref="ActiveEditor"/>.</summary>
+    private void AttachCodeServices(DocumentSurface surface)
+    {
+        surface.KeyFilter = CodeKey;
+        surface.FormatRequested = FormatLines;
+        surface.TypingText = SnippetTextTyped;
+        surface.CaretMoved += () =>
+        {
+            if (surface == ActiveEditor)
+                CaretMovedInCode();
+        };
+        surface.InsertKeyHandled += key =>
+        {
+            if (surface == ActiveEditor)
+                InsertKeyInCode(key);
+        };
+        surface.BlocksChanged += () => Dispatcher.UIThread.Post(ShownCodeChanged, DispatcherPriority.Background);
+        surface.CodeEdited += code =>
+        {
+            BufferEdited(code, except: surface);
+            _diagnosticsDue.Add(code);
+            Restart(ref _diagnosticsTimer, 600, PullDueDiagnostics);
+            Restart(ref _outlineTimer, 400, UpdateOutline);
+            AnnotateSoon(code);
+        };
+    }
+
     private void Restart(ref DispatcherTimer? timer, int milliseconds, Action tick)
     {
         if (timer is null)
@@ -181,20 +200,21 @@ public sealed partial class ReviewWindow
 
     private CodeTarget? CodeTargetAtCaret()
     {
-        if (Diff.CaretInCode() is not { } caret)
+        if (ActiveEditor.CaretInCode() is not { } caret)
             return null;
         if (caret.File is { File: { } local } buffer)
-            return new(caret, local.Path.Replace('\\', '/'), local.Root, local.FullPath, buffer, _shownReview?.Workspace?.Repository);
+            return new(caret, local.Path.Replace('\\', '/'), local.Root, local.FullPath, buffer, _shownReview?.Workspace?.Repository) { Surface = ActiveEditor };
         var path = caret.Block switch
         {
             DiffBlock diff => ReviewDiffPaths.SidePath(diff, right: true),
             CodeBlock code => code.LanguagePath,
             _ => null,
         };
-        return path is null ? null : new(caret, path, null, path, null, _shownReview?.Workspace?.Repository);
+        return path is null ? null : new(caret, path, null, path, null, _shownReview?.Workspace?.Repository) { Surface = ActiveEditor };
     }
 
-    private bool StillAt(CodeTarget target) => Diff.CaretInCode() is { } now && ReferenceEquals(now.Block, target.Caret.Block)
+    private bool StillAt(CodeTarget target) => (target.Surface is null || target.Surface == ActiveEditor)
+        && ActiveEditor.CaretInCode() is { } now && ReferenceEquals(now.Block, target.Caret.Block)
         && now.Line == target.Caret.Line && now.Column == target.Caret.Column;
 
     private static TextPoint At(CodeTarget target) => new(target.Caret.Line, target.Caret.Column);
@@ -269,10 +289,10 @@ public sealed partial class ReviewWindow
             ? line.Substring(word.Start, word.Length) : null;
 
     /// <summary>Whether the surface can put the caret on a line of the file a block shows.</summary>
-    private bool Shows(SurfaceBlock block, int line) => Diff.Blocks.Contains(block) && block switch
+    private bool Shows(SurfaceBlock block, int line) => ActiveEditor.Blocks.Contains(block) && block switch
     {
         CodeBlock code => line < code.RowCount,
-        DiffBlock diff when ReferenceEquals(diff, Diff.EditableDiff) => true,
+        DiffBlock diff when ReferenceEquals(diff, ActiveEditor.EditableDiff) => true,
         DiffBlock diff => diff.Lines.Any(row => row.RightNumber == line + 1),
         _ => false,
     };
@@ -474,7 +494,21 @@ public sealed partial class ReviewWindow
     private void ShowAssist(AssistKind kind, Control? card)
     {
         _assistKind = card is null ? AssistKind.None : kind;
-        Diff.ShowAssist(card);
+        ActiveEditor.ShowAssist(card);
+    }
+
+    /// <summary>
+    /// Leaves the current editor for another: what was in progress in it (completion, a snippet, a card, Insert mode)
+    /// ends there, since it belongs to that editor's caret.
+    /// </summary>
+    private void LeaveEditor()
+    {
+        CloseCompletion();
+        CloseSignature();
+        EndSnippet(sync: true);
+        ShowAssist(AssistKind.None, null);
+        // Editors share buffers, so one still inserting would fold the other's edits into its undo step.
+        ActiveEditor.StopInserting();
     }
 
     private void CloseAssist(params AssistKind[] kinds)
@@ -583,7 +617,7 @@ public sealed partial class ReviewWindow
         }
 
         var items = await ResultItemsAsync(target, session, [.. locations.Select(location => (location, (string?)null))], token);
-        if (token.IsCancellationRequested)
+        if (token.IsCancellationRequested || !StillAt(target))
             return;
         var word = WordAtCaret(target);
         OpenResults(items, word is null ? $"{items.Count} {what}" : $"{items.Count} {what} of {word}");
@@ -678,7 +712,7 @@ public sealed partial class ReviewWindow
         if (same && Shows(target.Caret.Block, line))
         {
             PushJump();
-            Diff.MoveCaretTo(target.Caret.Block, line, column);
+            ActiveEditor.MoveCaretTo(target.Caret.Block, line, column);
             return;
         }
 
@@ -704,12 +738,12 @@ public sealed partial class ReviewWindow
 
         await OpenGoToFileAsync(location.File, location.Line);
         if (CurrentGoToFile() == location.File)
-            Diff.MoveCaretToLine(location.Line, location.Column);
+            ActiveEditor.MoveCaretToLine(location.Line, location.Column);
     }
 
     // ---- Jump list ----
 
-    private Jump? CurrentJump() => Diff.CaretInCode() is { } caret ? new(CurrentGoToFile(), caret.Block, caret.Line, caret.Column) : null;
+    private Jump? CurrentJump() => ActiveEditor.CaretInCode() is { } caret ? new(CurrentGoToFile(), caret.Block, caret.Line, caret.Column) : null;
 
     /// <summary>Remembers where the caret is before a jump, as Vim's jump list does.</summary>
     private void PushJump()
@@ -751,8 +785,8 @@ public sealed partial class ReviewWindow
         }
 
         var jump = _jumps[_jumpIndex];
-        if (Diff.Blocks.Contains(jump.Block))
-            Diff.MoveCaretTo(jump.Block, jump.Line, jump.Column);
+        if (ActiveEditor.Blocks.Contains(jump.Block))
+            ActiveEditor.MoveCaretTo(jump.Block, jump.Line, jump.Column);
         else if (jump.File is { } file)
             _ = OpenLocationAsync(new GoToLocation(file, jump.Line, jump.Column));
         else
@@ -998,24 +1032,21 @@ public sealed partial class ReviewWindow
 
         foreach (var (buffer, spans) in planned)
         {
-            Diff.EditFile(buffer, document =>
+            EditBuffer(buffer, document =>
             {
                 for (var index = spans.Count - 1; index >= 0; index--)
                     document.Replace(spans[index].Start, spans[index].End - spans[index].Start, spans[index].NewText);
             });
-            if (!ReferenceEquals(buffer, Diff.EditableFile))
-                Diff.ContentChanged(buffer);
             _diagnosticsDue.Add(buffer);
         }
 
         Restart(ref _diagnosticsTimer, 600, PullDueDiagnostics);
-        if (_shownCheckoutBlock is { } shown && planned.Any(plan => ReferenceEquals(plan.Buffer, shown)))
-            UpdateFileTitle();
+        UpdateFileTitles();
         return null;
     }
 
     private Dictionary<CodeBlock, long> OpenRevisions() =>
-        _openFiles.Values.Append(Diff.EditableFile).OfType<CodeBlock>().Distinct()
+        _openFiles.Values.Concat(EditorSurfaces.Select(surface => surface.EditableFile)).OfType<CodeBlock>().Distinct()
             .ToDictionary(buffer => buffer, buffer => buffer.Document.Revision);
 
     private async Task<CodeBlock?> BufferForAsync(string full)
@@ -1046,7 +1077,7 @@ public sealed partial class ReviewWindow
     {
         if (CodeTargetAtCaret() is not { } target)
             return false;
-        var selection = Diff.CodeSelection();
+        var selection = ActiveEditor.CodeSelection();
         _ = RunCodeAsync("list code actions", async token =>
         {
             if (await SessionAsync(target, ask: true, token) is not { } session)
@@ -1160,7 +1191,7 @@ public sealed partial class ReviewWindow
 
         if (SnippetKey(key))
             return true;
-        if (!Diff.IsInsertMode)
+        if (!ActiveEditor.IsInsertMode)
             return false;
         return key switch
         {
@@ -1173,7 +1204,7 @@ public sealed partial class ReviewWindow
 
     private bool StartCompletion()
     {
-        if (CodeTargetAtCaret() is not { Buffer: { } buffer } target || !ReferenceEquals(Diff.EditableFile, buffer))
+        if (CodeTargetAtCaret() is not { Buffer: { } buffer } target || !ReferenceEquals(ActiveEditor.EditableFile, buffer))
             return false;
         _ = RunCodeAsync("complete", async token =>
         {
@@ -1189,6 +1220,8 @@ public sealed partial class ReviewWindow
                 return;
             }
 
+            if (target.Surface != ActiveEditor)
+                return;
             var document = buffer.Document;
             var offset = CaretOffset(document, target.Caret);
             var start = offset;
@@ -1223,7 +1256,7 @@ public sealed partial class ReviewWindow
 
     private async Task RequestCompletionAsync(CompletionState completion)
     {
-        if (Diff.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer))
+        if (ActiveEditor.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer))
             return;
         var document = completion.Buffer.Document;
         var offset = CaretOffset(document, caret);
@@ -1258,7 +1291,7 @@ public sealed partial class ReviewWindow
     {
         if (_completion is not { } completion)
             return;
-        if (!Diff.IsInsertMode || Diff.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer))
+        if (!ActiveEditor.IsInsertMode || ActiveEditor.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer))
         {
             CloseCompletion();
             return;
@@ -1310,7 +1343,7 @@ public sealed partial class ReviewWindow
 
     private async Task AcceptCompletionAsync(CompletionState completion)
     {
-        if (completion.Card.Accepted is not { } entry || Diff.CaretInCode() is not { } accepted
+        if (completion.Card.Accepted is not { } entry || ActiveEditor.CaretInCode() is not { } accepted
             || !ReferenceEquals(accepted.File, completion.Buffer))
             return;
         entry = completion.Card.Resolved(entry) ?? entry;
@@ -1329,8 +1362,8 @@ public sealed partial class ReviewWindow
         }
 
         // Typing or moving while the item resolved means the edit no longer fits where it was chosen.
-        if (Diff.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer)
-            || !ReferenceEquals(Diff.EditableFile, completion.Buffer) || completion.Buffer.Document.Revision != revision
+        if (ActiveEditor.CaretInCode() is not { } caret || !ReferenceEquals(caret.File, completion.Buffer)
+            || !ReferenceEquals(ActiveEditor.EditableFile, completion.Buffer) || completion.Buffer.Document.Revision != revision
             || CaretOffset(completion.Buffer.Document, caret) != acceptedAt)
             return;
         // Roslyn's larger edits are computed against the text as it is, with the item's own edit left out.
@@ -1375,7 +1408,7 @@ public sealed partial class ReviewWindow
         var spans = extra.Append((start, end, text)).OrderByDescending(span => span.Item1).ToList();
         var insertedAt = start + extra.Where(span => span.End <= start).Sum(span => span.NewText.Length - (span.End - span.Start));
         var caretAfter = insertedAt + (snippet?.Stops[0].Start ?? text.Length);
-        Diff.EditFile(completion.Buffer, buffer =>
+        ActiveEditor.EditFile(completion.Buffer, buffer =>
         {
             foreach (var (from, to, newText) in spans)
                 buffer.Replace(from, to - from, newText);
@@ -1421,7 +1454,7 @@ public sealed partial class ReviewWindow
         var snippet = complex.IsSnippet ? Snippet.Parse(text) : null;
         if (snippet is not null)
             text = snippet.Text;
-        Diff.EditFile(buffer, edited => edited.Replace(start, end - start, text),
+        ActiveEditor.EditFile(buffer, edited => edited.Replace(start, end - start, text),
             snippet is not null ? start + snippet.Stops[0].Start : caret ?? start + text.Length);
         if (snippet is not null)
             StartSnippet(buffer, block, snippet, start);
@@ -1434,7 +1467,7 @@ public sealed partial class ReviewWindow
         _completion = null;
         completion.Cancel.Cancel();
         CloseAssist(AssistKind.Completion);
-        if (_signatureCard is not null && Diff.IsInsertMode)
+        if (_signatureCard is not null && ActiveEditor.IsInsertMode)
             ShowAssist(AssistKind.Signature, _signatureCard);
     }
 
@@ -1492,7 +1525,7 @@ public sealed partial class ReviewWindow
                 if (!explicitly && !retrigger && trigger is null)
                     return;
                 var help = await LanguageFeatures.SignatureHelpAsync(session.Workspace, session.Path, At(target), trigger, retrigger, request.Token);
-                if (request.IsCancellationRequested || !Diff.IsInsertMode)
+                if (request.IsCancellationRequested || !ActiveEditor.IsInsertMode)
                     return;
                 if (help is null)
                 {
@@ -1528,7 +1561,7 @@ public sealed partial class ReviewWindow
     {
         SnippetCaretMoved();
         CloseAssist(AssistKind.Hover, AssistKind.Diagnostics);
-        if (!Diff.IsInsertMode)
+        if (!ActiveEditor.IsInsertMode)
         {
             CloseCompletion();
             CloseSignature();
@@ -1537,7 +1570,7 @@ public sealed partial class ReviewWindow
         if (_highlightKey is { } key)
         {
             _highlightKey = null;
-            Diff.SetDecorations(key, ReferencesLayer, null);
+            SetDecorationsEverywhere(key, ReferencesLayer, null);
         }
 
         _passive?.Cancel();
@@ -1551,7 +1584,7 @@ public sealed partial class ReviewWindow
     private async Task HighlightReferencesAsync()
     {
         // Neovim's documentHighlight runs on CursorHold, which Insert mode doesn't raise.
-        if (Diff.IsInsertMode || CodeTargetAtCaret() is not { } target || WordAtCaret(target) is not { } word)
+        if (ActiveEditor.IsInsertMode || CodeTargetAtCaret() is not { } target || WordAtCaret(target) is not { } word)
             return;
         _passive?.Cancel();
         var passive = _passive = CancellationTokenSource.CreateLinkedTokenSource(_goToLifetime.Token);
@@ -1595,7 +1628,7 @@ public sealed partial class ReviewWindow
             return;
         var key = DocumentSurface.DecorationKey(target.Caret.Block);
         _highlightKey = key;
-        Diff.SetDecorations(key, ReferencesLayer, lines);
+        ActiveEditor.SetDecorations(key, ReferencesLayer, lines);
     }
 
     /// <summary>Files of words rather than names, where marking every use of the word under the caret is only noise.</summary>
@@ -1633,24 +1666,30 @@ public sealed partial class ReviewWindow
         UpdateOutline();
     }
 
-    private IEnumerable<CodeBlock> ShownBuffers() => Diff.Blocks.Select(block => block switch
+    private IEnumerable<CodeBlock> ShownBuffers() => EditorSurfaces.SelectMany(surface => surface.Blocks).Select(block => block switch
     {
         CodeBlock { File: not null } code => code,
         DiffBlock { File: { File: not null } file } => file,
         _ => null,
-    }).OfType<CodeBlock>();
+    }).OfType<CodeBlock>().Distinct();
 
-    /// <summary>Finds the scopes sticky scroll pins for the shown file, from its syntax.</summary>
+    /// <summary>Finds the scopes sticky scroll pins for the file each editor shows, from its syntax.</summary>
     private void UpdateOutline()
     {
-        if (Diff.Blocks is not [{ } block] || block is not (CodeBlock or DiffBlock) || BlockPath(block) is not { } path)
+        foreach (var surface in EditorSurfaces)
+            UpdateOutline(surface);
+    }
+
+    private void UpdateOutline(DocumentSurface surface)
+    {
+        if (surface.Blocks is not [{ } block] || block is not (CodeBlock or DiffBlock) || BlockPath(block) is not { } path)
             return;
         var key = DocumentSurface.DecorationKey(block);
         var text = ShownText(block);
         _ = Task.Run(() => CodeOutlines.Analyze(path, text, CancellationToken.None)).ContinueWith(task =>
         {
-            if (task.IsCompletedSuccessfully && Diff.Blocks is [{ } shown] && ReferenceEquals(DocumentSurface.DecorationKey(shown), key))
-                Diff.SetScopes(key, [.. task.Result.Scopes.Select(scope => new StickyScope(scope.Start, scope.End))]);
+            if (task.IsCompletedSuccessfully && surface.Blocks is [{ } shown] && ReferenceEquals(DocumentSurface.DecorationKey(shown), key))
+                surface.SetScopes(key, [.. task.Result.Scopes.Select(scope => new StickyScope(scope.Start, scope.End))]);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -1717,7 +1756,7 @@ public sealed partial class ReviewWindow
                 AddRange(lines, diagnostic.Range, shown, diagnostic.Message);
         }
 
-        Diff.SetDecorations(buffer, DocumentSurface.DiagnosticsLayer, lines);
+        SetDecorationsEverywhere(buffer, DocumentSurface.DiagnosticsLayer, lines);
     }
 
     /// <summary>The diagnostics of the file at the caret worth listing: errors, warnings, and information, in order.</summary>
@@ -1741,7 +1780,7 @@ public sealed partial class ReviewWindow
         var next = direction > 0
             ? diagnostics.FirstOrDefault(diagnostic => diagnostic.Range.Start.CompareTo(here) > 0) ?? diagnostics[0]
             : diagnostics.LastOrDefault(diagnostic => diagnostic.Range.Start.CompareTo(here) < 0) ?? diagnostics[^1];
-        Diff.MoveCaretTo(target.Caret.Block, next.Range.Start.Line, next.Range.Start.Character);
+        ActiveEditor.MoveCaretTo(target.Caret.Block, next.Range.Start.Line, next.Range.Start.Character);
         Dispatcher.UIThread.Post(() => ShowLineDiagnostics(), DispatcherPriority.Background);
         return true;
     }

@@ -15,6 +15,9 @@ public sealed partial class ReviewWindow
     /// <summary>The local checkout, file, and one-based line the cursor is on, or null when the file isn't local.</summary>
     internal (string Root, string Path, int Line)? CurrentLocalFile()
     {
+        if (EditorOf(ActiveEditor) is { } side)
+            return CheckoutFileIn(side.Surface) is ({ Root: { } sideRoot } sideFile, _) ? (sideRoot, sideFile.Path, side.Surface.CursorPosition.Row + 1) : null;
+
         var (blockIndex, row) = Diff.CursorPosition;
         var block = blockIndex >= 0 && blockIndex < Diff.Blocks.Count ? Diff.Blocks[blockIndex] : null;
         if (_shownCheckoutFile is { Root: { } root } file && block is not null && ReferenceEquals(block, _shownCheckoutBlock))
