@@ -111,6 +111,31 @@ UTF-8 or UTF-16/32 with a byte order mark open read-only. `:wq` and `:x` save; t
 Composers open in Insert mode. Ctrl+Enter, Ctrl+S, or `:w` submits, Ctrl+G inserts a suggested change, and Esc in
 Normal mode or `:q!` cancels the composer (or returns to the diff when it has nothing to cancel).
 
+## Code intelligence
+
+In code, from a checkout's file or a pull request diff, Normal mode has:
+
+| Keys | Action |
+|---|---|
+| `K` | Hover information; `Esc` closes it |
+| `gd` or F12, `gD`, `gy` | Go to definition, declaration, type definition |
+| `gi` or Ctrl+F12, `gr` or Shift+F12 | Implementations, references |
+| `gO` or `,m` | Symbols in the file |
+| `,r` or F2 | Rename |
+| Ctrl+. | Code actions, for the selection in Visual mode |
+| `]d` `[d`, Ctrl+W `d`, `,d` | Next and previous diagnostic, the line's diagnostics, every error and warning |
+| `,h` or Ctrl+O, `,l` or Ctrl+I | Back and forward through jumps |
+
+In Insert mode, Ctrl+Space completes (Tab or Enter accepts, Up/Down or Ctrl+N/Ctrl+P move, Ctrl+E or Esc dismisses),
+Ctrl+S shows the signature of the call, which typing `(` or `,` also shows, and Ctrl+. lists code actions. A single
+result jumps straight there; several open in the palette. Resting the cursor on a name marks its other uses on screen,
+and the headers of the type, member, and blocks the view is inside stay pinned at its top.
+
+Files in a trusted checkout use its language server; asking for a feature in an untrusted one offers to trust it. C#
+files on GitHub only, such as a pull request without a checkout, use Roslyn without a project, which knows the names
+declared in the file. Everything else works from syntax: same-name highlights, symbols, pinned headers, and
+definitions in the same file.
+
 ## Go to anything
 
 `,,` opens the palette over every source; `,f` (files), `,m` (symbols in the shown file), `,s` (workspace symbols),
