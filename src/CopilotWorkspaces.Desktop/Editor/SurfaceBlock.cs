@@ -109,6 +109,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     private int _fullColumns = -1;
     private int _inlineColumns = -1;
     private int[] _rowTops = [];
+    private int[] _annotationLines = [];
     private IReadOnlyList<ProjectedDiffLine>? _lines;
     private (int Source, int Side)[] _sources = [];
 
@@ -129,6 +130,45 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     public DiffViewOptions View { get; private set; } = new();
     public bool IsInline => View.Inline;
     public override int RowCount => Math.Max(1, Lines.Count);
+
+    /// <summary>Controls shown between rows, such as review threads, each under the line it's anchored to.</summary>
+    internal IReadOnlyList<DiffAnnotation> Annotations { get; private set; } = [];
+
+    /// <summary>Gutter markers, such as the lines that have review threads.</summary>
+    internal IReadOnlyList<DiffMark> Marks { get; private set; } = [];
+
+    internal void SetAnnotations(IReadOnlyList<DiffAnnotation> annotations, IReadOnlyList<DiffMark> marks)
+    {
+        Annotations = annotations;
+        Marks = marks;
+        AnnotationsResized();
+    }
+
+    /// <summary>Recomputes row positions after an annotation's height changed.</summary>
+    internal void AnnotationsResized() => _wrapColumns = -1;
+
+    /// <summary>The visual lines annotations take up below <paramref name="row"/>, as of the last <see cref="RowTops(int, int, int)"/>.</summary>
+    internal int AnnotationLines(int row) => row >= 0 && row < _annotationLines.Length ? _annotationLines[row] : 0;
+
+    /// <summary>
+    /// The displayed row showing <paramref name="line"/> of a side, or the closest row before it when the view folds
+    /// it away.
+    /// </summary>
+    internal int RowOf(int line, bool left)
+    {
+        var lines = Lines;
+        var before = 0;
+        for (var row = 0; row < lines.Count; row++)
+        {
+            var number = left ? lines[row].LeftNumber : lines[row].RightNumber;
+            if (number == line)
+                return row;
+            if (number < line)
+                before = row;
+        }
+
+        return before;
+    }
 
     internal void ShowWholeFile(IReadOnlyList<ProjectedDiffLine> lines)
     {
@@ -472,10 +512,25 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         if (columns != _wrapColumns || fullColumns != _fullColumns || inlineColumns != _inlineColumns)
         {
             var tops = new int[RowCount + 1];
+            var below = new int[RowCount];
+            foreach (var annotation in Annotations)
+            {
+                annotation.Row = annotation.Line is { } line ? RowOf(line, annotation.Left) : -1;
+                if (annotation.Row < 0)
+                    tops[0] += annotation.Lines;
+                else
+                    below[annotation.Row] += annotation.Lines;
+            }
+
+            foreach (var mark in Marks)
+                mark.Row = mark.Line is { } marked ? RowOf(marked, mark.Left) : -1;
+
             for (var row = 0; row < RowCount; row++)
             {
-                tops[row + 1] = tops[row] + VisualLines(row, columns, fullColumns, inlineColumns);
+                tops[row + 1] = tops[row] + VisualLines(row, columns, fullColumns, inlineColumns) + below[row];
             }
+
+            _annotationLines = below;
 
             _rowTops = tops;
             _wrapColumns = columns;
@@ -561,6 +616,28 @@ public sealed class ProseBlock(string title, string text) : SurfaceBlock(title)
     public VersionedDocument Document { get; } = new(text);
     public override int RowCount => 1;
     public override string GetRow(int row) => Document.Text;
+}
+
+/// <summary>
+/// A control shown in a diff under a line of one side, or above the first row when <see cref="Line"/> is null. It
+/// takes whole visual lines so row positions stay on the line grid.
+/// </summary>
+internal sealed class DiffAnnotation(Avalonia.Controls.Control control, int? line, bool left)
+{
+    public Avalonia.Controls.Control Control { get; } = control;
+    public int? Line { get; } = line;
+    public bool Left { get; } = left;
+    public int Lines { get; set; } = 1;
+    public int Row { get; set; }
+}
+
+/// <summary>
+/// A gutter marker on a line of one side, or in the file's header when <see cref="Line"/> is null; <see cref="Open"/>
+/// draws it outlined rather than filled.
+/// </summary>
+internal sealed record DiffMark(int? Line, bool Left, bool Open, bool Muted, object Key)
+{
+    public int Row { get; set; }
 }
 
 public sealed class DraftBlock(string title, string text = "") : SurfaceBlock(title)

@@ -167,8 +167,10 @@ public sealed partial class ReviewWindow
         if (_closed || _shownReview is not { } document)
             return;
 
-        if (CommentsPane.IsVisible && !CommentsPane.IsKeyboardFocusWithin)
-            UpdateCommentsPane(force: true);
+        if (!IsEditingInlineComment)
+            UpdateInlineComments(force: true);
+        else
+            _inlineCommentsStale = true;
 
         _shownDiffHighlight?.Cancel();
         using var request = new CancellationTokenSource();

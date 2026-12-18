@@ -2013,6 +2013,65 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task DiffAnnotationsTakeWholeLinesUnderTheirRowAndMarksActivate() => s_session.Dispatch(() =>
+    {
+        var block = new DiffBlock("a.cs", DiffProjection.Split(DiffProjection.Parse("@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n")));
+        var card = new Border { Height = 50 };
+        var file = new Border { Height = 30 };
+        var surface = new DocumentSurface();
+        surface.SetBlocks([block]);
+        var window = Show(surface);
+        try
+        {
+            object[]? activated = null;
+            surface.MarkActivated += (_, keys) => activated = [.. keys];
+            surface.SetAnnotations(block, [new(card, 2, false), new(file, null, false)], [new(2, false, true, false, "t1")]);
+            Pump();
+
+            var row = block.RowOf(2, left: false);
+            var tops = block.RowTops(40, 80);
+            Assert.AreEqual(2, tops[0], "A file annotation takes whole lines above the first row.");
+            Assert.AreEqual(3, block.AnnotationLines(row));
+            Assert.AreEqual(4, tops[row + 1] - tops[row], "The row keeps its one text line above its annotation.");
+            Assert.AreEqual(block.RowOf(3, left: false), block.RowOf(5, left: false), "A line the diff doesn't show maps to the row before it.");
+            Assert.IsTrue(card.IsAttachedToVisualTree());
+            var (rowTop, rowHeight) = surface.RowExtent(0, row);
+            Assert.AreEqual(21, rowHeight);
+            Assert.IsGreaterThanOrEqualTo(rowTop + rowHeight - surface.Offset.Y, card.Bounds.Top);
+
+            surface.RestoreCursor((0, 0));
+            Assert.IsTrue(surface.MoveToMark(forward: true));
+            Assert.AreEqual((0, row), surface.CursorPosition);
+            Assert.AreEqual("t1", surface.MarksAtCursor().Single().Key);
+            Assert.IsFalse(surface.MoveToMark(forward: true));
+
+            var section = surface.GetSectionBounds(0);
+            var mark = surface.TranslatePoint(new Point(section.Center.X + 8, rowTop - surface.Offset.Y + 10), window)!.Value;
+            window.MouseDown(mark, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(mark, MouseButton.Left, RawInputModifiers.None);
+            CollectionAssert.AreEqual(new object[] { "t1" }, activated);
+
+            surface.SetAnnotations(block, [], [new(null, false, false, true, "file")]);
+            Pump();
+            section = surface.GetSectionBounds(0);
+            var header = surface.TranslatePoint(new Point(section.Right - 24, section.Top + 18), window)!.Value;
+            window.MouseDown(header, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(header, MouseButton.Left, RawInputModifiers.None);
+            CollectionAssert.AreEqual(new object[] { "file" }, activated, "A file mark sits in the header.");
+            Assert.IsFalse(block.IsCollapsed, "Clicking the file mark doesn't fold the file.");
+
+            surface.SetAnnotations(block, [], []);
+            Pump();
+            Assert.IsFalse(card.IsAttachedToVisualTree());
+            Assert.AreEqual(0, block.RowTops(40, 80)[0]);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task DiffRowsWrapLongLinesInsteadOfScrollingHorizontally() => s_session.Dispatch(() =>
     {
         var words = string.Join(' ', Enumerable.Repeat("word", 80));

@@ -238,8 +238,10 @@ public sealed partial class DocumentSurfaceTests
             diff.RestoreCursor((0, row));
             KeyInput.Route(window, diff, "\\ca");
 
-            var pane = window.FindControl<StackPanel>("CommentsContent")!;
-            Assert.IsTrue(window.FindControl<Border>("CommentsPane")!.IsVisible);
+            // The composer opens inline, under the commented line.
+            var pane = diff;
+            Assert.AreEqual(1, block.Annotations.Count);
+            Assert.AreEqual(2, block.Annotations[0].Line);
             Assert.IsTrue(pane.GetVisualDescendants().OfType<SelectableTextBlock>().Any(text => text.Text == "Comment on src/app.txt, line 2"));
             var commentBox = await Find<DraftEditor>(pane, box => box.Placeholder == "Write a review comment (Markdown)");
             commentBox.Text = "Why?";
@@ -254,7 +256,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(("PRR_9", "src/app.txt", "2", "Why?\n```suggestion\nnew\n```\n"),
                 (thread.Variables["review"], thread.Variables["path"], thread.Variables["line"], thread.Body));
             StringAssert.Contains(thread.Query, "side: RIGHT");
-            await FindButton(pane, "Finish review");
+            await WaitFor(() => window.FindControl<TextBlock>("PendingReviewText")!.Text == "Pending review · 1 unpublished comment");
+            Assert.IsTrue(window.FindControl<StackPanel>("PendingReviewBar")!.IsVisible);
 
             browser.SelectedIndex = 0;
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });

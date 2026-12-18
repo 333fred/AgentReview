@@ -56,6 +56,15 @@ public sealed partial class ReviewWindow : Window
         Deactivated += (_, _) => EndItemDrag();
 
         Diff.StatusChanged += message => Status.Text = message;
+        Diff.MarkActivated += ThreadMarkActivated;
+        Diff.GotFocus += (_, args) =>
+        {
+            if (args.Source == Diff && _inlineCommentsStale)
+            {
+                _inlineCommentsStale = false;
+                UpdateInlineComments(force: true);
+            }
+        };
         InitializeEditing();
         InitializeMonitoring();
         Chat.StatusChanged += message => Status.Text = message;
@@ -500,9 +509,12 @@ public sealed partial class ReviewWindow : Window
             block.Anchors = map;
         }
 
-        if (!anchors.IsEmpty && _shownReview == document && document.Current == set && !CommentsPane.IsKeyboardFocusWithin)
+        if (!anchors.IsEmpty && _shownReview == document && document.Current == set)
         {
-            UpdateCommentsPane(force: true);
+            if (IsEditingInlineComment)
+                _inlineCommentsStale = true;
+            else
+                UpdateInlineComments(force: true);
         }
 
         var partial = blocks.Length - expanded.Count;
@@ -931,6 +943,9 @@ public sealed partial class ReviewWindow : Window
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }
         public HashSet<string> OpenReplies { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Threads shown otherwise than they start: minimized open ones, and expanded resolved ones.</summary>
+        public HashSet<string> ToggledThreads { get; } = new(StringComparer.Ordinal);
         public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewWorkspace? Workspace { get; set; }

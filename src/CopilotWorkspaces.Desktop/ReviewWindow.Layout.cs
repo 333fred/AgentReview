@@ -12,8 +12,6 @@ public partial class ReviewWindow
     private void ResizeReviewBrowser(object? sender, VectorEventArgs args) =>
         ReviewBrowser.Width = ClampPaneWidth(ReviewBrowser.Width, args.Vector.X, Bounds.Width, 0.5);
 
-    private void ResizeCommentsPane(object? sender, VectorEventArgs args) =>
-        CommentsPane.Width = ClampPaneWidth(CommentsPane.Width, -args.Vector.X, Bounds.Width, 0.5);
 
     /// <summary>A side pane's width after a drag, kept within the given share of the window once it has been laid out.</summary>
     internal static double ClampPaneWidth(double width, double delta, double available, double maximumShare)

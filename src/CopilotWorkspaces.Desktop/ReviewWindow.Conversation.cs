@@ -19,12 +19,14 @@ internal sealed record PullRequestConversation(string? Viewer, PendingReview? Pe
     IReadOnlyList<ReviewThread>? Threads, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
 /// <summary>A new review comment being written on <see cref="Page"/> against the diff of <see cref="Head"/>.</summary>
-internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head);
+/// <remarks><see cref="ShownLine"/> is the diff line it shows under, which differs from the target's with uncommitted changes.</remarks>
+internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head, int? ShownLine);
 
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _conversationLoad;
-    private object? _commentsPaneKey;
+    private object? _inlineCommentsKey;
+    private int _inlineCommentsVersion;
 
     private void ShowOverview(ReviewDocument document)
     {
@@ -143,7 +145,7 @@ public sealed partial class ReviewWindow
         if (_shownReview == document)
         {
             ShowOverview(document);
-            UpdateCommentsPane(force: true);
+            UpdateInlineComments(force: true);
         }
     }
 
@@ -178,10 +180,11 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void CommentsToggled(object? sender, RoutedEventArgs args) => UpdateCommentsPane(force: true);
-
-    /// <summary>Opens a comment composer for the diff's selected lines, or the cursor's line.</summary>
-    private void StartNewComment()
+    /// <summary>
+    /// Opens a comment composer under the diff's selected lines, or the cursor's line; with <paramref name="file"/>, a
+    /// comment on the whole file above its first line.
+    /// </summary>
+    private void StartNewComment(bool file = false)
     {
         if (_shownReview is not { ActivePage: { IsOverview: false } page } document)
             return;
@@ -191,26 +194,46 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var target = Diff.DiffSelection is { } selection
-            ? ReviewCommentTarget.From(selection.Block, selection.StartRow, selection.EndRow, selection.Side)
+        if (document.SelectedIterations.Count > 0)
+        {
+            Status.Text = "Comments anchor to the pull request head. Select All iterations to comment on these lines.";
+            return;
+        }
+
+        if (!string.Equals(document.Diff?.Head ?? document.Details.Head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+        {
+            Status.Text = "The pull request has new commits. Reopen it to comment on the latest code.";
+            return;
+        }
+
+        if (page.Block is not DiffBlock)
+        {
+            Status.Text = "Open a changed file to comment on it.";
+            return;
+        }
+
+        var selection = file ? null : Diff.DiffSelection;
+        var target = selection is { } selected
+            ? ReviewCommentTarget.From(selected.Block, selected.StartRow, selected.EndRow, selected.Side)
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
-        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
-        CommentsToggle.IsChecked = true;
-        UpdateCommentsPane(force: true);
-        FocusComposer(DraftKey(document, document.NewComment), top: true);
+        int? shown = null;
+        if (selection is { } range && target.Line is not null && range.EndRow < range.Block.Lines.Count)
+        {
+            var row = range.Block.Lines[range.EndRow];
+            shown = target.Anchor.LeftSide ? row.LeftNumber : row.RightNumber;
+        }
+
+        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head, shown ?? target.Line);
+        UpdateInlineComments(force: true);
+        if (target.Refusal is null)
+            FocusComposer(DraftKey(document, document.NewComment));
     }
 
-    /// <summary>Focuses the Comments pane's composer for <paramref name="key"/> once the pane has been laid out.</summary>
-    private void FocusComposer(string key, bool top = false) => Dispatcher.UIThread.Post(() =>
+    /// <summary>Focuses the diff's inline composer for <paramref name="key"/> once it has been laid out.</summary>
+    private void FocusComposer(string key) => Dispatcher.UIThread.Post(() =>
     {
-        if (CommentsContent.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(box => Equals(box.Tag, key)) is { } box)
-        {
+        if (Diff.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(box => Equals(box.Tag, key)) is { } box)
             box.Focus();
-            if (top)
-                CommentsScroll.Offset = default;
-            else
-                box.BringIntoView();
-        }
     }, DispatcherPriority.Loaded);
 
     private string DraftKey(ReviewDocument document, NewReviewComment comment)
@@ -220,50 +243,90 @@ public sealed partial class ReviewWindow
         return $"thread:{(document.Workspace ?? _workspace)?.Repository}#{document.Request.Number.ToString(CultureInfo.InvariantCulture)}:{comment.Head}:{anchor.Path}:{side}{comment.Target.StartLine?.ToString(CultureInfo.InvariantCulture)}-{comment.Target.Line?.ToString(CultureInfo.InvariantCulture)}";
     }
 
-    private void UpdateCommentsPane(bool force = false)
+    /// <summary>
+    /// Shows the shown file's review threads inside its diff, under the lines they're on, with a gutter mark on each
+    /// of those lines. Minimized threads, which resolved ones start as, leave only their mark.
+    /// </summary>
+    private void UpdateInlineComments(bool force = false)
     {
         var document = DiffPane.IsVisible ? _shownReview : null;
         var page = document?.ActivePage is { IsOverview: false } active ? active : null;
-        var threads = page is null ? [] : ThreadsFor(document!, page);
-        CommentsToggle.Content = threads.Count == 0 ? "Comments" : $"Comments ({threads.Count.ToString(CultureInfo.CurrentCulture)})";
-        CommentsPane.IsVisible = page is not null && CommentsToggle.IsChecked == true;
-        if (!CommentsPane.IsVisible)
+        UpdatePendingReviewBar(document, page);
+        if (page?.Block is not DiffBlock block)
         {
-            _commentsPaneKey = null;
+            _inlineCommentsKey = null;
             return;
         }
 
-        // Rebuilding would drop focus from a composer, so only rebuild when what the pane shows changed.
-        var key = (document, page, document!.Conversation, document.NewComment, document.Details);
-        if (!force && Equals(_commentsPaneKey, key))
+        // Rebuilding would drop focus from a composer, so only rebuild when what the diff shows changed.
+        var key = (document, page, document!.Conversation, document.NewComment, document.Details, _inlineCommentsVersion, block.Anchors);
+        if (!force && Equals(_inlineCommentsKey, key))
             return;
-        _commentsPaneKey = key;
+        _inlineCommentsKey = key;
 
-        var offset = CommentsScroll.Offset;
-        CommentsContent.Children.Clear();
-        CommentsContent.Children.Add(new TextBlock { Classes = { "eyebrow" }, Text = "REVIEW COMMENTS" });
-        CommentsContent.Children.Add(CommentSurface.Muted(page!.Path, 12));
-        var conversation = document.Conversation;
-        if (conversation is null)
+        List<DiffAnnotation> annotations = [];
+        List<DiffMark> marks = [];
+        if (document.Conversation is not null)
         {
-            CommentsContent.Children.Add(CommentSurface.Muted(document.ConversationError ?? "Loading review threads…"));
-            return;
+            var surface = PullRequestComments(document);
+            foreach (var thread in ThreadsFor(document, page))
+            {
+                // Threads anchor to the pull request head, so an iteration's diff shows them at the top of the file.
+                var (line, left) = document.SelectedIterations.Count > 0 ? (null, false) : ThreadLocation(block, thread);
+                var open = IsThreadOpen(document, thread);
+                marks.Add(new(line, left, open, thread.IsResolved, thread.Id));
+                if (open)
+                    annotations.Add(new(ThreadCard(document, page, thread, surface), line, left));
+            }
+
+            if (document.NewComment is { } comment && comment.Page == page.Path
+                && NewCommentCard(document, page, surface) is { } card)
+                annotations.Add(new(card, comment.ShownLine, comment.Target.Anchor.LeftSide));
         }
 
-        var surface = PullRequestComments(document);
-        if (conversation.Pending is { } pending)
-            CommentsContent.Children.Add(PendingBanner(document, pending));
+        Diff.SetAnnotations(block, annotations, marks);
+    }
 
-        CommentsContent.Children.Add(NewCommentArea(document, page, surface));
-        if (conversation.Threads is null)
-            CommentsContent.Children.Add(CommentSurface.Muted("GitHub didn't return this pull request's review threads."));
-        else if (threads.Count == 0)
-            CommentsContent.Children.Add(CommentSurface.Muted("No review threads on this file."));
+    /// <summary>
+    /// The diff line a thread shows under, or null for one that shows above the first line: file comments, and
+    /// outdated threads, whose lines are from a revision the diff doesn't show.
+    /// </summary>
+    private static (int? Line, bool Left) ThreadLocation(DiffBlock block, ReviewThread thread)
+    {
+        if (thread.IsFileLevel || thread.IsOutdated || thread.Line is not { } line)
+            return (null, false);
+        if (thread.IsLeftSide || block.Anchors is not { } anchors)
+            return (line, thread.IsLeftSide);
+        return (anchors.ToLocal(line) ?? anchors.NearestLocal(line), false);
+    }
 
-        foreach (var thread in threads)
-            CommentsContent.Children.Add(ThreadCard(document, page, thread, surface));
+    /// <summary>Set when a refresh was skipped to keep focus in a thread, so it runs once focus returns to the diff.</summary>
+    private bool _inlineCommentsStale;
 
-        Dispatcher.UIThread.Post(() => CommentsScroll.Offset = offset, DispatcherPriority.Background);
+    /// <summary>True while focus is in an inline thread or composer, which a rebuild would take it from.</summary>
+    private bool IsEditingInlineComment => FocusManager?.GetFocusedElement() is Avalonia.Visual focused
+        && focused != Diff && Diff.IsVisualAncestorOf(focused);
+
+    private static bool IsThreadOpen(ReviewDocument document, ReviewThread thread) =>
+        thread.IsResolved == document.ToggledThreads.Contains(thread.Id);
+
+    /// <summary>Minimizes open threads and expands minimized ones.</summary>
+    private void ToggleThreads(ReviewDocument document, IEnumerable<string> ids)
+    {
+        foreach (var id in ids)
+        {
+            if (!document.ToggledThreads.Remove(id))
+                document.ToggledThreads.Add(id);
+        }
+
+        _inlineCommentsVersion++;
+        UpdateInlineComments(force: true);
+    }
+
+    private void ThreadMarkActivated(DiffBlock block, IReadOnlyList<object> keys)
+    {
+        if (_shownReview is { } document && document.ActivePage.Block == block)
+            ToggleThreads(document, keys.OfType<string>());
     }
 
     private static IReadOnlyList<ReviewThread> ThreadsFor(ReviewDocument document, ReviewBrowserItem page)
@@ -280,51 +343,42 @@ public sealed partial class ReviewWindow
             .ToArray();
     }
 
-    private Border PendingBanner(ReviewDocument document, PendingReview pending)
+    /// <summary>Shows a pending review in the iteration bar while a file is open, with a way to finish it.</summary>
+    private void UpdatePendingReviewBar(ReviewDocument? document, ReviewBrowserItem? page)
     {
-        var finish = new Button { Content = "Finish review" };
-        ToolTip.SetTip(finish, "Open the overview to submit or discard your pending review");
-        finish.Click += (_, _) =>
+        if (document?.Conversation?.Pending is not { } pending || page is null)
         {
-            document.ActivePage = ReviewBrowserItem.Overview;
-            DisplayReviewPage(document);
-            UpdateReviewFiles();
-            ReviewOverview.FocusReviewSummary();
-        };
-        var text = CommentSurface.Text(pending.CommentCount switch
+            PendingReviewBar.IsVisible = false;
+            return;
+        }
+
+        PendingReviewText.Text = pending.CommentCount switch
         {
             0 => "Pending review · no comments yet",
             1 => "Pending review · 1 unpublished comment",
             _ => $"Pending review · {pending.CommentCount.ToString(CultureInfo.CurrentCulture)} unpublished comments",
-        }, 12.5);
-        text.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center;
-        var grid = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 8, Children = { text, finish } };
-        Grid.SetColumn(finish, 1);
-        return new Border { Classes = { "composer-card", "pending" }, Padding = new(12, 8), Child = grid };
+        };
+        PendingReviewBar.IsVisible = true;
     }
 
-    private Control NewCommentArea(ReviewDocument document, ReviewBrowserItem page, CommentSurface surface)
+    private void FinishPendingReview(object? sender, RoutedEventArgs args)
     {
-        if (document.SelectedIterations.Count > 0)
-        {
-            return CommentSurface.Muted(
-                "Comments anchor to the pull request head. Select All iterations to comment on these lines.", 12.5);
-        }
+        if (_shownReview is not { } document)
+            return;
 
+        document.ActivePage = ReviewBrowserItem.Overview;
+        DisplayReviewPage(document);
+        UpdateReviewFiles();
+        ReviewOverview.FocusReviewSummary();
+    }
+
+    /// <summary>The inline card for the new comment on <paramref name="page"/>, or null when it no longer applies.</summary>
+    private Border? NewCommentCard(ReviewDocument document, ReviewBrowserItem page, CommentSurface surface)
+    {
         var head = document.Diff?.Head ?? document.Details.Head;
-        if (!string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
-        {
-            return CommentSurface.Muted(
-                "The pull request has new commits. Reopen it to comment on the latest code.", 12.5);
-        }
-
-        if (document.NewComment is not { } comment || comment.Page != page.Path || comment.Head != head)
-        {
-            var start = new Button { Content = "Comment on selected lines" };
-            ToolTip.SetTip(start, "Comment on the diff's cursor line or selection (c)");
-            start.Click += (_, _) => StartNewComment();
-            return start;
-        }
+        if (document.NewComment is not { } comment || comment.Page != page.Path || comment.Head != head
+            || document.SelectedIterations.Count > 0 || !string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+            return null;
 
         var target = comment.Target;
         if (target.Refusal is { } refusal)
@@ -334,19 +388,9 @@ public sealed partial class ReviewWindow
             title.FontWeight = FontWeight.SemiBold;
             refused.Children.Add(title);
             refused.Children.Add(CommentSurface.Muted(refusal, 12.5));
-            var retry = new Button { Content = "Comment on selected lines" };
-            ToolTip.SetTip(retry, "Comment on the diff's cursor line or selection (c)");
-            retry.Click += (_, _) => StartNewComment();
             var dismiss = new Button { Classes = { "ghost" }, Content = "Dismiss" };
-            dismiss.Click += (_, _) =>
-            {
-                document.NewComment = null;
-                UpdateCommentsPane(force: true);
-            };
-            refused.Children.Add(new StackPanel
-            {
-                Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 6, Children = { retry, dismiss },
-            });
+            dismiss.Click += (_, _) => Dismiss();
+            refused.Children.Add(dismiss);
             return new Border { Classes = { "composer-card" }, Child = refused };
         }
 
@@ -354,9 +398,14 @@ public sealed partial class ReviewWindow
         var conversation = document.Conversation!;
         if (conversation.Pending is null && !conversation.PendingKnown)
         {
-            return CommentSurface.Muted(
+            var unknown = new StackPanel { Spacing = 6 };
+            unknown.Children.Add(CommentSurface.Muted(
                 "GitHub didn't say whether you have a pending review. Refresh before commenting so this doesn't start a second one.",
-                12.5);
+                12.5));
+            var dismiss = new Button { Classes = { "ghost" }, Content = "Dismiss" };
+            dismiss.Click += (_, _) => Dismiss();
+            unknown.Children.Add(dismiss);
+            return new Border { Classes = { "composer-card" }, Child = unknown };
         }
 
         var reference = target.InDiff ? null : target.Reference(workspace.Repository, head);
@@ -389,9 +438,8 @@ public sealed partial class ReviewWindow
 
         actions.Add(new("Cancel", _ =>
         {
-            Finish();
             _drafts.Remove(key);
-            UpdateCommentsPane(force: true);
+            Dismiss();
             return Task.CompletedTask;
         }, AllowEmpty: true, Writes: false));
         var note = target.InDiff || target.Line is null ? null
@@ -409,6 +457,13 @@ public sealed partial class ReviewWindow
         {
             if (document.NewComment == comment)
                 document.NewComment = null;
+        }
+
+        void Dismiss()
+        {
+            Finish();
+            UpdateInlineComments(force: true);
+            Diff.Focus();
         }
 
         Task AddThreadAsync(string review, string text) => WriteAsync(document, async (directory, repository, token) =>
@@ -441,48 +496,28 @@ public sealed partial class ReviewWindow
         var tools = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 2 };
         Grid.SetColumn(tools, 1);
         header.Children.Add(tools);
-        if (!thread.IsFileLevel && thread.Line is { } current && page.Block is DiffBlock block)
-        {
-            var go = new Button { Classes = { "ghost", "cardTool" }, Content = "Go to line" };
-            go.Click += (_, _) =>
-            {
-                if (anchors is null)
-                {
-                    RevealLine(block, current, thread.IsLeftSide);
-                    return;
-                }
-
-                RevealLine(block, anchors.ToLocal(current) ?? anchors.NearestLocal(current), left: false);
-                if (changedLocally)
-                    Status.Text = "This thread's lines have uncommitted changes; showing where they are now.";
-            };
-            if (changedLocally)
-                ToolTip.SetTip(go, "Your uncommitted changes edited these lines since the pull request head");
-            tools.Children.Add(go);
-        }
+        if (changedLocally)
+            ToolTip.SetTip(title, "Your uncommitted changes edited these lines since the pull request head");
 
         if (thread.IsResolved ? thread.ViewerCanUnresolve : thread.ViewerCanResolve)
         {
             var resolve = new Button { Classes = { "ghost", "cardTool" }, Content = thread.IsResolved ? "Unresolve" : "Resolve" };
-            resolve.Click += async (_, _) => await surface.Run(resolve, () => WriteAsync(document,
-                (directory, repository, token) => _reviews.SetThreadResolvedAsync(directory, repository, thread.Id, !thread.IsResolved, token)));
+            ToolTip.SetTip(resolve, thread.IsResolved ? "Reopen this thread (\\cR)" : "Resolve this thread (\\cr)");
+            resolve.Click += async (_, _) => await surface.Run(resolve, () => SetThreadResolvedAsync(document, thread, !thread.IsResolved));
             tools.Children.Add(resolve);
         }
 
-        var panel = new StackPanel { Spacing = 8, Children = { header } };
-        // Resolved threads stay collapsed to their header, as on GitHub, until reopened from the header.
-        var comments = new StackPanel { Spacing = 8, IsVisible = !thread.IsResolved || document.OpenReplies.Contains(thread.Id) };
-        if (thread.IsResolved)
+        var minimize = new Button { Classes = { "ghost", "cardTool" }, Content = "Minimize", Tag = thread.Id };
+        ToolTip.SetTip(minimize, "Hide this thread, leaving its mark in the gutter (click the mark to show it again)");
+        minimize.Click += (_, _) =>
         {
-            var show = new Button { Classes = { "ghost", "cardTool" }, Content = comments.IsVisible ? "Hide" : "Show" };
-            show.Click += (_, _) =>
-            {
-                if (!document.OpenReplies.Remove(thread.Id))
-                    document.OpenReplies.Add(thread.Id);
-                UpdateCommentsPane(force: true);
-            };
-            tools.Children.Insert(0, show);
-        }
+            ToggleThreads(document, [thread.Id]);
+            Diff.Focus();
+        };
+        tools.Children.Add(minimize);
+
+        var panel = new StackPanel { Spacing = 8, Children = { header } };
+        var comments = new StackPanel { Spacing = 8 };
 
         var suggestionBase = SuggestionBase(page, !thread.IsFileLevel && !thread.IsLeftSide && !thread.IsOutdated,
             thread.StartLine, thread.Line);
@@ -514,7 +549,7 @@ public sealed partial class ReviewWindow
             reply.Click += (_, _) =>
             {
                 document.OpenReplies.Add(key);
-                UpdateCommentsPane(force: true);
+                UpdateInlineComments(force: true);
                 FocusComposer(key);
             };
             return reply;
@@ -532,13 +567,22 @@ public sealed partial class ReviewWindow
             {
                 document.OpenReplies.Remove(key);
                 _drafts.Remove(key);
-                UpdateCommentsPane(force: true);
+                UpdateInlineComments(force: true);
+                Diff.Focus();
                 return Task.CompletedTask;
             }, AllowEmpty: true, Writes: false),
         ], suggestion: suggestionBase);
     }
 
     private const string ReplyPlaceholder = "Reply to this thread (Markdown)";
+
+    /// <summary>Resolves or reopens a thread, which then opens or minimizes as threads in that state start.</summary>
+    private Task SetThreadResolvedAsync(ReviewDocument document, ReviewThread thread, bool resolved) =>
+        WriteAsync(document, async (directory, repository, token) =>
+        {
+            await _reviews.SetThreadResolvedAsync(directory, repository, thread.Id, resolved, token);
+            document.ToggledThreads.Remove(thread.Id);
+        });
 
     /// <summary>
     /// The head lines a suggested change on <paramref name="start"/>–<paramref name="line"/> replaces. GitHub only
@@ -549,19 +593,4 @@ public sealed partial class ReviewWindow
             ? ReviewCommentTarget.HeadLines(block, start ?? end, end)
             : null;
 
-    private void RevealLine(DiffBlock block, int line, bool left)
-    {
-        var lines = block.Lines;
-        for (var row = 0; row < lines.Count; row++)
-        {
-            if ((left ? lines[row].LeftNumber : lines[row].RightNumber) == line)
-            {
-                Diff.RevealRow(block, row);
-                Diff.Focus();
-                return;
-            }
-        }
-
-        Status.Text = $"Line {line.ToString(CultureInfo.CurrentCulture)} isn't shown. Turn off Changed lines to see the whole file.";
-    }
 }

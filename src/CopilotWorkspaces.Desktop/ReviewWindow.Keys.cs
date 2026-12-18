@@ -29,7 +29,6 @@ public sealed partial class ReviewWindow
         KeyMap.Map<ListBox>("review-files", "\\j", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
         KeyMap.Map<ListBox>("review-files", "\\k", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
 
-        KeyMap.Map<Control>("diff", "\\ca", "Add comment", (_, request) => WindowOf(request)?.StartNewCommentFromKey() ?? false);
         KeyMap.Map<Control>("diff", "\\rm", "Mark file viewed", (_, request) => WindowOf(request) is { } window && window.ToggleViewed(window._shownReview?.ActivePage));
 
         foreach (var mode in (KeyMode[])[KeyMode.Normal, KeyMode.Insert])
@@ -49,6 +48,7 @@ public sealed partial class ReviewWindow
         MapGoToKeys();
         MapNeovimKeys();
         MapReviewKeys();
+        MapCommentKeys();
     }
 
     private enum Pane
@@ -56,7 +56,6 @@ public sealed partial class ReviewWindow
         Sidebar,
         Files,
         Document,
-        Comments,
         Output,
     }
 
@@ -172,14 +171,6 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    private bool StartNewCommentFromKey()
-    {
-        if (_shownReview is not { ActivePage.IsOverview: false })
-            return false;
-
-        StartNewComment();
-        return true;
-    }
 
     /// <summary>Opens the next or previous file page in the review, skipping directories.</summary>
     private bool MoveReviewFile(int delta)
@@ -226,8 +217,7 @@ public sealed partial class ReviewWindow
         if (ReviewBrowser.IsVisible && DiffPane.IsEffectivelyVisible)
             yield return Pane.Files;
         yield return Pane.Document;
-        if (CommentsPane.IsVisible && DiffPane.IsEffectivelyVisible)
-            yield return Pane.Comments;
+
     }
 
     private Pane CurrentPane()
@@ -239,8 +229,7 @@ public sealed partial class ReviewWindow
             return Pane.Sidebar;
         if (Inside(ReviewBrowser))
             return Pane.Files;
-        if (Inside(CommentsPane))
-            return Pane.Comments;
+
         if (Inside(OutputPane))
             return Pane.Output;
         return Pane.Document;
@@ -271,13 +260,7 @@ public sealed partial class ReviewWindow
             case Pane.Files:
                 FocusList(ReviewFiles);
                 break;
-            case Pane.Comments:
-                if (CommentsContent.GetVisualDescendants().OfType<InputElement>()
-                    .FirstOrDefault(element => element.Focusable && element.IsEffectivelyVisible) is { } first)
-                    first.Focus(NavigationMethod.Directional);
-                else
-                    CommentsScroll.Focus(NavigationMethod.Directional);
-                break;
+
             case Pane.Output:
                 ShowOutput();
                 break;

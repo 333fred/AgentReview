@@ -80,7 +80,14 @@ The `\r` group follows a Neovim review workflow: `\rp` shows every change in the
 since your last review, and `\rl` the checkout's uncommitted changes; `\rc` focuses the iteration bar.
 `\rs` starts a pending review and `\ru` submits it: choose Comment, Approve, or Request changes, and all but Approve ask
 for a summary. `\ra` approves, submitting the pending review when there is one. `\rd` discards the pending review after
-you confirm. `\rm` marks the file viewed, and `\rt` makes the review's files read-only.
+you confirm. `\rm` marks the file viewed, and `\rt` makes the review's files read-only. In the file list, `\j` and
+`\k` focus the diff.
+
+The `\c` group works on review comments, which show inline under their lines with a mark in the gutter. `\ca` comments
+on the cursor line or selection and `\cf` on the whole file. `\co` expands the cursor line's threads and moves focus
+into them, `\ct` minimizes every thread in the file or expands them all, and `\cj`/`\ck` move to the next or previous
+line with comments. `\cr` resolves the cursor line's thread and `\cR` reopens it. Minimized threads leave only their
+gutter mark, which a click expands; resolved threads start minimized.
 
 Partly typed key sequences wait, with hints for the keys that can follow, until they complete or can't, or until
 `Esc` cancels them, as with Vim's `notimeout`.
@@ -102,7 +109,7 @@ UTF-8 or UTF-16/32 with a byte order mark open read-only. `:wq` and `:x` save; t
 ## Comment composers
 
 Composers open in Insert mode. Ctrl+Enter, Ctrl+S, or `:w` submits, Ctrl+G inserts a suggested change, and Esc in
-Normal mode or `:q!` cancels the composer (or returns to the pane when it has nothing to cancel).
+Normal mode or `:q!` cancels the composer (or returns to the diff when it has nothing to cancel).
 
 ## Go to anything
 

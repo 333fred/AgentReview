@@ -409,9 +409,7 @@
                               AutomationProperties.Name="Inline diff" />
                 <ToggleButton x:Name="WhitespaceToggle" Classes="ghost view" Content="Whitespace" Click="DiffViewToggled"
                               ToolTip.Tip="Mark spaces and tabs" AutomationProperties.Name="Show whitespace markers" />
-                <ToggleButton x:Name="CommentsToggle" Classes="ghost view" Content="Comments" Click="CommentsToggled"
-                              ToolTip.Tip="Show review threads for this file and comment on the selected lines (c)"
-                              AutomationProperties.Name="Review comments" />
+
               </StackPanel>
               <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6">
                 <Button x:Name="UpdateCheckoutButton" IsVisible="False" Content="Update checkout" Click="UpdateCheckout"
@@ -428,10 +426,10 @@
 
           <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
           <Panel Grid.Row="2">
-            <Grid x:Name="DiffPane" ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,*">
-              <Border x:Name="IterationBar" Grid.ColumnSpan="3" IsVisible="False" Background="{StaticResource Base00}"
+            <Grid x:Name="DiffPane" ColumnDefinitions="Auto,*" RowDefinitions="Auto,*">
+              <Border x:Name="IterationBar" Grid.ColumnSpan="2" IsVisible="False" Background="{StaticResource Base00}"
                       BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="10,4">
-                <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="6">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="6">
                   <TextBlock Classes="eyebrow" Text="ITERATIONS" VerticalAlignment="Center" Margin="0,0,4,0" />
                   <ToggleButton x:Name="AllIterationsToggle" Grid.Column="1" Classes="ghost view" Content="All"
                                 Click="AllIterationsToggled" ToolTip.Tip="Review every commit in the pull request"
@@ -441,6 +439,11 @@
                   <ScrollViewer Grid.Column="3" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                     <StackPanel x:Name="IterationButtons" Orientation="Horizontal" Spacing="2" />
                   </ScrollViewer>
+                  <StackPanel x:Name="PendingReviewBar" Grid.Column="4" Orientation="Horizontal" Spacing="6" IsVisible="False">
+                    <TextBlock x:Name="PendingReviewText" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                    <Button Classes="ghost" Content="Finish review" Click="FinishPendingReview"
+                            ToolTip.Tip="Open the overview to submit or discard your pending review (\ru submits from anywhere)" />
+                  </StackPanel>
                 </Grid>
               </Border>
               <Border x:Name="ReviewBrowser" Grid.Row="1" IsVisible="False" Width="218" Background="{StaticResource Sidebar}"
@@ -503,15 +506,7 @@
                 <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a workspace item from the sidebar."
                            HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
               </Panel>
-              <Border x:Name="CommentsPane" Grid.Row="1" Grid.Column="2" IsVisible="False" Width="360"
-                      Background="{StaticResource Sidebar}" BorderBrush="{StaticResource Line}" BorderThickness="1,0,0,0">
-                <ScrollViewer x:Name="CommentsScroll" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                  <StackPanel x:Name="CommentsContent" Margin="12" Spacing="10" />
-                </ScrollViewer>
-              </Border>
-              <Thumb x:Name="CommentsSplitter" Grid.Row="1" Grid.Column="2" Classes="splitter" HorizontalAlignment="Left"
-                     Margin="-3,0,0,0" DragDelta="ResizeCommentsPane" IsVisible="{Binding #CommentsPane.IsVisible}"
-                     ToolTip.Tip="Drag to resize the comments pane" />
+
             </Grid>
             <Panel x:Name="ChatPane" IsVisible="False">
               <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">

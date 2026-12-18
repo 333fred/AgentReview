@@ -41,7 +41,8 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 - [x] Comment from the diff, using pending reviews, immediate comments, replies, and thread resolution, and submit, approve, request changes on, or discard reviews from the overview.
 - [x] Allow comments anywhere in a file, as far as GitHub's API allows. GitHub's web UI can comment on unchanged lines, but its public APIs can't: `addPullRequestReviewThread` returns no thread (with or without `startLine`, `subjectType: LINE`, or a `pullRequestId`), and REST returns 422 "could not be resolved" (rechecked December 2026; see [community discussion 187218](https://github.com/orgs/community/discussions/187218)). Those lines get a file comment whose body begins with a permalink at the PR head, or names the lines on the removed side.
 - [ ] Post real line comments outside diff hunks once GitHub's public API accepts them.
-- [ ] Mark lines that have review threads in the diff gutter, and render permalinked file comments back on their lines.
+- [x] Show review threads inline under their lines, with gutter marks; minimized threads leave only the mark, and resolved threads start minimized.
+- [ ] Render permalinked file comments back on their lines.
 - [ ] Edit and delete submitted review summaries.
 - [x] Suggest changes: **± Suggest change** (`Ctrl+G`) inserts a `suggestion` block prefilled with the commented head lines, and suggestions render as GitHub-style replacements.
 - [ ] Apply suggested changes. GitHub has no public API for committing suggestions, so this would edit the local worktree.

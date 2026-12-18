@@ -208,7 +208,7 @@ public sealed partial class ReviewOverviewView : UserControl
         };
         var summary = CommentSurface.Muted(pending switch
         {
-            null => "Submit a review with a summary. Add line comments from the diff's Comments pane (c).",
+            null => "Submit a review with a summary. Add line comments from the diff with \\ca, or file comments with \\cf.",
             { CommentCount: 0 } => "You have a pending review with no comments yet.",
             { CommentCount: 1 } => "Your pending review has 1 comment. Submitting it publishes the comment.",
             _ => $"Your pending review has {pending.CommentCount} comments. Submitting it publishes them.",

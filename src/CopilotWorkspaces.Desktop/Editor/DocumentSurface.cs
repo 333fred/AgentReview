@@ -54,6 +54,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     private readonly Dictionary<(int Block, int Row, int Side, int Start), TextLayout> _lineLayouts = [];
     private readonly Dictionary<(int Block, int Row, int Side, int Start), TextLayout> _markerLayouts = [];
     private readonly Dictionary<DraftBlock, DraftControls> _drafts = [];
+    private readonly HashSet<Control> _annotations = [];
+    private readonly Dictionary<Control, double> _annotationTops = [];
     private IReadOnlyList<SurfaceBlock> _roots = [];
     private IReadOnlyList<SurfaceBlock> _blocks = [];
     private BlockHeightIndex _heights = new([]);
@@ -171,6 +173,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             AddDraft(draft);
         }
 
+        SyncAnnotations();
         RebuildHeights();
         if (preservePosition && anchoredBlock is not null && IndexOf(anchoredBlock) is var index && index >= 0)
         {
@@ -240,6 +243,119 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     }
 
     public bool IsAtEnd => Extent.Height - Viewport.Height - Offset.Y < LineHeight * 2;
+
+    /// <summary>Raised when a gutter mark is clicked, with the keys of the marks on that row and side.</summary>
+    internal event Action<DiffBlock, IReadOnlyList<object>>? MarkActivated;
+
+    /// <summary>Shows controls between a diff's rows and marks in its gutter, replacing any it had.</summary>
+    internal void SetAnnotations(DiffBlock block, IReadOnlyList<DiffAnnotation> annotations, IReadOnlyList<DiffMark> marks)
+    {
+        // Keep the measured heights of controls that stay, so the rows don't jump until they're measured again.
+        var lines = block.Annotations.ToDictionary(annotation => annotation.Control, annotation => annotation.Lines);
+        foreach (var annotation in annotations)
+        {
+            if (lines.TryGetValue(annotation.Control, out var known))
+                annotation.Lines = known;
+        }
+
+        var anchor = CaptureRowAnchor();
+        block.SetAnnotations(annotations, marks);
+        SyncAnnotations();
+        if (IndexOf(block) is var index and >= 0)
+        {
+            _heights.SetHeight(index, EstimateHeight(block));
+            RestoreRowAnchor(anchor);
+            OverviewInvalidated();
+            RaiseScrollInvalidated(EventArgs.Empty);
+        }
+
+        InvalidateMeasure();
+        InvalidateArrange();
+        InvalidateVisual();
+    }
+
+    /// <summary>The marks on the cursor's row of a diff, on the side being read when the diff is split.</summary>
+    internal IReadOnlyList<DiffMark> MarksAtCursor() =>
+        _cursor.Block < _blocks.Count && _blocks[_cursor.Block] is DiffBlock { IsCollapsed: false } diff
+            ? MarksOn(diff, _cursor.Row).Where(mark => diff.IsInline || mark.Left == (_readSide == 0)).ToArray() : [];
+
+    /// <summary>
+    /// The top visible diff row and how far into it the view is scrolled, so annotations that change size above it
+    /// don't move the text being read.
+    /// </summary>
+    private (int Block, int Row, double Within)? CaptureRowAnchor()
+    {
+        var index = _heights.FindBlock(_offset.Y);
+        if (index < 0 || _blocks[index] is not DiffBlock { IsCollapsed: false } diff)
+            return null;
+
+        var y = _offset.Y - _heights.GetTop(index) - BodyInset(diff);
+        if (y < 0)
+            return null;
+
+        var tops = DiffTops(diff);
+        var row = RowAtVisualLine(tops, (int)Math.Floor(y / LineHeight));
+        return (index, row, y - tops[row] * LineHeight);
+    }
+
+    private void RestoreRowAnchor((int Block, int Row, double Within)? anchor)
+    {
+        if (anchor is not var (index, row, within) || index >= _blocks.Count || _blocks[index] is not DiffBlock diff
+            || row >= diff.RowCount)
+            return;
+
+        var tops = DiffTops(diff);
+        var y = _heights.GetTop(index) + BodyInset(diff) + tops[row] * LineHeight
+            + Math.Min(within, (tops[row + 1] - tops[row]) * LineHeight - 1);
+        _offset = new(_offset.X, Math.Clamp(y, 0, Math.Max(0, Extent.Height - Viewport.Height)));
+    }
+
+    private IReadOnlyList<DiffMark> MarksOn(DiffBlock diff, int row)
+    {
+        _ = DiffTops(diff);
+        return diff.Marks.Where(mark => mark.Row == row).ToArray();
+    }
+
+    /// <summary>Moves the cursor to the next or previous row with a gutter mark; false when there's none that way.</summary>
+    internal bool MoveToMark(bool forward)
+    {
+        if (_cursor.Block >= _blocks.Count || _blocks[_cursor.Block] is not DiffBlock { IsCollapsed: false } diff)
+            return false;
+
+        _ = DiffTops(diff);
+        var rows = diff.Marks.Where(mark => mark.Row >= 0).Select(mark => mark.Row).Distinct().Order().ToArray();
+        int? target = forward ? rows.Where(row => row > _cursor.Row).Cast<int?>().FirstOrDefault()
+            : rows.Where(row => row < _cursor.Row).Cast<int?>().LastOrDefault();
+        if (target is not { } row)
+            return false;
+
+        // A split row's threads are read from their side, which the comment keys then act on.
+        if (!diff.IsInline && diff.Marks.Where(mark => mark.Row == row).Select(mark => mark.Left).Distinct().ToArray() is [var left])
+            SwitchReadSide(left ? 0 : 1);
+        _showKeyboardCursor = true;
+        RestoreCursor((_cursor.Block, row));
+        InvalidateVisual();
+        return true;
+    }
+
+    /// <summary>Hosts the controls of the shown diffs' annotations, and only those.</summary>
+    private void SyncAnnotations()
+    {
+        var wanted = _blocks.OfType<DiffBlock>().SelectMany(diff => diff.Annotations).Select(annotation => annotation.Control)
+            .ToHashSet();
+        foreach (var control in _annotations.Where(control => !wanted.Contains(control)).ToArray())
+        {
+            RemoveChild(control);
+            _annotations.Remove(control);
+            _annotationTops.Remove(control);
+        }
+
+        foreach (var control in wanted.Where(control => _annotations.Add(control)))
+            AddChild(control);
+    }
+
+    private const double AnnotationInset = 12;
+    private const double AnnotationGap = 6;
 
     internal (int Block, int Row) CursorPosition => (_cursor.Block, _cursor.Row);
 
@@ -438,6 +554,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             double.IsFinite(availableSize.Height) ? availableSize.Height : 600);
         var widthChanged = Math.Abs(_viewport.Width - size.Width) > 0.5;
         var oldAnchor = CaptureScrollAnchor();
+        var rowAnchor = CaptureRowAnchor();
+        var annotationsResized = false;
         _viewport = size;
         if (widthChanged)
         {
@@ -467,7 +585,40 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
+        for (var i = 0; i < _blocks.Count; i++)
+        {
+            if (_blocks[i] is not DiffBlock { Annotations.Count: > 0 } diff)
+                continue;
+
+            var resized = false;
+            var width = Math.Max(40, BlockWidth(diff, size.Width) - 2 * AnnotationInset);
+            foreach (var annotation in diff.Annotations)
+            {
+                annotation.Control.IsVisible = !diff.IsCollapsed;
+                if (diff.IsCollapsed)
+                    continue;
+
+                annotation.Control.Measure(new Size(width, double.PositiveInfinity));
+                var lines = Math.Max(1, (int)Math.Ceiling((annotation.Control.DesiredSize.Height + 2 * AnnotationGap) / LineHeight));
+                if (lines != annotation.Lines)
+                {
+                    annotation.Lines = lines;
+                    resized = true;
+                }
+            }
+
+            if (resized)
+            {
+                diff.AnnotationsResized();
+                _heights.SetHeight(i, EstimateHeight(diff));
+                OverviewInvalidated();
+                annotationsResized = true;
+            }
+        }
+
         RestoreScrollAnchor(oldAnchor);
+        if (annotationsResized && !widthChanged)
+            RestoreRowAnchor(rowAnchor);
         if (_followTailOnMeasure)
         {
             _offset = new(_offset.X, Math.Max(0, Extent.Height - Viewport.Height));
@@ -506,6 +657,27 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             controls.Editor.Arrange(new Rect(Padding + 12, y, width, draft.EditorHeight));
             controls.Resize.Arrange(new Rect(Padding + 12, y + draft.EditorHeight + 6, 112, 30));
             controls.Submit.Arrange(new Rect(finalSize.Width - Padding - 142, y + draft.EditorHeight + 6, 130, 30));
+        }
+
+        for (var i = 0; i < _blocks.Count; i++)
+        {
+            if (_blocks[i] is not DiffBlock { Annotations.Count: > 0, IsCollapsed: false } diff)
+                continue;
+
+            var tops = DiffTops(diff);
+            var bodyTop = _heights.GetTop(i) + BodyInset(diff);
+            var (left, width) = BlockLayout(diff, finalSize.Width);
+            var stacked = new Dictionary<int, int>();
+            foreach (var annotation in diff.Annotations)
+            {
+                var start = annotation.Row < 0 ? 0 : tops[annotation.Row + 1] - diff.AnnotationLines(annotation.Row);
+                var above = stacked.GetValueOrDefault(annotation.Row);
+                stacked[annotation.Row] = above + annotation.Lines;
+                var top = bodyTop + (start + above) * LineHeight + AnnotationGap;
+                _annotationTops[annotation.Control] = top;
+                annotation.Control.Arrange(new Rect(left + AnnotationInset, top - Offset.Y,
+                    Math.Max(40, width - 2 * AnnotationInset), annotation.Control.DesiredSize.Height));
+            }
         }
 
         return finalSize;
@@ -592,6 +764,11 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 prose: activity);
             var titleInset = block.Transcript is null ? 9 : (foldHeight - title.Height) / 2;
             title.Draw(context, new Point(x + 12, section.Y + titleInset));
+            if (block is DiffBlock headerDiff && headerDiff.Marks.Where(mark => mark.Line is null).ToArray() is { Length: > 0 } fileMarks)
+            {
+                DrawMark(context, x + width - HeaderMarkInset, section.Y + (foldHeight - 21) / 2,
+                    fileMarks.Any(mark => mark.Open), fileMarks.All(mark => mark.Muted));
+            }
         }
 
         if (_showKeyboardCursor && _selectionMode == SelectionMode.None && index == _cursor.Block)
@@ -647,7 +824,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 for (var row = firstRow; row < diff.RowCount && bodyTop + tops[row] * LineHeight < Bounds.Height; row++)
                 {
                     var rowY = bodyTop + tops[row] * LineHeight;
-                    var rowHeight = (tops[row + 1] - tops[row]) * LineHeight;
+                    var rowHeight = (tops[row + 1] - tops[row] - diff.AnnotationLines(row)) * LineHeight;
                     RenderedLines++;
                     if (diff.Lines.Count == 0 || diff.Lines[row].IsHeader)
                     {
@@ -693,6 +870,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                             DrawNumber(newNumber, x + Gutter, rowY, kind is DiffKind.Added or DiffKind.Removed);
                         }
 
+                        DrawMarks(row, rowY);
                         var inlineText = DiffBlock.InlineText(line);
                         var inlineSyntax = diff.Syntax(row, line.RightNumber.HasValue ? 1 : 0);
                         var inlineY = rowY;
@@ -709,6 +887,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
                     DrawSide(line.Left, line.LeftNumber, line.LeftKind, 0, x);
                     DrawSide(line.Right, line.RightNumber, line.RightKind, 1, x + half);
+                    DrawMarks(row, rowY);
                     context.DrawLine(BorderPen, new Point(x + half, rowY), new Point(x + half, rowY + rowHeight));
                     void DrawSide(string text, int? number, DiffKind kind, int side, double sideX)
                     {
@@ -741,6 +920,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 }
 
                 break;
+
+                void DrawMarks(int row, double rowY)
+                {
+                    foreach (var mark in diff.Marks)
+                    {
+                        if (mark.Row == row)
+                            DrawMark(context, MarkLeft(x, width, diff, mark.Left), rowY, mark.Open, mark.Muted);
+                    }
+                }
         }
 
         void DrawSelection(int row, double rowY)
@@ -1033,16 +1221,30 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsDraftSource(e.Source))
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || IsChildSource(e.Source))
         {
             return;
+        }
+
+        var point = e.GetPosition(this);
+        var position = HitTest(point);
+        if (position is { } marked && _blocks[marked.Block] is DiffBlock { IsCollapsed: false } markedDiff
+            && MarksOn(markedDiff, marked.Row) is { Count: > 0 } rowMarks)
+        {
+            var markSection = GetSectionBounds(marked.Block);
+            var hits = rowMarks.Where(mark => MarkLeft(markSection.X, markSection.Width, markedDiff, mark.Left) is var left
+                && point.X >= left - 4 && point.X < left + 16).Select(mark => mark.Key).ToArray();
+            if (hits.Length > 0)
+            {
+                e.Handled = true;
+                MarkActivated?.Invoke(markedDiff, hits);
+                return;
+            }
         }
 
         Focus();
         _showKeyboardCursor = false;
         SurfaceMoved();
-        var point = e.GetPosition(this);
-        var position = HitTest(point);
         if (position is not { } hit)
         {
             _selectionMode = SelectionMode.None;
@@ -1054,6 +1256,17 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         var section = GetSectionBounds(hit.Block);
         var headerY = point.Y - section.Y;
         var withinSection = point.X >= section.Left && point.X < section.Right;
+        if (withinSection && headerY >= 0 && headerY < FoldHeaderHeight(block) && block is DiffBlock headerDiff
+            && point.X >= section.Right - HeaderMarkInset - 4 && point.X < section.Right - HeaderMarkInset + 16
+            && headerDiff.Marks.Where(mark => mark.Line is null).Select(mark => mark.Key).ToArray() is { Length: > 0 } fileKeys)
+        {
+            e.Handled = true;
+            MarkActivated?.Invoke(headerDiff, fileKeys);
+            return;
+        }
+
+        foreach (var text in _annotations.SelectMany(control => control.GetVisualDescendants()).OfType<SelectableTextBlock>())
+            text.ClearSelection();
         if (withinSection && headerY >= 0 && headerY < FoldHeaderHeight(block))
         {
             ToggleBlock(hit.Block);
@@ -1217,6 +1430,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     private bool CopySelection()
     {
+        // Text selected in a comment card is copied in preference to the diff's own selection.
+        if (_annotations.SelectMany(control => control.GetVisualDescendants()).OfType<SelectableTextBlock>()
+                .FirstOrDefault(block => !string.IsNullOrEmpty(block.SelectedText)) is { } card)
+        {
+            _ = CopyAsync(card.SelectedText, "Copied selected text.");
+            return true;
+        }
+
         var text = GetSelectedText();
         if (text.Length == 0)
             return true;
@@ -1478,7 +1699,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         if (block.IsCollapsed || block is ActivityBlock)
             return (_heights.GetTop(blockIndex) + TopContentInset(block), LineHeight);
         var (rowTop, rowHeight) = block is DiffBlock diff && DiffTops(diff) is var tops
-            ? (tops[row] * LineHeight, (tops[row + 1] - tops[row]) * LineHeight)
+            ? (tops[row] * LineHeight, (tops[row + 1] - tops[row] - diff.AnnotationLines(row)) * LineHeight)
             : (row * LineHeight, LineHeight);
         return (_heights.GetTop(blockIndex) + BodyInset(block) + rowTop, rowHeight);
     }
@@ -1588,6 +1809,37 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         source is Visual visual && (visual is DraftEditor or Button
             || visual.FindAncestorOfType<DraftEditor>() is not null
             || visual.FindAncestorOfType<Button>() is not null);
+
+    /// <summary>True for input aimed at a hosted control, such as a draft editor or an annotation, rather than the text.</summary>
+    private bool IsChildSource(object? source) =>
+        IsDraftSource(source) || source is Visual visual && visual != this && this.IsVisualAncestorOf(visual);
+
+    /// <summary>A comment bubble in a line's gutter, outlined when its threads are open and dimmed when resolved.</summary>
+    private static void DrawMark(DrawingContext context, double x, double rowY, bool open, bool muted)
+    {
+        var brush = muted ? MutedBrush : AccentBrush;
+        var bubble = new Rect(x, rowY + 5, 12, 9);
+        if (open)
+            context.DrawRectangle(null, new Pen(brush, 1.2), bubble.Deflate(0.6), 2, 2);
+        else
+            context.DrawRectangle(brush, null, bubble, 2, 2);
+        var tail = new StreamGeometry();
+        using (var geometry = tail.Open())
+        {
+            geometry.BeginFigure(new Point(x + 3, rowY + 14), true);
+            geometry.LineTo(new Point(x + 3, rowY + 17));
+            geometry.LineTo(new Point(x + 6, rowY + 14));
+            geometry.EndFigure(true);
+        }
+
+        context.DrawGeometry(brush, null, tail);
+    }
+
+    private const double HeaderMarkInset = 28;
+
+    /// <summary>The left edge of a gutter mark: the start of the left half for the left side of a split diff.</summary>
+    private static double MarkLeft(double x, double width, DiffBlock diff, bool left) =>
+        x + (diff.IsInline || left ? 3 : width / 2 + 3);
 
     private void AddChild(Control control)
     {
@@ -1749,6 +2001,22 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     public bool BringIntoView(Control target, Rect targetRect)
     {
+        foreach (var control in _annotations)
+        {
+            if ((target == control || control.IsVisualAncestorOf(target)) && _annotationTops.TryGetValue(control, out var annotationTop)
+                && target.TranslatePoint(targetRect.TopLeft, control) is { } within)
+            {
+                var before = Offset;
+                var top = annotationTop + within.Y - 8;
+                var bottom = annotationTop + within.Y + targetRect.Height + 8;
+                if (top < Offset.Y)
+                    Offset = new(Offset.X, top);
+                else if (bottom > Offset.Y + Viewport.Height)
+                    Offset = new(Offset.X, Math.Min(top, bottom - Viewport.Height));
+                return before != Offset;
+            }
+        }
+
         foreach (var (draft, controls) in _drafts)
         {
             if (target == controls.Editor || controls.Editor.IsVisualAncestorOf(target)

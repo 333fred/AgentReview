@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input.Platform;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
 using CopilotWorkspaces.Core.Editing;
 using CopilotWorkspaces.Core.Text;
@@ -95,7 +96,14 @@ public sealed partial class DocumentSurface : IKeySink
 
     bool IKeySink.HidesOuterScopes => false;
 
-    bool IKeySink.HandleKey(string key) => HandleVimKey(key);
+    bool IKeySink.HandleKey(string key)
+    {
+        // Keys from a hosted control, such as a button in an annotation, move the text, so focus moves back to it.
+        if (TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() is Visual focused && focused != this
+            && this.IsVisualAncestorOf(focused))
+            Focus();
+        return HandleVimKey(key);
+    }
 
     private VimEngine CreateEngine()
     {

@@ -395,7 +395,9 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
     /// <summary>Leaves a composer for the scrolling pane around it, where the pane's keys work again.</summary>
     private static void FocusPane(Control composer)
     {
-        if (composer.GetVisualAncestors().OfType<ScrollViewer>().FirstOrDefault() is { } pane)
+        if (composer.GetVisualAncestors().OfType<DocumentSurface>().FirstOrDefault() is { } surface)
+            surface.Focus();
+        else if (composer.GetVisualAncestors().OfType<ScrollViewer>().FirstOrDefault() is { } pane)
         {
             pane.Focusable = true;
             pane.Focus();
