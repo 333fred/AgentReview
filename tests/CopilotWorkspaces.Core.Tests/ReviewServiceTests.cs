@@ -372,8 +372,33 @@ public sealed class ReviewServiceTests
             "<div class=\"highlight\">\n<pre><code>&#x1F600;<span class=\"string\">&lt;&amp;\nx</span>"
             + "<span class=\"keyword\">if</span>\n</code></pre>\n</div>", "\U0001F600<&\nxif");
         CollectionAssert.AreEqual(new[] { new SyntaxSpan(2, 2, SyntaxKind.String) }, spans[0]);
-        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 1, SyntaxKind.String), new(1, 2, SyntaxKind.Keyword) }, spans[1]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 1, SyntaxKind.String), new(1, 2, SyntaxKind.ControlKeyword) }, spans[1]);
         Assert.ThrowsExactly<InvalidDataException>(() => SyntaxHighlighting.ParseTreeSitterMarkup("<code>other</code>", "source"));
+    }
+
+    [TestMethod]
+    public void TreeSitterCapturesTakeTheStylesNeovimGivesThem()
+    {
+        const string Source = "/// <b>x</b>\n#pragma warning disable\nif (this is dynamic) return null;\nobject o;";
+        var spans = SyntaxHighlighting.ParseTreeSitterMarkup(
+            "<code><span class='comment'>/// <span class='tag'>&lt;b&gt;</span>x<span class='tag'>&lt;/b&gt;</span></span>\n"
+            + "<span class='keyword'>#</span><span class='keyword'>pragma</span> <span class='keyword'>warning</span> <span class='keyword'>disable</span>\n"
+            + "<span class='keyword'>if</span> (<span class='keyword'>this</span> <span class='keyword'>is</span> <span class='type'>dynamic</span>) "
+            + "<span class='keyword'>return</span> <span class='constant builtin'>null</span>;\n"
+            + "<span class='type builtin'>object</span> <span class='property'>o</span>;</code>", Source);
+
+        CollectionAssert.AreEqual(new[] { SyntaxKind.Comment, SyntaxKind.Comment, SyntaxKind.Comment, SyntaxKind.Comment },
+            spans[0].Select(span => span.Kind).ToArray(), "Doc comment tags stay comments.");
+        CollectionAssert.AreEqual(new[] { SyntaxKind.Keyword, SyntaxKind.Keyword, SyntaxKind.Number, SyntaxKind.Number },
+            spans[1].Select(span => span.Kind).ToArray());
+        CollectionAssert.AreEqual(new[] { SyntaxKind.ControlKeyword, SyntaxKind.Special, SyntaxKind.Keyword, SyntaxKind.Keyword,
+            SyntaxKind.ControlKeyword, SyntaxKind.Special }, spans[2].Select(span => span.Kind).ToArray());
+        CollectionAssert.AreEqual(new[] { SyntaxKind.Keyword, SyntaxKind.Variable }, spans[3].Select(span => span.Kind).ToArray());
+
+        var usings = SyntaxHighlighting.ParseTreeSitterMarkup(
+            "<code><span class='keyword'>using</span> <span class='variable'>System</span>.<span class='variable'>IO</span>;</code>",
+            "using System.IO;");
+        CollectionAssert.AreEqual(new[] { SyntaxKind.Keyword }, usings[0].Select(span => span.Kind).ToArray(), "Namespaces stay plain.");
     }
 
     [TestMethod]
@@ -404,7 +429,7 @@ public sealed class ReviewServiceTests
             + "<tr><td class=line-number>2</td><td class=line><span class='comment'>// x</span>\n</td></tr>\n"
             + "</table>\n\n</body>\n";
         var spans = SyntaxHighlighting.ParseLegacyTreeSitterMarkup(document, "if \"a<b\"\n// x\n");
-        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 2, SyntaxKind.Keyword), new(3, 5, SyntaxKind.String) }, spans[0]);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 2, SyntaxKind.ControlKeyword), new(3, 5, SyntaxKind.String) }, spans[0]);
         CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 4, SyntaxKind.Comment) }, spans[1]);
         Assert.ThrowsExactly<InvalidDataException>(() => SyntaxHighlighting.ParseLegacyTreeSitterMarkup("<html></html>", "x"));
     }

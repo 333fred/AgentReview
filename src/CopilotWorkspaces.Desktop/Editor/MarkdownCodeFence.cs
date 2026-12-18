@@ -91,16 +91,8 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
                         inlines.Add(new Run(line[offset..span.Start]));
                     offset = span.Start + span.Length;
                     var run = new Run(line[span.Start..offset]);
-                    run.Bind(TextElement.ForegroundProperty, new DynamicResourceExtension(span.Kind switch
-                    {
-                        SyntaxKind.Comment => "Base04",
-                        SyntaxKind.Keyword => "Magenta",
-                        SyntaxKind.String => "Green",
-                        SyntaxKind.Type => "Yellow",
-                        SyntaxKind.Function => "Blue",
-                        SyntaxKind.Property => "Cyan",
-                        _ => "Orange",
-                    }));
+                    run.Foreground = SyntaxTheme.Brush(span.Kind);
+                    run.FontWeight = SyntaxTheme.Weight(span.Kind);
                     inlines.Add(run);
                 }
             }

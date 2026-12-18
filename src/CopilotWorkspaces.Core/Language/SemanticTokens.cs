@@ -50,7 +50,7 @@ internal static class SemanticTokens
             line += values[i];
             column = values[i] == 0 ? column + values[i + 1] : values[i + 1];
             if (values[i + 3] >= 0 && values[i + 3] < tokenTypes.Length
-                && SyntaxHighlighting.Classify(tokenTypes[values[i + 3]]) is { } kind)
+                && SyntaxHighlighting.ClassifyToken(tokenTypes[values[i + 3]]) is { } kind)
                 SyntaxHighlighting.Add(results, line, new(column, values[i + 2], kind));
         }
 

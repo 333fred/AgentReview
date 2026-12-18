@@ -3,7 +3,34 @@ using System.Xml;
 
 namespace CopilotWorkspaces.Core;
 
-internal enum SyntaxKind { Comment, Keyword, String, Number, Type, Function, Property, Constant }
+/// <summary>
+/// The distinct styles code takes, following the base16-ocean palette as Neovim shows it: Tree-sitter captures and
+/// Roslyn's semantic token types each map to the style Neovim gives them.
+/// </summary>
+internal enum SyntaxKind
+{
+    Comment,
+    Keyword,
+    /// <summary>Keywords that change control flow, which are bold.</summary>
+    ControlKeyword,
+    String,
+    Number,
+    Type,
+    /// <summary>Structs and enums.</summary>
+    ValueType,
+    Function,
+    /// <summary>Fields and properties, as Roslyn classifies them.</summary>
+    Member,
+    /// <summary>Constants and enum members, as Roslyn classifies them.</summary>
+    Constant,
+    /// <summary>Identifiers Tree-sitter classifies, which Neovim shows brighter than plain text.</summary>
+    Variable,
+    /// <summary>Escapes, regular expressions, and built-in values such as <c>null</c> and <c>this</c>.</summary>
+    Special,
+    /// <summary>Attributes and events.</summary>
+    Attribute,
+}
+
 internal readonly record struct SyntaxSpan(int Start, int Length, SyntaxKind Kind);
 
 internal static partial class SyntaxHighlighting
@@ -12,22 +39,79 @@ internal static partial class SyntaxHighlighting
     // document with a table row per line. Once a CLI rejects the new options, the old ones are used from then on.
     private static volatile bool s_legacyHtml;
 
-    public static SyntaxKind? Classify(string name)
+    /// <summary>The style of a semantic token type from a language server, or null for plain text.</summary>
+    public static SyntaxKind? ClassifyToken(string type) => type switch
     {
-        var dot = name.IndexOf('.');
-        return (dot < 0 ? name : name[..dot]) switch
+        "comment" => SyntaxKind.Comment,
+        _ when type.StartsWith("xmlDocComment", StringComparison.Ordinal) || type == "jsonComment" => SyntaxKind.Comment,
+        "keyword" or "modifier" => SyntaxKind.Keyword,
+        "controlKeyword" or "regexAnchor" => SyntaxKind.ControlKeyword,
+        "string" or "stringVerbatim" or "jsonString" or "jsonText" or "jsonOperator" => SyntaxKind.String,
+        "number" or "regexCharacterClass" or "jsonNumber" or "jsonKeyword" => SyntaxKind.Number,
+        "type" or "class" or "interface" or "typeParameter" or "recordClass" or "delegate" => SyntaxKind.Type,
+        "struct" or "enum" or "recordStruct" => SyntaxKind.ValueType,
+        "function" or "method" or "extensionMethod" or "macro" or "operatorOverloaded"
+            or "jsonPropertyName" or "jsonConstructorName" => SyntaxKind.Function,
+        "property" or "field" => SyntaxKind.Member,
+        "constant" or "enumMember" => SyntaxKind.Constant,
+        "regexp" or "stringEscapeCharacter" or "regexComment" or "regexText" or "regexSelfEscapedCharacter"
+            or "regexOtherEscape" => SyntaxKind.Special,
+        "event" => SyntaxKind.Attribute,
+        _ => null,
+    };
+
+    private static readonly HashSet<string> s_controlKeywords = new(StringComparer.Ordinal)
+    {
+        "if", "else", "switch", "case", "for", "foreach", "while", "do", "break", "continue",
+        "return", "yield", "goto", "throw", "try", "catch", "finally",
+    };
+
+    /// <summary>
+    /// The style of a Tree-sitter capture covering <paramref name="text"/>, or null for plain text. Grammars' own
+    /// queries capture more coarsely than nvim-treesitter's, so a few captures are refined by their text to match.
+    /// </summary>
+    public static SyntaxKind? ClassifyCapture(string capture, ReadOnlySpan<char> text)
+    {
+        for (var name = capture; ; name = name[..name.LastIndexOf('.')])
         {
-            "comment" or "xmlDocCommentText" => SyntaxKind.Comment,
-            "keyword" or "controlKeyword" or "modifier" or "macro" => SyntaxKind.Keyword,
-            "string" or "stringVerbatim" or "regexp" => SyntaxKind.String,
-            "number" => SyntaxKind.Number,
-            "type" or "class" or "struct" or "interface" or "enum" or "recordClass" or "recordStruct"
-                or "typeParameter" or "delegate" or "constructor" or "namespace" or "module" => SyntaxKind.Type,
-            "function" or "method" or "extensionMethod" => SyntaxKind.Function,
-            "property" or "field" or "attribute" or "tag" => SyntaxKind.Property,
-            "constant" or "enumMember" => SyntaxKind.Constant,
-            _ => null,
-        };
+            switch (name)
+            {
+                case "comment":
+                    return SyntaxKind.Comment;
+                case "keyword.conditional" or "keyword.repeat" or "keyword.return" or "keyword.exception" or "label":
+                    return SyntaxKind.ControlKeyword;
+                case "keyword":
+                    return text is "this" or "base" ? SyntaxKind.Special
+                        : s_controlKeywords.Contains(text.ToString()) ? SyntaxKind.ControlKeyword
+                        : SyntaxKind.Keyword;
+                case "type.builtin":
+                    return SyntaxKind.Keyword;
+                case "type":
+                    // C#'s dynamic parses as a type name, though Roslyn and Neovim show it as the keyword it is.
+                    return text is "dynamic" ? SyntaxKind.Keyword : SyntaxKind.Type;
+                case "tag":
+                    return SyntaxKind.Type;
+                case "string.escape" or "string.regexp" or "constructor" or "variable.builtin" or "function.builtin"
+                    or "attribute.builtin" or "punctuation.special":
+                    return SyntaxKind.Special;
+                case "string" or "character.special":
+                    return SyntaxKind.String;
+                case "character" or "attribute":
+                    return SyntaxKind.Attribute;
+                case "constant.builtin":
+                    return text is "null" ? SyntaxKind.Special : SyntaxKind.Number;
+                case "number" or "boolean" or "constant":
+                    return SyntaxKind.Number;
+                case "function":
+                    return SyntaxKind.Function;
+                // Grammars' own queries call members "property", which nvim-treesitter calls variable.member.
+                case "variable" or "property":
+                    return SyntaxKind.Variable;
+            }
+
+            if (!name.Contains('.'))
+                return null;
+        }
     }
 
     public static async Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> TreeSitterAsync(
@@ -121,6 +205,9 @@ internal static partial class SyntaxHighlighting
         return ParseTreeSitterMarkup(fragment.Append("</code>").ToString(), source);
     }
 
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\s*(?:(?:global\s+)?using\s+(?:static\s+)?[\w.]+\s*;|namespace\s+[\w.]+\s*[;{]?\s*$)")]
+    private static partial System.Text.RegularExpressions.Regex NamespaceLine();
+
     [System.Text.RegularExpressions.GeneratedRegex("<tr><td class=line-number>[0-9]+</td><td class=line>(.*?)</td></tr>",
         System.Text.RegularExpressions.RegexOptions.Singleline)]
     private static partial System.Text.RegularExpressions.Regex LegacyLine();
@@ -136,7 +223,13 @@ internal static partial class SyntaxHighlighting
 
         using var reader = markupReader.ReadSubtree();
         var collected = new Dictionary<int, List<SyntaxSpan>>();
-        var styles = new Stack<SyntaxKind?>();
+        // The innermost capture styles text, except within comments, which keep their color as Neovim's do.
+        var captures = new Stack<string?>();
+        // Keywords on a preprocessor line: the directive's name, then its arguments, which Neovim colors as macros.
+        var directiveLine = -1;
+        var directiveWords = 0;
+        // Grammars' own queries call namespace names variables; Neovim and Roslyn leave them plain.
+        var namespaceLines = source.Split('\n').Select(text => NamespaceLine().IsMatch(text)).ToArray();
         var plain = new StringBuilder();
         var line = 0;
         var column = 0;
@@ -144,12 +237,13 @@ internal static partial class SyntaxHighlighting
         {
             if (reader.NodeType == XmlNodeType.Element && reader.Name == "span" && !reader.IsEmptyElement)
             {
-                var name = reader.GetAttribute("class") ?? "";
-                styles.Push(Classify(name.Replace(' ', '.')) ?? (styles.TryPeek(out var inherited) ? inherited : null));
+                var name = (reader.GetAttribute("class") ?? "").Replace(' ', '.');
+                captures.Push(captures.TryPeek(out var outer) && outer is { } enclosing
+                    && ClassifyCapture(enclosing, "") == SyntaxKind.Comment ? enclosing : name);
             }
             else if (reader.NodeType == XmlNodeType.EndElement && reader.Name == "span")
             {
-                styles.Pop();
+                captures.Pop();
             }
             else if (reader.NodeType is XmlNodeType.Text or XmlNodeType.Whitespace or XmlNodeType.SignificantWhitespace)
             {
@@ -164,9 +258,25 @@ internal static partial class SyntaxHighlighting
                     }
 
                     var length = i - start;
-                    if (length > 0 && styles.TryPeek(out var style) && style is { } kind)
+                    if (length > 0 && captures.TryPeek(out var capture) && capture is not null
+                        && ClassifyCapture(capture, text.AsSpan(start, length)) is { } kind)
                     {
-                        Add(collected, line, new(column, length, kind));
+                        if (kind is SyntaxKind.Keyword or SyntaxKind.ControlKeyword)
+                        {
+                            if (text.AsSpan(start, length) is "#")
+                            {
+                                directiveLine = line;
+                                directiveWords = 0;
+                                kind = SyntaxKind.Keyword;
+                            }
+                            else if (directiveLine == line)
+                            {
+                                kind = directiveWords++ == 0 ? SyntaxKind.Keyword : SyntaxKind.Number;
+                            }
+                        }
+
+                        if (kind != SyntaxKind.Variable || line >= namespaceLines.Length || !namespaceLines[line])
+                            Add(collected, line, new(column, length, kind));
                     }
 
                     column += length;

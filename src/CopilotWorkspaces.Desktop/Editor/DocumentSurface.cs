@@ -38,17 +38,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     private static readonly IBrush RemovedBrush = Brush.Parse("#442F35");
     private static readonly IBrush AddedChangeBrush = Brush.Parse("#3D6B4B");
     private static readonly IBrush RemovedChangeBrush = Brush.Parse("#7A3E48");
-    private static readonly IReadOnlyDictionary<SyntaxKind, IBrush> SyntaxBrushes = new Dictionary<SyntaxKind, IBrush>
-    {
-        [SyntaxKind.Comment] = Brush.Parse("#83929F"),
-        [SyntaxKind.Keyword] = Brush.Parse("#B48EAD"),
-        [SyntaxKind.String] = Brush.Parse("#A3BE8C"),
-        [SyntaxKind.Number] = Brush.Parse("#D08770"),
-        [SyntaxKind.Type] = Brush.Parse("#EBCB8B"),
-        [SyntaxKind.Function] = Brush.Parse("#8FA1B3"),
-        [SyntaxKind.Property] = Brush.Parse("#96B5B4"),
-        [SyntaxKind.Constant] = Brush.Parse("#D08770"),
-    };
+
     private static readonly Pen BorderPen = new(Brush.Parse("#1A1D23"));
     private readonly Typeface _codeFont = new(new FontFamily(
         "Monaspace Neon NF,Monaspace Neon,Cascadia Mono,DejaVu Sans Mono,Menlo,Consolas"));
@@ -1057,8 +1047,10 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             var end = DisplayColumn(text, span.Start + span.Length - start);
             if (end > first)
             {
-                styles.Add(new(first, end - first,
-                    new GenericTextRunProperties(_codeFont, 13, foregroundBrush: SyntaxBrushes[span.Kind])));
+                var weight = SyntaxTheme.Weight(span.Kind);
+                styles.Add(new(first, end - first, new GenericTextRunProperties(
+                    weight == FontWeight.Normal ? _codeFont : new Typeface(_codeFont.FontFamily, weight: weight), 13,
+                    foregroundBrush: SyntaxTheme.Brush(span.Kind))));
                 previous = end;
             }
         }
