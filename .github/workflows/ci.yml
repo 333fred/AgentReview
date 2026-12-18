@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.rid }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Standard ARM64 runners support private repositories, so every RID publishes natively.
+        include:
+          - rid: win-x64
+            runner: windows-2025
+          - rid: win-arm64
+            runner: windows-11-arm
+          - rid: linux-x64
+            runner: ubuntu-24.04
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          global-json-file: global.json
+
+      - name: Prepare log directory
+        run: New-Item -ItemType Directory -Force artifacts/logs
+
+      - name: Restore solution
+        if: runner.arch == 'X64'
+        run: dotnet restore CopilotWorkspaces.slnx -bl:artifacts/logs/restore.binlog
+
+      - name: Build Desktop
+        if: runner.arch == 'X64'
+        run: dotnet build src/CopilotWorkspaces.Desktop -c Release --no-restore -bl:artifacts/logs/build.binlog
+
+      - name: Run all tests
+        if: runner.arch == 'X64'
+        run: dotnet test CopilotWorkspaces.slnx -c Release --no-restore -bl:artifacts/logs/test.binlog
+
+      - name: Install Linux NativeAOT prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish NativeAOT
+        run: dotnet publish src/CopilotWorkspaces.Desktop -c Release -r $env:RID -o "artifacts/publish/$env:RID" "-bl:artifacts/logs/publish-$env:RID.binlog"
+
+      - name: Package Linux executable with its permissions
+        if: runner.os == 'Linux'
+        run: tar -czf "artifacts/publish/$env:RID.tar.gz" -C "artifacts/publish/$env:RID" .
+
+      - name: Upload NativeAOT artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.rid }}
+          path: ${{ runner.os == 'Linux' && format('artifacts/publish/{0}.tar.gz', matrix.rid) || format('artifacts/publish/{0}', matrix.rid) }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create compiler logs on failure
+        if: failure()
+        run: |
+          if (-not (Test-Path artifacts/logs)) { return }
+          $binlogs = Get-ChildItem artifacts/logs -Filter *.binlog -File
+          if (-not $binlogs) { return }
+          $toolPath = Join-Path $env:RUNNER_TEMP complog-tool
+          dotnet tool install complog --version 0.9.67 --tool-path $toolPath --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $failed = $false
+          foreach ($binlog in $binlogs) {
+            $complog = [IO.Path]::ChangeExtension($binlog.FullName, '.complog')
+            & (Join-Path $toolPath complog) create $binlog.FullName -o $complog
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $complog -PathType Leaf) -or (Get-Item $complog).Length -eq 0) {
+              if (Test-Path $complog -PathType Leaf) { Remove-Item -LiteralPath $complog }
+              Write-Warning "Could not create a compiler log from $($binlog.Name)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: build-logs-${{ matrix.rid }}
+          path: |
+            artifacts/logs/*.binlog
+            artifacts/logs/*.complog
+          retention-days: 7
