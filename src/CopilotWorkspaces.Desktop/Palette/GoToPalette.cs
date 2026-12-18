@@ -487,7 +487,8 @@ internal sealed class GoToPalette : Border, IKeySink
             _lastMatches = matches;
             _lastVersion = version;
             ShowResults(ranked, matches.Count, total);
-            if (_openWhenRanked is { } placement)
+            // TextChanged can still be queued when Enter compares the live text with the last rank.
+            if (_openWhenRanked is { } placement && _rank is null && text == _query.Text)
             {
                 _openWhenRanked = null;
                 _ = OpenSelectedAsync(placement);

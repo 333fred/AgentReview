@@ -82,6 +82,7 @@ public sealed partial class ReviewWindow : Window
             _viewerReviewLoad?.Cancel();
             _conversationLoad?.Cancel();
             CancelListRefreshes();
+            CancelPrimaryRefresh();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
             CancelTranscript();
@@ -331,7 +332,8 @@ public sealed partial class ReviewWindow : Window
             ? $"{workspace.Repository} and {others.Length} more"
             : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
         RemoteBadge.Text = workspace.HasCheckout ? workspace.Remote.ToUpperInvariant() : "GITHUB";
-        UpdateReviewStatus();
+        if (!ShowingDocumentStatus)
+            UpdateReviewStatus();
         ClearAuthExpired(workspace.Repository);
         LoadOtherRepositories();
         _ = RecordRepositoryIdentityAsync(workspace);

@@ -9,7 +9,6 @@ namespace CopilotWorkspaces.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
-    [OSCondition(ConditionMode.Exclude, OperatingSystems.Linux, IgnoreMessage = "Fails on Linux: https://github.com/333fred/CopilotUI/issues/58")]
     public Task GoToPaletteFiltersSourcesPreviewsAndOpens() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Directory.CreateTempSubdirectory("goto-checkout").FullName;
@@ -84,9 +83,15 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(GoToSources.All, palette.Sources);
             palette.Query.Text = "parser";
             await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs");
-            // Enter right after typing opens the match for the new text, not the row still shown from the old one.
-            palette.Query.Text = "readme";
-            KeyInput.Send(palette.Query, "<CR>");
+            // Enter on a new query as an older rank finishes, before its results can consume the pending open.
+            palette.ResultsShown += OpenReadme;
+            KeyInput.Send(palette.Query, "<M-p>");
+            void OpenReadme()
+            {
+                palette.ResultsShown -= OpenReadme;
+                palette.Query.Text = "readme";
+                KeyInput.Send(palette.Query, "<CR>");
+            }
             var diff = window.FindControl<DocumentSurface>("Diff")!;
             await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
             Assert.IsFalse(palette.IsOpen);

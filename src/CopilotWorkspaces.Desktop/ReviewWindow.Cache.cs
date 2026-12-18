@@ -5,8 +5,7 @@ using CopilotWorkspaces.Core;
 namespace CopilotWorkspaces.Desktop;
 
 /// <summary>
-/// Shows each repository's last listed pull requests and issues while fresh lists load, so a workspace has content as
-/// soon as it opens.
+/// Loads repository lists independently of documents and shows cached items while fresh lists load.
 /// </summary>
 public sealed partial class ReviewWindow
 {
@@ -90,50 +89,38 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (cached is null)
+        string? age = null;
+        if (cached is not null)
         {
-            await LoadAsync("Loading pull requests and issues...", Open, workspace =>
-            {
-                DisplayReview(workspace);
-                CacheListing(directory, workspace);
-            }, () =>
-            {
-                LoadOtherRepositories();
-                DisplayItemTabs();
-            });
-            return;
+            DisplayReview(cached.Workspace);
+            age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 
-        DisplayReview(cached.Workspace);
-        var age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
-        Status.Text = $"Showing pull requests and issues listed {age}. Refreshing…";
         await RefreshPrimaryAsync(directory, Open, age);
     }
 
     /// <summary>
-    /// Replaces a cached listing with a fresh one. It runs apart from document loads, so opening a pull request from the
-    /// cached list doesn't cancel it.
+    /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
     private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
-        string age)
+        string? age)
     {
         _primaryRefresh?.Cancel();
         using var load = new CancellationTokenSource();
         _primaryRefresh = load;
+        if (!ShowingDocumentStatus)
+        {
+            Status.Text = age is null ? "Loading pull requests and issues..."
+                : $"Showing pull requests and issues listed {age}. Refreshing…";
+        }
         SetLoading(true);
         try
         {
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
-                // The lists' counts don't replace the status of a pull request opened from the cached lists.
-                var status = ShowingDocumentStatus ? Status.Text : null;
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
-                if (status is not null)
-                {
-                    Status.Text = status;
-                }
             }
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
@@ -145,9 +132,17 @@ public sealed partial class ReviewWindow
             {
                 if (!ShowingDocumentStatus)
                 {
-                    Status.Text = $"Couldn't refresh pull requests and issues: "
-                        + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
-                        + $"Showing the lists from {age}.";
+                    Status.Text = age is null
+                        ? error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message)
+                        : "Couldn't refresh pull requests and issues: "
+                            + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
+                            + $"Showing the lists from {age}.";
+                }
+
+                if (age is null)
+                {
+                    LoadOtherRepositories();
+                    DisplayItemTabs();
                 }
 
                 if (error is GitHubAuthException auth)
@@ -166,7 +161,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private bool ShowingDocumentStatus => _shownIssue is not null || _shownReview is not null || _load is not null || _issueLoad is not null;
+    private bool ShowingDocumentStatus => !_showDiffHint || _shownIssue is not null || _load is not null || _issueLoad is not null;
 
     private void CancelPrimaryRefresh()
     {

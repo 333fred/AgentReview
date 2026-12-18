@@ -590,7 +590,7 @@ public sealed partial class ReviewWindow
             return;
 
         CancelLoad();
-        SetLoading(false);
+        SetLoading(_primaryRefresh is not null || _issueLoad is not null);
         ClearPullRequest();
         _showDiffHint = false;
         _activeItemTab = null;

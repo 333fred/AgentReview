@@ -1587,7 +1587,6 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [OSCondition(ConditionMode.Exclude, OperatingSystems.Linux, IgnoreMessage = "Fails on Linux: https://github.com/333fred/CopilotUI/issues/56")]
     public Task SessionsLinkToThePullRequestsOnTheirBranch() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-links");
@@ -1652,7 +1651,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");
             Assert.AreEqual("topic", ((CopilotSession)sessions.SelectedItem!).Id);
             ((MenuItem)sessionMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.Contains("#1", StringComparison.Ordinal) == true);
+            Assert.AreEqual("#1 Topic", window.FindControl<TextBlock>("DiffTitle")!.Text);
             Assert.AreEqual(1, ((PullRequest)requests.SelectedItem!).Number);
         }
         finally
