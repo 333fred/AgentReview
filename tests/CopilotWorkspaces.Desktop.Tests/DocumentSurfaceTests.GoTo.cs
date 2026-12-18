@@ -102,7 +102,6 @@ public sealed partial class DocumentSurfaceTests
             var title = window.FindControl<TextBlock>("DiffTitle")!;
             var status = window.FindControl<TextBlock>("Status")!;
             var readme = Path.Combine(checkout, "docs", "readme.md");
-            var trail = new List<string> { $"opened: {DiagnoseUnsaved(window, diff, status)}" };
             KeyInput.Send(diff, "A");
             KeyInput.Type(diff, "added");
             KeyInput.Send(diff, "<Esc>");
@@ -115,25 +114,21 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(diff, ":w<CR>");
             await WaitFor(() => ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
             await WaitFor(() => title.Text == "docs/readme.md");
-            trail.Add($"saved: {DiagnoseUnsaved(window, diff, status)}");
 
             File.WriteAllText(readme, "Changed elsewhere.\n");
             KeyInput.Send(diff, "x");
             KeyInput.Send(diff, ":w<CR>");
             await WaitFor(() => status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
             Assert.AreEqual("Changed elsewhere.\n", File.ReadAllText(readme), "Saving doesn't overwrite changes made on disk.");
-            trail.Add($"save refused: {DiagnoseUnsaved(window, diff, status)}");
             KeyInput.Send(diff, ":e<CR>");
             Assert.Contains("unsaved changes", status.Text!);
             KeyInput.Send(diff, ":e!<CR>");
             await WaitFor(() => diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
             Assert.AreEqual("docs/readme.md", title.Text);
 
-            trail.Add($"reloaded: {DiagnoseUnsaved(window, diff, status)}");
             KeyInput.Send(diff, "dd");
-            trail.Add($"deleted: {DiagnoseUnsaved(window, diff, status)}");
             window.Close();
-            Assert.IsTrue(window.IsVisible, $"Closing with unsaved changes asks first.\n{string.Join('\n', trail)}");
+            Assert.IsTrue(window.IsVisible, "Closing with unsaved changes asks first.");
             Assert.Contains("unsaved changes", status.Text!);
             KeyInput.Send(diff, "o<Esc>");
             window.Close();
@@ -147,22 +142,6 @@ public sealed partial class DocumentSurfaceTests
         }
 
         return true;
-
-        static string DiagnoseUnsaved(ReviewWindow window, DocumentSurface diff, TextBlock status)
-        {
-            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-            var open = (System.Collections.IDictionary)typeof(ReviewWindow).GetField("_openFiles", flags)!.GetValue(window)!;
-            var discard = typeof(ReviewWindow).GetField("_discardUnsaved", flags)!.GetValue(window);
-            var registered = open.Values.Cast<CodeBlock>().ToList();
-            var shown = string.Join("; ", diff.Blocks.Select(block => block is CodeBlock code
-                ? $"Code#{code.GetHashCode()} registered={registered.Contains(code)} editable={code.IsEditable} dirty={code.IsDirty} "
-                    + $"collapsed={code.IsCollapsed} rev={code.Document.Revision}/{code.SavedRevision} text={code.Document.Text.Replace("\n", "\\n")} "
-                    + $"file={code.File?.Text.Replace("\n", "\\n")}"
-                : block.GetType().Name));
-            return $"shown=[{shown}] open=[{string.Join("; ", registered.Select(code => $"Code#{code.GetHashCode()} dirty={code.IsDirty}"))}] "
-                + $"unsaved={window.UnsavedFiles.Count()} discard={discard} readOnly={diff.IsReadOnly} editable={diff.EditableFile?.GetHashCode()} "
-                + $"mode={diff.Vim.Mode} pending={diff.Vim.IsPending} status={status.Text}";
-        }
 
         static List<string> Texts(GoToPalette palette) =>
             [.. palette.Results.Items.OfType<GoToItem>().Select(item => item.Text)];

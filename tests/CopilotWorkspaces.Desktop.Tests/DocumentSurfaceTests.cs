@@ -1887,6 +1887,47 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public async Task KeysAfterACommandReplacesTheFileEditTheNewBuffer()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-reload-keys").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "one\ntwo\nthree", TestContext.CancellationToken);
+            var before = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "reloaded", TestContext.CancellationToken);
+            var after = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(() =>
+            {
+                var surface = new DocumentSurface();
+                surface.SetBlocks([new CodeBlock(before)]);
+                var reloaded = new CodeBlock(after);
+                // As :e! does when the file loads before the command returns.
+                surface.CommandHandler = _ =>
+                {
+                    surface.SetBlocks([reloaded]);
+                    return true;
+                };
+                var window = Show(surface);
+                try
+                {
+                    surface.Focus();
+                    KeyInput.Send(surface, "jjl:e!<CR>");
+                    KeyInput.Send(surface, "dd");
+                    Assert.AreEqual("", reloaded.Document.Text, "dd deletes the reloaded file's only line, not a line that's gone.");
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void ChangedOnlyFoldsUnchangedRunsButKeepsFilesWithoutChanges()
     {
         var unchanged = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
