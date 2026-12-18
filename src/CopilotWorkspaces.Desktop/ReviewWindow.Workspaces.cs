@@ -118,10 +118,11 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void ToggleSidebar(object? sender, RoutedEventArgs args) => UpdateSidebarVisibility();
-
-    private void UpdateSidebarVisibility() =>
-        Sidebar.IsVisible = SidebarSplitter.IsVisible = !SettingsPage.IsVisible && _activeWorkspace is not null && SidebarToggle.IsChecked == true;
+    private void UpdateSidebarVisibility()
+    {
+        Sidebar.IsVisible = _activeWorkspace is not null;
+        SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
+    }
 
     private static void FocusList(ListBox list)
     {
@@ -159,12 +160,7 @@ public sealed partial class ReviewWindow
         list.Focus(NavigationMethod.Directional);
     }
 
-    private void FocusSidebar()
-    {
-        SidebarToggle.IsChecked = true;
-        UpdateSidebarVisibility();
-        FocusList(ItemTabs);
-    }
+    private void FocusSidebar() => Dock.FocusPane(Panes.Items);
 
     /// <summary>Loads pinned sessions and resolves their checkout roots for repository linking.</summary>
     private async Task LoadSessionsAsync(IReadOnlyList<string> directories)

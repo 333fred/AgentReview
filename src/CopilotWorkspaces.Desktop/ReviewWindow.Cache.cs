@@ -161,12 +161,12 @@ public sealed partial class ReviewWindow
             if (_primaryRefresh == load)
             {
                 _primaryRefresh = null;
-                SetLoading(_load is not null);
+                SetLoading(_load is not null || _issueLoad is not null);
             }
         }
     }
 
-    private bool ShowingDocumentStatus => _shownIssue is not null || _shownReview is not null || _load is not null;
+    private bool ShowingDocumentStatus => _shownIssue is not null || _shownReview is not null || _load is not null || _issueLoad is not null;
 
     private void CancelPrimaryRefresh()
     {

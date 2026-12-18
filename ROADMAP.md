@@ -194,7 +194,34 @@ Keys follow the user's Neovim configuration, with Visual Studio's function keys 
 - [ ] Code lenses and inlay hints in checkout diffs; they show in files opened from the checkout today.
 - [ ] Visual Basic beyond syntax. The Roslyn language server opens `.vb` files but lacks Visual Basic's feature services (hover fails for want of `QuickInfoService`, and definitions come back empty, checked December 2026), so Visual Basic stays on the syntax tier.
 
-### Phase 6: proposed, not started
+### Phase 6: window composition
+
+Every permanent surface in a workspace is a pane that can be tiled, tabbed, and moved, as Visual Studio arranges tool windows and documents: the item list, changed files, the document (diff, overview, or file), chat, issue, and output. A layout is a tree of row and column splits whose leaves are tab groups, and each group puts its tabs on the top or bottom.
+
+#### Layout model and dock host
+
+- [x] Layout model in Core: splits with size weights, and tab groups with an active pane and tab placement. Operations move a pane into a group, split a group from any side, dock to a window edge, close and reopen panes, and normalize the tree. Tested without UI.
+- [x] Save each workspace's layout in SQLite, next to the catalog. A workspace with no layout of its own starts from the last layout arranged, and the first from today's arrangement.
+- [x] A dock host that renders the tree with draggable splitters and tab strips, hosting the existing surfaces. A group shows only panes with something to show (the files of a shown pull request, a loaded chat or issue), and collapses when it has none.
+
+#### Moving panes
+
+- [x] Drag a tab onto a group's center to join it, onto its edges to split it, or onto the window's edges to dock there, with a preview of where it lands.
+- [x] Tab context menus: split to any side, dock to a window edge, put the group's tabs on the top or bottom, and close.
+- [x] Vim window keys: `Ctrl+W h/j/k/l` focus the neighboring pane (after a split diff's other side), `Ctrl+W H/J/K/L` move the pane to the window's far edge, `Ctrl+W s/v` split it out of its group, `Ctrl+W c` close it, `Ctrl+W o` maximize the group, `Ctrl+W =` equalize sizes, and `Ctrl+W < > + -` resize. Ctrl+PageUp and Ctrl+PageDown switch tabs; `Alt+h/j/k/l` keep focusing neighbors.
+- [x] Reopen closed panes and reset the layout from the keyboard.
+
+#### Multiple editors
+
+- [ ] Editor panes beyond the document: open a checkout file beside the diff, or the same file twice (`Ctrl+W v` on a file), each with its own Vim state, IDE services, and title. Per-view state moves out of the window into an editor controller per surface.
+- [ ] Open to the side from go-to-anything and from results lists.
+
+#### Proposed, not started
+
+- [ ] Several items open at once as document tabs: pull requests, issues, and chats side by side, each with its own state.
+- [ ] Float a group in its own OS window, as Visual Studio tears tabs off.
+
+### Phase 7: proposed, not started
 
 These need review before work starts.
 
@@ -218,4 +245,5 @@ These need review before work starts.
 ### Open questions
 
 - Whether a workspace should own a default checkout, or always derive it from its first repository item. Repositories now hold several checkouts and review in their primary one; a workspace might instead choose its checkout per repository item.
+- Whether layouts belong to each workspace, as now planned, or are shared across workspaces with only open items per workspace, as Visual Studio keeps a global window layout and per-solution documents.
 - Whether to use app-managed bare Git repositories with linked worktrees under a standard location. This is separate from build artifact reuse.

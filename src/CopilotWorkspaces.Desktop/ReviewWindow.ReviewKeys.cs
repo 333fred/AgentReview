@@ -32,7 +32,7 @@ public sealed partial class ReviewWindow
         Map("\\rt", "Toggle read-only", (window, document) => window.ToggleReviewReadOnly(document));
     }
 
-    private ReviewDocument? ReviewForKeys() => IsWorkspaceShown && DiffPane.IsVisible ? _shownReview : null;
+    private ReviewDocument? ReviewForKeys() => IsWorkspaceShown && DocumentShown ? _shownReview : null;
 
     private bool SelectIterationsFromKey(ReviewDocument document, IEnumerable<int> iterations)
     {
@@ -230,7 +230,7 @@ public sealed partial class ReviewWindow
         return () =>
         {
             if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
-                FocusPane(Pane.Document);
+                FocusPane(Panes.Document);
         };
     }
 

@@ -48,6 +48,8 @@ internal static class KeyMap
         ["\\h"] = "Hunks",
         ["\\g"] = "Git",
         ["\\x"] = "Merge conflicts",
+        [",w"] = "Windows",
+        ["<C-w>"] = "Windows",
         ["g"] = "Go to",
         ["z"] = "Folds",
     };

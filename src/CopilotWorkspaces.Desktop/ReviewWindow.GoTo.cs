@@ -78,7 +78,7 @@ public sealed partial class ReviewWindow
         GoTo.Open(_goTo, sources, () =>
         {
             if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
-                FocusPane(Pane.Document);
+                FocusPane(Panes.Document);
         });
         return true;
     }
@@ -352,7 +352,7 @@ public sealed partial class ReviewWindow
     /// <summary>The file the document pane shows, for document symbols.</summary>
     private GoToFile? CurrentGoToFile()
     {
-        if (!DiffPane.IsVisible)
+        if (!DocumentShown)
             return null;
         if (_shownReview is { ActivePage: { IsOverview: false, IsDirectory: false } page, Workspace: { } review } document
             && document.Diff is not null)
@@ -561,7 +561,7 @@ public sealed partial class ReviewWindow
             if (navigation == _navigation)
             {
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
-                FocusPane(Pane.Document);
+                FocusPane(Panes.Document);
             }
 
             return;
@@ -591,7 +591,7 @@ public sealed partial class ReviewWindow
             : Path.Combine(file.Root!, file.Path));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
-        FocusPane(Pane.Document);
+        FocusPane(Panes.Document);
     }
 
     /// <summary>Opens a file of the shown pull request: its diff when the line is in it, otherwise the file at the head.</summary>
@@ -631,7 +631,7 @@ public sealed partial class ReviewWindow
             Diff.RevealRow(target.Block, target.Row);
         else if (_pendingReveal is not null && document.FileContents.TryGetValue(file.Path, out var cached))
             ApplyPendingReveal(file.Path, cached);
-        FocusPane(Pane.Document);
+        FocusPane(Panes.Document);
     }
 
     /// <summary>Centers the line a go-to asked for once the file it's in has loaded.</summary>

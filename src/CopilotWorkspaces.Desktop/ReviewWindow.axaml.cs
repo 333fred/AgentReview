@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Core.Layout;
 using CopilotWorkspaces.Desktop.Editor;
 
 namespace CopilotWorkspaces.Desktop;
@@ -27,19 +28,22 @@ public sealed partial class ReviewWindow : Window
 
     public ReviewWindow(string? checkout)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
-            MetadataCacheStore.CreateDefault())
+            MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault())
     {
     }
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
-        ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null)
+        ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null,
+        WorkspaceLayoutStore? layouts = null)
     {
         _reviews = reviews;
         _sessionCatalog = sessions ?? SessionCatalog.CreateDefault();
         _store = store;
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
+        _layouts = layouts ?? new WorkspaceLayoutStore(Path.ChangeExtension(store.FilePath, ".layouts.db"));
         InitializeComponent();
+        InitializeDocking();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         InitializeKeys();
@@ -73,6 +77,7 @@ public sealed partial class ReviewWindow : Window
         Closed += (_, _) =>
         {
             CancelLoad();
+            CancelIssueLoad();
             _viewerReviewLoad?.Cancel();
             _conversationLoad?.Cancel();
             CancelListRefreshes();
@@ -85,6 +90,7 @@ public sealed partial class ReviewWindow : Window
             _backgroundWrites.Wait(TimeSpan.FromSeconds(2));
             _ = Task.Run(_reviewState.Dispose);
             _ = Task.Run(_metadataCache.Dispose);
+            _ = Task.Run(_layouts.Dispose);
         };
         Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
     }
@@ -123,11 +129,14 @@ public sealed partial class ReviewWindow : Window
         }
 
         CancelLoad();
+
+        CancelIssueLoad();
         SetLoading(false);
         ResetReview();
         CancelTranscript();
         Chat.SetBlocks([]);
         _showingChat = false;
+        _showingIssue = false;
         _shownIssue = null;
         _shownSession = null;
         _activeItemTab = null;
@@ -137,6 +146,7 @@ public sealed partial class ReviewWindow : Window
         _sessionFailure = null;
         ItemTabs.ItemsSource = null;
         UpdateDocumentPane();
+        LoadLayout(target?.Id);
         _activeWorkspace = target;
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;
@@ -358,7 +368,7 @@ public sealed partial class ReviewWindow : Window
         {
             DisplayPullRequest(document);
             _ = LoadReviewStateAsync(document);
-            if (DiffPane.IsVisible)
+            if (DocumentShown)
             {
                 FocusList(ReviewFiles);
             }
@@ -583,7 +593,7 @@ public sealed partial class ReviewWindow : Window
         _showDiffHint = true;
         ReviewFiles.ItemsSource = null;
         ReviewFileSearch.Text = "";
-        ReviewBrowser.IsVisible = ReviewBrowserSplitter.IsVisible = false;
+        ReviewBrowser.IsVisible = false;
         ReviewOverview.IsVisible = false;
         DiffScroll.IsVisible = true;
     }
@@ -594,7 +604,7 @@ public sealed partial class ReviewWindow : Window
         _showDiffHint = false;
         DiffTitle.Text = document.Title;
         DiffHint.IsVisible = false;
-        ReviewBrowser.IsVisible = ReviewBrowserSplitter.IsVisible = true;
+        ReviewBrowser.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
         UpdateReviewBrowserHeading(document);
         _ = EnsureAllFilesAsync(document);
@@ -676,12 +686,19 @@ public sealed partial class ReviewWindow : Window
         if (page.IsDirectory)
         {
             SetDirectoryExpanded(document, page, !page.IsExpanded);
+            return;
         }
-        else if (document.ActivePage != page)
+
+        var focusDocument = RevealDocument();
+        if (document.ActivePage != page)
         {
             document.ActivePage = page;
             DisplayReviewPage(document);
         }
+
+        // The overview the document showed had focus; the page replacing it takes it.
+        if (focusDocument)
+            FocusPane(Panes.Document);
     }
 
     private void SetDirectoryExpanded(ReviewDocument document, ReviewBrowserItem directory, bool expanded)
@@ -800,8 +817,8 @@ public sealed partial class ReviewWindow : Window
 
     private void UpdateHeaderControls()
     {
-        EnableRoslynButton.IsVisible = DiffPane.IsVisible && _shownReview is { CanEnableRoslyn: true };
-        UpdateCheckoutButton.IsVisible = DiffPane.IsVisible && _shownReview is { Diff.Checkout.State: CheckoutState.Behind };
+        EnableRoslynButton.IsVisible = DocumentShown && _shownReview is { CanEnableRoslyn: true };
+        UpdateCheckoutButton.IsVisible = DocumentShown && _shownReview is { Diff.Checkout.State: CheckoutState.Behind };
         if (_shownReview is { Diff.Checkout: { State: CheckoutState.Behind } checkout } shown)
             ToolTip.SetTip(UpdateCheckoutButton, checkout.Branch is null
                 ? $"Check out head {shown.Details.Head[..12]} in {checkout.Path}"
@@ -863,18 +880,29 @@ public sealed partial class ReviewWindow : Window
             .OfType<string>().Select(OneLine));
     }
 
+    /// <summary>
+    /// Loads an item in the background and displays it unless something newer replaced the load. Issues load in their
+    /// own slot, since their pane can sit beside the pull request's, so neither cancels the other.
+    /// </summary>
     private async Task LoadAsync<T>(string message, Func<CancellationToken, Task<T>> work, Action<T> display,
-        Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null)
+        Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null, bool issueSlot = false)
     {
-        CancelLoad();
+        if (issueSlot)
+            CancelIssueLoad();
+        else
+            CancelLoad();
         using var load = new CancellationTokenSource();
-        _load = load;
+        if (issueSlot)
+            _issueLoad = load;
+        else
+            _load = load;
+        bool Current() => (issueSlot ? _issueLoad : _load) == load;
         Status.Text = message;
         SetLoading(true);
         try
         {
             var result = await Task.Run(() => work(load.Token), load.Token);
-            if (_load == load)
+            if (Current())
             {
                 display(result);
                 if (afterDisplay is not null)
@@ -888,7 +916,7 @@ public sealed partial class ReviewWindow : Window
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (_load == load)
+            if (Current())
             {
                 Status.Text = error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
                 onFailure?.Invoke();
@@ -900,10 +928,13 @@ public sealed partial class ReviewWindow : Window
         }
         finally
         {
-            if (_load == load)
+            if (Current())
             {
-                _load = null;
-                SetLoading(_primaryRefresh is not null);
+                if (issueSlot)
+                    _issueLoad = null;
+                else
+                    _load = null;
+                SetLoading(_primaryRefresh is not null || _load is not null || _issueLoad is not null);
             }
         }
     }
@@ -922,6 +953,15 @@ public sealed partial class ReviewWindow : Window
         _navigation++;
         var previous = _load;
         _load = null;
+        previous?.Cancel();
+    }
+
+    private CancellationTokenSource? _issueLoad;
+
+    private void CancelIssueLoad()
+    {
+        var previous = _issueLoad;
+        _issueLoad = null;
         previous?.Cancel();
     }
 

@@ -19,7 +19,7 @@ public partial class ReviewWindow
 
     private void UpdateDiffViewBar()
     {
-        var page = DiffPane.IsVisible ? _shownReview?.ActivePage : null;
+        var page = DocumentShown ? _shownReview?.ActivePage : null;
         DiffViewBar.IsVisible = page is { IsOverview: false };
         ChangedOnlyToggle.IsEnabled = InlineToggle.IsEnabled = page?.Block is not null;
         UpdateInlineComments();

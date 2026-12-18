@@ -65,16 +65,36 @@ earlier commands that start with what's typed; Ctrl+U and Ctrl+W (or Ctrl+Backsp
 
 Diffs, code, and transcripts are one read-only buffer: a line per code or diff row, a line per line of prose, and a
 folded block's title. A split diff reads one side at a time; `Ctrl+W h` and `Ctrl+W l` switch sides, and clicking a
-side switches to it. Yanks and `Ctrl+C` copy to the system clipboard, as with `clipboard=unnamedplus`. Editing keys
+side switches to it; at the side that's already reading, they focus the pane beside the document instead. Yanks and `Ctrl+C` copy to the system clipboard, as with `clipboard=unnamedplus`. Editing keys
 report that the text is read-only. Space, `za`, and Enter keep their fold and draft meanings.
 
 `,n` opens the file under the cursor in Neovim, in a new terminal tab at the cursor's line. It works for files from a
 local checkout: a checkout file, or a pull request's file when the repository is checked out, preferring the PR's
 worktree.
 
-`,o` toggles the Output pane below the document. Git, the GitHub CLI, Tree-sitter, and each language server write to
-their own channel, picked from the pane's header. The pane is a read-only document that follows new output while the
-cursor is on its last line. `Alt+J` focuses it and `Alt+K` returns to the document.
+`,o` toggles the Output pane, below the document until moved. Git, the GitHub CLI, Tree-sitter, and each language
+server write to their own channel, picked from the pane's header. The pane is a read-only document that follows new
+output while the cursor is on its last line.
+
+## Windows
+
+The workspace's panes (items, files, the document, chat, issue, and output) tile in splits and stack as tabs, and each
+workspace keeps its own arrangement. Drag a tab onto another group to join it, onto a group's edge to split it, or onto
+the window's edge to dock it across the window; right-click a tab to split it, dock it, move its group's tabs to the
+bottom, maximize it, or close it.
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+W `h` `j` `k` `l`, `Alt+H` `Alt+J` `Alt+K` `Alt+L` | Focus the pane to the left, below, above, or right |
+| Ctrl+W `w` `W` | Focus the next or previous pane |
+| Ctrl+W `H` `J` `K` `L` | Move the pane to the window's left, bottom, top, or right edge |
+| Ctrl+W `s` `v` | Split the pane out of its tabs, below or to the right |
+| Ctrl+W `c` `q` | Close the pane (the document stays) |
+| Ctrl+W `o` | Maximize the pane's group, or restore it |
+| Ctrl+W `=`, Ctrl+W `<` `>` `+` `-` | Even out sizes; narrow, widen, heighten, or shorten (with counts) |
+| Ctrl+PageUp, Ctrl+PageDown | Previous or next tab |
+| `,wo`, `,wr`, `,wt` | Reopen a closed pane, reset the layout, move the tabs to the other edge |
+| `Ctrl+H`, `Ctrl+L`, `Ctrl+B` | Focus the item list or the document; toggle the item list |
 
 The `\r` group follows a Neovim review workflow: `\rp` shows every change in the pull request, `\rP` the iterations
 since your last review, and `\rl` the checkout's uncommitted changes; `\rc` focuses the iteration bar.

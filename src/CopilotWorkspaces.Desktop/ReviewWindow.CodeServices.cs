@@ -642,7 +642,7 @@ public sealed partial class ReviewWindow
         GoTo.Open(_goTo, GoToSources.Results, () =>
         {
             if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
-                FocusPane(Pane.Document);
+                FocusPane(Panes.Document);
         }, title);
     }
 

@@ -28,8 +28,10 @@ public sealed partial class ReviewWindow
         var offset = IssuePane.Offset;
         if (!refresh)
         {
-            CancelTranscript();
+            // Opening an issue supersedes slower opens started before it, without cancelling the pull request's load.
+            _navigation++;
             _showingChat = false;
+            _showingIssue = true;
             _shownIssue = issue;
             IssueTitle.Text = $"#{issue.Number} {issue.Title}";
             IssueContent.Children.Clear();
@@ -134,7 +136,7 @@ public sealed partial class ReviewWindow
                 var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
                 if (!token.IsCancellationRequested && notice is not null)
                     Status.Text = notice;
-            });
+            }, issueSlot: true);
     }
 
     private Border IssueComposer(CommentSurface surface, string directory, string repository, string subject, bool open)

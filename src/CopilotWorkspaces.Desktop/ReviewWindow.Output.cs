@@ -10,7 +10,6 @@ namespace CopilotWorkspaces.Desktop;
 
 public sealed partial class ReviewWindow
 {
-    private const double MinimumOutputHeight = 80;
 
     private readonly DispatcherTimer _outputRefresh = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private OutputChannel? _outputChannel;
@@ -28,7 +27,7 @@ public sealed partial class ReviewWindow
         OutputChannels.Shared.ChannelAdded += OutputChannelAdded;
         foreach (var channel in OutputChannels.Shared.Channels)
             AddOutputChannel(channel);
-        WorkspacePage.SizeChanged += (_, _) => ClampOutputHeight(OutputPane.Height);
+
         Closed += (_, _) =>
         {
             _outputClosed = true;
@@ -75,7 +74,7 @@ public sealed partial class ReviewWindow
     private void RefreshOutput()
     {
         Interlocked.Exchange(ref _outputDirty, 0);
-        if (!OutputPane.IsVisible)
+        if (Dock.Layout.IsClosed(Panes.Output))
             return;
 
         // Rebuilding would lose the cursor and selection of someone reading back, so wait until they return to the end.
@@ -98,50 +97,41 @@ public sealed partial class ReviewWindow
         if (!IsWorkspaceShown)
             return false;
 
-        if (OutputPane.IsVisible)
-        {
+        if (Dock.IsShown(Panes.Output))
             CloseOutput(null, null);
-            return true;
-        }
-
-        ShowOutput();
+        else
+            ShowOutput();
         return true;
     }
 
     private void ShowOutput()
     {
-        if (!OutputPane.IsVisible)
+        Dock.Activate(Panes.Output);
+        SyncOutput();
+        Dispatcher.UIThread.Post(() => Dock.FocusPane(Panes.Output), DispatcherPriority.Loaded);
+    }
+
+    private void CloseOutput(object? sender, RoutedEventArgs? e) => Dock.Close(Panes.Output);
+
+    /// <summary>Renders the output while its pane is open, and lets go of it while closed.</summary>
+    private void SyncOutput()
+    {
+        if (Dock.Layout.IsClosed(Panes.Output))
         {
-            OutputPane.IsVisible = true;
-            _outputBlock = null;
+            if (_outputBlock is not null)
+            {
+                _outputBlock = null;
+                OutputView.SetBlocks([]);
+            }
+        }
+        else if (_outputBlock is null)
+        {
             RefreshOutput();
         }
-
-        Dispatcher.UIThread.Post(() => OutputView.Focus(NavigationMethod.Directional), DispatcherPriority.Loaded);
     }
-
-    private void CloseOutput(object? sender, RoutedEventArgs? e)
-    {
-        var hadFocus = CurrentPane() == Pane.Output;
-        OutputPane.IsVisible = false;
-        _outputBlock = null;
-        OutputView.SetBlocks([]);
-        if (hadFocus)
-            FocusPane(Pane.Document);
-    }
-
     private void ClearOutput(object? sender, RoutedEventArgs e)
     {
         _outputBlock = null;
         _outputChannel?.Clear();
-    }
-
-    private void ResizeOutputPane(object? sender, VectorEventArgs e) => ClampOutputHeight(OutputPane.Height - e.Vector.Y);
-
-    /// <summary>Keeps room for the header, the status bar, and a usable document above the pane.</summary>
-    private void ClampOutputHeight(double height)
-    {
-        var available = WorkspacePage.Bounds.Height - 240;
-        OutputPane.Height = Math.Clamp(height, MinimumOutputHeight, Math.Max(MinimumOutputHeight, available));
     }
 }

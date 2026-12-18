@@ -83,7 +83,7 @@ public sealed partial class ReviewWindow
             Diff.RevealRow(diff, line is { } shown ? Math.Max(0, diff.RowOf(shown, left)) : 0);
         }
 
-        FocusPane(Pane.Document);
+        FocusPane(Panes.Document);
     }
 
     private CommentSurface PullRequestComments(ReviewDocument document)

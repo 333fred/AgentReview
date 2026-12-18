@@ -26,20 +26,20 @@ public sealed partial class ReviewWindow
         KeyMap.Map<ListBox>("review-files", "<Space>", "Toggle directory", (_, request) => WindowOf(request)?.ToggleReviewDirectory() ?? false);
         KeyMap.Map<ListBox>("review-files", "\\rm", "Mark file viewed", (_, request) => WindowOf(request)?.ToggleViewedFromKey() ?? false);
         // The file list has no changes of its own, so the change keys go to the diff, where its cursor already is.
-        KeyMap.Map<ListBox>("review-files", "\\j", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
-        KeyMap.Map<ListBox>("review-files", "\\k", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Pane.Document) ?? false);
+        KeyMap.Map<ListBox>("review-files", "\\j", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Panes.Document) ?? false);
+        KeyMap.Map<ListBox>("review-files", "\\k", "Focus the diff", (_, request) => WindowOf(request)?.FocusPane(Panes.Document) ?? false);
 
         KeyMap.Map<Control>("diff", "\\rm", "Mark file viewed", (_, request) => WindowOf(request) is { } window && window.ToggleViewed(window._shownReview?.ActivePage));
 
         foreach (var mode in (KeyMode[])[KeyMode.Normal, KeyMode.Insert])
         {
             KeyMap.Map<ReviewWindow>("global", "<C-b>", "Toggle sidebar", (window, _) => window.ToggleSidebarFromKey(), mode);
-            KeyMap.Map<ReviewWindow>("global", "<C-h>", "Focus sidebar", (window, _) => window.FocusPane(Pane.Sidebar), mode);
-            KeyMap.Map<ReviewWindow>("global", "<C-l>", "Focus document", (window, _) => window.FocusPane(Pane.Document), mode);
-            KeyMap.Map<ReviewWindow>("global", "<M-h>", "Focus pane to the left", (window, _) => window.FocusNeighborPane(-1), mode);
-            KeyMap.Map<ReviewWindow>("global", "<M-l>", "Focus pane to the right", (window, _) => window.FocusNeighborPane(1), mode);
-            KeyMap.Map<ReviewWindow>("global", "<M-j>", "Focus output", (window, _) => window.OutputPane.IsVisible && window.FocusPane(Pane.Output), mode);
-            KeyMap.Map<ReviewWindow>("global", "<M-k>", "Focus document above output", (window, _) => window.CurrentPane() == Pane.Output && window.FocusPane(Pane.Document), mode);
+            KeyMap.Map<ReviewWindow>("global", "<C-h>", "Focus sidebar", (window, _) => window.FocusPane(Panes.Items), mode);
+            KeyMap.Map<ReviewWindow>("global", "<C-l>", "Focus document", (window, _) => window.FocusPane(Panes.Document), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-h>", "Focus the pane to the left", (window, _) => window.IsWorkspaceShown && window.FocusNeighbor(Core.Layout.DockSide.Left), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-l>", "Focus the pane to the right", (window, _) => window.IsWorkspaceShown && window.FocusNeighbor(Core.Layout.DockSide.Right), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-j>", "Focus the pane below", (window, _) => window.IsWorkspaceShown && window.FocusNeighbor(Core.Layout.DockSide.Bottom), mode);
+            KeyMap.Map<ReviewWindow>("global", "<M-k>", "Focus the pane above", (window, _) => window.IsWorkspaceShown && window.FocusNeighbor(Core.Layout.DockSide.Top), mode);
         }
 
         KeyMap.Map<ReviewWindow>("global", ",o", "Toggle output", (window, _) => window.ToggleOutput());
@@ -50,14 +50,7 @@ public sealed partial class ReviewWindow
         MapReviewKeys();
         MapCommentKeys();
         MapCodeKeys();
-    }
-
-    private enum Pane
-    {
-        Sidebar,
-        Files,
-        Document,
-        Output,
+        MapWindowKeys();
     }
 
     private static ReviewWindow? WindowOf(KeyRequest request) => request.Router.Top as ReviewWindow;
@@ -198,80 +191,6 @@ public sealed partial class ReviewWindow
         ReviewFiles.SelectedItem = files[next];
         ReviewFiles.ScrollIntoView(files[next]);
         OpenSelectedReviewPage();
-        return true;
-    }
-
-    private bool ToggleSidebarFromKey()
-    {
-        if (!IsWorkspaceShown)
-            return false;
-
-        SidebarToggle.IsChecked = SidebarToggle.IsChecked != true;
-        UpdateSidebarVisibility();
-        return true;
-    }
-
-    private IEnumerable<Pane> VisiblePanes()
-    {
-        if (Sidebar.IsVisible)
-            yield return Pane.Sidebar;
-        if (ReviewBrowser.IsVisible && DiffPane.IsEffectivelyVisible)
-            yield return Pane.Files;
-        yield return Pane.Document;
-
-    }
-
-    private Pane CurrentPane()
-    {
-        var focused = FocusManager?.GetFocusedElement() as Avalonia.Visual;
-        bool Inside(Control pane) => focused is not null && (focused == pane || focused.FindAncestorOfType<Control>() is not null
-            && focused.GetVisualAncestors().Contains(pane));
-        if (Inside(Sidebar))
-            return Pane.Sidebar;
-        if (Inside(ReviewBrowser))
-            return Pane.Files;
-
-        if (Inside(OutputPane))
-            return Pane.Output;
-        return Pane.Document;
-    }
-
-    private bool FocusNeighborPane(int direction)
-    {
-        if (!IsWorkspaceShown)
-            return false;
-
-        var panes = VisiblePanes().ToList();
-        var current = CurrentPane();
-        var index = panes.IndexOf(current == Pane.Output ? Pane.Document : current);
-        var next = Math.Clamp((index < 0 ? panes.IndexOf(Pane.Document) : index) + direction, 0, panes.Count - 1);
-        return FocusPane(panes[next]);
-    }
-
-    private bool FocusPane(Pane pane)
-    {
-        if (!IsWorkspaceShown)
-            return false;
-
-        switch (pane)
-        {
-            case Pane.Sidebar:
-                FocusSidebar();
-                break;
-            case Pane.Files:
-                FocusList(ReviewFiles);
-                break;
-
-            case Pane.Output:
-                ShowOutput();
-                break;
-            default:
-
-                Control target = IssuePane.IsVisible ? IssuePane : _showingChat ? Chat : ReviewOverview.IsVisible ? ReviewOverview : Diff;
-                target.Focusable = true;
-                return target.Focus(NavigationMethod.Directional);
-        }
-
         return true;
     }
 }

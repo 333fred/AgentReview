@@ -9,6 +9,7 @@ public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _transcriptLoad;
     private bool _showingChat;
+    private bool _showingIssue;
     private CopilotSession? _shownSession;
 
     private async Task OpenSessionAsync(CopilotSession session)
@@ -73,26 +74,35 @@ public sealed partial class ReviewWindow
 
     private void ShowDocument(bool chat)
     {
-        _shownIssue = null;
+        _showingIssue = false;
         _showingChat = chat;
         UpdateDocumentPane();
     }
 
-    private void UpdateDocumentPane()
+    /// <summary>Whether the pull request or file is the current item, rather than a chat or issue.</summary>
+    private bool DocumentShown => !_showingChat && !_showingIssue;
+
+    /// <summary>
+    /// Gives the chat and issue panes tabs while they have something loaded, points the header at the current item,
+    /// and, when <paramref name="activate"/>, shows that item's pane.
+    /// </summary>
+    private void UpdateDocumentPane(bool activate = true)
     {
-        var issue = _shownIssue is not null;
-        DiffPane.IsVisible = !_showingChat && !issue;
-        UpdateHeaderControls();
-        ChatPane.IsVisible = _showingChat;
-        DiffTitle.IsVisible = !_showingChat && !issue;
+        ChatPane.IsVisible = _shownSession is not null;
+        IssuePane.IsVisible = _shownIssue is not null;
+        DiffTitle.IsVisible = DocumentShown;
         ChatTitle.IsVisible = _showingChat;
-        IssuePane.IsVisible = issue;
-        IssueTitle.IsVisible = issue;
+        IssueTitle.IsVisible = _showingIssue;
+        if (activate)
+            Dock.Activate(_showingIssue ? Panes.Issue : _showingChat ? Panes.Chat : Panes.Document);
+        UpdateHeaderControls();
+        UpdateDiffViewBar();
+        UpdateItemMenuButton();
         UpdatePullRequestView();
     }
 
-    /// <summary>The pull request or session the document pane shows, if any.</summary>
-    private object? ShownItem => _shownIssue is { } issue ? issue
+    /// <summary>The current item: the pull request, chat, or issue focused or opened last.</summary>
+    private object? ShownItem => _showingIssue && _shownIssue is { } issue ? issue
         : _showingChat ? _shownSession
         : _shownReview?.Request;
 

@@ -1,0 +1,155 @@
+using Avalonia;
+using Avalonia.Controls;
+using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Core.Layout;
+using CopilotWorkspaces.Desktop.Docking;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace CopilotWorkspaces.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    [TestMethod]
+    public Task DockHostShowsAvailablePanesAndDropsTabsWhereThePointerIs() => s_session.Dispatch(() =>
+    {
+        var panes = new Dictionary<string, Border>();
+        var host = new DockHost();
+        foreach (var id in (string[])["a", "b", "c"])
+        {
+            panes[id] = new Border { Child = new TextBox { Text = id } };
+            host.Register(id, id.ToUpperInvariant(), panes[id], closable: id != "a");
+        }
+
+        var window = new Window { Width = 800, Height = 600, Content = host };
+        window.Show();
+        try
+        {
+            host.SetLayout(new DockLayout(new DockSplit(SplitAxis.Row,
+                [new DockGroup("g1", ["a"], "a"), new DockGroup("g2", ["b", "c"], "b")], [1, 1])));
+            Pump();
+            CollectionAssert.AreEqual(new[] { "g1", "g2" }, host.ShownGroups.Select(group => group.Id).ToArray());
+            Assert.IsTrue(host.IsShown("b"));
+            Assert.IsFalse(host.IsShown("c"), "Only the group's active tab shows.");
+
+            panes["c"].IsVisible = false;
+            CollectionAssert.AreEqual(new[] { "b" }, host.VisiblePanes(host.Layout.Group("g2")!).ToArray(),
+                "A pane with nothing to show has no tab.");
+            panes["a"].IsVisible = false;
+            CollectionAssert.AreEqual(new[] { "g2" }, host.ShownGroups.Select(group => group.Id).ToArray(),
+                "A group with no tabs takes no space.");
+            panes["a"].IsVisible = panes["c"].IsVisible = true;
+            Pump();
+
+            Assert.AreEqual("g2", host.Neighbor("g1", DockSide.Right)?.Id);
+            Assert.IsNull(host.Neighbor("g1", DockSide.Left));
+
+            // The middle of a group adds the tab to it; its edges split it; the window's edges dock across it.
+            var middle = host.DropTargetAt(new Point(200, 300), "c")!;
+            Assert.AreEqual("row(1 [a, c*], 1 [b*])", middle.Apply(host.Layout).Describe());
+            var below = host.DropTargetAt(new Point(200, 520), "c")!;
+            Assert.AreEqual("row(1 column(1 [a*], 1 [c*]), 1 [b*])", below.Apply(host.Layout).Describe());
+            Assert.AreEqual((0.0, 300.0, 300.0), (below.Preview.X, below.Preview.Y, below.Preview.Height), "The preview is the half it lands in.");
+            var edge = host.DropTargetAt(new Point(795, 300), "b")!;
+            Assert.AreEqual("row(1 [a*], 1 [c*], 0.67 [b*])", edge.Apply(host.Layout).Describe());
+            var tabs = host.DropTargetAt(new Point(200, 14), "c")!;
+            Assert.AreEqual("row(1 [a, c*], 1 [b*])", tabs.Apply(host.Layout).Describe(), "Tabs along the window's top edge take the drop.");
+            var top = host.DropTargetAt(new Point(200, 2), "c")!;
+            Assert.AreEqual("column(1 [c*], 3 row(1 [a*], 1 [b*]))", top.Apply(host.Layout).Describe(), "The very edge still docks across it.");
+
+            host.Commit(middle.Apply(host.Layout));
+            Pump();
+            CollectionAssert.AreEqual(new[] { "g1", "g2" }, host.ShownGroups.Select(group => group.Id).ToArray());
+            Assert.IsTrue(host.IsShown("c"));
+            Assert.IsTrue(host.FocusPane("c"));
+            Assert.AreEqual("c", host.FocusedPane);
+            host.Close("c");
+            Assert.IsTrue(host.Layout.IsClosed("c"));
+            Assert.IsTrue(host.IsShown("a"), "Closing a tab shows the group's next one.");
+            Assert.AreEqual("a", host.FocusedPane, "Focus moves to the tab shown in the closed one's place.");
+            host.Close("a");
+            Assert.IsFalse(host.Layout.IsClosed("a"), "Panes registered as not closable stay open.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task WindowKeysRearrangePanesAndEachWorkspaceKeepsItsLayout() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        seed = seed.AddWorkspace(workspace);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":1,"title":"Parser cleanup","author":{"login":"a"},"isDraft":false}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var items = window.FindControl<ListBox>("ItemTabs")!;
+            var diff = window.FindControl<Control>("Diff")!;
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            Assert.IsTrue(dock.IsShown(ReviewWindow.Panes.Items) && dock.IsShown(ReviewWindow.Panes.Document));
+            Assert.IsFalse(dock.IsAvailable(ReviewWindow.Panes.Files), "The file list waits for a pull request.");
+            Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Output));
+
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Items), "An empty item list leaves focus to the pane's buttons.");
+            Assert.AreEqual(ReviewWindow.Panes.Items, dock.FocusedPane);
+            var focused = (Control)window.FocusManager!.GetFocusedElement()!;
+            KeyInput.Send(focused, "<C-w>L");
+            Pump();
+            Pump();
+            var root = (DockSplit)dock.Layout.Root;
+            Assert.AreEqual(SplitAxis.Row, root.Axis);
+            var right = (DockGroup)root.Children[^1];
+            CollectionAssert.AreEqual(new[] { ReviewWindow.Panes.Items }, right.Panes.ToArray(), "Ctrl+W L moves the pane to the right edge.");
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Items);
+
+            KeyInput.Send((Control)window.FocusManager!.GetFocusedElement()!, "<C-w>h");
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+            KeyInput.Send(diff, ",o");
+            await WaitFor(() => dock.IsShown(ReviewWindow.Panes.Output) && dock.FocusedPane == ReviewWindow.Panes.Output);
+            KeyInput.Send(window.FindControl<Control>("OutputView")!, "<C-w>c");
+            Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Output));
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+
+            KeyInput.Send(diff, "<C-b>");
+            Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Items));
+            Assert.IsFalse(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SidebarToggle")!.IsChecked);
+            KeyInput.Send(diff, "<C-b>");
+            Assert.IsFalse(dock.Layout.IsClosed(ReviewWindow.Panes.Items));
+
+            // Layouts save shortly after they change, for this workspace and for workspaces that have none yet.
+            var expected = dock.Layout.Describe();
+            using var layouts = new WorkspaceLayoutStore(Path.ChangeExtension(database, ".layouts.db"));
+            await WaitFor(() => layouts.Load(workspace.Id)?.Describe() == expected);
+            Assert.AreEqual(expected, layouts.Load(Guid.NewGuid())?.Describe());
+        }
+        finally
+        {
+            window.Close();
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+}
