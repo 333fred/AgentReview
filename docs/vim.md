@@ -32,6 +32,13 @@ Typing, Enter with autoindent, Backspace (removing a soft tab of spaces at once)
 `v` and `V` with any motion or text object, `o` to switch ends, and `d` `x` `y` `c` `s` `r` `J` `gJ` `~` `u` `U`
 `>` `<` `p` `P`. `.` repeats a Visual change over the same amount of text. Visual block mode isn't supported.
 
+## Pasting with Ctrl+V
+
+Unlike Vim, `Ctrl+V` in code pastes the system clipboard in every mode, rather than starting Visual block mode or
+inserting the next key literally. Normal mode puts it before the cursor, as `"+P` does; Insert mode inserts it at the
+caret without autoindent; Visual mode replaces the selection, keeping the clipboard and registers as they were; and
+the command line and search prompts take its first line. Comment composers keep their own paste.
+
 ## Registers
 
 The unnamed register, `0`–`9` (deletes shift through `1`–`9`), `a`–`z` (uppercase appends), `-` for small deletes,

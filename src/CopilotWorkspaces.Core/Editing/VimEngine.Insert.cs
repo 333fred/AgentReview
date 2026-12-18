@@ -177,6 +177,9 @@ public sealed partial class VimEngine
             case "<C-r>":
                 _insertRegister = true;
                 break;
+            case "<C-v>" when Options.CtrlVPastes:
+                PasteInInsert();
+                break;
             case "<Left>" or "<Right>" or "<Up>" or "<Down>" or "<Home>" or "<End>":
                 MoveInInsert(key);
                 Record(false, key);
@@ -187,6 +190,27 @@ public sealed partial class VimEngine
 
         StateChanged?.Invoke();
         return true;
+    }
+
+    /// <summary>Ctrl+V in Insert or Replace mode: inserts the clipboard as its own undo step, without autoindent.</summary>
+    private void PasteInInsert()
+    {
+        Fetch('+', value =>
+        {
+            if (value is not { Text.Length: > 0 } || Mode is not (VimMode.Insert or VimMode.Replace))
+                return;
+
+            CloseInsertChange();
+            using (Buffer.BeginChange(_cursor))
+            {
+                InsertRaw(value.Text);
+                Buffer.SetChangeCaret(_cursor);
+            }
+
+            BreakInsert();
+            _insertChange = Buffer.BeginChange(_cursor);
+            Record(true, value.Text);
+        });
     }
 
     private void MoveInInsert(string key)
@@ -549,6 +573,9 @@ public sealed partial class VimEngine
                     return Parse.Done;
                 }
 
+            case "<C-v>" when Options.CtrlVPastes:
+                // The replaced text stays out of the registers, so pasting again puts the same text.
+                return VisualPut('+', keepRegister: true, count, command);
             case "<C-v>":
                 Host.ShowMessage("Visual block mode isn't supported yet.");
                 return Parse.Done;
