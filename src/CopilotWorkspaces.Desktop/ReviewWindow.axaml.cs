@@ -49,6 +49,7 @@ public sealed partial class ReviewWindow : Window
                 handledEventsToo: true);
         }
         ItemTabs.ContainerPrepared += (_, args) => MarkActiveTab(args.Container, ItemTabs.Items[args.Index]);
+        ReviewFiles.ContainerPrepared += (_, args) => MarkActiveReviewFile(args.Container, ReviewFiles.Items[args.Index]);
         RegisterItemDrag(ItemTabs);
         RegisterItemDrag(WorkspaceRail);
 
@@ -631,7 +632,17 @@ public sealed partial class ReviewWindow : Window
             : document.ShowAllFiles && document.AllPathsTruncated
                 ? "GitHub truncated this repository's file list, so some files are missing. Check out the pull request locally to see them all." : "";
         ReviewFilesHint.IsVisible = ReviewFilesHint.Text.Length != 0;
+        MarkActiveReviewFile();
     }
+
+    private void MarkActiveReviewFile()
+    {
+        foreach (var container in ReviewFiles.GetRealizedContainers())
+            MarkActiveReviewFile(container, ReviewFiles.ItemFromContainer(container));
+    }
+
+    private void MarkActiveReviewFile(Control container, object? item) =>
+        container.Classes.Set("active", _shownReview is { } document && ReferenceEquals(item, document.ActivePage));
 
     private void ReviewFileTapped(object? sender, TappedEventArgs args)
     {
@@ -712,6 +723,7 @@ public sealed partial class ReviewWindow : Window
 
     private void DisplayReviewPage(ReviewDocument document)
     {
+        MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
         CancelFileLoad();
         if (document.ActivePage.Blocks is { Count: > 0 } blocks)

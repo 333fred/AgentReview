@@ -135,6 +135,16 @@
     <Style Selector="ListBox.side ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="{StaticResource Visual}" />
     </Style>
+    <!-- The review file list fills the file being shown and only outlines the selection, so moving through the list
+         doesn't hide which file is open. -->
+    <Style Selector="ListBox.reviewFiles ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="ListBox.reviewFiles ListBoxItem.active /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
     <Style Selector="ListBox.itemTabs ListBoxItem.activeTab /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
       <Setter Property="BorderThickness" Value="2,0,0,0" />
@@ -449,7 +459,7 @@
                   </Grid>
                   <TextBox x:Name="ReviewFileSearch" Grid.Row="1" PlaceholderText="Search by path"
                            AutomationProperties.Name="Search files" TextChanged="ReviewFileSearchChanged" />
-                  <ListBox x:Name="ReviewFiles" Classes="side" Grid.Row="2" Tapped="ReviewFileTapped"
+                  <ListBox x:Name="ReviewFiles" Classes="side reviewFiles" Grid.Row="2" Tapped="ReviewFileTapped"
                            AutomationProperties.Name="Pull request overview and changed files">
                     <ListBox.ItemTemplate>
                       <DataTemplate x:DataType="desktop:ReviewBrowserItem">
