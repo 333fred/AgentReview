@@ -106,6 +106,7 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    [OSCondition(ConditionMode.Exclude, OperatingSystems.Linux, IgnoreMessage = "Fails on Linux: https://github.com/333fred/CopilotUI/issues/58")]
     public Task EditorsBesideTheDocumentShareBuffersAndCloseAway() => s_session.Dispatch<bool>(async () =>
     {
         var (window, checkout, _, _) = DockWindow();

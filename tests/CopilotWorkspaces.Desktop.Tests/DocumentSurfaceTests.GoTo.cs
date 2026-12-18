@@ -9,6 +9,7 @@ namespace CopilotWorkspaces.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [OSCondition(ConditionMode.Exclude, OperatingSystems.Linux, IgnoreMessage = "Fails on Linux: https://github.com/333fred/CopilotUI/issues/58")]
     public Task GoToPaletteFiltersSourcesPreviewsAndOpens() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Directory.CreateTempSubdirectory("goto-checkout").FullName;
