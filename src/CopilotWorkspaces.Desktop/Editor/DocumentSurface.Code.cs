@@ -16,6 +16,12 @@ internal enum DecorationKind
     Warning,
     Information,
     Hint,
+
+    /// <summary>A code lens, shown after the end of its line as Neovim does; its message is the lens's title.</summary>
+    Lens,
+
+    /// <summary>A snippet placeholder that typing replaces, marked as selected text is.</summary>
+    Placeholder,
 }
 
 /// <summary>A span of one line of a file that the surface marks.</summary>
@@ -57,6 +63,9 @@ public sealed partial class DocumentSurface
 
     /// <summary>Raised after Insert mode handled a key or typed text in an editable file, with the key or the text.</summary>
     internal event Action<string>? InsertKeyHandled;
+
+    /// <summary>Formats a range of the editable file's lines for <c>gq</c>; false when nothing formats it.</summary>
+    internal Func<int, int, bool>? FormatRequested { get; set; }
 
     /// <summary>Sees each key before the Vim engine does; true when it was consumed, as an open completion list does.</summary>
     internal Func<string, bool>? KeyFilter { get; set; }
@@ -187,7 +196,11 @@ public sealed partial class DocumentSurface
     /// Edits a file's buffer as one undo step, as language services do: through the editor when the surface is editing
     /// it, so its rows, diff, and caret follow, and directly otherwise. Then moves the caret to <paramref name="caret"/>.
     /// </summary>
-    internal void EditFile(CodeBlock file, Action<VersionedDocument> edit, int? caret = null)
+    internal void EditFile(CodeBlock file, Action<VersionedDocument> edit, int? caret = null) =>
+        EditFile(file, edit, caret is null ? null : () => caret);
+
+    /// <param name="caret">Where the caret goes, asked once the edit is made.</param>
+    internal void EditFile(CodeBlock file, Action<VersionedDocument> edit, Func<int?>? caret)
     {
         if (!ReferenceEquals(file, EditableFile))
         {
@@ -201,17 +214,30 @@ public sealed partial class DocumentSurface
         try
         {
             EnsureEngine();
+            var index = IndexOf(_blocks.First(block => block is CodeBlock or DiffBlock));
+            int? before = null;
+            if (caret is not null && engine.Cursor.Line - _blockFirstLine[index] + 1 is var number && number >= 1
+                && number <= file.Document.LineCount)
+            {
+                var line = file.Document.GetLineByNumber(number);
+                before = line.Offset + Math.Min(engine.Cursor.Column, line.Length);
+            }
+
+            int? target = null;
             EditCode(_ =>
             {
-                using var group = file.Document.BeginUndoGroup(caret is null ? null : file.Document.TextLength);
+                // Undo and redo put the caret back where it was, and where the edit left it.
+                using var group = file.Document.BeginUndoGroup(before);
                 edit(file.Document);
+                target = caret?.Invoke() is { } after ? Math.Clamp(after, 0, file.Document.TextLength) : null;
+                if (target is not null)
+                    group.CaretAfter = target;
             });
             if (_linesStale)
                 RebuildLines();
-            if (caret is { } offset)
+            if (target is { } offset)
             {
                 var line = file.Document.GetLineByOffset(Math.Clamp(offset, 0, file.Document.TextLength));
-                var index = IndexOf(_blocks.First(block => block is CodeBlock or DiffBlock));
                 engine.Cursor = new(_blockFirstLine[index] + line.Number - 1, offset - line.Offset);
             }
         }
@@ -345,14 +371,17 @@ public sealed partial class DocumentSurface
             InsertKeyHandled?.Invoke(key);
     }
 
+    /// <param name="column">The drawn column of a column of <paramref name="text"/>, and whether it ends a span.</param>
     private void DrawDecorations(DrawingContext context, TextLayout layout, Point origin, string text, int start,
-        List<LineDecoration>? decorations, bool underlines)
+        List<LineDecoration>? decorations, bool underlines, Func<int, bool, int> column)
     {
         if (decorations is null)
             return;
         foreach (var decoration in decorations)
         {
-            var isReference = decoration.Kind == DecorationKind.Reference;
+            if (decoration.Kind == DecorationKind.Lens)
+                continue;
+            var isReference = decoration.Kind is DecorationKind.Reference or DecorationKind.Placeholder;
             if (isReference == underlines)
                 continue;
             var length = Math.Max(1, decoration.Length);
@@ -362,29 +391,41 @@ public sealed partial class DocumentSurface
                 continue;
             if (isReference)
             {
-                DrawTextHighlight(context, layout, origin, DisplayColumn(text, from), DisplayColumn(text, to), ReferenceBrush);
+                DrawTextHighlight(context, layout, origin, column(from, false), column(to, true),
+                    decoration.Kind == DecorationKind.Placeholder ? SelectionBrush : ReferenceBrush);
                 continue;
             }
 
-            var left = origin.X + DisplayColumn(text, from) * _characterWidth;
-            var right = origin.X + Math.Max(DisplayColumn(text, to), DisplayColumn(text, from) + 1) * _characterWidth;
+            var left = origin.X + column(from, false) * _characterWidth;
+            var right = origin.X + Math.Max(column(to, true), column(from, false) + 1) * _characterWidth;
             DrawSquiggle(context, left, right, origin.Y + LineHeight - 3, SeverityBrush(decoration.Kind));
         }
     }
 
-    /// <summary>Neovim's virtual text for warnings and errors: the first message after the end of its line.</summary>
+    /// <summary>
+    /// Neovim's virtual text after the end of a line: the first warning or error's message, then the line's code
+    /// lenses, separated by bars.
+    /// </summary>
     private void DrawVirtualText(DrawingContext context, double x, double rowY, List<LineDecoration>? decorations, double right)
     {
-        if (decorations?.Where(decoration => decoration.Kind is DecorationKind.Error or DecorationKind.Warning && decoration.Message is not null)
-            .OrderBy(decoration => decoration.Kind).FirstOrDefault() is not { Message: { } message } shown)
+        if (decorations is null || x >= right)
             return;
-        var brush = SeverityBrush(shown.Kind);
-        using var layout = CreateText($"■ {message.Split('\n')[0]}", brush);
-        if (x < right)
+        using var clip = context.PushClip(new Rect(x, rowY, Math.Max(0, right - x), LineHeight));
+        if (decorations.Where(decoration => decoration.Kind is DecorationKind.Error or DecorationKind.Warning && decoration.Message is not null)
+            .OrderBy(decoration => decoration.Kind).FirstOrDefault() is { Message: { } message } shown)
         {
-            using (context.PushClip(new Rect(x, rowY, Math.Max(0, right - x), LineHeight)))
+            using var layout = CreateText($"■ {message.Split('\n')[0]}", SeverityBrush(shown.Kind));
             using (context.PushOpacity(0.8))
                 layout.Draw(context, new Point(x, rowY));
+            x += layout.Width + 2 * _characterWidth;
+        }
+
+        var lenses = decorations.Where(decoration => decoration.Kind == DecorationKind.Lens && !string.IsNullOrEmpty(decoration.Message))
+            .Select(decoration => decoration.Message!).ToList();
+        if (lenses.Count > 0)
+        {
+            using var layout = CreateText(string.Join(" | ", lenses), InlayBrush);
+            layout.Draw(context, new Point(x, rowY));
         }
     }
 

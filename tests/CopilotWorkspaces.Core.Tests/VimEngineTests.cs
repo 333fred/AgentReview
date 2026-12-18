@@ -241,6 +241,23 @@ public sealed class VimEngineTests
         Assert.AreEqual(0, engine.Cursor.Line);
     }
 
+    [TestMethod]
+    public void FormatOperatorHandsWholeLinesToTheHost()
+    {
+        var host = new TestHost();
+        var engine = new VimEngine(new VimDocumentBuffer(new VersionedDocument("a\n  b\nc\nd")), host);
+        Feed(engine, "gqj");
+        Feed(engine, "Gkgqq");
+        Feed(engine, "ggVjjgq");
+        CollectionAssert.AreEqual(new[] { (0, 1), (2, 2), (0, 2) }, host.Formatted);
+        Assert.AreEqual(new VimPosition(2, 0), engine.Cursor);
+        Assert.AreEqual(VimMode.Normal, engine.Mode);
+
+        host.CanFormat = false;
+        Feed(engine, "gqq");
+        Assert.AreEqual("Nothing formats this text.", host.Messages[^1]);
+    }
+
     private static string Run(VimCase c)
     {
         var lines = new List<string>();
@@ -407,6 +424,15 @@ public sealed class VimEngineTests
         public void ShowMessage(string message) => Messages.Add(message);
 
         public List<VimCommand> Commands { get; } = [];
+        public List<(int First, int Last)> Formatted { get; } = [];
+        public bool CanFormat { get; set; } = true;
+
+        public bool FormatLines(int first, int last)
+        {
+            if (CanFormat)
+                Formatted.Add((first, last));
+            return CanFormat;
+        }
 
         public bool RunCommand(VimCommand command)
         {

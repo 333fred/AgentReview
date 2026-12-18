@@ -94,6 +94,20 @@ public sealed class LanguageWorkspaceTests
                 JsonDocument.Parse("{}").RootElement, Task.CompletedTask).DocumentUri(Path.Combine("..", "x.cs")));
     }
 
+    [TestMethod]
+    public async Task ConfigurationIsReadByDottedSections()
+    {
+        using var input = new MemoryStream();
+        await using var connection = new LanguageServerConnection(Stream.Null, input, "file:///")
+        {
+            Settings = JsonNode.Parse(LanguageServerDefinition.Roslyn.Settings!)!.AsObject(),
+        };
+        Assert.IsTrue(connection.Setting("csharp|inlay_hints.dotnet_enable_inlay_hints_for_parameters")!.GetValue<bool>());
+        Assert.IsTrue(connection.Setting("csharp|code_lens")!["dotnet_enable_references_code_lens"]!.GetValue<bool>());
+        Assert.IsNull(connection.Setting("csharp|inlay_hints.missing"));
+        Assert.IsNull(connection.Setting("other.section"));
+    }
+
     private sealed record Message(string Method, JsonNode? Params);
 
     /// <summary>A server that keeps the text it was sent and answers <c>test/text</c> with a document's text.</summary>

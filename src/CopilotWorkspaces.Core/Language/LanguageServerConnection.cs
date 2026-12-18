@@ -58,6 +58,23 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
     /// </summary>
     public Func<JsonElement, Task<string?>>? ApplyEdit { get; set; }
 
+    /// <summary>What <c>workspace/configuration</c> answers from; sections it doesn't have are null.</summary>
+    public JsonObject? Settings { get; set; }
+
+    internal JsonNode? Setting(string section)
+    {
+        if (Settings is null)
+            return null;
+        JsonNode? node = Settings;
+        foreach (var key in section.Split('.'))
+        {
+            if (node is not JsonObject scope || !scope.TryGetPropertyValue(key, out node))
+                return null;
+        }
+
+        return node?.DeepClone();
+    }
+
     /// <summary>Serves the server's file watch registrations; without it, they're accepted and ignored.</summary>
     public WatchedFileRegistrations? WatchedFiles { get; set; }
     public Task Disconnected => _reader;
@@ -215,7 +232,9 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
         switch (method)
         {
             case "workspace/configuration":
-                response["result"] = new JsonArray(new JsonNode?[parameters.GetProperty("items").GetArrayLength()]);
+                response["result"] = new JsonArray([.. parameters.GetProperty("items").EnumerateArray()
+                    .Select(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("section", out var section)
+                        && section.ValueKind == JsonValueKind.String ? Setting(section.GetString()!) : null)]);
                 break;
             case "workspace/workspaceFolders":
                 response["result"] = new JsonArray(new JsonObject

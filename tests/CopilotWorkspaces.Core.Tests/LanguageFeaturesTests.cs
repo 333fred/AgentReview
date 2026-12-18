@@ -54,6 +54,101 @@ public sealed class LanguageFeaturesTests
     }
 
     [TestMethod]
+    public void SnippetCompletionsAreMarked()
+    {
+        var items = LanguageFeatures.ParseCompletion(Json("""[{"label":"for","insertText":"for ($1) {$0}","insertTextFormat":2},{"label":"x","insertTextFormat":1}]""")).Items;
+        Assert.IsTrue(items[0].IsSnippet);
+        Assert.IsFalse(items[1].IsSnippet);
+    }
+
+    [TestMethod]
+    public void RoslynsComplexCompletionEditsRead()
+    {
+        // As Roslyn sends an override: an empty edit for the item, and the member in its command.
+        var item = LanguageFeatures.ParseCompletion(Json("""
+            [{"label":"ToString()","textEdit":{"range":{"start":{"line":3,"character":20},"end":{"line":3,"character":25}},"newText":""},
+              "command":{"title":"","command":"roslyn.client.completionComplexEdit","arguments":[
+                {"uri":"file:///c:/a.cs"},
+                {"range":{"start":{"line":3,"character":4},"end":{"line":3,"character":20}},"newText":"public override string ToString()\r\n{\r\n}"},
+                false, 70]}}]
+            """)).Items[0];
+        var complex = LanguageFeatures.ParseComplexEdit(item.Command!.Value);
+        Assert.IsNotNull(complex);
+        Assert.AreEqual(new TextRange(new(3, 4), new(3, 20)), complex.Edit.Range);
+        Assert.AreEqual("public override string ToString()\r\n{\r\n}", complex.Edit.NewText);
+        Assert.IsFalse(complex.IsSnippet);
+        Assert.AreEqual(70, complex.CaretOffset);
+        Assert.IsNull(LanguageFeatures.ParseComplexEdit(Json("""{"command":"other","arguments":[]}""")));
+    }
+
+    [TestMethod]
+    public void SnippetsReadTabstopsPlaceholdersChoicesAndEscapes()
+    {
+        var snippet = Snippet.Parse(@"for (${1:int} ${2:i} = 0; $2 < ${3|n,count|}; $2++) {\$ \} $0 \\ ${TM_FILENAME:file} $UNKNOWN }");
+        // Repeats of a placeholder start with its text.
+        Assert.AreEqual(@"for (int i = 0; i < n; i++) {$ }  \ file UNKNOWN }", snippet.Text);
+        CollectionAssert.AreEqual(new[]
+        {
+            new SnippetStop(1, 5, 3), new SnippetStop(2, 9, 1), new SnippetStop(2, 16, 1), new SnippetStop(2, 23, 1),
+            new SnippetStop(3, 20, 1), new SnippetStop(0, 33, 0),
+        }, snippet.Stops.ToArray());
+
+        var repeated = Snippet.Parse("${1:${2:x} $2} $2");
+        Assert.AreEqual("x x x", repeated.Text);
+        CollectionAssert.AreEqual(new[] { new SnippetStop(1, 0, 3), new SnippetStop(2, 0, 1), new SnippetStop(2, 2, 1), new SnippetStop(2, 4, 1), new SnippetStop(0, 5, 0) },
+            repeated.Stops.ToArray());
+        CollectionAssert.AreEqual(new[] { -1, 0, 0, -1, -1 }, repeated.Parents.ToArray());
+
+        // Stops at one offset keep their order in the text.
+        CollectionAssert.AreEqual(new[] { 1, 0, 2 }, Snippet.Parse("$2$1$0").Sequence.ToArray());
+
+        var nested = Snippet.Parse("${1:outer ${2:inner}} end");
+        Assert.AreEqual("outer inner end", nested.Text);
+        CollectionAssert.AreEqual(new[] { new SnippetStop(1, 0, 11), new SnippetStop(2, 6, 5), new SnippetStop(0, 15, 0) },
+            nested.Stops.ToArray());
+
+        // Text that isn't snippet syntax is literal, and the caret ends after it without a $0.
+        var literal = Snippet.Parse("price: $ and ${oops");
+        Assert.AreEqual("price: $ and ${oops", literal.Text);
+        Assert.AreEqual(new SnippetStop(0, literal.Text.Length, 0), literal.Stops.Single());
+    }
+
+    [TestMethod]
+    public void LensesHintsAndHierarchiesRead()
+    {
+        var lenses = LanguageFeatures.ParseCodeLenses(Json($$$"""
+            [{"range":{{{Range(2, 4, 2, 9)}}},"command":{"title":"3 references","command":"roslyn.client.peekReferences","arguments":[1]}},
+             {"range":{{{Range(5, 0, 5, 1)}}},"data":{"id":7}},
+             {"command":{"title":"no range"}}]
+            """));
+        Assert.HasCount(2, lenses);
+        Assert.AreEqual("3 references", lenses[0].Title);
+        Assert.AreEqual("roslyn.client.peekReferences", lenses[0].Command!.Value.GetProperty("command").GetString());
+        Assert.IsNull(lenses[1].Title);
+        Assert.IsNull(lenses[1].Command);
+
+        var hints = LanguageFeatures.ParseInlayHints(Json("""
+            [{"position":{"line":1,"character":9},"label":[{"value":"int"},{"value":"[]"}],"kind":1,"paddingLeft":true},
+             {"position":{"line":1,"character":2},"label":"count:","kind":2,"paddingRight":true},
+             {"position":{"line":3,"character":0},"label":""}]
+            """));
+        Assert.HasCount(2, hints);
+        Assert.AreEqual(new InlayHintInfo(new(1, 2), "count:", 2, false, true), hints[0]);
+        Assert.AreEqual(new InlayHintInfo(new(1, 9), "int[]", 1, true, false), hints[1]);
+
+        var item = $$$"""{"name":"Run","kind":6,"detail":"App.Program","uri":"{{{FileUri}}}","range":{{{Range(3, 4, 9, 5)}}},"selectionRange":{{{Range(3, 16, 3, 19)}}},"data":1}""";
+        var prepared = LanguageFeatures.ParseHierarchyItems(Json($"[{item}]"));
+        Assert.AreEqual(FilePath, prepared.Single().Path);
+        Assert.AreEqual(new TextRange(new(3, 16), new(3, 19)), prepared[0].SelectionRange);
+        Assert.AreEqual(1, prepared[0].Raw.GetProperty("data").GetInt32());
+
+        var incoming = LanguageFeatures.ParseCalls(Json($$$"""[{"from":{{{item}}},"fromRanges":[{{{Range(5, 8, 5, 11)}}},{{{Range(6, 8, 6, 11)}}}]}]"""), incoming: true);
+        Assert.AreEqual("Run", incoming.Single().Item.Name);
+        Assert.HasCount(2, incoming[0].Ranges);
+        Assert.IsEmpty(LanguageFeatures.ParseCalls(Json($$$"""[{"from":{{{item}}}}]"""), incoming: false));
+    }
+
+    [TestMethod]
     public void FilteringPrefersCaseSensitivePrefixesOverTheServersOrder()
     {
         var items = LanguageFeatures.ParseCompletion(Json("""

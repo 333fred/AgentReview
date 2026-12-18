@@ -811,13 +811,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                     DrawNumber(row + 1, x, rowY);
                     var (start, text, lineLength) = CodeWindow(code, row);
                     var decorations = LineDecorations(codeKey, row);
+                    var inlays = InlaysOn(code, row);
                     DrawLine(row, 0, text,
-                        x + Gutter + start * _characterWidth - Offset.X, rowY,
+                        x + Gutter + (start + InlayWidth(inlays, start, end: true)) * _characterWidth - Offset.X, rowY,
                         new Rect(x + Gutter, rowY, Math.Max(0, width - Gutter), LineHeight), start, lineLength,
-                        codeSyntax?.GetValueOrDefault(row), decorations: decorations);
+                        codeSyntax?.GetValueOrDefault(row), decorations: decorations,
+                        inlays: inlays is null ? null : new InlayLine(text, start, inlays));
                     if (decorations is not null)
-                        DrawVirtualText(context, x + Gutter + (DisplayColumn(code.GetRow(row), lineLength) + 2) * _characterWidth - Offset.X,
-                            rowY, decorations, x + width);
+                        DrawVirtualText(context, x + Gutter + (DisplayColumn(code.GetRow(row), lineLength) + InlayWidth(inlays, int.MaxValue) + 2)
+                            * _characterWidth - Offset.X, rowY, decorations, x + width);
                 });
                 break;
             case DiffBlock diff:
@@ -969,20 +971,27 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
         void DrawLine(int row, int side, string text, double x, double rowY, Rect clip,
             int start = 0, int lineLength = 0, IReadOnlyList<SyntaxSpan>? syntax = null,
-            IReadOnlyList<IntralineChange>? changes = null, IBrush? changeBrush = null, List<LineDecoration>? decorations = null)
+            IReadOnlyList<IntralineChange>? changes = null, IBrush? changeBrush = null, List<LineDecoration>? decorations = null,
+            InlayLine? inlays = null)
         {
             var key = (index, row, side, start);
             used.Add(key);
             if (!_lineLayouts.TryGetValue(key, out var layout))
             {
-                layout = CreateText(text.Replace("\t", "    "), ForegroundBrush,
-                    styles: syntax is { Count: > 0 } ? SyntaxStyles(text, start, syntax) : null);
+                var display = text.Replace("\t", "    ");
+                var styles = syntax is { Count: > 0 } ? SyntaxStyles(text, start, syntax) : null;
+                if (inlays is not null)
+                    (display, styles) = (inlays.Splice(display, blank: false), inlays.Styles(styles, InlayRun()));
+                layout = CreateText(display, ForegroundBrush, styles: styles);
                 _lineLayouts.Add(key, layout);
             }
 
+            Func<int, bool, int> column = inlays is null ? (at, _) => DisplayColumn(text, at) : inlays.Map;
             using (context.PushClip(clip))
             {
                 var origin = new Point(x, rowY);
+                foreach (var (inlayStart, inlayLength) in inlays?.Spans() ?? [])
+                    DrawTextHighlight(context, layout, origin, inlayStart, inlayStart + inlayLength, InlayBackground);
                 foreach (var change in changes ?? [])
                 {
                     var from = Math.Max(change.Start, start) - start;
@@ -991,7 +1000,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         DrawTextHighlight(context, layout, origin, DisplayColumn(text, from), DisplayColumn(text, to), changeBrush!);
                 }
 
-                DrawDecorations(context, layout, origin, text, start, decorations, underlines: false);
+                DrawDecorations(context, layout, origin, text, start, decorations, underlines: false, column);
 
                 if (_selectionMode == SelectionMode.Text && lineLength > 0
                     && (block is not DiffBlock || (_diffSelectionSide is { } selectedSide
@@ -999,16 +1008,17 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         : new Position(index, row) == _anchor)))
                 {
                     var (left, right) = SelectedColumns(new(index, row), lineLength);
-                    DrawTextHighlight(context, layout, origin, DisplayColumn(text, left - start), DisplayColumn(text, right - start));
+                    DrawTextHighlight(context, layout, origin, column(left - start, false), column(right - start, true));
                 }
 
                 layout.Draw(context, origin);
-                DrawDecorations(context, layout, origin, text, start, decorations, underlines: true);
+                DrawDecorations(context, layout, origin, text, start, decorations, underlines: true, column);
                 if (_showWhitespace && side >= 0 && text.AsSpan().ContainsAny(' ', '\t'))
                 {
                     if (!_markerLayouts.TryGetValue(key, out var markers))
                     {
-                        markers = CreateText(WhitespaceMarkers(text), ChangedGutterBrush);
+                        var shown = WhitespaceMarkers(text);
+                        markers = CreateText(inlays is null ? shown : inlays.Splice(shown, blank: true), ChangedGutterBrush);
                         _markerLayouts.Add(key, markers);
                     }
 
@@ -1080,7 +1090,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     private (int Start, string Text, int LineLength) CodeWindow(CodeBlock code, int row)
     {
         var line = code.Document.GetLineByNumber(row + 1);
-        var start = Math.Min(line.Length, Math.Max(0, (int)(Offset.X / _characterWidth) - 2));
+        var first = Math.Max(0, (int)(Offset.X / _characterWidth) - 2);
+        var start = Math.Min(line.Length, first);
+        // Inlays before the window push it right, so it starts sooner to still cover the left of the view.
+        var inlays = InlaysOn(code, row);
+        while (start > 0 && start + InlayWidth(inlays, start, end: true) > first)
+        {
+            start--;
+        }
+
         if (start > 0 && start < line.Length && char.IsLowSurrogate(code.Document.GetCharAt(line.Offset + start)))
         {
             start--;
@@ -1139,11 +1157,13 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         }
 
         var (codeStart, codeText, _) = CodeWindow((CodeBlock)block, position.Row);
+        var codeInlays = InlaysOn((CodeBlock)block, position.Row);
         return HitLineColumn(position, 0, codeStart, codeText,
-            point.X - x - Gutter - codeStart * _characterWidth + Offset.X);
+            point.X - x - Gutter - (codeStart + InlayWidth(codeInlays, codeStart, end: true)) * _characterWidth + Offset.X,
+            codeInlays is null ? null : new InlayLine(codeText, codeStart, codeInlays));
     }
 
-    private int HitLineColumn(Position position, int side, int start, string text, double x)
+    private int HitLineColumn(Position position, int side, int start, string text, double x, InlayLine? inlays = null)
     {
         var point = new Point(x, LineHeight / 2);
         int display;
@@ -1153,10 +1173,13 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         }
         else
         {
-            using var temporary = CreateText(text.Replace("\t", "    "), ForegroundBrush);
+            var shown = text.Replace("\t", "    ");
+            using var temporary = CreateText(inlays is null ? shown : inlays.Splice(shown, blank: false), ForegroundBrush);
             display = temporary.HitTestPoint(point).TextPosition;
         }
 
+        if (inlays is not null)
+            display = inlays.Unmap(display);
         for (var i = 0; i < text.Length; i++)
         {
             var width = text[i] == '\t' ? TextWrap.TabWidth : 1;
@@ -1894,7 +1917,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         _heights = new(_blocks.Select(EstimateHeight));
         _contentWidth = Math.Max(Viewport.Width, _blocks.Select(block => block switch
         {
-            CodeBlock code => code.MaximumColumns * _characterWidth + Gutter
+            CodeBlock code => (code.MaximumColumns + InlayColumns(code)) * _characterWidth + Gutter
                 + BlockLeft(code) + Padding + 2 * UserContentInset(code),
             DiffBlock => Viewport.Width,
             _ => Viewport.Width,

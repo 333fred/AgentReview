@@ -33,7 +33,20 @@ public sealed record HoverInfo(string Markdown, TextRange? Range);
 
 public sealed record CompletionEntry(
     string Label, string? Detail, string? Description, int Kind, string FilterText, string SortText, string InsertText,
-    TextChange? Edit, IReadOnlyList<TextChange> AdditionalEdits, string? Documentation, bool Preselect, JsonElement Raw);
+    TextChange? Edit, IReadOnlyList<TextChange> AdditionalEdits, string? Documentation, bool Preselect, JsonElement Raw)
+{
+    /// <summary>Whether the inserted text is a snippet, with tabstops and placeholders, rather than plain text.</summary>
+    public bool IsSnippet { get; init; }
+
+    /// <summary>A command to run after inserting the item, such as Roslyn's edits too large for the item itself.</summary>
+    public JsonElement? Command { get; init; }
+}
+
+/// <summary>
+/// Roslyn's <c>roslyn.client.completionComplexEdit</c>: an edit, made after the item's own, that rewrites more than the
+/// word typed, such as an override's whole member, and the offset the caret goes to in the result, or -1.
+/// </summary>
+public sealed record ComplexCompletionEdit(TextChange Edit, bool IsSnippet, int CaretOffset);
 
 public sealed record CompletionResult(IReadOnlyList<CompletionEntry> Items, bool IsIncomplete);
 
@@ -57,7 +70,7 @@ public sealed record CodeActionInfo(string Title, string? Kind, bool IsPreferred
 /// Typed LSP requests over a <see cref="LanguageWorkspace"/>. Results are parsed leniently: shapes a server may send
 /// in place of each other, such as locations and location links, read alike, and malformed parts are skipped.
 /// </summary>
-internal static class LanguageFeatures
+internal static partial class LanguageFeatures
 {
     public static bool Supports(LanguageWorkspace workspace, string provider) =>
         workspace.Capabilities.TryGetProperty(provider, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.Object;
@@ -317,7 +330,25 @@ internal static class LanguageFeatures
         return new(label, detail, description, Int(item, "kind") ?? 0, String(item, "filterText") ?? plain,
             String(item, "sortText") ?? plain, String(item, "insertText") ?? plain, edit, additional,
             string.IsNullOrWhiteSpace(documentation) ? null : documentation,
-            item.TryGetProperty("preselect", out var preselect) && preselect.ValueKind == JsonValueKind.True, item.Clone());
+            item.TryGetProperty("preselect", out var preselect) && preselect.ValueKind == JsonValueKind.True, item.Clone())
+        {
+            IsSnippet = Int(item, "insertTextFormat") == 2,
+            Command = item.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.Object ? command.Clone() : null,
+        };
+    }
+
+    /// <summary>Reads Roslyn's complex completion edit from an item's command, whose arguments are the document, the edit, whether it's a snippet, and the caret offset.</summary>
+    public static ComplexCompletionEdit? ParseComplexEdit(JsonElement command)
+    {
+        if (String(command, "command") != "roslyn.client.completionComplexEdit" || !command.TryGetProperty("arguments", out var arguments)
+            || arguments.ValueKind != JsonValueKind.Array || arguments.GetArrayLength() < 2)
+            return null;
+        var edit = arguments[1];
+        if (ReadRange(edit, "range") is not { } range || String(edit, "newText") is not { } text)
+            return null;
+        var snippet = arguments.GetArrayLength() > 2 && arguments[2].ValueKind == JsonValueKind.True;
+        var caret = arguments.GetArrayLength() > 3 && arguments[3].ValueKind == JsonValueKind.Number && arguments[3].TryGetInt32(out var offset) ? offset : -1;
+        return new(new(range, text), snippet, caret);
     }
 
     internal static SignatureHelpInfo? ParseSignatureHelp(JsonElement result)

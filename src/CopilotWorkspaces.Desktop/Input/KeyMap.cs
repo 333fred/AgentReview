@@ -38,6 +38,7 @@ internal static class KeyMap
     private static readonly Dictionary<string, string> s_groups = new(StringComparer.Ordinal)
     {
         [","] = "Editor",
+        [",c"] = "Code",
         ["\\"] = "Git/review",
         ["\\r"] = "Reviews",
         ["\\c"] = "Comments",

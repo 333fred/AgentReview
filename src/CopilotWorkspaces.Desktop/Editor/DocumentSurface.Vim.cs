@@ -180,6 +180,9 @@ public sealed partial class DocumentSurface : IKeySink
             StatusChanged?.Invoke("");
     }
 
+    /// <summary>Called before text from an input method is inserted in Insert mode, which typed keys reach through <c>KeyFilter</c>.</summary>
+    internal Action? TypingText { get; set; }
+
     /// <summary>Text from an input method or a layout without key symbols goes to an open command line or Insert mode.</summary>
     protected override void OnTextInput(Avalonia.Input.TextInputEventArgs e)
     {
@@ -189,6 +192,8 @@ public sealed partial class DocumentSurface : IKeySink
         {
             if (text != swallow)
             {
+                if (InInsertMode && engine.CommandLine is null)
+                    TypingText?.Invoke();
                 _engineDepth++;
                 try
                 {
@@ -565,8 +570,9 @@ public sealed partial class DocumentSurface : IKeySink
             }
             case CodeBlock code:
             {
-                var text = code.GetRow(Math.Min(position.Row, code.RowCount - 1));
-                return new Rect(section.X + Gutter + DisplayColumn(text, column) * _characterWidth - Offset.X,
+                var row = Math.Min(position.Row, code.RowCount - 1);
+                var text = code.GetRow(row);
+                return new Rect(section.X + Gutter + (DisplayColumn(text, column) + InlayWidth(InlaysOn(code, row), column)) * _characterWidth - Offset.X,
                     bodyTop + position.Row * LineHeight, CaretWidth(text, column), LineHeight);
             }
             case DiffBlock diff:
@@ -910,6 +916,10 @@ public sealed partial class DocumentSurface : IKeySink
             ShowMessage("This text is read-only.");
             return true;
         }
+
+        public bool FormatLines(int first, int last) =>
+            owner.CaretInCode() is { } caret && owner.FileLineOf(caret.Block, first) is { } from
+            && owner.FileLineOf(caret.Block, last) is { } to && owner.FormatRequested?.Invoke(from, to) == true;
 
         public (int First, int Last) VisibleLines => owner.VisibleLines();
 

@@ -79,6 +79,12 @@ public interface IVimHost
 
     /// <summary>Runs an ex command the engine doesn't implement, such as <c>:w</c>; false reports it as unknown.</summary>
     bool RunCommand(VimCommand command) => false;
+
+    /// <summary>
+    /// Formats whole lines for <c>gq</c>, as Neovim's <c>formatexpr</c> does with a language server; false when
+    /// nothing formats this text.
+    /// </summary>
+    bool FormatLines(int first, int last) => false;
 }
 
 public enum VimScrollAnchor

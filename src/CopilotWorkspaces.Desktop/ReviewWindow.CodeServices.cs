@@ -115,11 +115,14 @@ public sealed partial class ReviewWindow
         Map("<C-o>", "Jump back", window => window.JumpBy(-1));
         Map(",l", "Jump forward", window => window.JumpBy(1));
         Map("<C-i>", "Jump forward", window => window.JumpBy(1));
+        MapAnnotationKeys();
     }
 
     private void InitializeCodeServices()
     {
         Diff.KeyFilter = CodeKey;
+        Diff.FormatRequested = FormatLines;
+        Diff.TypingText = SnippetTextTyped;
         Diff.CaretMoved += CaretMovedInCode;
         Diff.InsertKeyHandled += InsertKeyInCode;
         Diff.BlocksChanged += () => Dispatcher.UIThread.Post(ShownCodeChanged, DispatcherPriority.Background);
@@ -128,14 +131,21 @@ public sealed partial class ReviewWindow
             _diagnosticsDue.Add(code);
             Restart(ref _diagnosticsTimer, 600, PullDueDiagnostics);
             Restart(ref _outlineTimer, 400, UpdateOutline);
+            AnnotateSoon(code);
         };
         Closed += (_, _) =>
         {
             _codeRequest?.Cancel();
             _passive?.Cancel();
+            _typeFormatting?.Cancel();
+            foreach (var request in _annotationRequests.Values)
+                request.Cancel();
+            EndSnippet();
+            UntrackAnnotations();
             _highlightTimer?.Stop();
             _outlineTimer?.Stop();
             _diagnosticsTimer?.Stop();
+            _annotationsTimer?.Stop();
             if (_looseRoot is { } root)
             {
                 try
@@ -298,6 +308,16 @@ public sealed partial class ReviewWindow
             workspace.ApplyEdit = changes => Dispatcher.UIThread.InvokeAsync(() => ApplyChangesAsync(changes, session));
             workspace.Notification += (method, parameters) =>
             {
+                if (method is "workspace/codeLens/refresh" or "workspace/inlayHint/refresh")
+                {
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_closed)
+                            AnnotateShown();
+                    });
+                    return;
+                }
+
                 if (method != "textDocument/publishDiagnostics")
                     return;
                 var (path, version, diagnostics) = LanguageFeatures.ParsePublishedDiagnostics(parameters);
@@ -315,6 +335,7 @@ public sealed partial class ReviewWindow
                     foreach (var buffer in ShownBuffers())
                         _diagnosticsDue.Add(buffer);
                     PullDueDiagnostics();
+                    AnnotateShown();
                 }), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
         }
 
@@ -561,7 +582,18 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var files = locations.Select(location => (Location: location, File: FileFor(location.Path, session, target)))
+        var items = await ResultItemsAsync(target, session, [.. locations.Select(location => (location, (string?)null))], token);
+        if (token.IsCancellationRequested)
+            return;
+        var word = WordAtCaret(target);
+        OpenResults(items, word is null ? $"{items.Count} {what}" : $"{items.Count} {what} of {word}");
+    }
+
+    /// <summary>The palette's entries for places in files, each with its line's code, and the name of what's there if given.</summary>
+    private async Task<List<GoToItem>> ResultItemsAsync(CodeTarget target, CodeSession? session,
+        IReadOnlyList<(CodeLocation Location, string? Name)> entries, CancellationToken token)
+    {
+        var files = entries.Select(entry => (entry.Location, entry.Name, File: FileFor(entry.Location.Path, session, target)))
             .Where(entry => entry.File is not null).ToList();
         var texts = new Dictionary<GoToFile, string?>();
         foreach (var file in files.Select(entry => entry.File!).Distinct())
@@ -579,19 +611,16 @@ public sealed partial class ReviewWindow
 
         var icon = new GoToIcon("Blue", Glyph: "›");
         var folders = files.Select(entry => Path.GetDirectoryName(entry.File!.Path)).Distinct().Count();
-        var items = files.Select(entry =>
+        return [.. files.Select(entry =>
         {
             var (location, file) = (entry.Location, entry.File!);
             var line = location.Range.Start.Line;
             var code = texts[file] is { } text ? NthLine(text, line).Trim() : "";
-            return new GoToItem(GoToSources.Results, $"{Path.GetFileName(file.Path)}:{line + 1}  {code}",
+            var place = $"{Path.GetFileName(file.Path)}:{line + 1}";
+            return new GoToItem(GoToSources.Results, entry.Name is { } name ? $"{name}  {place}  {code}" : $"{place}  {code}",
                 folders > 1 ? Path.GetDirectoryName(file.Path)?.Replace('\\', '/') ?? "" : "",
                 new GoToLocation(file, line, location.Range.Start.Character), icon);
-        }).ToList();
-        if (token.IsCancellationRequested)
-            return;
-        var word = WordAtCaret(target);
-        OpenResults(items, word is null ? $"{items.Count} {what}" : $"{items.Count} {what} of {word}");
+        })];
     }
 
     private static string NthLine(string text, int line)
@@ -1129,6 +1158,8 @@ public sealed partial class ReviewWindow
             }
         }
 
+        if (SnippetKey(key))
+            return true;
         if (!Diff.IsInsertMode)
             return false;
         return key switch
@@ -1302,6 +1333,15 @@ public sealed partial class ReviewWindow
             || !ReferenceEquals(Diff.EditableFile, completion.Buffer) || completion.Buffer.Document.Revision != revision
             || CaretOffset(completion.Buffer.Document, caret) != acceptedAt)
             return;
+        // Roslyn's larger edits are computed against the text as it is, with the item's own edit left out.
+        if (entry.Command is { } complexCommand && LanguageFeatures.ParseComplexEdit(complexCommand) is { } complex)
+        {
+            ApplyComplexEdit(completion.Buffer, accepted.Block, complex);
+            if (_signatureCard is not null)
+                ShowAssist(AssistKind.Signature, _signatureCard);
+            return;
+        }
+
         var document = completion.Buffer.Document;
         var offset = acceptedAt;
         var start = Math.Min(entry.Edit is { } edit ? OffsetOf(document, edit.Range.Start) : completion.Start, offset);
@@ -1319,6 +1359,9 @@ public sealed partial class ReviewWindow
             }
         }
         var text = entry.Edit?.NewText ?? entry.InsertText;
+        var snippet = entry.IsSnippet ? Snippet.Parse(text) : null;
+        if (snippet is not null)
+            text = snippet.Text;
         IReadOnlyList<(int Start, int End, string NewText)> extra;
         try
         {
@@ -1330,14 +1373,58 @@ public sealed partial class ReviewWindow
         }
 
         var spans = extra.Append((start, end, text)).OrderByDescending(span => span.Item1).ToList();
-        var caretAfter = start + text.Length + extra.Where(span => span.End <= start).Sum(span => span.NewText.Length - (span.End - span.Start));
+        var insertedAt = start + extra.Where(span => span.End <= start).Sum(span => span.NewText.Length - (span.End - span.Start));
+        var caretAfter = insertedAt + (snippet?.Stops[0].Start ?? text.Length);
         Diff.EditFile(completion.Buffer, buffer =>
         {
             foreach (var (from, to, newText) in spans)
                 buffer.Replace(from, to - from, newText);
         }, caretAfter);
+        if (snippet is not null)
+            StartSnippet(completion.Buffer, accepted.Block, snippet, insertedAt);
+        if (entry.Command is { } command)
+            RunCompletionCommand(completion, command);
         if (_signatureCard is not null)
             ShowAssist(AssistKind.Signature, _signatureCard);
+    }
+
+    /// <summary>Runs what an accepted item asks for after it's inserted, unless only an editor could do it.</summary>
+    private void RunCompletionCommand(CompletionState completion, JsonElement command)
+    {
+        if (command.TryGetProperty("command", out var name) && name.GetString() is { } id && !id.StartsWith("roslyn.client.", StringComparison.Ordinal))
+            _ = RunCodeAsync("finish the completion", token => LanguageFeatures.ExecuteCommandAsync(completion.Session.Workspace, command, token));
+    }
+
+    private void ApplyComplexEdit(CodeBlock buffer, SurfaceBlock block, ComplexCompletionEdit complex)
+    {
+        var document = buffer.Document;
+        int start, end;
+        try
+        {
+            (start, end, _) = LanguageFeatures.EditSpans(document.Text, [complex.Edit])[0];
+        }
+        catch (InvalidDataException)
+        {
+            return;
+        }
+
+        // Roslyn can send Windows line endings into a file that has none; the caret offset counts them.
+        var text = complex.Edit.NewText;
+        var caret = complex.CaretOffset >= 0 ? complex.CaretOffset : (int?)null;
+        if (!document.Text.Contains('\r') && text.Contains('\r'))
+        {
+            if (caret is { } offset && offset > start)
+                caret = offset - text.AsSpan(0, Math.Min(offset - start, text.Length)).Count('\r');
+            text = text.Replace("\r", "");
+        }
+
+        var snippet = complex.IsSnippet ? Snippet.Parse(text) : null;
+        if (snippet is not null)
+            text = snippet.Text;
+        Diff.EditFile(buffer, edited => edited.Replace(start, end - start, text),
+            snippet is not null ? start + snippet.Stops[0].Start : caret ?? start + text.Length);
+        if (snippet is not null)
+            StartSnippet(buffer, block, snippet, start);
     }
 
     private void CloseCompletion()
@@ -1353,6 +1440,8 @@ public sealed partial class ReviewWindow
 
     private void InsertKeyInCode(string key)
     {
+        if ((key == "<CR>" ? "\n" : key.Length == 1 ? key : null) is { } typed)
+            FormatOnType(typed);
         if (_completion is not null)
             RefilterCompletion(request: true);
         if (_signatureCard is not null)
@@ -1437,6 +1526,7 @@ public sealed partial class ReviewWindow
 
     private void CaretMovedInCode()
     {
+        SnippetCaretMoved();
         CloseAssist(AssistKind.Hover, AssistKind.Diagnostics);
         if (!Diff.IsInsertMode)
         {
@@ -1539,6 +1629,7 @@ public sealed partial class ReviewWindow
         }
 
         PullDueDiagnostics();
+        AnnotateShown();
         UpdateOutline();
     }
 

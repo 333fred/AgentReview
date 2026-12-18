@@ -91,6 +91,7 @@ public sealed partial class VimEngine
                     "~" => '~',
                     "u" => 'u',
                     "U" => 'U',
+                    "q" => 'q',
                     _ => null,
                 };
             default:
@@ -104,6 +105,7 @@ public sealed partial class VimEngine
         '~' => "~",
         'u' => "u",
         'U' => "U",
+        'q' => "q",
         _ => op.ToString(),
     };
 
@@ -116,8 +118,8 @@ public sealed partial class VimEngine
 
         // A doubled operator (dd, d2d, >>, gUU, gUgU) works on lines.
         var doubled = _keys[index] == OperatorKey(op)
-            || (op is '~' or 'u' or 'U' && _keys[index] == "g" && index + 1 < _keys.Count && _keys[index + 1] == OperatorKey(op));
-        if (op is '~' or 'u' or 'U' && _keys[index] == "g" && index + 1 >= _keys.Count)
+            || (op is '~' or 'u' or 'U' or 'q' && _keys[index] == "g" && index + 1 < _keys.Count && _keys[index + 1] == OperatorKey(op));
+        if (op is '~' or 'u' or 'U' or 'q' && _keys[index] == "g" && index + 1 >= _keys.Count)
             return Parse.NeedMore;
 
         if (doubled)
@@ -462,6 +464,14 @@ public sealed partial class VimEngine
                     Buffer.SetChangeCaret(_cursor);
                 }
 
+                return;
+
+            case 'q':
+                RecordChange(command);
+                // Vim leaves the cursor on the last line it formatted.
+                MoveTo(new(end.Line, VimText.FirstNonBlank(Line(end.Line))));
+                if (!Host.FormatLines(start.Line, end.Line))
+                    Host.ShowMessage("Nothing formats this text.");
                 return;
 
             case '~' or 'u' or 'U':

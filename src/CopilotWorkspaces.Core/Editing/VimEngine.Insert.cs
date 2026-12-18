@@ -642,6 +642,8 @@ public sealed partial class VimEngine
                         return VisualOperator('u', register, linewise: false, count, command);
                     case "U":
                         return VisualOperator('U', register, linewise: false, count, command);
+                    case "q":
+                        return VisualOperator('q', register, linewise: true, count, command);
                     case "J":
                         return VisualJoin(spaces: false, command);
                     case "v":

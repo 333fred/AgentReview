@@ -30,7 +30,9 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
             "symbol": { "dynamicRegistration": false },
             "semanticTokens": { "refreshSupport": true },
-            "diagnostics": { "refreshSupport": true }
+            "diagnostics": { "refreshSupport": true },
+            "codeLens": { "refreshSupport": true },
+            "inlayHint": { "refreshSupport": true }
           },
           "textDocument": {
             "synchronization": { "dynamicRegistration": false, "didSave": true, "willSave": false, "willSaveWaitUntil": false },
@@ -38,7 +40,7 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             "completion": {
               "contextSupport": true,
               "completionItem": {
-                "snippetSupport": false,
+                "snippetSupport": true,
                 "documentationFormat": ["markdown", "plaintext"],
                 "labelDetailsSupport": true,
                 "resolveSupport": { "properties": ["documentation", "detail", "additionalTextEdits"] }
@@ -70,6 +72,12 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             },
             "rename": { "prepareSupport": true },
             "formatting": {},
+            "rangeFormatting": {},
+            "onTypeFormatting": {},
+            "codeLens": { "resolveSupport": { "properties": ["command"] } },
+            "inlayHint": {},
+            "callHierarchy": {},
+            "typeHierarchy": {},
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
             "publishDiagnostics": { "relatedInformation": true, "versionSupport": true },
@@ -156,6 +164,7 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
         var watched = new WatchedFileRegistrations(watchers, root,
             changes => connection.NotifyAsync(WatchedFileRegistrations.Method, changes, CancellationToken.None));
         connection.WatchedFiles = watched;
+        connection.Settings = server.Settings is { } settings ? JsonNode.Parse(settings)!.AsObject() : null;
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (server.ReadyNotification is { } readyNotification)
         {
