@@ -56,7 +56,7 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
         "ps1" or "powershell" => "snippet.ps1",
         "json" => "snippet.json",
         "yaml" or "yml" => "snippet.yaml",
-        "xml" => "snippet.xml",
+        "xml" or "msbuild" or "csproj" or "props" or "targets" => "snippet.xml",
         "html" => "snippet.html",
         "css" => "snippet.css",
         "c" => "snippet.c",

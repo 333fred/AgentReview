@@ -34,7 +34,7 @@ internal static partial class SyntaxHighlighting
         string path, string text, CancellationToken cancellationToken)
     {
         var temp = Directory.CreateTempSubdirectory("copilotui-highlight-");
-        var file = Path.Combine(temp.FullName, Path.GetFileName(path));
+        var file = Path.Combine(temp.FullName, TreeSitterFileName(path));
         try
         {
             await File.WriteAllTextAsync(file, text, cancellationToken).ConfigureAwait(false);
@@ -82,6 +82,22 @@ internal static partial class SyntaxHighlighting
             File.Delete(file);
             temp.Delete();
         }
+    }
+
+    private static readonly HashSet<string> s_msBuildExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".csproj", ".vbproj", ".fsproj", ".vcxproj", ".proj", ".props", ".targets", ".tasks", ".projitems", ".shproj",
+        ".msbuildproj", ".filters", ".slnx", ".nuspec", ".runsettings",
+    };
+
+    /// <summary>
+    /// The name Tree-sitter sees, which picks its grammar. Tree-sitter's XML grammar only claims <c>.xml</c>, so MSBuild
+    /// files take that extension.
+    /// </summary>
+    internal static string TreeSitterFileName(string path)
+    {
+        var name = Path.GetFileName(path);
+        return s_msBuildExtensions.Contains(Path.GetExtension(name)) ? name + ".xml" : name;
     }
 
     /// <summary>

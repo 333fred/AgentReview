@@ -377,6 +377,24 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task MSBuildFilesHighlightWithTheXmlGrammar()
+    {
+        const string Project = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup />\n</Project>\n";
+        IReadOnlyDictionary<int, List<SyntaxSpan>> spans;
+        try
+        {
+            spans = await SyntaxHighlighting.TreeSitterAsync("src/App/App.csproj", Project, CancellationToken.None);
+        }
+        catch (CommandException error)
+        {
+            Assert.Inconclusive($"No Tree-sitter XML grammar: {error.Message}");
+            return;
+        }
+
+        Assert.IsTrue(spans.Count > 0);
+    }
+
+    [TestMethod]
     public void TreeSitterBefore027WritesATableRowPerLine()
     {
         // Tree-sitter 0.26's document: a non-XML head, and each line's markup with its line break in a row.
