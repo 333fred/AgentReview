@@ -12,6 +12,12 @@
   - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -warnaserror -o <temp dir>`
 - The Desktop app ships with NativeAOT, and some trim and AOT problems surface only when ILC compiles the publish, not in `dotnet build`. A failing publish blocks the change even if the error is in code it didn't touch.
 
+## Tests
+
+- A test earns its place by catching a regression someone could plausibly introduce: new behavior, or a bug fixed. It should fail without the change.
+- Don't write tests that only restate the implementation, check constants or defaults, or prove something is absent. Removing a feature removes its tests; it doesn't add one showing the feature is gone, since there would have been no such test had it never existed.
+- Don't suggest such tests in issues or plans either.
+
 ## Issues
 
 - Work from an issue labelled `accepted`; its **Done when** list is the bar for finishing. Issues labelled `needs design` need a decision first, so write up options rather than implementing.

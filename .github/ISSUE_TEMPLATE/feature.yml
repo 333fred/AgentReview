@@ -20,9 +20,9 @@ body:
     id: done
     attributes:
       label: Done when
-      description: Checkable outcomes, ending with the test that fails without the change.
+      description: Checkable outcomes. For new behavior, name the test that would fail without it.
       value: |
         - [ ] 
-        - [ ] A test holds the change:
+        - [ ] For new behavior, a test that would fail without it:
     validations:
       required: true

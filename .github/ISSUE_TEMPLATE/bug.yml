@@ -26,9 +26,9 @@ body:
     id: done
     attributes:
       label: Done when
-      description: Checkable outcomes, ending with the test that fails without the fix.
+      description: Checkable outcomes, including the test that fails without the fix.
       value: |
         - [ ] 
-        - [ ] A test holds the fix:
+        - [ ] A test that fails without the fix:
     validations:
       required: true
