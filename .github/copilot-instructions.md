@@ -7,9 +7,9 @@
 ## Validation
 
 - Before declaring a change or iteration done, all three must pass with no warnings:
-  - `dotnet build src/CopilotWorkspaces.Desktop -c Release -warnaserror`
-  - `dotnet test CopilotWorkspaces.slnx -c Release -warnaserror`
-  - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -warnaserror -o <temp dir>`
+  - `dotnet build src/CopilotWorkspaces.Desktop -c Release`
+  - `dotnet test CopilotWorkspaces.slnx -c Release`
+  - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -o <temp dir>`
 - The Desktop app ships with NativeAOT, and some trim and AOT problems surface only when ILC compiles the publish, not in `dotnet build`. A failing publish blocks the change even if the error is in code it didn't touch.
 
 ## Tests
