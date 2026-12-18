@@ -187,6 +187,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 _selectionMode = SelectionMode.Rows;
             }
         }
+
+        BlocksChanged?.Invoke();
     }
 
     private static IEnumerable<SurfaceBlock> VisibleBlocks(IReadOnlyList<SurfaceBlock> blocks)
@@ -631,6 +633,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
+        MeasureAssist(size);
         RaiseScrollInvalidated(EventArgs.Empty);
         return size;
     }
@@ -672,6 +675,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             }
         }
 
+        ArrangeAssist(finalSize);
         return finalSize;
     }
 
@@ -691,6 +695,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 RenderBlock(context, i, used);
             }
 
+            RenderSticky(context);
             RenderCaret(context);
         }
 
@@ -795,6 +800,9 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 RenderedLines += prose.TextLines.Count;
                 break;
             case CodeBlock code:
+                CodeHighlighter.Request(code);
+                var codeSyntax = code.Syntax;
+                var codeKey = DecorationKey(code);
                 DrawRows(code.RowCount, (row, rowY) =>
                 {
                     if (_markedRow is { } marked && marked.Block == code && marked.Row == row)
@@ -802,9 +810,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                     DrawSelection(row, rowY);
                     DrawNumber(row + 1, x, rowY);
                     var (start, text, lineLength) = CodeWindow(code, row);
+                    var decorations = LineDecorations(codeKey, row);
                     DrawLine(row, 0, text,
                         x + Gutter + start * _characterWidth - Offset.X, rowY,
-                        new Rect(x + Gutter, rowY, Math.Max(0, width - Gutter), LineHeight), start, lineLength);
+                        new Rect(x + Gutter, rowY, Math.Max(0, width - Gutter), LineHeight), start, lineLength,
+                        codeSyntax?.GetValueOrDefault(row), decorations: decorations);
+                    if (decorations is not null)
+                        DrawVirtualText(context, x + Gutter + (DisplayColumn(code.GetRow(row), lineLength) + 2) * _characterWidth - Offset.X,
+                            rowY, decorations, x + width);
                 });
                 break;
             case DiffBlock diff:
@@ -867,12 +880,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         var inlineSide = line.RightNumber.HasValue ? 1 : 0;
                         var inlineSyntax = diff.Syntax(row, inlineSide);
                         var inlineChanges = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, inlineSide) : null;
+                        var inlineDecorations = line.RightNumber is { } inlineNumber ? LineDecorations(DecorationKey(diff), inlineNumber - 1) : null;
                         var inlineY = rowY;
                         foreach (var (start, length) in TextWrap.Segments(inlineText, DiffInlineColumns(diff, Viewport.Width)))
                         {
                             DrawLine(row, InlineSide, inlineText.Substring(start, length), x + 2 * Gutter, inlineY,
                                 new Rect(x + 2 * Gutter, inlineY, Math.Max(0, width - 2 * Gutter - 2), LineHeight), start,
-                                inlineText.Length, inlineSyntax, inlineChanges, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush);
+                                inlineText.Length, inlineSyntax, inlineChanges, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush,
+                                inlineDecorations);
                             inlineY += LineHeight;
                         }
 
@@ -903,12 +918,13 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
                         var syntax = diff.Syntax(row, side);
                         var changes = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, side) : null;
+                        var decorations = side == 1 && number is { } fileNumber ? LineDecorations(DecorationKey(diff), fileNumber - 1) : null;
                         var segmentY = rowY;
                         foreach (var (start, length) in TextWrap.Segments(text, sideColumns))
                         {
                             DrawLine(row, side, text.Substring(start, length), sideX + Gutter, segmentY,
                                 new Rect(sideX + Gutter, segmentY, Math.Max(0, half - Gutter - 2), LineHeight), start,
-                                text.Length, syntax, changes, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush);
+                                text.Length, syntax, changes, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush, decorations);
                             segmentY += LineHeight;
                         }
                     }
@@ -953,7 +969,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
         void DrawLine(int row, int side, string text, double x, double rowY, Rect clip,
             int start = 0, int lineLength = 0, IReadOnlyList<SyntaxSpan>? syntax = null,
-            IReadOnlyList<IntralineChange>? changes = null, IBrush? changeBrush = null)
+            IReadOnlyList<IntralineChange>? changes = null, IBrush? changeBrush = null, List<LineDecoration>? decorations = null)
         {
             var key = (index, row, side, start);
             used.Add(key);
@@ -975,6 +991,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         DrawTextHighlight(context, layout, origin, DisplayColumn(text, from), DisplayColumn(text, to), changeBrush!);
                 }
 
+                DrawDecorations(context, layout, origin, text, start, decorations, underlines: false);
+
                 if (_selectionMode == SelectionMode.Text && lineLength > 0
                     && (block is not DiffBlock || (_diffSelectionSide is { } selectedSide
                         ? index == _anchor.Block && side == selectedSide
@@ -985,6 +1003,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 }
 
                 layout.Draw(context, origin);
+                DrawDecorations(context, layout, origin, text, start, decorations, underlines: true);
                 if (_showWhitespace && side >= 0 && text.AsSpan().ContainsAny(' ', '\t'))
                 {
                     if (!_markerLayouts.TryGetValue(key, out var markers))
@@ -1368,8 +1387,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         base.OnPointerCaptureLost(e);
     }
 
+    private void CodeColorsChanged(CodeBlock block)
+    {
+        if (_blocks.Contains(block))
+            RefreshSyntaxHighlighting();
+    }
+
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        CodeHighlighter.Changed += CodeColorsChanged;
         base.OnAttachedToVisualTree(e);
         if (TopLevel.GetTopLevel(this) is { } top)
             KeyRouter.For(top);
@@ -1574,6 +1600,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 }
             }
 
+            AddDiagnosticMarks(marks);
             _overview = (_overviewStamp, Viewport.Width, marks);
             return marks;
 
@@ -1672,6 +1699,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
         _showKeyboardCursor = true;
         RevealCursor();
+        CaretMoved?.Invoke();
     }
 
     private void RevealCursor()
@@ -2002,6 +2030,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        CodeHighlighter.Changed -= CodeColorsChanged;
         ClearLayouts();
         base.OnDetachedFromVisualTree(e);
     }

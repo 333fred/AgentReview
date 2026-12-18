@@ -132,8 +132,12 @@ public sealed partial class DocumentSurface : IKeySink
         if (!HasRows)
             return false;
 
+        if (KeyFilter?.Invoke(key) == true)
+            return true;
+
         var engine = Vim;
         bool handled;
+        var inserting = InInsertMode;
         _engineDepth++;
         try
         {
@@ -152,6 +156,8 @@ public sealed partial class DocumentSurface : IKeySink
         SyncFromEngine();
         ShowCommandLine();
         ShowMode();
+        if (handled && inserting && InInsertMode && engine.CommandLine is null)
+            HandledInInsert(key);
         return handled;
     }
 
@@ -195,6 +201,9 @@ public sealed partial class DocumentSurface : IKeySink
 
                 SyncFromEngine();
                 ShowCommandLine();
+                // An input method can commit several characters at once; the last is the one that was just typed.
+                if (InInsertMode && engine.CommandLine is null)
+                    HandledInInsert(text[^1..]);
             }
 
             e.Handled = true;
@@ -313,6 +322,7 @@ public sealed partial class DocumentSurface : IKeySink
         _engineStale = false;
         _showKeyboardCursor = true;
         RevealCaret();
+        CaretMoved?.Invoke();
     }
 
     private int? SameProse(VimPosition a, VimPosition b)
@@ -776,6 +786,7 @@ public sealed partial class DocumentSurface : IKeySink
         RebuildHeights();
         KeepCaretOnRows();
         InvalidateVisual();
+        BlocksChanged?.Invoke();
     }
 
     private sealed class SurfaceBuffer(DocumentSurface owner) : IVimBuffer

@@ -21,6 +21,8 @@ internal sealed class OverviewRuler : Control
     private static readonly IBrush AddedBrush = new SolidColorBrush(Color.Parse("#3fb950"));
     private static readonly IBrush RemovedBrush = new SolidColorBrush(Color.Parse("#f85149"));
     private static readonly IBrush ModifiedBrush = new SolidColorBrush(Color.Parse("#58a6ff"));
+    private static readonly IBrush ErrorBrush = new SolidColorBrush(Color.Parse("#BF616A"));
+    private static readonly IBrush WarningBrush = new SolidColorBrush(Color.Parse("#EBCB8B"));
 
     private DocumentSurface? _surface;
     private bool _dragging;
@@ -68,8 +70,9 @@ internal sealed class OverviewRuler : Control
         {
             var top = mark.Top * scale;
             var height = Math.Max(MinimumMarkHeight, mark.Height * scale);
-            context.FillRectangle(BrushFor(mark.Kind),
-                new Rect(3, Math.Min(top, bounds.Height - height), bounds.Width - 6, height));
+            // Diagnostics sit at the right edge, over any change they fall in.
+            var (left, width) = mark.Kind is OverviewKind.Error or OverviewKind.Warning ? (bounds.Width - 5, 4.0) : (3, bounds.Width - 6);
+            context.FillRectangle(BrushFor(mark.Kind), new Rect(left, Math.Min(top, bounds.Height - height), width, height));
         }
 
         var thumbTop = surface.Offset.Y * scale;
@@ -172,6 +175,8 @@ internal sealed class OverviewRuler : Control
     {
         OverviewKind.Added => "Added lines",
         OverviewKind.Removed => "Removed lines",
+        OverviewKind.Error => "Error",
+        OverviewKind.Warning => "Warning",
         _ => "Changed lines",
     };
 
@@ -179,6 +184,8 @@ internal sealed class OverviewRuler : Control
     {
         OverviewKind.Added => AddedBrush,
         OverviewKind.Removed => RemovedBrush,
+        OverviewKind.Error => ErrorBrush,
+        OverviewKind.Warning => WarningBrush,
         _ => ModifiedBrush,
     };
 }

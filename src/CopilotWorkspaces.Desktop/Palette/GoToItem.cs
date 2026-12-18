@@ -14,6 +14,9 @@ internal enum GoToSources
     PullRequests = 16,
     Issues = 32,
     All = Tabs | Files | DocumentSymbols | Symbols | PullRequests | Issues,
+
+    /// <summary>A fixed list the palette was opened to choose from, such as a symbol's references.</summary>
+    Results = 64,
 }
 
 /// <param name="Text">What the query is matched against, and what the row shows with the matches highlighted.</param>
@@ -42,6 +45,11 @@ internal interface IGoToProvider
     string? Status(GoToSources source);
 
     event Action<GoToSources>? Changed;
+
+    /// <summary>Called as the query changes, for sources that search as the user types, such as a language server's symbols.</summary>
+    void QueryChanged(string query, GoToSources sources)
+    {
+    }
 
     Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken);
 

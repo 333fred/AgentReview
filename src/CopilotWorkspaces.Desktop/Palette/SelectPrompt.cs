@@ -95,7 +95,7 @@ internal sealed class SelectPrompt : Border, IKeySink
         _footer.Text = footer;
         Show(() =>
         {
-            if (content.GetVisualDescendants().OfType<InputElement>().FirstOrDefault(element => element.Focusable) is { } first)
+            if (content.GetSelfAndVisualDescendants().OfType<InputElement>().FirstOrDefault(element => element.Focusable) is { } first)
                 first.Focus();
         });
     }

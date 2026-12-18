@@ -34,6 +34,9 @@ public sealed partial class ReviewWindow
 
     private sealed record GoToSymbol(GoToFile File, CodeSymbol Symbol);
 
+    /// <summary>A place in a file, such as a reference, by its zero-based line and column.</summary>
+    private sealed record GoToLocation(GoToFile File, int Line, int Column);
+
     private sealed class GoToIndex
     {
         public IReadOnlyList<string>? Paths { get; set; }
@@ -195,8 +198,9 @@ public sealed partial class ReviewWindow
     private IReadOnlyList<GoToItem> GoToItems(GoToSources source, GoToProvider provider) => source switch
     {
         GoToSources.Files => GoToFileItems(),
-        GoToSources.Symbols => GoToSymbolItems(),
+        GoToSources.Symbols => MergeSymbols(GoToSymbolItems(), provider.ServerSymbols),
         GoToSources.DocumentSymbols => provider.DocumentSymbols(),
+        GoToSources.Results => provider.Results,
         GoToSources.PullRequests => [.. GoToPullRequests().Select(request => PullRequestItem(request, GoToSources.PullRequests))],
         GoToSources.Issues => [.. GoToIssues().Select(issue => IssueItem(issue, GoToSources.Issues))],
         GoToSources.Tabs => [.. ItemTabs.Items.Cast<object>().Select(TabItem).OfType<GoToItem>()],
@@ -263,6 +267,8 @@ public sealed partial class ReviewWindow
             "constructor" => ("c", "Blue"),
             "property" => ("p", "Cyan"),
             "field" => ("f", "Red"),
+            "variable" or "parameter" => ("v", "Red"),
+            "type_parameter" => ("T", "Yellow"),
             _ => ("·", "Base04"),
         };
         return new(source, symbol.Name, detail, new GoToSymbol(file, symbol), new GoToIcon(brush, Glyph: glyph));
@@ -385,6 +391,8 @@ public sealed partial class ReviewWindow
                 return await CodePreviewAsync(file, null, cancellationToken);
             case GoToSymbol symbol:
                 return await CodePreviewAsync(symbol.File, symbol.Symbol.Line, cancellationToken);
+            case GoToLocation location:
+                return await CodePreviewAsync(location.File, location.Line, cancellationToken);
             case PullRequest request:
                 return ItemPreview(item.Text, request.Repository, request.Number, true,
                     [request.IsDraft ? "Draft" : StateLabel(request.State), request.Author,
@@ -503,7 +511,12 @@ public sealed partial class ReviewWindow
                 await OpenGoToFileAsync(file, null);
                 break;
             case GoToSymbol symbol:
+                PushJump();
                 await OpenGoToFileAsync(symbol.File, symbol.Symbol.Line);
+                break;
+            case GoToLocation location:
+                PushJump();
+                await OpenLocationAsync(location);
                 break;
             case PullRequest request when ReviewFor(request.Repository) is null:
                 Status.Text = $"Couldn't find the repository for pull request #{request.Number}.";
@@ -535,7 +548,7 @@ public sealed partial class ReviewWindow
             {
                 var text = await LoadGoToTextAsync(file, _goToLifetime.Token);
                 block = text.Contains('\0') ? new ProseBlock(file.Path, "Binary file.")
-                    : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'));
+                    : new CodeBlock(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n')) { LanguagePath = file.Path };
                 notice = $"{error.Message} It's open read-only.";
             }
         }
@@ -652,6 +665,45 @@ public sealed partial class ReviewWindow
 
         public string? DocumentStatus { get; private set; }
 
+        /// <summary>The list the palette was opened to choose from, such as references.</summary>
+        public IReadOnlyList<GoToItem> Results { get; init; } = [];
+
+        /// <summary>Symbols the checkouts' language servers found for the query, beside the indexed ones.</summary>
+        public IReadOnlyList<GoToItem> ServerSymbols { get; private set; } = [];
+
+        private string? _symbolQuery;
+        private CancellationTokenSource? _symbolSearch;
+
+        public void QueryChanged(string query, GoToSources sources)
+        {
+            if (!sources.HasFlag(GoToSources.Symbols) || query == _symbolQuery)
+                return;
+            _symbolQuery = query;
+            _symbolSearch?.Cancel();
+            var search = _symbolSearch = CancellationTokenSource.CreateLinkedTokenSource(window._goToLifetime.Token);
+            _ = SearchAsync();
+
+            async Task SearchAsync()
+            {
+                IReadOnlyList<GoToItem> found;
+                try
+                {
+                    // Typing pauses before the servers are asked, so each keystroke doesn't start a search.
+                    await Task.Delay(150, search.Token);
+                    found = await window.ServerSymbolsAsync(query, search.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (search.IsCancellationRequested || window._goTo != this)
+                    return;
+                ServerSymbols = found;
+                Invalidate(GoToSources.Symbols);
+            }
+        }
+
         public IReadOnlyList<GoToItem> Items(GoToSources source)
         {
             if (!_items.TryGetValue(source, out var items))
@@ -697,18 +749,10 @@ public sealed partial class ReviewWindow
                 return;
             }
 
-            if (!CodeSymbols.Supports(file.Path))
-            {
-                DocumentStatus = $"Symbols aren't available for {Path.GetFileName(file.Path)}; only C# is indexed.";
-                _documentSymbols = [];
-                return;
-            }
-
             DocumentStatus = "Finding symbols…";
             try
             {
-                var text = await window.LoadGoToTextAsync(file, window._goToLifetime.Token);
-                var symbols = await CodeSymbols.ForTextAsync(file.Path, text, window._goToLifetime.Token);
+                var symbols = await window.DocumentSymbolsAsync(file, window._goToLifetime.Token);
                 _documentSymbols = [.. symbols.Where(symbol => symbol.Kind != "namespace").Select(symbol =>
                     SymbolItem(GoToSources.DocumentSymbols, file, symbol, $"{symbol.Kind.Replace('_', ' ')}  :{symbol.Line + 1}"))];
                 DocumentStatus = _documentSymbols.Count == 0 ? $"No symbols in {Path.GetFileName(file.Path)}." : null;

@@ -66,6 +66,7 @@ public sealed partial class ReviewWindow : Window
             }
         };
         InitializeEditing();
+        InitializeCodeServices();
         InitializeMonitoring();
         Chat.StatusChanged += message => Status.Text = message;
         UpdatePullRequestView();

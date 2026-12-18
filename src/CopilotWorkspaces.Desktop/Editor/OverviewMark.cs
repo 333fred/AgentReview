@@ -5,6 +5,8 @@ internal enum OverviewKind
     Added,
     Removed,
     Modified,
+    Error,
+    Warning,
 }
 
 /// <summary>A run of rows the overview ruler marks, at its place in the document's scroll extent.</summary>

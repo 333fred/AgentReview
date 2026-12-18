@@ -29,12 +29,16 @@ internal sealed class GoToPalette : Border, IKeySink
         (GoToSources.Symbols, "Workspace symbols", "s"),
     ];
 
+    /// <summary>Every source the palette gathers from, including those it has no chip for.</summary>
+    private static readonly GoToSources[] s_searched = [.. SourceKeys.Select(entry => entry.Source), GoToSources.Results];
+
     private const int Limit = 200;
 
     private readonly Border _card;
     private readonly TextBox _query;
     private readonly TextBlock _count;
     private readonly Dictionary<GoToSources, ToggleButton> _chips = [];
+    private readonly WrapPanel _chipPanel;
     private readonly ListBox _results;
     private readonly SelectableTextBlock _empty;
     private readonly SelectableTextBlock _previewTitle;
@@ -87,7 +91,7 @@ internal sealed class GoToPalette : Border, IKeySink
         Grid.SetColumn(_count, 2);
         queryRow.Children.Add(_count);
 
-        var chips = new WrapPanel { Margin = new(14, 4, 14, 8), ItemSpacing = 6, LineSpacing = 4 };
+        var chips = _chipPanel = new WrapPanel { Margin = new(14, 4, 14, 8), ItemSpacing = 6, LineSpacing = 4 };
         foreach (var (source, label, key) in SourceKeys)
         {
             var chip = new ToggleButton
@@ -240,8 +244,11 @@ internal sealed class GoToPalette : Border, IKeySink
     internal event Action? PreviewShown;
 
     /// <param name="restoreFocus">Puts focus back where it was when the palette closes without opening anything.</param>
-    public void Open(IGoToProvider provider, GoToSources sources, Action? restoreFocus)
+    /// <param name="placeholder">What the query box says it searches, such as the references being listed.</param>
+    public void Open(IGoToProvider provider, GoToSources sources, Action? restoreFocus, string placeholder = "Go to anything")
     {
+        _query.PlaceholderText = placeholder;
+        Avalonia.Automation.AutomationProperties.SetName(_query, placeholder);
         if (_provider is not null)
             _provider.Changed -= SourceChanged;
         _provider = provider;
@@ -249,6 +256,8 @@ internal sealed class GoToPalette : Border, IKeySink
         _restoreFocus = restoreFocus;
         _sources = sources;
         UpdateChips();
+        // A fixed list, such as references, can't be combined with other sources.
+        _chipPanel.IsVisible = sources != GoToSources.Results;
         _query.Text = "";
         _lastMatches = null;
         _openWhenRanked = false;
@@ -451,12 +460,14 @@ internal sealed class GoToPalette : Border, IKeySink
         var cancellation = new CancellationTokenSource();
         _rank = cancellation;
         var text = _query.Text;
+        if (text != _rankedText)
+            provider.QueryChanged(text ?? "", _sources);
         var query = FuzzyQuery.Parse(text);
         var version = _version;
         IReadOnlyList<GoToItem> candidates = _lastMatches is { } previous && _lastVersion == version && query.Narrows(_lastQuery)
             ? previous
-            : [.. SourceKeys.Where(entry => _sources.HasFlag(entry.Source)).SelectMany(entry => provider.Items(entry.Source))];
-        var total = SourceKeys.Where(entry => _sources.HasFlag(entry.Source)).Sum(entry => provider.Items(entry.Source).Count);
+            : [.. s_searched.Where(source => _sources.HasFlag(source)).SelectMany(provider.Items)];
+        var total = s_searched.Where(source => _sources.HasFlag(source)).Sum(source => provider.Items(source).Count);
         _ = Task.Run(() =>
         {
             var matches = new List<GoToItem>();
@@ -492,8 +503,8 @@ internal sealed class GoToPalette : Border, IKeySink
         _results.SelectedIndex = ranked.Count == 0 ? -1 : Math.Max(keep, 0);
         if (_results.SelectedIndex >= 0)
             _results.ScrollIntoView(_results.SelectedIndex);
-        var notes = SourceKeys.Where(entry => _sources.HasFlag(entry.Source))
-            .Select(entry => _provider?.Status(entry.Source)).OfType<string>().ToArray();
+        var notes = s_searched.Where(source => _sources.HasFlag(source))
+            .Select(source => _provider?.Status(source)).OfType<string>().ToArray();
         _empty.IsVisible = ranked.Count == 0;
         _empty.Text = _sources == GoToSources.None ? "Choose a source to search."
             : ranked.Count != 0 ? ""
@@ -563,7 +574,7 @@ internal sealed class GoToPalette : Border, IKeySink
                 _previewTitle.IsVisible = false;
                 _rich.IsVisible = false;
                 _rich.Content = null;
-                var block = new CodeBlock(code.Title, code.Text);
+                var block = new CodeBlock(code.Title, code.Text) { LanguagePath = code.Title };
                 _code.SetBlocks([block]);
                 _code.IsVisible = true;
                 if (code.Line is { } line)

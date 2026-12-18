@@ -46,6 +46,7 @@ public sealed class CodeBlock : SurfaceBlock
         Document = source.Document;
         MaximumColumns = source.MaximumColumns;
         MaximumRows = maximumRows;
+        LanguagePath = source.LanguagePath;
     }
 
     /// <summary>An editable checkout file: its document is the file's text and <c>:w</c> saves it.</summary>
@@ -53,7 +54,22 @@ public sealed class CodeBlock : SurfaceBlock
     {
         File = file;
         SavedRevision = Document.Revision;
+        LanguagePath = file.Path;
     }
+
+    /// <summary>The path that picks the block's language for syntax colors, or null for text that isn't a file.</summary>
+    internal string? LanguagePath { get; init; }
+
+    /// <summary>Colors by zero-based line, from <see cref="CodeHighlighter"/>; possibly for an earlier revision.</summary>
+    internal IReadOnlyDictionary<int, List<SyntaxSpan>>? Syntax { get; set; }
+
+    /// <summary>The language server's semantic colors for this buffer's text, or null when they aren't available.</summary>
+    internal Func<string, CancellationToken, Task<IReadOnlyDictionary<int, List<SyntaxSpan>>?>>? Semantic { get; set; }
+
+    internal long HighlightedRevision { get; set; } = -1;
+    internal bool Highlighting { get; set; }
+    internal bool HighlightAgain { get; set; }
+    internal bool HighlightUnsupported { get; set; }
 
     public VersionedDocument Document { get; }
     public int MaximumColumns { get; internal set; }

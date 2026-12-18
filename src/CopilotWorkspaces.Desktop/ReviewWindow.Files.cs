@@ -149,7 +149,7 @@ public sealed partial class ReviewWindow
                 load.Token);
             SurfaceBlock block = text.Contains('\0') ? new ProseBlock(page.Path, "Binary file.")
                 : text.Length > WorkspaceFiles.MaximumFileBytes ? new ProseBlock(page.Path, "This file is too large to show.")
-                : new CodeBlock(page.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'));
+                : new CodeBlock(page.Path, text.ReplaceLineEndings("\n").TrimEnd('\n')) { LanguagePath = page.Path };
             document.FileContents[page.Path] = block;
             if (_shownReview == document && document.ActivePage == page)
             {

@@ -49,6 +49,7 @@ public sealed partial class ReviewWindow
         MapNeovimKeys();
         MapReviewKeys();
         MapCommentKeys();
+        MapCodeKeys();
     }
 
     private enum Pane
