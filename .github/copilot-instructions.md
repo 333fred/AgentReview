@@ -11,3 +11,9 @@
   - `dotnet test CopilotWorkspaces.slnx -c Release -warnaserror`
   - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -warnaserror -o <temp dir>`
 - The Desktop app ships with NativeAOT, and some trim and AOT problems surface only when ILC compiles the publish, not in `dotnet build`. A failing publish blocks the change even if the error is in code it didn't touch.
+
+## Issues
+
+- Work from an issue labelled `accepted`; its **Done when** list is the bar for finishing. Issues labelled `needs design` need a decision first, so write up options rather than implementing.
+- A pull request closes its issue with `Closes #N`.
+- Follow-ups found along the way become new issues, not edits to a checklist file.

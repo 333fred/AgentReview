@@ -1,0 +1,28 @@
+name: Feature
+description: Something the app should do that it doesn't yet.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: now
+    attributes:
+      label: Now
+      description: What happens today, and what's missing or awkward about it.
+    validations:
+      required: true
+  - type: textarea
+    id: aim
+    attributes:
+      label: The aim
+      description: What should be true afterwards, from the user's side. Name code it could build on, if known.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checkable outcomes, ending with the test that fails without the change.
+      value: |
+        - [ ] 
+        - [ ] A test holds the change:
+    validations:
+      required: true

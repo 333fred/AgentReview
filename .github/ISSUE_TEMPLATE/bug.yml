@@ -1,0 +1,34 @@
+name: Bug
+description: Something the app does wrong.
+labels: [bug]
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: How to make it happen, from a fresh start where possible.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happens instead, with any status text, Output pane lines, or screenshots.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checkable outcomes, ending with the test that fails without the fix.
+      value: |
+        - [ ] 
+        - [ ] A test holds the fix:
+    validations:
+      required: true
