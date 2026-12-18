@@ -214,8 +214,7 @@ Every permanent surface in a workspace is a pane that can be tiled, tabbed, and 
 #### Multiple editors
 
 - [x] Editor panes beyond the document: open a checkout file beside the diff, or the same file twice (`Ctrl+W v` on a file), each with its own Vim state, IDE services, and title. Per-view state moves out of the window into an editor controller per surface.
-- [x] Open to the side from go-to-anything (`Ctrl+Enter`, `Ctrl+Shift+Enter`) and with `:vs`/`:sp`.
-- [ ] Open to the side from results lists (references, implementations, diagnostics).
+- [x] Open to the side from go-to-anything and results lists (`Ctrl+Enter`, `Ctrl+Shift+Enter`) and with `:vs`/`:sp`.
 
 #### Proposed, not started
 
