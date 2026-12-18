@@ -24,7 +24,9 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
           "workspace": {
             "workspaceFolders": true,
             "configuration": true,
-            "applyEdit": false,
+            "applyEdit": true,
+            "workspaceEdit": { "documentChanges": true, "resourceOperations": [] },
+            "executeCommand": { "dynamicRegistration": false },
             "didChangeWatchedFiles": { "dynamicRegistration": true, "relativePatternSupport": true },
             "symbol": { "dynamicRegistration": false },
             "semanticTokens": { "refreshSupport": true },
@@ -56,6 +58,18 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             "implementation": { "linkSupport": true },
             "references": {},
             "documentHighlight": {},
+            "codeAction": {
+              "codeActionLiteralSupport": {
+                "codeActionKind": { "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                  "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"] }
+              },
+              "isPreferredSupport": true,
+              "disabledSupport": true,
+              "dataSupport": true,
+              "resolveSupport": { "properties": ["edit"] }
+            },
+            "rename": { "prepareSupport": true },
+            "formatting": {},
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
             "publishDiagnostics": { "relatedInformation": true, "versionSupport": true },

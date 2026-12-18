@@ -52,6 +52,12 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
     public event Action<string, JsonElement>? Notification;
     public bool IsConnected => !_lifetime.IsCancellationRequested;
 
+    /// <summary>
+    /// Applies a server's <c>workspace/applyEdit</c>, returning why it couldn't, or null once applied. Without it, edits
+    /// are refused.
+    /// </summary>
+    public Func<JsonElement, Task<string?>>? ApplyEdit { get; set; }
+
     /// <summary>Serves the server's file watch registrations; without it, they're accepted and ignored.</summary>
     public WatchedFileRegistrations? WatchedFiles { get; set; }
     public Task Disconnected => _reader;
@@ -203,7 +209,7 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
             Log?.Write($"[stderr] {line}");
     }
 
-    private Task RespondAsync(string method, JsonElement id, JsonElement parameters)
+    private async Task RespondAsync(string method, JsonElement id, JsonElement parameters)
     {
         var response = new JsonObject { ["id"] = JsonNode.Parse(id.GetRawText()) };
         switch (method)
@@ -243,14 +249,29 @@ internal sealed class LanguageServerConnection : IAsyncDisposable
                 Notification?.Invoke(method, default);
                 break;
             case "workspace/applyEdit":
-                response["result"] = new JsonObject { ["applied"] = false, ["failureReason"] = "The client doesn't apply edits yet." };
+                string? failure;
+                try
+                {
+                    failure = ApplyEdit is { } apply && parameters.ValueKind == JsonValueKind.Object
+                        && parameters.TryGetProperty("edit", out var edit)
+                        ? await apply(edit.Clone()).ConfigureAwait(false)
+                        : "The client can't apply edits here.";
+                }
+                catch (Exception error) when (error is InvalidDataException or IOException or JsonException)
+                {
+                    failure = error.Message;
+                }
+
+                response["result"] = failure is null
+                    ? new JsonObject { ["applied"] = true }
+                    : new JsonObject { ["applied"] = false, ["failureReason"] = failure };
                 break;
             default:
                 response["error"] = new JsonObject { ["code"] = -32601, ["message"] = "Client method not supported." };
                 break;
         }
 
-        return SendAsync(response, _lifetime.Token);
+        await SendAsync(response, _lifetime.Token).ConfigureAwait(false);
     }
 
     private async Task<JsonDocument> ReadFrameAsync(CancellationToken token)

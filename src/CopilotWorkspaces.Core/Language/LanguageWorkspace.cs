@@ -45,8 +45,21 @@ internal sealed class LanguageWorkspace : IAsyncDisposable
 
     public bool IsConnected => _connection.IsConnected;
 
+    /// <summary>Applies edits the server asks for, such as a code action's command makes; see <see cref="LanguageServerConnection.ApplyEdit"/>.</summary>
+    public Func<WorkspaceChanges, Task<string?>>? ApplyEdit
+    {
+        set => _connection.ApplyEdit = value is null ? null : edit => value(LanguageFeatures.ParseWorkspaceEdit(edit));
+    }
+
     /// <summary>Server notifications such as <c>textDocument/publishDiagnostics</c>, raised on a background thread.</summary>
     public event Action<string, JsonElement>? Notification;
+
+    /// <summary>The version the server last saw of an open buffer, or null when it isn't open.</summary>
+    public int? VersionOf(string path)
+    {
+        lock (_gate)
+            return _documents.TryGetValue(DocumentUri(path), out var document) && !document.Transient ? document.Version : null;
+    }
 
     public bool IsOpen(string path)
     {
