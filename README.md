@@ -1,27 +1,35 @@
-# Copilot Workspaces
+# Agent Review
 
-A keyboard-first desktop workspace for reviewing changes and working with Copilot. Open a pull request to read its description and discussion as selectable Markdown, including embedded HTML tables and disclosures, and browse each changed file as a read-only, word-wrapped split diff of the whole file. Open a Copilot CLI session for its local transcript. User messages appear in right-aligned cards. Drag to select text in the transcript. Expand an activity group, then expand an individual entry for recorded tool output or a thinking summary. Both levels start collapsed and can be toggled by clicking their headings or pressing `Enter`, `za`, or `Space`. Transcripts are snapshots: reopen a session to see new activity.
+A keyboard-first desktop app for reviewing GitHub pull requests and working with GitHub Copilot CLI sessions. It puts pull requests, issues, and Copilot chats for your repositories in one workspace. Diffs, navigation, and editing follow Neovim conventions.
 
-See the [project goals](ROADMAP.md#project-goals) and [roadmap](ROADMAP.md#pull-request-review).
+This is a personal tool built around my own workflow, not a general-purpose product. Its design choices, from key bindings to review flow, reflect how I work, and I'm not trying to make it suit everyone. See the [project goals](ROADMAP.md#project-goals).
 
-Requires the .NET 11 SDK, Git, and an authenticated GitHub CLI (`gh auth login`). In the GitHub Copilot app, review and accept the repository configuration, then select **Run**. From a terminal, use `dotnet run --project src/CopilotWorkspaces.Desktop`.
+Agent Review is an independent project. It is not affiliated with or endorsed by GitHub or Microsoft.
 
-Use **+** above Settings in the workspace rail to create a workspace. **Add items** opens on the first missing category (repository, issue, PR, then chat). **Register local repository** makes an existing Git folder available to the picker; use **Add selected** to add it to the workspace. Each added issue, PR, or chat is a tab in the main sidebar. Issues open locally with selectable posts, GitHub metadata, and colored code fences. Use **Open on GitHub** to see the issue in your browser. From the dialog you can also check out a PR or start an issue branch in a separate worktree, or start a chat in a terminal (requires the Copilot CLI and Windows Terminal or `x-terminal-emulator` on Linux).
+## Getting started
 
-Keys follow Neovim conventions: `,` leads editor commands and `\` leads Git and review commands, and `,?` lists every key available where focus is. `,,` opens a go-to-anything palette over files, symbols, tabs, pull requests, and issues; `,f`, `,m`, `,s`, `,b`, `\po`, and `\io` open it on one source. Partly typed sequences show which keys can follow. Use `j`/`k` (with counts) to move, `gg`/`G` to jump to the ends, and `Enter` to open an item. Use `,J`/`,K` or drag to reorder tabs, and `,p` to pin. Panes tile and tab like Visual Studio's windows: drag tabs to rearrange them, or use Vim's `Ctrl+W` keys (see [Windows](docs/vim.md#windows)). Use `Alt+H`/`Alt+L` to move between panes, `Ctrl+H`/`Ctrl+L` to jump to the sidebar or document, and `Ctrl+B` to toggle the sidebar. `,o` toggles the Output pane, where Git, the GitHub CLI, Tree-sitter, and each language server log to their own channel. Documents take Vim motions, search, Visual mode, and a `:` (or `;`) command line (see [docs/vim.md](docs/vim.md)): `y` or `Ctrl+C` copies, `Ctrl+W h`/`Ctrl+W l` read the left or right side of a split diff, and `\j`/`\k` jump to the next or previous change; `\J`/`\K` move between files. Files opened from a local checkout, and the working-tree side of a checked-out pull request's newest diff, are editable and save with `:w`; `,n` opens the file at the cursor in Neovim. When the GitHub CLI sign-in expires, the app offers to renew it with `gh auth refresh` in your browser.
+Requires the .NET 11 SDK, Git, and an authenticated GitHub CLI (`gh auth login`). Run it with:
 
-For a Native AOT build, run `dotnet publish src/CopilotWorkspaces.Desktop -c Release -r <runtime-id>` on the target OS with its native build toolchain installed.
+```
+dotnet run --project src/CopilotWorkspaces.Desktop
+```
 
-### Pull request review
+In the GitHub Copilot app, review and accept the repository configuration, then select **Run**. For a Native AOT build, run `dotnet publish src/CopilotWorkspaces.Desktop -c Release -r <runtime-id>` on the target OS with its native build toolchain installed.
 
-Use the search box in the review browser to filter files by path, or select **Overview** to return to the PR's conversation, laid out like GitHub's: one timeline of the description, comments, reviews with their file comments (each with its diff context and a link to that line in the diff), and commits, followed by the review decision and checks, with reviewers, labels, and linked issues beside it. Overview text is selectable and does not behave like a navigation item. Files appear in a directory tree marked `M`, `A`, `D`, `R`, or `C`; use `Enter`, `za`, or `Space` to fold a directory, `\rm` to mark a file viewed, `h` to collapse or move to the parent, and `l` to expand. **All files** switches the tree to every file at the PR head; unchanged files open as read-only source. Header toggles fold unchanged runs to the changed lines (with three lines of context), switch between split and inline diffs, and show whitespace markers; the top visible line stays in place when the view changes. Click an iteration to add or remove it, Shift-click to select a range from the last plain click, or select **All** for the whole PR. **Since my last review** selects commits after your latest submitted GitHub review when its commit is still in the PR history. Nonadjacent selections diff each contiguous run separately and stack a file's runs. When the PR's worktree is checked out at the PR head, diffs compare the base with the files on disk, including untracked files, and **Uncommitted** selects only the local changes. The `\r` keys select these from the keyboard and start, submit, approve, or discard your review (see [docs/vim.md](docs/vim.md)).
+## Documentation
 
-- Reviews use a commit-to-commit diff when a local worktree is at the exact PR head and the merge base is available. Otherwise they use the GitHub patch. Unchanged lines come from local Git objects when present, otherwise from the GitHub contents API; files that cannot be matched show changed hunks only. Opening a review does not fetch or check out revisions; creating a PR worktree is a separate action.
-- C# and Visual Basic are colored from Roslyn's syntax tree, with no setup. For other languages' syntax colors, put the `tree-sitter` CLI (0.26 or newer) on `PATH` and configure directories containing trusted grammars with highlight queries. Run `tree-sitter dump-languages` to verify discovery. MSBuild files (`.csproj`, `.props`, `.targets`, and similar) use the XML grammar. Tree-sitter sees complete files when they could be loaded, and patch excerpts otherwise.
-- For semantic colors on the checked-out C# side, put a daemon-capable `roslyn-language-server` on `PATH` and choose **Trust checkout for C# highlighting**. Only enable this for checkouts you trust: Roslyn loads local projects, which can run code. Open file buffers are synced to Roslyn as you type, so colors follow unsaved edits. Without the language server, C# keeps its syntax colors.
+- [Features](docs/features.md): workspaces, pull request review, and comments
+- [Vim keys](docs/vim.md)
+- [Roadmap](ROADMAP.md)
 
-Diffs remain readable without either tool. Highlighting runs after the diff opens, and unavailable highlighters are reported in the status bar.
+## Contributing
 
-### Comments and reviews
+Issues and pull requests are welcome, but they are judged against how I want the tool to work.
 
-Pull request overviews and issues accept comments, edits and deletion of your own comments, and reactions. Issues can also be closed or reopened. Review threads show inline in the diff, under their lines, with a mark in the gutter; minimizing a thread leaves only its mark, and resolved threads start minimized. Press `\ca` to comment on the cursor line or selection. New comments can start a pending review, join one, or post immediately. Threads can be replied to and resolved in place, and **± Suggest change** (`Ctrl+G`) inserts a GitHub suggested change for head-side lines. Submit, approve, request changes on, or discard a pending review from the overview's review card, which lists the pending comments with their diff context. Commenting requires **All** iterations, since comments anchor to the PR head. GitHub's public API only accepts line comments inside diff hunks, so comments on other lines become file comments that link to, or name, the lines. With uncommitted changes, comments anchor to the matching PR-head lines; lines that exist only locally can't take a comment, and threads whose lines changed locally are marked **Changed locally**.
+- **Bug fixes** are welcome any time.
+- **Features and larger changes** need an issue labelled `accepted` first. Open an issue describing what you want before writing code.
+- **Changes that reverse a design decision**, such as different key bindings, a different layout, or support for a workflow I don't use, will usually be declined. If the app doesn't work the way you'd like, fork it. That's what the license is for.
+
+## License
+
+[GPL-3.0-or-later](LICENSE). Third-party components and their licenses are listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
