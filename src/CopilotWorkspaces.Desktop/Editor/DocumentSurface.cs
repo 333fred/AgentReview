@@ -36,6 +36,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     private static readonly IBrush SelectionBrush = Brush.Parse("#3F5570");
     private static readonly IBrush AddedBrush = Brush.Parse("#304038");
     private static readonly IBrush RemovedBrush = Brush.Parse("#442F35");
+    private static readonly IBrush AddedChangeBrush = Brush.Parse("#3D6B4B");
+    private static readonly IBrush RemovedChangeBrush = Brush.Parse("#7A3E48");
     private static readonly IReadOnlyDictionary<SyntaxKind, IBrush> SyntaxBrushes = new Dictionary<SyntaxKind, IBrush>
     {
         [SyntaxKind.Comment] = Brush.Parse("#83929F"),
@@ -872,13 +874,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
                         DrawMarks(row, rowY);
                         var inlineText = DiffBlock.InlineText(line);
-                        var inlineSyntax = diff.Syntax(row, line.RightNumber.HasValue ? 1 : 0);
+                        var inlineSide = line.RightNumber.HasValue ? 1 : 0;
+                        var inlineSyntax = diff.Syntax(row, inlineSide);
+                        var inlineChanges = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, inlineSide) : null;
                         var inlineY = rowY;
                         foreach (var (start, length) in TextWrap.Segments(inlineText, DiffInlineColumns(diff, Viewport.Width)))
                         {
                             DrawLine(row, InlineSide, inlineText.Substring(start, length), x + 2 * Gutter, inlineY,
                                 new Rect(x + 2 * Gutter, inlineY, Math.Max(0, width - 2 * Gutter - 2), LineHeight), start,
-                                inlineText.Length, inlineSyntax);
+                                inlineText.Length, inlineSyntax, inlineChanges, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush);
                             inlineY += LineHeight;
                         }
 
@@ -908,12 +912,13 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         }
 
                         var syntax = diff.Syntax(row, side);
+                        var changes = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, side) : null;
                         var segmentY = rowY;
                         foreach (var (start, length) in TextWrap.Segments(text, sideColumns))
                         {
                             DrawLine(row, side, text.Substring(start, length), sideX + Gutter, segmentY,
                                 new Rect(sideX + Gutter, segmentY, Math.Max(0, half - Gutter - 2), LineHeight), start,
-                                text.Length, syntax);
+                                text.Length, syntax, changes, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush);
                             segmentY += LineHeight;
                         }
                     }
@@ -957,7 +962,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         }
 
         void DrawLine(int row, int side, string text, double x, double rowY, Rect clip,
-            int start = 0, int lineLength = 0, IReadOnlyList<SyntaxSpan>? syntax = null)
+            int start = 0, int lineLength = 0, IReadOnlyList<SyntaxSpan>? syntax = null,
+            IReadOnlyList<IntralineChange>? changes = null, IBrush? changeBrush = null)
         {
             var key = (index, row, side, start);
             used.Add(key);
@@ -971,6 +977,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             using (context.PushClip(clip))
             {
                 var origin = new Point(x, rowY);
+                foreach (var change in changes ?? [])
+                {
+                    var from = Math.Max(change.Start, start) - start;
+                    var to = Math.Min(change.Start + change.Length, start + text.Length) - start;
+                    if (to > from)
+                        DrawTextHighlight(context, layout, origin, DisplayColumn(text, from), DisplayColumn(text, to), changeBrush!);
+                }
+
                 if (_selectionMode == SelectionMode.Text && lineLength > 0
                     && (block is not DiffBlock || (_diffSelectionSide is { } selectedSide
                         ? index == _anchor.Block && side == selectedSide
@@ -1207,13 +1221,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         return column;
     }
 
-    private static void DrawTextHighlight(DrawingContext context, TextLayout layout, Point origin, int start, int end)
+    private static void DrawTextHighlight(DrawingContext context, TextLayout layout, Point origin, int start, int end,
+        IBrush? brush = null)
     {
         if (end > start)
         {
             foreach (var rect in layout.HitTestTextRange(start, end - start))
             {
-                context.FillRectangle(SelectionBrush, new Rect(origin + new Vector(rect.X, rect.Y), rect.Size));
+                context.FillRectangle(brush ?? SelectionBrush, new Rect(origin + new Vector(rect.X, rect.Y), rect.Size));
             }
         }
     }

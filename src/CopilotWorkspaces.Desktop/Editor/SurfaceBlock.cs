@@ -371,6 +371,36 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         return (side == 0 ? highlight.Left : highlight.Right).GetValueOrDefault(_sources[row].Source);
     }
 
+    private IReadOnlyList<ProjectedDiffLine>? _changesFor;
+    private readonly Dictionary<int, IntralineRun?> _changeRuns = [];
+
+    /// <summary>
+    /// The characters that changed within a displayed row's side (0 left, 1 right). Runs are compared as they're
+    /// first drawn, and not while edits await <see cref="Rediff"/>, when rows don't yet pair the edited lines.
+    /// </summary>
+    internal IReadOnlyList<IntralineChange>? Changes(int row, int side)
+    {
+        _ = Lines;
+        if (NeedsRediff || row >= _sources.Length || _sources[row].Source < 0)
+            return null;
+
+        if (!ReferenceEquals(_changesFor, SourceLines))
+        {
+            _changeRuns.Clear();
+            _changesFor = SourceLines;
+        }
+
+        var source = _sources[row].Source;
+        if (!_changeRuns.TryGetValue(source, out var run))
+        {
+            run = IntralineDiff.Run(SourceLines, source);
+            for (var covered = run?.Start ?? source; covered < (run?.End ?? source + 1); covered++)
+                _changeRuns[covered] = run;
+        }
+
+        return run is null ? null : (side == 0 ? run.Left : run.Right).GetValueOrDefault(source);
+    }
+
     /// <summary>The source line a displayed row comes from, or -1 for a folded gap.</summary>
     internal int SourceRow(int row)
     {
