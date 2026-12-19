@@ -44,15 +44,15 @@ jobs:
 
       - name: Restore solution
         if: runner.arch == 'X64'
-        run: dotnet restore CopilotWorkspaces.slnx -bl:artifacts/logs/restore.binlog
+        run: dotnet restore AgentReview.slnx -bl:artifacts/logs/restore.binlog
 
       - name: Build Desktop
         if: runner.arch == 'X64'
-        run: dotnet build src/CopilotWorkspaces.Desktop -c Release --no-restore -bl:artifacts/logs/build.binlog
+        run: dotnet build src/AgentReview.Desktop -c Release --no-restore -bl:artifacts/logs/build.binlog
 
       - name: Run all tests
         if: runner.arch == 'X64'
-        run: dotnet test CopilotWorkspaces.slnx -c Release --no-restore -bl:artifacts/logs/test.binlog
+        run: dotnet test AgentReview.slnx -c Release --no-restore -bl:artifacts/logs/test.binlog
 
       - name: Install Linux NativeAOT prerequisites
         if: runner.os == 'Linux'
@@ -62,7 +62,7 @@ jobs:
           sudo apt-get install -y clang zlib1g-dev
 
       - name: Publish NativeAOT
-        run: dotnet publish src/CopilotWorkspaces.Desktop -c Release -r $env:RID -o "artifacts/publish/$env:RID" "-bl:artifacts/logs/publish-$env:RID.binlog"
+        run: dotnet publish src/AgentReview.Desktop -c Release -r $env:RID -o "artifacts/publish/$env:RID" "-bl:artifacts/logs/publish-$env:RID.binlog"
 
       - name: Package Linux executable with its permissions
         if: runner.os == 'Linux'

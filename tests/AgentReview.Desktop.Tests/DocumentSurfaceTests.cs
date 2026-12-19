@@ -1,0 +1,2453 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
+using Avalonia.Input.TextInput;
+using Avalonia.Media;
+using Avalonia.Media.TextFormatting;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using AgentReview.Core;
+using AgentReview.Core.Text;
+using AgentReview.Desktop.Editor;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+[assembly: DoNotParallelize]
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed class TestBootstrap
+{
+    public static AppBuilder BuildAvaloniaApp() =>
+        AppBuilder.Configure<App>().UseHeadless(new AvaloniaHeadlessPlatformOptions());
+}
+
+[TestClass]
+public sealed partial class DocumentSurfaceTests
+{
+    private static HeadlessUnitTestSession s_session = null!;
+
+    [ClassInitialize]
+    public static void Initialize(TestContext _) => s_session = HeadlessUnitTestSession.StartNew(typeof(TestBootstrap));
+
+    [ClassCleanup]
+    public static async Task Cleanup() => await s_session.DisposeAsync();
+
+    [TestMethod]
+    public Task SelectionStartsInTheBlankSpacePastAShortLine() => s_session.Dispatch(() =>
+    {
+        var text = new SelectableTextBlock { Text = "short", TextWrapping = TextWrapping.Wrap };
+        var window = new Window { Width = 400, Height = 100, Content = new Border { Padding = new(10), Child = text } };
+        window.Show();
+        try
+        {
+            Pump();
+            var y = text.TranslatePoint(new(0, text.Bounds.Height / 2), window)!.Value.Y;
+            window.MouseDown(new(300, y), MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(new(11, y), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(new(11, y), MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("short", text.SelectedText);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task LargeSourceOnlyRendersAndRetainsViewportLines() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var code = new CodeBlock("large.cs", string.Join('\n', Enumerable.Range(0, 100_000).Select(i => $"line {i}")));
+        surface.SetBlocks([code]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            Assert.IsGreaterThan(2_000_000, surface.Extent.Height);
+            Assert.IsTrue(surface.RenderedLines is > 0 and < 50, $"Rendered {surface.RenderedLines}");
+            surface.Offset = new(0, 1_000_000);
+            Pump();
+            Assert.IsTrue(surface.RenderedLines is > 0 and < 50, $"Rendered {surface.RenderedLines}");
+            Assert.IsLessThan(80, surface.CachedLines);
+            surface.Focus();
+            window.KeyPress(Key.Z, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.A, RawInputModifiers.None, default, null);
+            Pump();
+            Assert.IsTrue(code.IsCollapsed);
+            Assert.IsLessThan(100, surface.Extent.Height);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReadOnlySurfaceTakesVimMotionsSearchAndDiffSides() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var diff = new DiffBlock("f.cs", [new ProjectedDiffLine("old text", "new text", 1, 1, DiffKind.Removed, DiffKind.Added)]);
+        surface.SetBlocks([new CodeBlock("a.cs", "alpha beta\ngamma"), new ProseBlock("Agent", "first line\nsecond words"), diff]);
+        var window = Show(surface);
+        var messages = new List<string>();
+        surface.StatusChanged += messages.Add;
+        try
+        {
+            surface.Focus();
+            KeyInput.Send(surface, "wve");
+            Assert.AreEqual("beta", surface.GetSelectedText());
+
+            KeyInput.Send(surface, "<Esc>/sec<CR>ve");
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+            Assert.AreEqual("second", surface.GetSelectedText(), "Prose lines are buffer lines.");
+            KeyInput.Send(surface, "<Esc>V");
+            Assert.AreEqual("second words", surface.GetSelectedText(), "Line selection in prose takes only its lines.");
+
+            KeyInput.Send(surface, "<Esc>G0ve");
+            Assert.AreEqual("new", surface.GetSelectedText(), "Diffs read the right side first.");
+            KeyInput.Send(surface, "<Esc><C-w>h0ve");
+            Assert.AreEqual("old", surface.GetSelectedText());
+
+            KeyInput.Send(surface, "<Esc>x");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            Assert.AreEqual("old text", diff.Lines[0].Left);
+
+            KeyInput.Send(surface, "<Esc>;2<CR>0ve");
+            Assert.AreEqual("gamma", surface.GetSelectedText(), "; opens the command line, where a number goes to that line.");
+            KeyInput.Send(surface, "<Esc>:w");
+            Assert.AreEqual(":w", messages[^1], "The command line shows in the status bar as it's typed.");
+            KeyInput.Send(surface, "<CR>");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            KeyInput.Send(surface, ":g/a/d<CR>");
+            Assert.AreEqual("This text is read-only.", messages[^1]);
+            KeyInput.Send(surface, ":frob<CR>");
+            Assert.AreEqual("Not an editor command: frob", messages[^1]);
+            KeyInput.Send(surface, ":noh<Esc>");
+            Assert.AreEqual("", messages[^1], "Cancelling clears the command line.");
+
+            surface.SetBlocks([new DiffBlock("empty.cs", [])]);
+            KeyInput.Send(surface, "vl<C-c>");
+            Assert.AreEqual("No", surface.GetSelectedText(), "An empty diff's message is a line like any other.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+    [TestMethod]
+    public Task SelectionCrossesBlocksAndDraftsKeepNativeTextInput() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var draft = new DraftBlock("Review");
+        surface.SetBlocks([new CodeBlock("file.cs", "one\ntwo"), new ProseBlock("Agent", "assistant"), draft]);
+        var window = Show(surface);
+        try
+        {
+            surface.Focus();
+            KeyInput.Send(surface, "Vjj");
+            Assert.AreEqual(string.Join(Environment.NewLine, "one", "two", "assistant"), surface.GetSelectedText());
+            surface.SetBlocks([.. surface.Blocks, new ProseBlock("Another message", "appended")], preservePosition: true);
+            Assert.AreEqual(string.Join(Environment.NewLine, "one", "two", "assistant"), surface.GetSelectedText());
+            KeyInput.Send(surface, "<Esc>j");
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            window.KeyTextInput("Native draft");
+            Assert.AreEqual("Native draft", draft.Document.Text);
+            window.KeyPress(Key.Escape, RawInputModifiers.None, default, null);
+            var editor = surface.GetVisualDescendants().OfType<DraftEditor>().Single();
+            Assert.AreEqual(AgentReview.Core.Editing.VimMode.Normal, editor.Vim.Mode, "Esc leaves Insert mode first.");
+            window.KeyPress(Key.Escape, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.K, RawInputModifiers.None, default, null);
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+            Assert.AreEqual("", surface.GetSelectedText());
+            Assert.AreEqual("Native draft", draft.Document.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task StreamingAboveTheViewportKeepsTheVisibleSourceAnchored() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var message = new ProseBlock("Agent", new string('a', 1000));
+        var code = new CodeBlock("file.cs", string.Join('\n', Enumerable.Repeat("source", 100)));
+        surface.SetBlocks([message, code]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            surface.ScrollToBlock(code);
+            Pump();
+            var oldOffset = surface.Offset.Y;
+            var oldExtent = surface.Extent.Height;
+            message.Document.Insert(message.Document.TextLength, new string('b', 2000));
+            surface.ContentChanged(message);
+            Pump();
+            Assert.AreEqual(surface.Extent.Height - oldExtent, surface.Offset.Y - oldOffset, 0.1);
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+
+            surface.SetBlocks([code, message]);
+            surface.Offset = new(0, surface.Extent.Height);
+            Pump();
+            message.Document.Insert(message.Document.TextLength, "\nMore streamed text.");
+            surface.ContentChanged(message, followTail: true);
+            Pump();
+            Assert.AreEqual(surface.Extent.Height - surface.Viewport.Height, surface.Offset.Y, 0.1);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CopyPreservesLeadingEmptySourceLines() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks([new CodeBlock("file.cs", "\none")]);
+        var window = Show(surface);
+        try
+        {
+            surface.Focus();
+            KeyInput.Send(surface, "Vj");
+            Assert.AreEqual(Environment.NewLine + "one", surface.GetSelectedText());
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TranscriptRendersFencedCodeBetweenProseBlocks() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript(
+        [
+            new SessionMessage(false, "Show the example."),
+            new SessionMessage(true, "For example:\r\n````markdown\r\n```cs\r\n  int answer = 42;\r\n```\r\n````\r\nAnd that's it."),
+        ]));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            Assert.HasCount(4, surface.Blocks);
+            var code = (CodeBlock)surface.Blocks[2];
+            Assert.AreEqual("markdown", code.Title);
+            surface.ScrollToBlock(code);
+            surface.Focus();
+            KeyInput.Send(surface, "Vjj");
+            Assert.AreEqual(string.Join(Environment.NewLine, "```cs", "  int answer = 42;", "```"),
+                surface.GetSelectedText());
+            Assert.AreEqual("And that's it.", surface.Blocks[3].GetRow(0));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ConsecutiveRepliesShareOneHeadingAndActivityStaysInSequence() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var window = Show(surface);
+        try
+        {
+            surface.SetBlocks(DocumentComposition.Transcript(
+            [
+                new SessionMessage(false, "Check this."),
+                new SessionThinking(),
+                new SessionMessage(true, "First reply."),
+                new SessionTool("Read source", true),
+                new SessionMessage(true, "Second reply."),
+            ]));
+            Pump();
+            var groupedHeight = surface.Extent.Height;
+            CollectionAssert.AreEqual(new[] { "Check this.", "Thinking", "First reply.", "1 tool call", "Second reply." },
+                surface.Blocks.Select(block => block.IsCollapsed ? block.Title : block.GetRow(0)).ToArray());
+
+            surface.SetBlocks(DocumentComposition.Transcript(
+            [
+                new SessionMessage(false, "Check this."),
+                new SessionThinking(),
+                new SessionMessage(false, "First reply."),
+                new SessionTool("Read source", true),
+                new SessionMessage(true, "Second reply."),
+            ]));
+            Pump();
+            Assert.IsGreaterThan(groupedHeight, surface.Extent.Height);
+            Assert.HasCount(2, surface.Blocks.Where(block => block.Transcript?.Speaker == "Copilot").ToArray());
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UserMessageHasNoHeadingAndDraggingSelectsOnlyTheDraggedText() => s_session.Dispatch(() =>
+    {
+        const string message = "Alpha bravo charlie";
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript([new SessionMessage(false, message)]));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var user = surface.Blocks.Single();
+            Assert.IsNull(user.Transcript?.Speaker);
+            using var layout = new TextLayout(message, Typeface.Default, 14, Brushes.White, lineHeight: 21);
+            var region = surface.GetSectionBounds(0);
+            var start = AtColumn(6);
+            var end = AtColumn(11);
+
+            window.MouseDown(start, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(start, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("", surface.GetSelectedText());
+
+            window.MouseDown(end, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(start, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(start, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("bravo", surface.GetSelectedText());
+
+            window.MouseDown(start, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(start, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("", surface.GetSelectedText());
+
+            Point AtColumn(int column) =>
+                surface.TranslatePoint(new Point(region.Left + layout.HitTestTextPosition(column).X,
+                    region.Top + layout.Height / 2), window)!.Value;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DraggingAcrossCodeCopiesOriginalTabAndPartialLastLine() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks([new CodeBlock("source", "\talpha\nbeta gamma")]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var section = surface.GetSectionBounds(0);
+            using var layout = new TextLayout("beta gamma", Typeface.Default, 13, Brushes.White, lineHeight: 21);
+            var start = At(section.Left + 58, section.Top + 54);
+            var end = At(section.Left + 58 + layout.HitTestTextPosition(4).X, section.Top + 54 + layout.Height);
+
+            window.MouseDown(start, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(start, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("", surface.GetSelectedText());
+
+            window.MouseDown(start, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(end, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("\talpha" + Environment.NewLine + "beta", surface.GetSelectedText());
+
+            Point At(double x, double y) => surface.TranslatePoint(new Point(x, y), window)!.Value;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UserCardHasEqualPaddingAroundProseAndFencedCode() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript(
+            [new SessionMessage(false, "Before\n```cs\nint answer = 42;\n```\nAfter")]));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var first = surface.GetUserCardSegmentBounds(0);
+            var last = surface.GetUserCardSegmentBounds(2);
+            var verticalPadding = surface.GetSectionBounds(0).Top - first.Top;
+            Assert.IsGreaterThan(0, verticalPadding);
+            Assert.AreEqual(verticalPadding, last.Bottom - surface.GetSectionBounds(2).Bottom);
+            Assert.AreEqual(first.Top, surface.Extent.Height - last.Bottom);
+
+            for (var index = 0; index < surface.Blocks.Count; index++)
+            {
+                var card = surface.GetUserCardSegmentBounds(index);
+                var content = surface.GetSectionBounds(index);
+                Assert.AreEqual(verticalPadding, content.Left - card.Left);
+                Assert.AreEqual(verticalPadding, card.Right - content.Right);
+                if (index > 0)
+                {
+                    Assert.AreEqual(surface.GetUserCardSegmentBounds(index - 1).Bottom, card.Top);
+                }
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TranscriptSectionsKeepTheSameGapWhenExpandingActivity() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript(
+        [
+            new SessionTool("Read source", true, Output: "int answer = 42;"),
+            new SessionMessage(true, "Here is the result:\n```cs\nint answer = 42;\n```\nDone."),
+        ]));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var gap = surface.GetSectionBounds(1).Top - surface.GetSectionBounds(0).Bottom;
+            Assert.IsGreaterThan(0, gap);
+            surface.Focus();
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            Pump();
+
+            Assert.HasCount(6, surface.Blocks);
+            for (var index = 1; index < surface.Blocks.Count; index++)
+            {
+                Assert.AreEqual(gap, surface.GetSectionBounds(index).Top - surface.GetSectionBounds(index - 1).Bottom);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ActivityGroupsAndTheirOutputCanBeExpandedSeparately() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript(
+        [
+            new SessionThinking(Summary: "Checked the example."),
+            new SessionTool("Read source", true, "read", "int answer = 42;\nDone"),
+            new SessionTool("Run tests", false),
+            new SessionMessage(true, "I'll check the failure."),
+            new SessionTool("Inspect log", true),
+            new SessionTool("Run tests again", true),
+        ]));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var collapsedHeight = surface.Extent.Height;
+            Assert.HasCount(3, surface.Blocks);
+            Assert.IsTrue(surface.Blocks[0].IsCollapsed);
+            Assert.IsTrue(surface.Blocks[2].IsCollapsed);
+            Assert.AreEqual("", surface.GetSelectedText());
+
+            var header = surface.TranslatePoint(new Point(80, 50), window)!.Value;
+            window.MouseDown(header, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(header, MouseButton.Left, RawInputModifiers.None);
+            Pump();
+            Assert.IsFalse(surface.Blocks[0].IsCollapsed);
+            Assert.IsGreaterThan(collapsedHeight, surface.Extent.Height);
+            CollectionAssert.AreEqual(new[]
+            {
+                "Thinking · 2 tool calls", "Thinking", "Completed: Read source (read)", "Failed: Run tests", "", "2 tool calls",
+            }, surface.Blocks.Select(block => block.Title).ToArray());
+            Assert.IsTrue(surface.Blocks.Skip(1).Take(3).All(block => block.IsCollapsed));
+
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            Assert.AreEqual((2, 0), surface.CursorPosition);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.Z, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.A, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            Assert.AreEqual((4, 0), surface.CursorPosition);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            Assert.AreEqual((4, 1), surface.CursorPosition);
+            window.KeyPress(Key.K, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.K, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            Assert.AreEqual((3, 0), surface.CursorPosition);
+            Assert.IsFalse(surface.Blocks.Any(block => block.GetRow(0) == "int answer = 42;"));
+            Assert.IsTrue(surface.Blocks.Any(block => block.GetRow(0) == "Checked the example."));
+
+            window.KeyPress(Key.G, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.G, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            Assert.HasCount(3, surface.Blocks);
+            Assert.AreEqual((0, 0), surface.CursorPosition);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UserMessageIslandWrapsProseNarrowerAndKeepsInlineCodeSelectable() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        var window = Show(surface);
+        try
+        {
+            var prose = string.Join(' ', Enumerable.Repeat("a message that wraps", 75));
+            var text = $"{prose}\n```cs\nint answer = 42;\n```";
+            surface.SetBlocks(DocumentComposition.Transcript([new SessionMessage(true, text)]));
+            Pump();
+            var agentHeight = surface.Extent.Height;
+
+            surface.SetBlocks(DocumentComposition.Transcript([new SessionMessage(false, text)]));
+            Pump();
+            Assert.IsGreaterThan(agentHeight, surface.Extent.Height);
+            surface.Focus();
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UserIslandIsSixtyPixelsRightOfCopilotAndSixtyPixelsNarrower() => s_session.Dispatch(() =>
+    {
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Transcript([new SessionMessage(true, "Copilot.")]));
+        var copilot = DocumentSurface.BlockLayout(surface.Blocks.Single(), 800);
+        surface.SetBlocks(DocumentComposition.Transcript([new SessionMessage(false, "User.")]));
+        var user = DocumentSurface.BlockLayout(surface.Blocks.Single(), 800);
+
+        Assert.AreEqual(60, user.Left - copilot.Left);
+        Assert.AreEqual(60, copilot.Width - user.Width);
+        Assert.AreEqual(copilot.Left + copilot.Width, user.Left + user.Width);
+        return Task.CompletedTask;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public void ReviewHighlightPathsHandleGitQuotingAndAbsentSides()
+    {
+        var rows = DiffProjection.Parse("""
+            diff --git "a/a \303\251.cs" "b/a \303\251.cs"
+            --- /dev/null
+            +++ "b/a \303\251.cs"
+            @@ -0,0 +1 @@
+            +class C {}
+            """);
+        var block = DocumentComposition.Review(rows).Single();
+
+        Assert.IsNull(ReviewDiffPaths.SidePath(block, right: false));
+        Assert.AreEqual("a \u00e9.cs", ReviewDiffPaths.SidePath(block, right: true));
+        Assert.AreEqual("a \u00e9.cs", ReviewDiffPaths.DisplayPath(block));
+    }
+
+    [TestMethod]
+    [DataRow("diff --git a/odd b/path.png b/odd b/path.png\nBinary files differ", "odd b/path.png")]
+    [DataRow("diff --git a/before.cs b/after.cs\nrename from before.cs\nrename to after.cs", "after.cs")]
+    [DataRow("diff --git a/deleted.cs b/deleted.cs\n--- a/deleted.cs\n+++ /dev/null", "deleted.cs")]
+    public void ReviewBrowserNamesFilesWithoutTextHunks(string patch, string path)
+    {
+        var block = DocumentComposition.Review(DiffProjection.Parse(patch)).Single();
+        Assert.AreEqual(path, ReviewDiffPaths.DisplayPath(block));
+    }
+
+    [TestMethod]
+    public Task MarkdownRendersSelectableContentWithoutActivatingMarkup() => s_session.Dispatch(() =>
+    {
+        var body = MarkdownContent.Render("""
+            ## Build notes
+
+            Run **this** `command` &amp; check [logs](https://example.com/logs).
+
+            3. First
+               - Nested
+
+            - [x] Tested
+
+            > Quoted text
+
+            ```sh
+            echo '<script>'
+              indented
+            ```
+
+            | Name | State |
+            | --- | --- |
+            | Build | Passed |
+
+            <script>alert('example')</script>
+            ![Screenshot](https://example.com/image.png)
+            """);
+        var text = body.GetVisualDescendants().OfType<SelectableTextBlock>().ToArray();
+        var heading = text.Single(block => block.Inlines?.Text == "Build notes");
+        Assert.AreEqual(FontWeight.SemiBold, heading.FontWeight);
+        var paragraph = text.Single(block => block.Inlines?.Text?.StartsWith("Run this", StringComparison.Ordinal) == true);
+        Assert.AreEqual("Run this command & check logs (https://example.com/logs).", paragraph.Inlines!.Text);
+        paragraph.SelectionStart = 0;
+        paragraph.SelectionEnd = 8;
+        Assert.AreEqual("Run this", paragraph.SelectedText);
+        Assert.AreEqual("echo '<script>'\n  indented", text.Single(block => block.Classes.Contains("code")).Text);
+        var rendered = text.Select(block => block.Text ?? block.Inlines?.Text).ToArray();
+        CollectionAssert.IsSubsetOf(new[] { "3.", "Nested", "☑", "Tested", "Quoted text", "Passed" },
+            rendered, string.Join(" | ", rendered));
+        Assert.IsFalse(rendered.Any(line => line?.Contains("alert('example')", StringComparison.Ordinal) == true));
+        CollectionAssert.Contains(rendered, "Screenshot (https://example.com/image.png)");
+        Assert.IsFalse(body.GetVisualDescendants().OfType<Image>().Any());
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HighlightedMarkdownFencePreservesSelectableCode() => s_session.Dispatch(() =>
+    {
+        List<MarkdownCodeFence> fences = [];
+        var body = MarkdownContent.Render("""
+            ```csharp
+            string value = "<&>";
+
+            return value;
+            ```
+
+            ```unknown
+            leave plain
+            ```
+            """, fences: fences);
+        var window = new Window { Content = body };
+        window.Show();
+        try
+        {
+            Assert.HasCount(1, fences);
+            var fence = fences[0];
+            const string expected = "string value = \"<&>\";\n\nreturn value;";
+            Assert.AreEqual(expected, fence.Text.Text);
+            fence.Text.SelectionStart = 0;
+            fence.Text.SelectionEnd = 6;
+            fence.Apply(new Dictionary<int, List<SyntaxSpan>>
+            {
+                [0] = [new(0, 6, SyntaxKind.Type), new(15, 5, SyntaxKind.String)],
+                [2] = [new(0, 6, SyntaxKind.Keyword)],
+            });
+            Assert.AreEqual(expected, fence.Text.Inlines!.Text);
+            Assert.AreEqual("string", fence.Text.SelectedText);
+            var runs = fence.Text.Inlines.OfType<Avalonia.Controls.Documents.Run>().ToArray();
+            Assert.AreNotEqual(runs.Single(run => run.Text == "string").Foreground,
+                runs.Single(run => run.Text == "return").Foreground);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task MarkdownRendersCopilotTableInsideHtmlDisclosure() => s_session.Dispatch(() =>
+    {
+        var body = MarkdownContent.Render("""
+            <!-- ccr-overview-v2 -->
+
+            <details>
+            <summary><strong>What changed</strong></summary>
+
+            | File | Description |
+            | ---- | ----------- |
+            | `src/Test.cs` | Adds a test. |
+            </details>
+
+            <table><tr><th>Build</th><td><strong>Passed</strong></td></tr></table>
+            """.ReplaceLineEndings("\r\n"));
+        var disclosure = body.Children.OfType<Expander>().Single();
+        Assert.AreEqual("What changed", disclosure.Header);
+        Assert.IsFalse(disclosure.IsExpanded);
+        var table = TableGrid((StackPanel)disclosure.Content!);
+        Assert.AreEqual(2, table.RowDefinitions.Count);
+        Assert.AreEqual(2, table.ColumnDefinitions.Count);
+        var file = (Border)table.Children.Single(cell => Grid.GetRow(cell) == 1 && Grid.GetColumn(cell) == 0);
+        Assert.AreEqual("src/Test.cs", file.GetVisualDescendants().OfType<SelectableTextBlock>().Single().Inlines!.Text);
+
+        var htmlTable = TableGrid(body);
+        Assert.AreEqual(2, htmlTable.ColumnDefinitions.Count);
+        var result = htmlTable.GetVisualDescendants().OfType<SelectableTextBlock>()
+            .Single(block => block.Inlines?.Text == "Passed");
+        Assert.AreEqual(FontWeight.Bold, result.Inlines!.OfType<Avalonia.Controls.Documents.Span>().Single().FontWeight);
+
+        var window = new Window { Width = 600, Height = 400, Content = body };
+        window.Show();
+        try
+        {
+            disclosure.IsExpanded = true;
+            Pump();
+            Assert.IsTrue(disclosure.GetVisualDescendants().Contains(table));
+            Assert.IsGreaterThan(0, file.Bounds.Width);
+            Assert.IsGreaterThan(0, file.Bounds.Height);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        static Grid TableGrid(StackPanel panel) => (Grid)panel.Children.OfType<Border>()
+            .Single(border => border.Classes.Contains("markdown-table")).Child!;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task PullRequestOpensOnOverviewAndSearchKeepsItReachable(bool patchAvailable) => s_session.Dispatch<bool>(async () =>
+    {
+        var service = new ReviewService((_, program, args, _) => Task.FromResult((program, args) switch
+        {
+            ("gh", ["pr", "view", "42", "--repo", "github.com/org/main", "--json", ..]) => """
+                {
+                  "baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "baseRefName":"main","headRefName":"topic","state":"OPEN","body":"**Fixes** the build.",
+                  "labels":[{"name":"build"}],"reviewDecision":"APPROVED",
+                  "latestReviews":[{"author":{"login":"dev"},"state":"APPROVED","body":""}],
+                  "reviews":[{"author":{"login":"dev"},"state":"APPROVED","body":"Looks *good*.","submittedAt":"2026-12-15T01:00:00Z"}],
+                  "comments":[{"author":{"login":"author"},"body":"Please **review**.","createdAt":"2026-12-15T00:00:00Z"}],
+                  "statusCheckRollup":[
+                    {"name":"Build","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS"},
+                    {"context":"external-ci","state":"PENDING"}
+                  ]
+                }
+                """,
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => "",
+            ("gh", ["pr", "diff", "42", ..]) when patchAvailable => """
+                diff --git a/docs/logo.png b/docs/logo.png
+                Binary files differ
+                diff --git a/build/tool b/build/tool
+                old mode 100644
+                new mode 100755
+                diff --git a/src/app.txt b/src/app.txt
+                index 1111111..2222222 100644
+                --- a/src/app.txt
+                +++ b/src/app.txt
+                @@ -2 +2 @@
+                -old
+                +new
+                """,
+            ("gh", ["pr", "diff", "42", ..]) => throw new CommandException("GitHub patch unavailable."),
+            ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => "dev",
+            ("git", ["show", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:src/app.txt"]) =>
+                throw new CommandException("Not a local object."),
+            ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw",
+                "repos/org/main/contents/src/app.txt?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) => "one\nnew\nthree\n",
+            _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
+        }));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        try
+        {
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Fix the build", "author", false));
+            var browser = window.FindControl<ListBox>("ReviewFiles")!;
+            var search = window.FindControl<TextBox>("ReviewFileSearch")!;
+            var surface = window.FindControl<DocumentSurface>("Diff")!;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            Assert.AreEqual("Overview", ((ReviewBrowserItem)browser.SelectedItem!).Label);
+            Assert.AreEqual("Fix the build  #42", overview.FindControl<SelectableTextBlock>("TitleText")!.Inlines!.Text);
+            var timeline = overview.FindControl<StackPanel>("TimelineItems")!;
+            string[] TimelineText() => timeline.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Select(block => block.Text ?? block.Inlines?.Text ?? "").ToArray();
+            CollectionAssert.Contains(TimelineText(), "Fixes the build.");
+            var labels = overview.FindControl<WrapPanel>("LabelItems")!;
+            var sidebarSize = new Size(250, double.PositiveInfinity);
+            labels.Measure(sidebarSize);
+            labels.Arrange(new Rect(0, 0, sidebarSize.Width, labels.DesiredSize.Height));
+            var label = labels.Children.OfType<Border>().Single();
+            Assert.AreEqual("build", ((SelectableTextBlock)label.Child!).Text);
+            Assert.IsGreaterThan(0.0, label.Bounds.Width);
+            Assert.IsGreaterThan(0.0, label.Bounds.Height);
+            var reviewer = overview.FindControl<StackPanel>("ReviewerItems")!.Children.OfType<Grid>().Single();
+            Assert.AreEqual("dev", reviewer.Children.OfType<SelectableTextBlock>().Single().Text);
+            Assert.AreEqual("Approved", ToolTip.GetTip(reviewer.Children.OfType<TextBlock>().Single(block => block is not SelectableTextBlock)));
+            var shown = string.Join('\n', TimelineText());
+            StringAssert.Contains(shown, "CI / Build · success");
+            StringAssert.Contains(shown, "external-ci · pending");
+            CollectionAssert.IsSubsetOf(new[] { "Please review.", "Looks good." }, TimelineText());
+            Assert.IsTrue(overview.IsVisible);
+
+            if (!patchAvailable)
+            {
+                CollectionAssert.AreEqual(new[] { "Overview" }, Labels());
+                Assert.AreEqual("Couldn't load changed files.", window.FindControl<TextBlock>("ReviewFilesHint")!.Text);
+                Assert.AreEqual("GitHub patch unavailable.", window.FindControl<TextBlock>("Status")!.Text);
+                Assert.IsTrue(overview.IsVisible);
+                return true;
+            }
+
+            CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src", "app.txt" }, Labels());
+            CollectionAssert.AreEqual(new[] { "", "", "M", "", "M", "", "M" },
+                browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Marker).ToArray());
+            CollectionAssert.AreEqual(new[] { false, true, false, true, false, true, false },
+                browser.Items.Cast<ReviewBrowserItem>().Select(item => item.IsDirectory).ToArray());
+            Open(5);
+            CollectionAssert.AreEqual(new[] { "Overview", "build", "tool", "docs", "logo.png", "src" }, Labels());
+            Assert.AreEqual("src", ((ReviewBrowserItem)browser.SelectedItem!).Path);
+            Open(5);
+            Open(6);
+            var file = (DiffBlock)surface.Blocks.Single();
+            Assert.IsTrue(file.IsWholeFile);
+            CollectionAssert.AreEqual(new (string, int?, string, int?)[] { ("one", 1, "one", 1), ("old", 2, "new", 2), ("three", 3, "three", 3) },
+                file.Lines.Select(line => (line.Left, line.LeftNumber, line.Right, line.RightNumber)).ToArray());
+            var viewBar = window.FindControl<StackPanel>("DiffViewBar")!;
+            Assert.IsTrue(viewBar.IsVisible);
+            Toggle("InlineToggle");
+            Assert.IsTrue(file.IsInline);
+            Assert.AreSame(file, surface.Blocks.Single());
+            CollectionAssert.AreEqual(new (int?, int?)[] { (1, 1), (2, null), (null, 2), (3, 3) },
+                file.Lines.Select(line => (line.LeftNumber, line.RightNumber)).ToArray());
+            Toggle("WhitespaceToggle");
+            Assert.IsTrue(surface.ShowWhitespace);
+            Toggle("InlineToggle");
+            Assert.IsFalse(file.IsInline);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.IsShown(ReviewWindow.Panes.Files), "A shown pull request gives the file list its pane.");
+            search.Text = "DOCS/";
+            Pump();
+            CollectionAssert.AreEqual(new[] { "Overview", "docs", "logo.png" }, Labels());
+            Open(2);
+            Assert.AreEqual("docs/logo.png", surface.Blocks.Single().Title);
+            Assert.AreEqual("Binary file changed.", surface.Blocks.Single().GetRow(0));
+
+            search.Text = "no match";
+            Pump();
+            CollectionAssert.AreEqual(new[] { "Overview" }, Labels());
+            Assert.IsInstanceOfType<DiffBlock>(surface.Blocks.Single());
+            Open(0);
+            Assert.IsTrue(overview.IsVisible);
+            Assert.IsFalse(window.FindControl<ScrollViewer>("DiffScroll")!.IsVisible);
+            Assert.IsFalse(viewBar.IsVisible);
+            return true;
+
+            void Toggle(string name)
+            {
+                var toggle = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>(name)!;
+                toggle.IsChecked = !toggle.IsChecked;
+                toggle.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            }
+
+            string[] Labels() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Label).ToArray();
+            void Open(int index)
+            {
+                browser.SelectedIndex = index;
+                browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string path, string old, string @new) =>
+            $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[
+                   {"oid":"{{Sha('1')}}","messageHeadline":"One"},
+                   {"oid":"{{Sha('2')}}","messageHeadline":"Two"},
+                   {"oid":"{{Sha('3')}}","messageHeadline":"Three"}],
+                 "reviews":[
+                   {"author":{"login":"viewer"},"state":"COMMENTED","submittedAt":"2026-12-15T01:00:00Z","commit":{"oid":"{{Sha('1')}}"} },
+                   {"author":{"login":"other"},"state":"APPROVED","submittedAt":"2026-12-15T03:00:00Z","commit":{"oid":"{{Sha('3')}}"} },
+                   {"author":{"login":"VIEWER"},"state":"CHANGES_REQUESTED","submittedAt":"2026-12-15T02:00:00Z","commit":{"oid":"{{Sha('2')}}"} }]}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("viewer\n"),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(Patch("app.txt", "zero", "three")),
+            ("gh", ["api", "--hostname", "github.com", var tree]) when tree.StartsWith("repos/org/main/git/trees/", StringComparison.Ordinal) =>
+                Task.FromResult("""{"tree":[{"path":"app.txt","type":"blob"},{"path":"other.txt","type":"blob"},{"path":"readme.md","type":"blob"}],"truncated":true}"""),
+            ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var url]) =>
+                Task.FromResult(url[(url.LastIndexOf('/') + 1)..] switch
+                {
+                    var range when range == $"{Sha('a')}...{Sha('1')}" => Patch("app.txt", "zero", "one"),
+                    var range when range == $"{Sha('1')}...{Sha('3')}" => Patch("app.txt", "one", "three"),
+                    var range when range == $"{Sha('2')}...{Sha('3')}" =>
+                        Patch("app.txt", "two", "three") + Patch("other.txt", "x", "y"),
+                    var range => throw new AssertFailedException($"Unexpected range {range}"),
+                }),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
+                .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
+            var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+            Assert.IsTrue(window.FindControl<Border>("IterationBar")!.IsVisible);
+            CollectionAssert.AreEqual(new[] { "1", "2", "3" }, buttons.Select(button => button.Content).ToArray());
+            Assert.IsTrue(all.IsChecked);
+
+            var whole = App();
+            await Click(buttons[0], () => App() is { } item && item != whole);
+            var first = App();
+            await Click(buttons[2], () => Files().Contains("other.txt"));
+            Assert.IsFalse(all.IsChecked);
+            Assert.IsTrue(buttons[0].IsChecked == true && buttons[1].IsChecked != true && buttons[2].IsChecked == true);
+            var app = App()!;
+            Assert.AreNotSame(first, app);
+            CollectionAssert.AreEqual(new[] { "app.txt · iteration 1", "app.txt · iteration 3" },
+                app.Blocks.Select(block => block.Title).ToArray());
+            CollectionAssert.AreEqual(new[] { "one", "three" },
+                app.Blocks.Select(block => block.Lines.First(line => line.RightKind == DiffKind.Added).Right).ToArray());
+
+            browser.SelectedItem = app;
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            CollectionAssert.AreEqual(app.Blocks.ToArray(), window.FindControl<DocumentSurface>("Diff")!.Blocks.ToArray());
+
+            var hint = window.FindControl<TextBlock>("ReviewFilesHint")!;
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!,
+                () => hint.Text?.Contains("truncated", StringComparison.Ordinal) == true);
+            CollectionAssert.AreEqual(new[] { "M", "M", "" }, browser.Items.Cast<ReviewBrowserItem>()
+                .Where(item => !item.IsOverview).Select(item => item.Marker).ToArray());
+            Assert.AreSame(app, browser.SelectedItem);
+
+            await Click(buttons[1], () => all.IsChecked == true);
+            CollectionAssert.AreEqual(new[] { "Overview", "app.txt", "other.txt", "readme.md" }, Files());
+            CollectionAssert.AreEqual(new[] { "M", "", "" }, browser.Items.Cast<ReviewBrowserItem>()
+                .Where(item => !item.IsOverview).Select(item => item.Marker).ToArray());
+            Assert.AreSame(whole, App());
+
+            var since = window.FindControl<Button>("SinceReviewButton")!;
+            Assert.IsTrue(since.IsEnabled);
+            since.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "three" && line.Left == "two")) == true);
+            Assert.IsFalse(buttons[0].IsChecked);
+            Assert.IsFalse(buttons[1].IsChecked);
+            Assert.IsTrue(buttons[2].IsChecked);
+
+            await Click(all, () => ReferenceEquals(whole, App()));
+            await Click(buttons[2], () => Files().Contains("other.txt"));
+            window.UpdateLayout();
+            var point = buttons[1].TranslatePoint(new Point(buttons[1].Bounds.Width / 2, buttons[1].Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseUp(point, MouseButton.Left, RawInputModifiers.Shift);
+            await WaitFor(() => buttons[1].IsChecked == true && buttons[2].IsChecked == true
+                && App()?.Blocks.Any(block => block.Lines.Any(line => line.Left == "one")) == true);
+            Assert.IsFalse(buttons[0].IsChecked);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        ReviewBrowserItem? App() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == "app.txt");
+
+        string[] Files() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Path.Length == 0 ? item.Label : item.Path).ToArray();
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ViewedFilesAndNewIterationsPersistAcrossVisits() => s_session.Dispatch<bool>(async () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string path, string old, string @new, int line = 1) =>
+            $"diff --git a/{path} b/{path}\nindex {old}..{@new} 100644\n--- a/{path}\n+++ b/{path}\n@@ -{line} +{line} @@\n-{old}\n+{@new}\n";
+        var head = '2';
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[{{string.Join(',', Enumerable.Range('1', head - '0')
+                    .Select(c => $$"""{"oid":"{{Sha((char)c)}}","messageHeadline":"Commit {{(char)c}}"}"""))}}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(
+                Patch("app.txt", "zero", head == '2' ? "two" : "three") + Patch("src/b.txt", "x", "y", head == '2' ? 1 : 7)),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        var count = window.FindControl<TextBlock>("ViewedCount")!;
+        try
+        {
+            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await WaitFor(() => count.Text == "✓ 0/2");
+            Press(Row("app.txt"));
+            Assert.AreEqual("✓ 1/2", count.Text);
+            Assert.IsTrue(Row("app.txt").IsViewed);
+            Assert.IsFalse(Row("src").IsViewed);
+            Press(Row("src"));
+            Assert.AreEqual("✓ 2/2", count.Text);
+            Assert.IsTrue(Row("src").IsViewed, "A folder shows viewed once every changed file in it is.");
+            Assert.AreEqual("Marked 1 file in src viewed.", window.FindControl<TextBlock>("Status")!.Text);
+            Assert.IsFalse(window.FindControl<StackPanel>("IterationButtons")!.Children
+                .Any(button => button.Classes.Contains("newIteration")), "A first visit has nothing new.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        head = '3';
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        browser = window.FindControl<ListBox>("ReviewFiles")!;
+        count = window.FindControl<TextBlock>("ViewedCount")!;
+        try
+        {
+            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await WaitFor(() => count.Text == "✓ 1/2");
+            Assert.IsFalse(Row("app.txt").IsViewed, "A file whose change differs since it was viewed needs another look.");
+            Assert.IsTrue(Row("b.txt").IsViewed, "Lines shifting above an unchanged hunk keep its file viewed.");
+            var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children;
+            CollectionAssert.AreEqual(new[] { false, false, true },
+                buttons.Select(button => button.Classes.Contains("newIteration")).ToArray());
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "1 new iteration since your last visit");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        ReviewBrowserItem Row(string label) => browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Label == label);
+
+        void Press(ReviewBrowserItem row)
+        {
+            browser.SelectedItem = row;
+            KeyInput.Send(browser, "\\rm");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+            [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var cachePath = Path.ChangeExtension(database, ".cache.db");
+        using (var cache = new MetadataCacheStore(cachePath))
+        {
+            cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/docs",
+                [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [], HasCheckout: false),
+                DateTimeOffset.UtcNow.AddHours(-3));
+            cache.SaveDetails("github.com/org/docs", [new(3, "Old fix", "monalisa", false, "MERGED")], []);
+        }
+
+        var online = false;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) when online => Task.FromResult("""[{"number":6,"title":"Fresh guide","author":{"login":"hubot"},"isDraft":false}]"""),
+            ("gh", ["issue", "list", ..]) when online => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "3", ..]) when online => Task.FromResult(
+                """{"number":3,"title":"Old fix, renamed","author":{"login":"monalisa"},"isDraft":false,"state":"MERGED"}"""),
+            _ => Task.FromException<string>(new CommandException("offline")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var requests = window.FindControl<ListBox>("ItemTabs")!;
+        var status = window.FindControl<TextBlock>("Status")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => status.Text?.StartsWith("Couldn't refresh", StringComparison.Ordinal) == true
+                && requests.Items.OfType<PullRequest>().First().Title == "Old fix");
+            CollectionAssert.AreEqual(new[] { "Old fix" },
+                requests.Items.OfType<PullRequest>().Select(request => request.Title).ToArray(),
+                "Only saved items belong in the sidebar, even when discovery results are cached.");
+            StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
+            StringAssert.Contains(status.Text, "offline. Showing the lists from 3 hours ago.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        online = true;
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        requests = window.FindControl<ListBox>("ItemTabs")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix, renamed"
+                && window.FindControl<TextBlock>("Status")!.Text?.StartsWith("1 open pull request", StringComparison.Ordinal) == true);
+            Assert.AreEqual(1, requests.Items.OfType<PullRequest>().Count());
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using var refreshed = new MetadataCacheStore(cachePath);
+        Assert.AreEqual("Fresh guide", refreshed.Load(null, "github.com/org/docs")!.Workspace.PullRequests.Single().Title);
+        Assert.AreEqual("Old fix, renamed", refreshed.LoadPullRequestDetails("github.com/org/docs", [3, 4])[3].Title);
+        return true;
+    }, TestContext.CancellationToken);
+
+    private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
+    {
+        button.IsChecked = button.IsChecked != true;
+        button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        for (var wait = 0; !done(); wait++)
+        {
+            Assert.IsLessThan(500, wait, "Timed out waiting for the iteration selection.");
+            await Task.Delay(10);
+        }
+    }
+
+    [TestMethod]
+    public Task SettingsReadAndWriteTheWorkspaceCatalog() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-checkout");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var seed = WorkspaceCatalog.Empty;
+        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: checkout));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var mainId = Guid.NewGuid();
+        var docsId = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(mainId, "Main", [WorkspaceItem.ForRepository(main.Id)]))
+            .AddWorkspace(new WorkspaceRecord(docsId, "Docs", [WorkspaceItem.ForRepository(docs.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.Items.OfType<WorkspaceEntry>().FirstOrDefault()?.Repository?.Slug == "github.com/org/main");
+            Assert.AreEqual("github.com/org/main", Saved().FindRepository(main.Id)?.Slug);
+            await WaitFor(() => rail.IsEnabled);
+            Assert.AreEqual(2, rail.ItemCount);
+            Assert.AreEqual("github.com/org/main", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/docs · no local checkout");
+            Assert.AreEqual("GITHUB", window.FindControl<TextBlock>("RemoteBadge")!.Text,
+                "A repository without a checkout is listed from GitHub.");
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
+
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            settings.SelectedIndex = 1;
+            window.FindControl<TextBox>("WorkspaceName")!.Text = "Documentation";
+            window.FindControl<Button>("RenameWorkspaceButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("SettingsStatus")!.Text == "Renamed workspace to Documentation.");
+            Assert.AreEqual("Documentation", Saved().Workspaces.Single(workspace => workspace.Id == docsId).Name);
+
+            settings.SelectedIndex = 1;
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => rail.ItemCount == 1);
+            Assert.AreEqual(mainId, Saved().Workspaces.Single().Id);
+            Assert.AreEqual(2, Saved().Repositories.Length, "Removing a workspace keeps its repositories in the catalog.");
+
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        WorkspaceCatalog Saved()
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            return store.Load();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SecondCheckoutOfARemoteJoinsItsRepository() => s_session.Dispatch<bool>(async () =>
+    {
+        var first = Path.Combine(Path.GetTempPath(), "catalog-first");
+        var second = Path.Combine(Path.GetTempPath(), "catalog-second");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        var legacy = Path.Combine(Path.GetTempPath(), "catalog-legacy");
+        (seed, var local) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: legacy));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Legacy tree", [WorkspaceItem.ForRepository(local.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(second, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            await WaitFor(() => rail.IsEnabled && repositories.Items.OfType<RepositoryEntry>().FirstOrDefault()?.Repository.OtherCheckouts.Length == 1);
+            Assert.AreEqual(2, rail.ItemCount, "The checkout opens the workspace that has its repository.");
+            var shown = (WorkspaceEntry)rail.SelectedItem!;
+            Assert.AreEqual("Main", shown.Name);
+            Assert.AreEqual(Path.GetFullPath(first), shown.Directory);
+            var entry = repositories.Items.OfType<RepositoryEntry>().First();
+            CollectionAssert.AreEqual(new[] { Path.GetFullPath(second) }, entry.Repository.OtherCheckouts);
+            StringAssert.EndsWith(entry.Checkout, "· 1 more checkout");
+
+            var menu = window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry).OfType<MenuItem>().ToArray();
+            CollectionAssert.AreEqual(new[] { "Review from", "Forget checkout", "Add to workspace" },
+                menu.Select(item => (string)item.Header!).ToArray());
+            CollectionAssert.AreEqual(new[] { "catalog-second" }, menu[0].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+            CollectionAssert.AreEqual(new[] { "catalog-first", "catalog-second" },
+                menu[1].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+            await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(second), primary: true);
+            Assert.AreEqual(Path.GetFullPath(second), ((WorkspaceEntry)rail.SelectedItem!).Directory);
+            await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(first), primary: false);
+            Assert.IsEmpty(repositories.Items.OfType<RepositoryEntry>().First().Repository.OtherCheckouts);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.IsEnabled && rail.SelectedItem is not null);
+            Assert.AreEqual("Legacy tree", ((WorkspaceEntry)rail.SelectedItem!).Name,
+                "A checkout an earlier build saved as local-only still opens its workspace.");
+            Assert.AreEqual(2, rail.ItemCount);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RepositoriesAreManagedIndependentlyOfWorkspaces() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Path.Combine(Path.GetTempPath(), "catalog-repos");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", Path.Combine(root, "main")));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var docsWorkspace = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]))
+            .AddWorkspace(new WorkspaceRecord(docsWorkspace, "Docs",
+                [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 7)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        // Each checkout's folder name says which remote it reviews: main, main-moved, docs, or other.
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) =>
+                Task.FromResult($"https://github.com/org/{Path.GetFileName(directory).Replace("-moved", "")}.git\n"),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            await WaitFor(() => rail.ItemCount == 2 && rail.IsEnabled);
+            Assert.AreEqual(2, repositories.ItemCount);
+
+            await window.AddRepositoryAsync(Path.Combine(root, "docs"));
+            Assert.AreEqual(2, Saved().Repositories.Length, "A checkout of a remote-only repository fills in its path.");
+            Assert.AreEqual(Path.Combine(root, "docs"), Saved().FindRepository(docs.Id)!.LocalPath);
+
+            var wrong = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => window.LocateRepositoryAsync(main.Id, Path.Combine(root, "other")));
+            StringAssert.Contains(wrong.Message, "github.com/org/other, not github.com/org/main");
+            await window.LocateRepositoryAsync(main.Id, Path.Combine(root, "main-moved"));
+            Assert.AreEqual(Path.Combine(root, "main-moved"), Saved().FindRepository(main.Id)!.LocalPath);
+
+            repositories.SelectedItem = repositories.Items.OfType<RepositoryEntry>().Single(entry => entry.Id == docs.Id);
+            var remove = window.FindControl<Button>("RemoveRepositoryButton")!;
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.AreEqual("Confirm remove", remove.Content);
+            Assert.AreEqual(2, Saved().Repositories.Length, "Removing a repository in use asks first.");
+            var docsEntry = repositories.SelectedItem;
+            repositories.SelectedIndex = 0;
+            Assert.AreEqual("Remove", remove.Content, "Selecting another repository cancels the confirmation.");
+            Assert.AreEqual("", window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            repositories.SelectedItem = docsEntry;
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            remove.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => repositories.ItemCount == 1 && rail.IsEnabled);
+            Assert.AreEqual("Remove", remove.Content);
+            Assert.IsEmpty(Saved().Workspaces.Single(workspace => workspace.Id == docsWorkspace).Items);
+            Assert.AreEqual("No repositories", rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == docsWorkspace).Detail);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        WorkspaceCatalog Saved()
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            return store.Load();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TabsCanOpenAndReorderItemsAcrossRepositories() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-groups");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both", [
+            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id),
+            WorkspaceItem.ForPullRequest(main.Id, 1), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["worktree", ..]) => Task.FromResult(""),
+            ("gh", ["pr", "list", "--repo", "github.com/org/main", ..]) =>
+                Task.FromResult("""[{"number":1,"title":"Main one","author":{"login":"a"},"isDraft":false}]"""),
+            ("gh", ["pr", "list", "--repo", "github.com/org/docs", ..]) =>
+                Task.FromResult("""
+                    [{"number":8,"title":"Docs pinned","author":{"login":"b"},"isDraft":false},
+                     {"number":9,"title":"Docs open","author":{"login":"c"},"isDraft":false}]
+                    """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "9", ..]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "8", "--repo", "github.com/org/docs", "--json", ..]) => Task.FromResult("""
+                {"baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                 "baseRefName":"main","headRefName":"topic","state":"OPEN","body":""}
+                """),
+            ("gh", ["pr", "diff", "8", "--repo", "github.com/org/docs", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(pr => pr.Title == "Docs pinned"));
+            Assert.AreEqual(2, requests.ItemCount);
+            Assert.AreEqual("1,8", Order());
+            Assert.IsTrue(requests.Items.OfType<PullRequest>().Single(request => request.Number == 8).IsPinned,
+                "Pins match the repository they were made in.");
+            await WaitFor(() => requests.ContainerFromIndex(0) is not null);
+            requests.SelectedIndex = 0;
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
+            Assert.AreEqual(8, (requests.SelectedItem as PullRequest)?.Number);
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
+            var itemMenu = window.FindControl<Button>("ItemMenuButton")!;
+            await WaitFor(() => itemMenu.IsVisible);
+            Assert.AreEqual("github.com/org/docs", window.FindControl<ReviewOverviewView>("ReviewOverview")!
+                .FindControl<SelectableTextBlock>("RepositoryText")!.Text, "The pull request opens against its own repository.");
+
+            var available = new PullRequest(9, "Docs open", "c", false) { Repository = "github.com/org/docs" };
+            var nine = window.DescribeItem(available)!;
+            Assert.AreEqual(docs.Id, nine.Repository);
+            await window.TogglePinnedAsync(available);
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(docs.Id, saved.Load().Workspaces.Single().Items[^1].RepositoryId);
+
+            requests.SelectedItem = requests.Items.OfType<PullRequest>().Single(request => request.Number == 9);
+            KeyInput.Send(requests, ",K");
+            await WaitFor(() => Order() == "1,9,8");
+            Assert.AreEqual(9, (requests.SelectedItem as PullRequest)?.Number, "The moved item stays selected.");
+            KeyInput.Send(requests, ",K");
+            await WaitFor(() => Order() == "9,1,8");
+
+            Point Center(int index)
+            {
+                var row = requests.ContainerFromIndex(index)!;
+                return row.TranslatePoint(new Point(20, row.Bounds.Height / 4), window)!.Value;
+            }
+
+            var from = Center(0);
+            var to = Center(2);
+            window.MouseDown(from, MouseButton.Left);
+            window.MouseMove(from + new Point(0, -8), RawInputModifiers.LeftMouseButton);
+            window.MouseMove(to, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(to, MouseButton.Left);
+            await WaitFor(() => Order() == "1,9,8");
+            using var reordered = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new int?[] { null, null, 1, 9, 8 },
+                reordered.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+
+            string Order() => string.Join(',', requests.Items.OfType<PullRequest>().Select(request => request.Number));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task OnlyWorkspaceItemsAppearAsTabsInWorkspaceOrder() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspaceId = Guid.NewGuid();
+        seed = seed.AddWorkspace(new WorkspaceRecord(workspaceId, "Main", [
+            WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5), WorkspaceItem.ForIssue(main.Id, 4)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"One","author":{"login":"a"},"isDraft":false},
+                 {"number":2,"title":"Two","author":{"login":"b"},"isDraft":false}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""
+                [{"number":3,"title":"Three","author":{"login":"c"},"labels":[]},
+                 {"number":4,"title":"Four","author":{"login":"d"},"labels":[]}]
+                """),
+            ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
+                """{"number":5,"title":"Old fix","author":{"login":"e"},"isDraft":false,"state":"MERGED"}"""),
+            ("gh", ["pr", "view", "1" or "2", ..]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().FirstOrDefault()?.Title == "Old fix"
+                && requests.Items.OfType<Issue>().Any(issue => issue.Number == 4));
+            Assert.AreEqual(2, requests.ItemCount);
+            CollectionAssert.AreEqual(new[] { 5 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+            StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
+            CollectionAssert.AreEqual(new[] { 4 }, requests.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
+
+            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false) { Repository = "github.com/org/main" });
+            CollectionAssert.AreEqual(new[] { 5, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+            Assert.AreEqual("Pinned pull request #2 to Main.", window.FindControl<TextBlock>("Status")!.Text);
+
+            await window.TogglePinnedAsync(requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 5));
+            CollectionAssert.AreEqual(new[] { 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
+
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                CollectionAssert.AreEqual(new int?[] { null, 4, 2 },
+                    store.Load().Workspaces.Single().Items.Select(item => item.Number).ToArray());
+            }
+
+            Assert.IsInstanceOfType<Issue>(requests.Items[0]);
+            Assert.IsInstanceOfType<PullRequest>(requests.Items[1]);
+            requests.SelectedIndex = 0;
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.J, Source = requests });
+            Assert.AreEqual(2, ((PullRequest)requests.SelectedItem!).Number);
+            await WaitFor(() => requests.ContainerFromIndex(1) is not null);
+            var row = requests.ContainerFromIndex(1)!.GetVisualDescendants().OfType<Control>()
+                .First(control => control.ContextMenu is not null);
+            row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
+            CollectionAssert.AreEqual(new[] { "Unpin from workspace", "Add to workspace" },
+                row.ContextMenu!.Items.OfType<MenuItem>().Select(item => item.Header).ToArray(),
+                "Right-clicking a row builds its menu from the row's item.");
+            row.ContextMenu.Close();
+
+            var one = window.DescribeItem(new PullRequest(1, "One", "a", false) { Repository = "github.com/org/main" })!;
+            var menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
+            CollectionAssert.AreEqual(new[] { "Pin to workspace", "Add to workspace" }, menu.Select(item => item.Header).ToArray());
+            CollectionAssert.AreEqual(new[] { "New workspace from this item…" },
+                menu[1].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await window.CreateWorkspaceAsync(null);
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
+            var created = ((WorkspaceEntry)rail.SelectedItem!).Id;
+            rail.SelectedIndex = 0;
+            await WaitFor(() => requests.ItemCount == 2);
+
+            await window.SetWorkspaceItemAsync(created, one, include: true);
+            Assert.AreEqual("Added pull request #1 to New workspace.", window.FindControl<TextBlock>("Status")!.Text);
+            menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
+            Assert.AreEqual("Also in New workspace", menu[^1].Header);
+            Assert.IsTrue(menu[1].Items.OfType<MenuItem>().First().IsChecked);
+
+            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", []) { Repository = "github.com/org/main" }));
+            Assert.AreEqual("Three", ((WorkspaceEntry)rail.SelectedItem!).Name);
+
+            await window.CreateWorkspaceAsync(null);
+            var empty = ((WorkspaceEntry)rail.SelectedItem!).Id;
+            var repository = window.DescribeItem(window.FindControl<ListBox>("RepositoryList")!.Items.OfType<RepositoryEntry>().Single())!;
+            await window.SetWorkspaceItemAsync(empty, repository, include: true);
+            Assert.AreEqual(0, requests.ItemCount);
+            await window.SetWorkspaceItemAsync(empty, repository, include: false);
+            await WaitFor(() => window.FindControl<TextBlock>("ItemTabsHint")!.Text?.Contains("Use Add items") == true);
+            Assert.AreEqual(0, requests.ItemCount, "Removing the shown workspace's checkout stops listing its pull requests.");
+
+            using var saved = new WorkspaceCatalogStore(database);
+            var workspaces = saved.Load().Workspaces;
+            CollectionAssert.AreEqual(new[] { "Main", "New workspace", "Three", "New workspace 2" }, workspaces.Select(w => w.Name).ToArray());
+            CollectionAssert.AreEqual(new[] { WorkspaceItemKind.Repository, WorkspaceItemKind.PullRequest },
+                workspaces[1].Items.Select(item => item.Kind).ToArray(), "Adding a pull request brings its repository along.");
+            CollectionAssert.AreEqual(new int?[] { null, 3 }, workspaces[2].Items.Select(item => item.Number).ToArray());
+
+            Point RailPoint(int index, double fraction)
+            {
+                var badge = rail.ContainerFromIndex(index)!;
+                return badge.TranslatePoint(new Point(20, badge.Bounds.Height * fraction), window)!.Value;
+            }
+
+            window.UpdateLayout();
+            var active = ((WorkspaceEntry)rail.SelectedItem!).Name;
+            var dragged = RailPoint(2, 0.5);
+            window.MouseDown(dragged, MouseButton.Left);
+            window.MouseMove(dragged + new Point(0, -8), RawInputModifiers.LeftMouseButton);
+            window.MouseMove(RailPoint(0, 0.25), RawInputModifiers.LeftMouseButton);
+            window.MouseUp(RailPoint(0, 0.25), MouseButton.Left);
+            await WaitFor(() => ((WorkspaceEntry)rail.Items[0]!).Name == "Three");
+            Assert.AreEqual(active, ((WorkspaceEntry)rail.SelectedItem!).Name, "Dragging a workspace doesn't switch to it.");
+            using var moved = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new[] { "Three", "Main", "New workspace", "New workspace 2" },
+                moved.Load().Workspaces.Select(w => w.Name).ToArray(), "Dragging a workspace in the rail saves its new position.");
+
+            window.UpdateLayout();
+            window.MouseDown(RailPoint(1, 0.5), MouseButton.Left);
+            window.MouseUp(RailPoint(1, 0.5), MouseButton.Left);
+            Assert.AreEqual("Main", ((WorkspaceEntry)rail.SelectedItem!).Name, "Clicking a workspace still switches to it.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SessionsLinkToThePullRequestsOnTheirBranch() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "catalog-links");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var state = Directory.CreateTempSubdirectory("session-links-").FullName;
+        foreach (var (id, branch, repository) in new[]
+            { ("topic", "topic", "org/main"), ("fork", "fork-fix", "org/main"), ("other", "main", "org/main") })
+        {
+            Directory.CreateDirectory(Path.Combine(state, id));
+            File.WriteAllText(Path.Combine(state, id, "workspace.yaml"),
+                $"id: {id}\ncwd: {checkout}\nbranch: {branch}\nrepository: {repository}\nname: Session {id}\n");
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"Topic","author":{"login":"a"},"isDraft":false,"headRefName":"topic","isCrossRepository":false},
+                 {"number":2,"title":"Fork","author":{"login":"b"},"isDraft":false,"headRefName":"fork-fix",
+                  "isCrossRepository":true,"headRepositoryOwner":{"login":"b"}}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Links",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
+                    WorkspaceItem.ForPullRequest(repository.Id, 2), WorkspaceItem.ForSession("topic", repository.Id),
+                    WorkspaceItem.ForSession("other", repository.Id)])));
+        }
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: new SessionCatalog(state, _ => false));
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var sessions = requests;
+            await WaitFor(() => sessions.Items.OfType<CopilotSession>().Count() == 2
+                && requests.Items.OfType<PullRequest>().Any(pr => pr.Number == 1 && pr.SessionCount == 1));
+            var topic = requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1);
+            Assert.AreEqual(1, topic.SessionCount);
+            Assert.AreEqual(0, requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2).SessionCount,
+                "A fork's branch isn't the upstream branch of the same name.");
+            var linked = sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "topic");
+            Assert.AreEqual(1, linked.PullRequest);
+            StringAssert.StartsWith(linked.Detail, "#1 · topic");
+            Assert.IsNull(sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "other").PullRequest);
+
+            var sessionMenu = window.BuildItemMenu(window.DescribeItem(linked)!, pinnable: true, linked);
+            Assert.AreEqual("Open pull request #1", ((MenuItem)sessionMenu[0]).Header);
+            var requestMenu = window.BuildItemMenu(window.DescribeItem(topic)!, pinnable: true, topic);
+            Assert.AreEqual("Open session: Session topic", ((MenuItem)requestMenu[0]).Header);
+            Assert.IsInstanceOfType<Separator>(requestMenu[1]);
+
+            ((MenuItem)requestMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");
+            Assert.AreEqual("topic", ((CopilotSession)sessions.SelectedItem!).Id);
+            ((MenuItem)sessionMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            Assert.AreEqual("#1 Topic", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            Assert.AreEqual(1, ((PullRequest)requests.SelectedItem!).Number);
+        }
+        finally
+        {
+            window.Close();
+            Directory.Delete(state, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RailCreatesWorkspaceAndPickerAddsPullRequestWithLocalIssueLinks() => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        const string issueUrl = "https://github.com/org/docs/issues/7";
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", "--repo", slug, ..]) => Task.FromResult("""
+                [{"number":2,"title":"Fix rendering","author":{"login":"dev"}},
+                 {"number":4,"title":"Unrelated","author":{"login":"dev"}}]
+                """),
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult(
+                $$"""{"closingIssuesReferences":[{"url":"{{issueUrl}}"},{"url":"{{issueUrl}}"}]}"""),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}","state":"OPEN",
+                 "body":"See [Rendering bug]({{issueUrl}}).","closingIssuesReferences":[{"url":"{{issueUrl}}"}]}
+                """),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            ("gh", ["issue", "view", "7", "--repo", "github.com/org/docs", ..]) => Task.FromResult("""
+                {"number":7,"title":"Rendering bug","author":{"login":"reporter"},"state":"OPEN",
+                 "labels":[{"name":"bug"}], "assignees":[{"login":"dev"}], "milestone":{"title":"v2"},
+                 "body":"**Steps to reproduce**","comments":[{"author":{"login":"dev"},"body":"Confirmed",
+                    "authorAssociation":"MEMBER","includesCreatedEdit":true},
+                   {"author":{"login":"hidden"},"body":"Hidden comment","isMinimized":true}]}
+                """),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            var create = window.FindControl<Button>("CreateWorkspaceButton")!;
+            await WaitFor(() => create.IsEnabled);
+            create.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            StringAssert.Contains(window.FindControl<TextBlock>("ItemTabsHint")!.Text, "Use Add items");
+            using (var store = new WorkspaceCatalogStore(database))
+                Assert.IsEmpty(store.Load().Workspaces.Single().Items, "The rail creates an empty workspace before showing discovery.");
+            var kind = FindPickerControl<ListBox>(picker, "PickerKind");
+            Assert.AreEqual("Repositories", kind.SelectedItem);
+            var repoRows = FindPickerControl<ListBox>(picker, "PickerItems");
+            await WaitFor(() => repoRows.ItemCount == 1);
+            var addRepository = FindPickerControl<Button>(picker, "PickerAdd");
+            addRepository.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !addRepository.IsEnabled && picker.GetVisualDescendants().OfType<Button>()
+                .Any(button => Equals(button.Content, "Done") && button.IsEnabled));
+            Assert.AreEqual("Already added", addRepository.Content);
+            await ClosePicker(picker);
+
+            picker = await ReopenPicker();
+            kind = FindPickerControl<ListBox>(picker, "PickerKind");
+            Assert.AreEqual("Issues", kind.SelectedItem, "A workspace with a repository starts on issues.");
+            kind.SelectedItem = "Pull requests";
+            var rows = picker.GetVisualDescendants().OfType<ListBox>().Single(control => control.Name == "PickerItems");
+            await WaitFor(() => rows.ItemCount == 2);
+            rows.SelectedIndex = 0;
+            var add = picker.GetVisualDescendants().OfType<Button>().Single(control => control.Name == "PickerAdd");
+            Assert.IsTrue(add.IsEnabled, "An unadded pull request can be added when selected.");
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await ClosePicker(picker);
+
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var items = saved.Workspaces.Single().Items;
+                CollectionAssert.AreEqual(new int?[] { null, 2, null, 7 }, items.Select(item => item.Number).ToArray());
+                Assert.AreEqual(repository.Id, items.Single(item => item.Number == 2).RepositoryId);
+                Assert.AreEqual(saved.FindRepositoryBySlug("github.com/org/docs")!.Id, items.Single(item => item.Number == 7).RepositoryId);
+            }
+
+            picker = await ReopenPicker();
+            Assert.AreEqual("Chats", FindPickerControl<ListBox>(picker, "PickerKind").SelectedItem,
+                "A workspace with a repository, issue, and pull request starts on chats.");
+            await ClosePicker(picker);
+
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering");
+            requests.SelectedItem = requests.Items.OfType<PullRequest>().Single();
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            static bool IsLinkedIssue(Button button) => button.Content is TextBlock { Text: "org/docs #7" };
+            await WaitFor(() => overview.GetVisualDescendants().OfType<Button>().Any(IsLinkedIssue));
+            var link = overview.GetVisualDescendants().OfType<Button>().First(IsLinkedIssue);
+            link.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Rendering bug");
+            Assert.AreEqual(7, ((Issue)requests.SelectedItem!).Number, "Opening a linked issue activates its workspace tab.");
+            var content = window.FindControl<StackPanel>("IssueContent")!;
+            Assert.IsTrue(content.GetVisualDescendants().OfType<Button>().Any(button => button.Content is TextBlock { Text: "Open on GitHub ↗" }));
+            Assert.HasCount(2, content.Children.OfType<Border>().Where(card => card.Classes.Contains("issue-post")).ToArray());
+            var issueText = content.GetVisualDescendants().OfType<SelectableTextBlock>().Select(block => block.Text).ToArray();
+            Assert.IsTrue(issueText.Any(text => text?.Contains("Assignees: dev · Milestone: v2", StringComparison.Ordinal) == true));
+            Assert.IsTrue(issueText.Any(text => text?.Contains("Member · Edited", StringComparison.Ordinal) == true));
+            Assert.IsFalse(issueText.Contains("Hidden comment"));
+            Assert.IsTrue(content.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(block => block.Inlines?.Text == "Steps to reproduce"));
+            Assert.IsTrue(content.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(block => block.Inlines?.Text == "Confirmed"));
+
+            async Task<Window> ReopenPicker()
+            {
+                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                return window.WorkspaceItemPicker!;
+            }
+
+            async Task ClosePicker(Window openPicker)
+            {
+                await WaitFor(() => openPicker.GetVisualDescendants().OfType<Button>()
+                    .Any(button => Equals(button.Content, "Done") && button.IsEnabled));
+                openPicker.Close();
+                await WaitFor(() => window.WorkspaceItemPicker is null);
+            }
+
+            static T FindPickerControl<T>(Window openPicker, string name) where T : Control =>
+                openPicker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    private static async Task WaitFor(Func<bool> done)
+    {
+        for (var wait = 0; !done(); wait++)
+        {
+            Assert.IsLessThan(500, wait, "Timed out waiting for the window.");
+            await Task.Delay(10);
+        }
+    }
+
+    /// <summary>A file's text, or null while a save holds it open.</summary>
+    private static string? ReadShared(string path)
+    {
+        try
+        {
+            return File.ReadAllText(path);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    [TestMethod]
+    public async Task EditingADiffsRightSideEditsItsFileAndDiffsAgain()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-edit").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "one\ntwo\nTHREE", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            string[] left = ["one", "gone", "two", "three"];
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(left, ["one", "two", "THREE"]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                var window = Show(surface);
+                var messages = new List<string>();
+                var rediffed = 0;
+                surface.StatusChanged += messages.Add;
+                surface.DiffRediffed += _ => rediffed++;
+                try
+                {
+                    surface.Focus();
+                    Assert.AreSame(code, surface.EditableFile);
+                    surface.IsReadOnly = true;
+                    Assert.IsNull(surface.EditableFile);
+                    KeyInput.Send(surface, "x");
+                    Assert.AreEqual("one\ntwo\nTHREE", code.Document.Text, "A read-only review can't edit its files.");
+                    surface.IsReadOnly = false;
+                    Assert.AreSame(code, surface.EditableFile);
+                    KeyInput.Send(surface, "jdd");
+                    Assert.AreEqual("one\nTHREE", code.Document.Text, "j skips the row that only shows the base, as in Vim's diff mode.");
+                    Assert.IsTrue(code.IsDirty);
+                    Assert.IsTrue(diff.NeedsRediff);
+                    Assert.IsNotNull(diff.Anchors?.Unavailable, "Comments wait until the edit is mapped to the head again.");
+                    Assert.AreEqual(4, diff.SourceLines.Count(line => line.LeftNumber.HasValue), "The base keeps all its lines.");
+
+                    surface.RediffNow();
+                    Assert.AreEqual(1, rediffed);
+                    Assert.IsFalse(diff.NeedsRediff);
+                    Assert.IsNull(diff.Anchors?.Unavailable);
+                    CollectionAssert.AreEqual(LineDiff.Rows(left, ["one", "THREE"]).ToArray(), diff.SourceLines.ToArray());
+
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("one\ntwo\nTHREE", code.Document.Text);
+                    surface.RediffNow();
+                    Assert.AreEqual("two", diff.SourceLines.Single(line => line.LeftNumber == 3).Right);
+
+                    KeyInput.Send(surface, "<C-w>hx");
+                    Assert.AreEqual("This text is read-only.", messages[^1], "The base is never editable.");
+                    Assert.IsNull(surface.EditableFile);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task KeysAfterACommandReplacesTheFileEditTheNewBuffer()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-reload-keys").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "one\ntwo\nthree", TestContext.CancellationToken);
+            var before = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "reloaded", TestContext.CancellationToken);
+            var after = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(() =>
+            {
+                var surface = new DocumentSurface();
+                surface.SetBlocks([new CodeBlock(before)]);
+                var reloaded = new CodeBlock(after);
+                // As :e! does when the file loads before the command returns.
+                surface.CommandHandler = _ =>
+                {
+                    surface.SetBlocks([reloaded]);
+                    return true;
+                };
+                var window = Show(surface);
+                try
+                {
+                    surface.Focus();
+                    KeyInput.Send(surface, "jjl:e!<CR>");
+                    KeyInput.Send(surface, "dd");
+                    Assert.AreEqual("", reloaded.Document.Text, "dd deletes the reloaded file's only line, not a line that's gone.");
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task CtrlVPastesTheClipboardInEveryMode()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-paste").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "    one\r\ntwo\r\n", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(async () =>
+            {
+                var code = new CodeBlock(file);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([code]);
+                var window = Show(surface);
+                try
+                {
+                    surface.Focus();
+                    var clipboard = window.Clipboard!;
+
+                    // The clipboard answers asynchronously, so each paste waits for what it should produce.
+                    async Task Paste(Func<string?> actual, string expected, string? message = null)
+                    {
+                        KeyInput.Send(surface, "<C-v>");
+                        for (var i = 0; i < 100 && actual() != expected; i++)
+                        {
+                            Pump();
+                            await Task.Delay(10);
+                        }
+
+                        Assert.AreEqual(expected, actual(), message);
+                    }
+
+                    string Text() => code.Document.Text;
+
+                    await clipboard.SetTextAsync("A\r\nB");
+                    await Paste(Text, "A\nB    one\ntwo", "Normal mode puts before the cursor, as \"+P does, in the file's line endings.");
+                    Assert.AreEqual(Core.Editing.VimMode.Normal, surface.Vim.Mode);
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    KeyInput.Send(surface, "A");
+                    KeyInput.Type(surface, "x");
+                    await Paste(Text, "    onexA\nB\ntwo", "Insert mode pastes at the caret without autoindent.");
+                    Assert.AreEqual(Core.Editing.VimMode.Insert, surface.Vim.Mode);
+                    KeyInput.Send(surface, "<Esc>");
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    onex\ntwo", code.Document.Text, "The paste is its own undo step.");
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    await clipboard.SetTextAsync("X");
+                    KeyInput.Send(surface, "j0vl");
+                    await Paste(Text, "    one\nXo", "Visual mode replaces the selection.");
+                    Assert.AreEqual(Core.Editing.VimMode.Normal, surface.Vim.Mode);
+                    KeyInput.Send(surface, "lv");
+                    await Paste(Text, "    one\nXX", "The replaced text doesn't take the clipboard's place.");
+                    Assert.AreEqual("X", await clipboard.TryGetTextAsync());
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\nXo", code.Document.Text);
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    await clipboard.SetTextAsync("first\nsecond");
+                    KeyInput.Send(surface, ":");
+                    await Paste(() => surface.Vim.CommandLine, ":first");
+                    KeyInput.Send(surface, "<Esc>/");
+                    await Paste(() => surface.Vim.CommandLine, "/first");
+                    KeyInput.Send(surface, "<Esc>");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+                }
+                finally
+                {
+                    window.Close();
+                }
+
+                // Returning a result picks the overload that awaits the whole test, not just its first step.
+                return true;
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void ChangedOnlyFoldsUnchangedRunsButKeepsFilesWithoutChanges()
+    {
+        var unchanged = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
+        var lines = unchanged.ToList();
+        lines[9] = new("old", "new", 10, 10, DiffKind.Removed, DiffKind.Added);
+        var block = new DiffBlock("f.cs", lines);
+
+        block.SetView(new(ChangedOnly: true));
+
+        CollectionAssert.AreEqual(new[] { -1, 6, 7, 8, 9, 10, 11, 12, -1 },
+            Enumerable.Range(0, block.Lines.Count).Select(block.SourceRow).ToArray());
+        Assert.IsTrue(block.Lines[0].IsHeader);
+        StringAssert.Contains(block.Lines[0].Left, "6 unchanged lines");
+        StringAssert.Contains(block.Lines[^1].Left, "7 unchanged lines");
+        Assert.AreEqual(4, block.DisplayRow(9));
+
+        var renamed = new DiffBlock("r.cs", unchanged);
+        renamed.SetView(new(ChangedOnly: true));
+        Assert.HasCount(20, renamed.Lines);
+    }
+
+    [TestMethod]
+    public Task ChangingTheDiffViewKeepsTheTopSourceLine() => s_session.Dispatch(() =>
+    {
+        var lines = Enumerable.Range(1, 200).Select(i => new ProjectedDiffLine($"l{i}", $"l{i}", i, i, DiffKind.Context, DiffKind.Context)).ToList();
+        for (var i = 140; i < 200; i++)
+        {
+            lines[i] = new("old", "new", i + 1, i + 1, DiffKind.Removed, DiffKind.Added);
+        }
+
+        var block = new DiffBlock("f.cs", lines);
+        var surface = new DocumentSurface();
+        surface.SetBlocks([block]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            surface.Offset = new(0, surface.Offset.Y + 149 * 21);
+            Pump();
+            var before = surface.Offset.Y;
+
+            surface.SetDiffView([block], new(ChangedOnly: true));
+            Pump();
+
+            // The first 137 unchanged source lines fold into one gap row above the context before the change at 140.
+            Assert.AreEqual(1, block.DisplayRow(137));
+            Assert.AreEqual(136 * 21, before - surface.Offset.Y, 0.5);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SelectableTextBlockExposesSelectedText() => s_session.Dispatch(() =>
+    {
+        var description = new SelectableTextBlock
+        {
+            Text = "Fixes the build, see attached.",
+            FontSize = 14,
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+        };
+        var window = new Window { Width = 600, Height = 200, Content = description };
+        window.Show();
+        try
+        {
+            Pump();
+            description.SelectionStart = 0;
+            description.SelectionEnd = 5;
+            Assert.AreEqual("Fixes", description.SelectedText);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReviewRendersIndependentlyFoldableFileSlicesWithOriginalLineNumbers() => s_session.Dispatch(() =>
+    {
+        var rows = DiffProjection.Parse("""
+            diff --git a/first.cs b/first.cs
+            @@ -9 +11 @@
+            -old
+            +new
+            diff --git a/second.cs b/second.cs
+            @@ -0,0 +1 @@
+            +second
+            """);
+        var surface = new DocumentSurface();
+        surface.SetBlocks(DocumentComposition.Review(rows));
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var files = surface.Blocks.Cast<DiffBlock>().ToArray();
+            Assert.HasCount(2, files);
+            CollectionAssert.AreEqual(new[] { "first.cs", "second.cs" }, files.Select(file => file.Title).ToArray());
+            Assert.IsFalse(files.SelectMany(file => file.Lines).Any(line => line.Left.StartsWith("diff --git", StringComparison.Ordinal)));
+            Assert.AreEqual((9, 11), (files[0].Lines[1].LeftNumber, files[0].Lines[1].RightNumber));
+            Assert.AreEqual((null, 1), (files[1].Lines[1].LeftNumber, files[1].Lines[1].RightNumber));
+            Assert.AreEqual("+second", files[1].GetRow(1));
+            surface.Focus();
+            window.KeyPress(Key.Z, RawInputModifiers.None, default, null);
+            window.KeyPress(Key.A, RawInputModifiers.None, default, null);
+            Assert.IsTrue(files[0].IsCollapsed);
+            Assert.IsFalse(files[1].IsCollapsed);
+            window.KeyPress(Key.J, RawInputModifiers.None, default, null);
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiffAnnotationsTakeWholeLinesUnderTheirRowAndMarksActivate() => s_session.Dispatch(() =>
+    {
+        var block = new DiffBlock("a.cs", DiffProjection.Split(DiffProjection.Parse("@@ -1,3 +1,3 @@\n one\n-old\n+new\n three\n")));
+        var card = new Border { Height = 50 };
+        var file = new Border { Height = 30 };
+        var surface = new DocumentSurface();
+        surface.SetBlocks([block]);
+        var window = Show(surface);
+        try
+        {
+            object[]? activated = null;
+            surface.MarkActivated += (_, keys) => activated = [.. keys];
+            surface.SetAnnotations(block, [new(card, 2, false), new(file, null, false)], [new(2, false, true, false, "t1")]);
+            Pump();
+
+            var row = block.RowOf(2, left: false);
+            var tops = block.RowTops(40, 80);
+            Assert.AreEqual(2, tops[0], "A file annotation takes whole lines above the first row.");
+            Assert.AreEqual(3, block.AnnotationLines(row));
+            Assert.AreEqual(4, tops[row + 1] - tops[row], "The row keeps its one text line above its annotation.");
+            Assert.AreEqual(block.RowOf(3, left: false), block.RowOf(5, left: false), "A line the diff doesn't show maps to the row before it.");
+            Assert.IsTrue(card.IsAttachedToVisualTree());
+            var (rowTop, rowHeight) = surface.RowExtent(0, row);
+            Assert.AreEqual(21, rowHeight);
+            Assert.IsGreaterThanOrEqualTo(rowTop + rowHeight - surface.Offset.Y, card.Bounds.Top);
+
+            surface.RestoreCursor((0, 0));
+            Assert.IsTrue(surface.MoveToMark(forward: true));
+            Assert.AreEqual((0, row), surface.CursorPosition);
+            Assert.AreEqual("t1", surface.MarksAtCursor().Single().Key);
+            Assert.IsFalse(surface.MoveToMark(forward: true));
+
+            var section = surface.GetSectionBounds(0);
+            var mark = surface.TranslatePoint(new Point(section.Center.X + 8, rowTop - surface.Offset.Y + 10), window)!.Value;
+            window.MouseDown(mark, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(mark, MouseButton.Left, RawInputModifiers.None);
+            CollectionAssert.AreEqual(new object[] { "t1" }, activated);
+
+            surface.SetAnnotations(block, [], [new(null, false, false, true, "file")]);
+            Pump();
+            section = surface.GetSectionBounds(0);
+            var header = surface.TranslatePoint(new Point(section.Right - 24, section.Top + 18), window)!.Value;
+            window.MouseDown(header, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(header, MouseButton.Left, RawInputModifiers.None);
+            CollectionAssert.AreEqual(new object[] { "file" }, activated, "A file mark sits in the header.");
+            Assert.IsFalse(block.IsCollapsed, "Clicking the file mark doesn't fold the file.");
+
+            surface.SetAnnotations(block, [], []);
+            Pump();
+            Assert.IsFalse(card.IsAttachedToVisualTree());
+            Assert.AreEqual(0, block.RowTops(40, 80)[0]);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiffRowsWrapLongLinesInsteadOfScrollingHorizontally() => s_session.Dispatch(() =>
+    {
+        var words = string.Join(' ', Enumerable.Repeat("word", 80));
+        var block = new DiffBlock("wrap.cs", DiffProjection.Split(DiffProjection.Parse(
+            $"@@ -1,2 +1,3 @@\n-{words}\n+short\n+right only\n after\n")));
+        var surface = new DocumentSurface();
+        surface.SetBlocks([block]);
+        var window = Show(surface);
+        try
+        {
+            Pump();
+            var tops = block.RowTops(40, 80);
+            Assert.AreEqual(TextWrap.Segments(words, 40).Count, tops[2] - tops[1]);
+            Assert.AreEqual(1, tops[3] - tops[2]);
+            Assert.IsTrue(TextWrap.Segments(words, 40).All(segment => segment.Length <= 40));
+            Assert.AreEqual(words, string.Concat(TextWrap.Segments(words, 40).Select(s => words.Substring(s.Start, s.Length))));
+
+            var scroll = (ScrollViewer)window.Content!;
+            Assert.AreEqual(scroll.Viewport.Width, scroll.Extent.Width, 0.5);
+            var section = surface.GetSectionBounds(0);
+            Assert.IsGreaterThan(21.0 * 6, section.Height);
+
+            var firstChangedRow = section.Top + 44 + 21 + 10;
+            var rightEnd = At(section.Right - 5, firstChangedRow);
+            window.MouseDown(rightEnd, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(rightEnd, MouseButton.Left, RawInputModifiers.None);
+            Assert.AreEqual("", surface.GetSelectedText());
+            Drag(rightEnd, At(section.Left + 58, firstChangedRow));
+            Assert.AreEqual("short", surface.GetSelectedText());
+
+            var columns = (int)((section.Width / 2 - 58 - 4) / (surface.ScrollSize.Width / 3));
+            var wrapped = TextWrap.Segments(words, columns);
+            Drag(At(section.Left + 58, firstChangedRow + 21),
+                At(section.Center.X - 5, firstChangedRow + (wrapped.Count + 1) * 21));
+            Assert.AreEqual(words[wrapped[1].Start..] + Environment.NewLine + "after", surface.GetSelectedText());
+
+            Point At(double x, double y) => surface.TranslatePoint(new Point(x, y), window)!.Value;
+
+            void Drag(Point start, Point end)
+            {
+                window.MouseDown(start, MouseButton.Left, RawInputModifiers.None);
+                window.MouseMove(end, RawInputModifiers.LeftMouseButton);
+                window.MouseUp(end, MouseButton.Left, RawInputModifiers.None);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DraftsEditWithVimKeysAndSwallowTheTextOfCommands() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            Assert.AreEqual(Core.Editing.VimMode.Insert, editor.Vim.Mode, "Drafts open in Insert mode.");
+            window.KeyTextInput("hello brave world");
+            KeyInput.Send(editor, "<Esc>bbdw");
+            Assert.AreEqual("hello world", document.Text);
+            Assert.AreEqual("NORMAL", editor.ModeText);
+
+            // A command key's own text input doesn't reach the text it starts editing.
+            KeyInput.Send(editor, "A");
+            window.KeyTextInput("A");
+            window.KeyTextInput("!");
+            Assert.AreEqual("hello world!", document.Text);
+
+            KeyInput.Send(editor, "<Esc>u");
+            Assert.AreEqual("hello world", document.Text);
+            KeyInput.Send(editor, "V");
+            Assert.AreEqual("V-LINE", editor.ModeText);
+            Assert.AreEqual("hello world", editor.SelectedText, "Visual selections show as the editor's selection.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DraftInputReplacesSelectionsAndKeepsUndoAndGraphemeBoundaries() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("A😀e\u0301Z");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            editor.Select(1, 5);
+            window.KeyTextInput("β");
+            Assert.AreEqual("AβZ", document.Text);
+            window.KeyPress(Key.Z, RawInputModifiers.Control, default, null);
+            Assert.AreEqual("A😀e\u0301Z", document.Text);
+            window.KeyPress(Key.Z, RawInputModifiers.Control | RawInputModifiers.Shift, default, null);
+            Assert.AreEqual("AβZ", document.Text);
+            Assert.AreEqual(2, editor.SelectionStart, "Redo restores the caret after the edit.");
+            window.KeyTextInput("c");
+            window.KeyTextInput("d");
+            Assert.AreEqual("AβcdZ", document.Text);
+            window.KeyPress(Key.Z, RawInputModifiers.Control, default, null);
+            Assert.AreEqual("AβZ", document.Text, "Consecutive typing undoes as one step.");
+            Assert.AreEqual(2, editor.SelectionStart);
+            document.Text = "A😀e\u0301Z";
+            editor.Select(5, 5);
+            window.KeyPress(Key.Back, RawInputModifiers.None, default, null);
+            Assert.AreEqual("A😀Z", document.Text);
+            window.KeyPress(Key.Back, RawInputModifiers.None, default, null);
+            Assert.AreEqual("AZ", document.Text);
+            document.Text = "x👩🏽‍💻y";
+            editor.Select(document.TextLength - 1, document.TextLength - 1);
+            window.KeyPress(Key.Back, RawInputModifiers.None, default, null);
+            Assert.AreEqual("xy", document.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ImePreeditStaysOutOfSnapshotsAndCommitsOnlyOnce() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("prefix ");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            editor.Select(document.TextLength, document.TextLength);
+            var client = InputClient(editor);
+            var before = document.CaptureSnapshot();
+            client.SetPreeditText("に", 1);
+            Pump();
+            Assert.IsTrue(document.IsCurrent(before));
+            Assert.AreEqual("prefix ", document.Text);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, default, null);
+            Assert.IsTrue(document.IsCurrent(before));
+            window.KeyTextInput("日本");
+            client.SetPreeditText("", 0);
+            Assert.AreEqual("prefix 日本", document.Text);
+            Assert.AreEqual(before.Revision + 1, document.Revision);
+            Assert.AreEqual(document.TextLength, editor.CaretIndex);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ImePreeditReplacesSelectedParagraphsOnlyInTheDisplay() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("first\nsecond\nthird");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            editor.Select(3, 14);
+            var client = InputClient(editor);
+            var before = document.CaptureSnapshot();
+            client.SetPreeditText("に", 1);
+            Pump();
+            Assert.AreEqual(6, client.CursorRectangle.Y, 0.1);
+            Assert.IsTrue(document.IsCurrent(before));
+            client.SetPreeditText("a\nb\nc\nd\ne", 9);
+            window.Width = 450;
+            Pump();
+            Assert.IsTrue(client.CursorRectangle.Y > 80);
+            Assert.IsTrue(document.IsCurrent(before));
+            client.SetPreeditText("", 0);
+            Assert.AreEqual("st\nsecond\nt", editor.SelectedText);
+            client.SetPreeditText("に", 1);
+            window.KeyTextInput("日本");
+            Assert.AreEqual("fir日本hird", document.Text);
+            Assert.AreEqual(before.Revision + 1, document.Revision);
+            window.KeyPress(Key.Z, RawInputModifiers.Control, default, null);
+            Assert.AreEqual(before.Text.Text, document.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ImeSelectionMapsToItsParagraphAndRtlUsesShapedCaretGeometry() => s_session.Dispatch(() =>
+    {
+        var document = new VersionedDocument("first\r\nאבג 😀last");
+        using var editor = new DraftEditor(document);
+        var window = ShowEditor(editor);
+        try
+        {
+            editor.Select(7, 10);
+            var client = InputClient(editor);
+            Assert.AreEqual("אבג 😀last", client.SurroundingText);
+            Assert.AreEqual(new TextSelection(0, 3), client.Selection);
+            client.Selection = new(4, 6);
+            Assert.AreEqual("😀", editor.SelectedText);
+            window.KeyTextInput("中");
+            Assert.AreEqual("first\r\nאבג 中last", document.Text);
+
+            document.Text = "אבגד";
+            editor.FlowDirection = FlowDirection.RightToLeft;
+            Pump();
+            editor.Select(0, 0);
+            var start = client.CursorRectangle;
+            editor.Select(document.TextLength, document.TextLength);
+            var end = client.CursorRectangle;
+            Assert.IsTrue(start.X > end.X, $"RTL start {start.X}, end {end.X}");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    private static TextInputMethodClient InputClient(DraftEditor editor)
+    {
+        var request = new TextInputMethodClientRequestedEventArgs
+        {
+            RoutedEvent = InputElement.TextInputMethodClientRequestedEvent,
+        };
+        editor.RaiseEvent(request);
+        Assert.IsNotNull(request.Client);
+        return request.Client;
+    }
+
+    private static Window ShowEditor(DraftEditor editor)
+    {
+        var window = new Window { Width = 600, Height = 200, Content = editor };
+        window.Show();
+        Pump();
+        editor.Focus();
+        return window;
+    }
+
+    private static Window Show(DocumentSurface surface)
+    {
+        var window = new Window
+        {
+            Width = 800,
+            Height = 600,
+            Content = new ScrollViewer { Content = surface },
+        };
+        window.Show();
+        Pump();
+        return window;
+    }
+
+    private static void Pump()
+    {
+        Dispatcher.UIThread.RunJobs();
+        AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    public TestContext TestContext { get; set; } = null!;
+}

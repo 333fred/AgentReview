@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgentReview.Core/AgentReview.Core.csproj" />
+    <Project Path="src/AgentReview.Desktop/AgentReview.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgentReview.Core.Tests/AgentReview.Core.Tests.csproj" />
+    <Project Path="tests/AgentReview.Desktop.Tests/AgentReview.Desktop.Tests.csproj" />
+  </Folder>
+</Solution>

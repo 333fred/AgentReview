@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MSTest" Version="4.5.3" />
+    <ProjectReference Include="../../src/AgentReview.Core/AgentReview.Core.csproj" />
+    <None Include="Editing/VimCases.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

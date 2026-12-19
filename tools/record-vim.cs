@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-var path = args.Length > 0 ? args[0] : Path.Combine("tests", "CopilotWorkspaces.Core.Tests", "Editing", "VimCases.txt");
+var path = args.Length > 0 ? args[0] : Path.Combine("tests", "AgentReview.Core.Tests", "Editing", "VimCases.txt");
 var raw = File.ReadAllText(path);
 var source = raw.Replace("\r\n", "\n", StringComparison.Ordinal);
 var newline = raw.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";

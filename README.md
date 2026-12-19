@@ -11,10 +11,10 @@ Agent Review is an independent project. It is not affiliated with or endorsed by
 Requires the .NET 11 SDK, Git, and an authenticated GitHub CLI (`gh auth login`). Run it with:
 
 ```
-dotnet run --project src/CopilotWorkspaces.Desktop
+dotnet run --project src/AgentReview.Desktop
 ```
 
-In the GitHub Copilot app, review and accept the repository configuration, then select **Run**. For a Native AOT build, run `dotnet publish src/CopilotWorkspaces.Desktop -c Release -r <runtime-id>` on the target OS with its native build toolchain installed.
+In the GitHub Copilot app, review and accept the repository configuration, then select **Run**. For a Native AOT build, run `dotnet publish src/AgentReview.Desktop -c Release -r <runtime-id>` on the target OS with its native build toolchain installed.
 
 ## Documentation
 

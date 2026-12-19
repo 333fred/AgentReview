@@ -1,0 +1,200 @@
+using System.Text.Json;
+using AgentReview.Core;
+
+namespace AgentReview.Desktop;
+
+/// <summary>
+/// Loads the workspace's additional repositories from their checkouts or from GitHub.
+/// </summary>
+public sealed partial class ReviewWindow
+{
+    private readonly Dictionary<Guid, ReviewWorkspace> _otherReviews = [];
+    private readonly Dictionary<Guid, RepositoryRecord> _otherSources = [];
+    private readonly HashSet<Guid> _otherLoading = [];
+    private CancellationTokenSource? _otherLoad;
+    private IReadOnlyList<string> _sessionRoots = [];
+    private HashSet<string> _sessionPins = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Guid> _sessionRootRepositories = new(WorkspaceStore.PathComparer);
+
+    /// <summary>The shown workspace's repositories other than the one its review opens, in item order.</summary>
+    private RepositoryRecord[] OtherRepositories()
+    {
+        if (ShownWorkspaceRecord is not { } workspace)
+        {
+            return [];
+        }
+
+        var primary = _activeWorkspace?.Repository?.Id;
+        return [.. workspace.Items.Select(item => item.RepositoryId).OfType<Guid>().Distinct()
+            .Where(id => id != primary).Select(_catalog.FindRepository).OfType<RepositoryRecord>()];
+    }
+
+    private void ResetOtherRepositories()
+    {
+        _otherLoad?.Cancel();
+        _otherLoad = null;
+        _otherReviews.Clear();
+        _otherSources.Clear();
+        _otherLoading.Clear();
+    }
+
+    /// <summary>
+    /// Forgets listings of repositories that left the workspace or whose checkout or remote changed, then starts listing
+    /// the repositories that haven't been listed yet.
+    /// </summary>
+    private void LoadOtherRepositories()
+    {
+        var current = OtherRepositories();
+        foreach (var (id, source) in _otherSources.ToArray())
+        {
+            if (!current.Contains(source))
+            {
+                _otherReviews.Remove(id);
+                _otherSources.Remove(id);
+            }
+        }
+
+        _otherLoad ??= new CancellationTokenSource();
+        var token = _otherLoad.Token;
+        foreach (var repository in current)
+        {
+            if (!_otherSources.ContainsKey(repository.Id) && _otherLoading.Add(repository.Id))
+            {
+                _ = LoadOtherRepositoryAsync(repository, token);
+            }
+        }
+    }
+
+    private async Task LoadOtherRepositoryAsync(RepositoryRecord repository, CancellationToken token)
+    {
+        ReviewWorkspace? review = null;
+        string? failure = null;
+        if (await ReadCacheAsync(repository.LocalPath, repository.Slug) is { } cached && !token.IsCancellationRequested
+            && OtherRepositories().Contains(repository) && !_otherReviews.ContainsKey(repository.Id))
+        {
+            _otherReviews[repository.Id] = cached.Workspace;
+            DisplayItemTabs();
+        }
+
+        try
+        {
+            review = await Task.Run(() => repository.LocalPath is { } local ? _reviews.OpenAsync(local, token)
+                : repository.Slug is { } slug ? _reviews.OpenRemoteAsync(slug, token)
+                : throw new CommandException("It has neither a checkout nor a GitHub remote."), token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
+        {
+            failure = error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
+            if (!token.IsCancellationRequested && error is GitHubAuthException auth)
+            {
+                ShowAuthExpired(auth.Host);
+            }
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _otherLoading.Remove(repository.Id);
+        if (!OtherRepositories().Contains(repository))
+        {
+            // The repository left the workspace or changed while it was listed.
+            _otherReviews.Remove(repository.Id);
+            LoadOtherRepositories();
+            return;
+        }
+
+        _otherSources[repository.Id] = repository;
+        if (review is not null)
+        {
+            _otherReviews[repository.Id] = review;
+            ClearAuthExpired(review.Repository);
+            CacheListing(repository.LocalPath, review);
+        }
+        DisplayItemTabs();
+        if (!ShowingDocumentStatus)
+        {
+            if (failure is not null)
+                Status.Text = $"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}";
+            else
+                UpdateReviewStatus();
+        }
+    }
+
+    /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
+    private ReviewWorkspace? ReviewFor(string? repository)
+    {
+        if (_workspace is { } primary
+            && (repository is null || string.Equals(primary.Repository, repository, StringComparison.OrdinalIgnoreCase)))
+        {
+            return primary;
+        }
+
+        return _otherReviews.Values.FirstOrDefault(review =>
+            string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
+            ?? ItemSource(repository is null ? _activeWorkspace?.Repository : _catalog.FindRepositoryBySlug(repository));
+    }
+
+    private static ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
+        repository?.Slug is { } slug
+            ? new(repository.LocalPath ?? Path.GetTempPath(), "", slug, [], [], repository.LocalPath is not null)
+            : null;
+
+    /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>
+    private Guid? RepositoryIdFor(string? repository)
+    {
+        if (repository is not null)
+        {
+            foreach (var (id, review) in _otherReviews)
+            {
+                if (string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
+                {
+                    return id;
+                }
+            }
+
+            if (_catalog.FindRepositoryBySlug(repository) is { } known)
+                return known.Id;
+            if (!string.Equals(_workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+
+        return _activeWorkspace?.Repository?.Id;
+    }
+
+    /// <summary>The checkouts whose sessions the shown workspace lists.</summary>
+    private string[] SessionRoots() =>
+        [.. (_activeWorkspace?.Directory is { } directory ? [directory] : Array.Empty<string>())
+            .Concat(_activeWorkspace?.Repository?.OtherCheckouts ?? [])
+            .Concat(OtherRepositories().SelectMany(repository => repository.Checkouts))
+            .Distinct(WorkspaceStore.PathComparer)];
+
+    /// <summary>The repository whose checkout, or a worktree of it, a session ran in.</summary>
+    private Guid? SessionRepository(CopilotSession session)
+    {
+        var directory = RepositoryRecord.NormalizePath(session.Directory);
+        Guid? best = null;
+        var bestLength = -1;
+        foreach (var (root, repository) in _sessionRootRepositories)
+        {
+            var normalized = RepositoryRecord.NormalizePath(root);
+            if (normalized.Length > bestLength && (WorkspaceStore.PathComparer.Equals(directory, normalized)
+                || directory.StartsWith(normalized.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+            {
+                best = repository;
+                bestLength = normalized.Length;
+            }
+        }
+
+        return best ?? _catalog.FindRepositoryByPath(session.Directory)?.Id
+            ?? ShownWorkspaceRecord?.Items.FirstOrDefault(item =>
+                item.Kind == WorkspaceItemKind.Session && item.SessionId == session.Id)?.RepositoryId;
+    }
+
+}

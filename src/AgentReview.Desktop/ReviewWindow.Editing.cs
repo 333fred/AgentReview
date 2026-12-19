@@ -1,0 +1,434 @@
+using Avalonia.Controls;
+using AgentReview.Core;
+using AgentReview.Core.Editing;
+using AgentReview.Desktop.Editor;
+
+namespace AgentReview.Desktop;
+
+/// <summary>
+/// Editing checkout files. Each opened file keeps its buffer, like a hidden Vim buffer, so leaving it doesn't lose
+/// unsaved changes; <c>:w</c> saves and <c>:e</c> reloads.
+/// </summary>
+public sealed partial class ReviewWindow
+{
+    private readonly Dictionary<string, CodeBlock> _openFiles = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    // Saves and reloads run one at a time, in the order they were asked for, so an older snapshot never lands last.
+    private readonly SemaphoreSlim _fileWrites = new(1, 1);
+    private readonly LanguageDocuments _languages = new();
+    private CancellationTokenSource? _shownDiffHighlight;
+    private bool _closed;
+    private bool _discardUnsaved;
+
+    internal IEnumerable<CodeBlock> UnsavedFiles => _openFiles.Values.Where(block => block.IsDirty);
+
+    private void InitializeEditing()
+    {
+        AttachEditing(Diff);
+        Diff.CodeEdited += _ => _shownDiffHighlight?.Cancel();
+        Diff.DiffRediffed += block => _ = HighlightShownDiffAsync([block]);
+        Closed += async (_, _) =>
+        {
+            _closed = true;
+            _shownDiffHighlight?.Cancel();
+            await _languages.DisposeAsync();
+        };
+        Closing += (_, e) =>
+        {
+            var unsaved = UnsavedFiles.Count();
+            if (unsaved == 0 || _discardUnsaved)
+                return;
+            e.Cancel = true;
+            _discardUnsaved = true;
+            Status.Text = unsaved == 1
+                ? $"{UnsavedFiles.First().File!.Path} has unsaved changes. Save with :w, or close again to discard them."
+                : $"{unsaved} files have unsaved changes. Save them with :wa, or close again to discard them.";
+        };
+    }
+
+    /// <summary>Lets an editor surface save and reload the files it edits.</summary>
+    private void AttachEditing(DocumentSurface surface)
+    {
+        surface.CommandHandler = command => RunFileCommand(surface, command);
+        surface.CodeEdited += _ =>
+        {
+            _discardUnsaved = false;
+            UpdateFileTitles();
+        };
+    }
+
+    /// <summary>
+    /// The editable buffer for a checkout file: the open one when it has edits or still matches the disk, else a fresh
+    /// load. The notice reports edits to a file that has since changed on disk.
+    /// </summary>
+    private async Task<(CodeBlock Block, string? Notice)> LoadCheckoutFileAsync(GoToFile file, CancellationToken cancellationToken)
+    {
+        var full = CheckoutPaths.Resolve(file.Root!, file.Path) ?? throw new IOException("The file is outside its checkout.");
+        if (_openFiles.TryGetValue(full, out var open))
+        {
+            if (open.IsDirty)
+            {
+                if (!await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
+                    cancellationToken))
+                    return (open, $"{file.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.");
+                return (open, null);
+            }
+
+            if (await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
+                cancellationToken))
+                return (open, null);
+        }
+
+        var loaded = await Task.Run(() => LocalTextFile.LoadAsync(file.Root!, file.Path, WorkspaceFiles.MaximumFileBytes,
+            cancellationToken), cancellationToken);
+        // Another open or an edit may have claimed the path while the file loaded; keep that buffer.
+        if (_openFiles.TryGetValue(full, out var current) && (!ReferenceEquals(current, open) || current.IsDirty))
+            return (current, null);
+        // Replacing a buffer a view shows would leave that view editing a file nobody tracks; :e reloads it there.
+        if (current is not null && IsBufferShown(current))
+            return (current, $"{file.Path} changed on disk. :e reloads it.");
+        var block = new CodeBlock(loaded);
+        RegisterBuffer(full, block);
+        return (block, null);
+    }
+
+    /// <summary>Whether a view shows the buffer: as a file opened with <c>,f</c> or a review page, or as a diff's right side.</summary>
+    private bool IsBufferShown(CodeBlock block) => EditorSurfaces.Any(surface => ShowsBuffer(surface, block));
+
+    /// <summary>Makes <paramref name="block"/> the buffer for a file, in place of any earlier one.</summary>
+    private void RegisterBuffer(string full, CodeBlock block)
+    {
+        if (_openFiles.TryGetValue(full, out var previous))
+            _languages.Untrack(previous);
+        _openFiles[full] = block;
+        _languages.Track(block);
+        ReconcileMonitors();
+    }
+
+    /// <summary>
+    /// Lets the right side of a diff edit its file when it shows the working tree as the newest content, sharing the
+    /// buffer that <c>,f</c> opens for the same file.
+    /// </summary>
+    private async Task AttachEditableFileAsync(ReviewDocument document, ReviewBrowserItem page)
+    {
+        // Anchors that couldn't read the file mark rows that may not match the disk, so they stay read-only.
+        if (page.Blocks is not [DiffBlock { IsWholeFile: true } block] || (block.File is null && block.Anchors?.Unavailable is not null)
+            || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { IsWorkingTree: true, Worktree: { } worktree } diff
+            || ReviewDiffPaths.SidePath(block, right: true) is not { } path)
+            return;
+
+        bool Shown() => _shownReview == document && document.ActivePage == page;
+        void Detach()
+        {
+            block.DetachFile();
+            if (Shown())
+                Diff.FilesAttached();
+        }
+
+        // A reload replaces the file's buffer; editing the old one would lose the edits.
+        if (block.File is { } attached && (CheckoutPaths.Resolve(worktree, path) is not { } full
+            || !_openFiles.TryGetValue(full, out var registered) || !ReferenceEquals(registered, attached)))
+            Detach();
+
+        try
+        {
+            // The checkout may have moved to another commit since the diff loaded, when its files aren't this diff's.
+            if (!await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, CancellationToken.None))
+            {
+                if (block.File is not null)
+                    Detach();
+                if (Shown())
+                    Status.Text = "The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.";
+                return;
+            }
+
+            var (code, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, path, null), CancellationToken.None);
+            if (ReferenceEquals(block.File, code))
+                return;
+            block.AttachFile(code);
+            if (Shown())
+            {
+                Diff.FilesAttached();
+                if (notice is not null)
+                    Status.Text = notice;
+                // Lines the buffer changed since the diff loaded lost their colors when it was diffed again.
+                if (block.File is { IsDirty: true })
+                    _ = HighlightShownDiffAsync([block]);
+            }
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
+        {
+            // The file stays read-only, as when it can't be opened from the palette.
+        }
+    }
+
+    /// <summary>
+    /// Highlights shown diffs again, with the language server of a trusted checkout where one serves the file. Its
+    /// buffers are open in the server, so edits are classified as typed, without saving.
+    /// </summary>
+    private async Task HighlightShownDiffAsync(IReadOnlyList<DiffBlock> blocks)
+    {
+        if (_closed || _shownReview is not { } document)
+            return;
+
+        if (!IsEditingInlineComment)
+            UpdateInlineComments(force: true);
+        else
+            _inlineCommentsStale = true;
+
+        _shownDiffHighlight?.Cancel();
+        using var request = new CancellationTokenSource();
+        _shownDiffHighlight = request;
+        var token = request.Token;
+        try
+        {
+            foreach (var block in blocks)
+            {
+                if (!Diff.Blocks.Contains(block)
+                    || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { } diff)
+                    continue;
+
+                var rows = block.SourceLines;
+                string? notice = null;
+                Core.Language.LanguageWorkspace? language = null;
+                if (document.EnableRoslyn && diff.Worktree is { } worktree && ReviewDiffPaths.SidePath(block, right: true) is { } path)
+                {
+                    try
+                    {
+                        language = await _languages.WorkspaceAsync(worktree, path, token);
+                    }
+                    catch (Exception error) when (error is CommandException or IOException or InvalidDataException
+                        or System.Text.Json.JsonException)
+                    {
+                        notice = $"Semantic highlighting unavailable: {OneLine(error.Message)}";
+                    }
+                }
+
+                var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(_reviews, diff, [block], language, token), token);
+                if (token.IsCancellationRequested || _shownReview != document || !Diff.Blocks.Contains(block)
+                    || !ReferenceEquals(block.SourceLines, rows) || !highlight.Files.TryGetValue(block, out var spans))
+                    continue;
+
+                block.Highlight = spans;
+                Diff.RefreshSyntaxHighlighting();
+                if ((notice ?? highlight.Notice) is { } shown)
+                    Status.Text = shown;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_shownDiffHighlight, request))
+                _shownDiffHighlight = null;
+        }
+    }
+    private void UpdateFileTitle()
+    {
+        if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
+            DiffTitle.Text = block.IsDirty ? $"{file.Path} [+]" : block.IsEditable ? file.Path : $"{file.Path} [RO]";
+    }
+
+    private bool RunFileCommand(DocumentSurface surface, VimCommand command)
+    {
+        switch (command.Name)
+        {
+            case "write" or "wq" or "xit" when surface.EditableFile is { } code:
+                if (command.Argument.Length > 0)
+                {
+                    Status.Text = "Saving to another file isn't supported.";
+                    return true;
+                }
+
+                if (command.Name == "xit" && !code.IsDirty)
+                {
+                    Status.Text = "No changes to save.";
+                    CloseEditorFor(surface, command);
+                    return true;
+                }
+
+                surface.RediffNow();
+                if (command.Name == "write")
+                    _ = SaveAsync([code], command.Bang);
+                else
+                    _ = SaveAndCloseAsync(surface, code, command);
+                return true;
+            case "wa" or "wall":
+                var unsaved = UnsavedFiles.ToList();
+                if (unsaved.Count == 0)
+                    Status.Text = "No files have unsaved changes.";
+                else
+                    _ = SaveAsync(unsaved, command.Bang);
+                return true;
+            case "edit" when surface.EditableFile is { } code:
+                if (command.Argument.Length > 0)
+                {
+                    Status.Text = "Open files with ,f.";
+                    return true;
+                }
+
+                if (code.IsDirty && !command.Bang)
+                {
+                    Status.Text = "This file has unsaved changes. :e! discards them.";
+                    return true;
+                }
+
+                _ = ReloadAsync(code);
+                return true;
+            case "split" or "vsplit":
+                var side = command.Name == "split" ? Core.Layout.DockSide.Bottom : Core.Layout.DockSide.Right;
+                var shown = CheckoutFileIn(surface)?.File;
+                int? line = surface.CaretInCode()?.Line;
+                // A pull request's file opens from its checkout, at the line the caret is on there.
+                if (shown is null && surface == Diff && CurrentLocalFile() is { } local)
+                    (shown, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
+                if (command.Argument.Length == 0)
+                {
+                    if (shown is not { Root: not null })
+                    {
+                        Status.Text = "Only files from a checkout open to the side.";
+                        return true;
+                    }
+
+                    _ = OpenBesideAsync(shown, line, side);
+                    return true;
+                }
+
+                if (shown?.Root is not { } root)
+                {
+                    Status.Text = "Open a file from a checkout first, to open others relative to it.";
+                    return true;
+                }
+
+                _ = OpenBesideAsync(new GoToFile(root, command.Argument.Replace('\\', '/'), shown?.Repository), null, side);
+                return true;
+            case "quit" when EditorOf(surface) is { } view:
+                Dock.Close(view.Pane);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Closes an editor beside the document after <c>:wq</c> or <c>:x</c>; the document itself stays.</summary>
+    private void CloseEditorFor(DocumentSurface surface, VimCommand command)
+    {
+        if (command.Name is "wq" or "xit" && EditorOf(surface) is { } view)
+            Dock.Close(view.Pane);
+    }
+
+    /// <summary>Saves for <c>:wq</c> or <c>:x</c>, closing the editor only once its file saved with nothing newer to save.</summary>
+    private async Task SaveAndCloseAsync(DocumentSurface surface, CodeBlock code, VimCommand command)
+    {
+        if (await SaveAsync([code], command.Bang) && !code.IsDirty && ReferenceEquals(surface.EditableFile, code))
+            CloseEditorFor(surface, command);
+    }
+
+    /// <returns>Whether every file saved.</returns>
+    private async Task<bool> SaveAsync(IReadOnlyList<CodeBlock> blocks, bool force)
+    {
+        await _fileWrites.WaitAsync();
+        try
+        {
+            var saved = 0;
+            foreach (var block in blocks)
+            {
+                var file = block.File!;
+                // Read the text once the earlier saves are done, so the newest edits are what's written.
+                var revision = block.Document.Revision;
+                var snapshot = block.Document.Current;
+                var text = snapshot.Text;
+                try
+                {
+                    await Task.Run(() => file.SaveAsync(text, force, WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
+                    block.SavedRevision = revision;
+                    _languages.Saved(block, snapshot);
+                    saved++;
+                }
+                catch (LocalFileChangedException)
+                {
+                    Status.Text = $"{file.Path} changed on disk since it was opened. :w! overwrites it; :e! reloads it.";
+                    return false;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    Status.Text = $"Couldn't save {file.Path}: {OneLine(error.Message)}";
+                    return false;
+                }
+            }
+
+            _discardUnsaved = false;
+            UpdateFileTitles();
+            foreach (var surface in EditorSurfaces)
+                surface.InvalidateVisual();
+            Status.Text = blocks.Count == 1 ? $"Saved {blocks[0].File!.Path}." : $"Saved {saved} files.";
+            return true;
+        }
+        finally
+        {
+            _fileWrites.Release();
+        }
+    }
+
+    private async Task ReloadAsync(CodeBlock code)
+    {
+        var file = code.File!;
+        await _fileWrites.WaitAsync();
+        try
+        {
+            var revision = code.Document.Revision;
+            var loaded = await Task.Run(() => LocalTextFile.LoadAsync(file.Root, file.Path, WorkspaceFiles.MaximumFileBytes,
+                CancellationToken.None));
+            if (code.Document.Revision != revision)
+            {
+                Status.Text = $"Kept {file.Path} as it is: it was edited while reloading.";
+                return;
+            }
+
+            var block = new CodeBlock(loaded);
+            if (_openFiles.TryGetValue(file.FullPath, out var registered) && ReferenceEquals(registered, code))
+                RegisterBuffer(file.FullPath, block);
+            var reloaded = false;
+            foreach (var surface in EditorSurfaces)
+            {
+                // Diffs of the file shown elsewhere pick up the new buffer when they're shown again.
+                var diffs = surface.Blocks.OfType<DiffBlock>().Where(diff => ReferenceEquals(diff.File, code)).ToList();
+                if (diffs.Count > 0)
+                {
+                    foreach (var diff in diffs)
+                        diff.AttachFile(block);
+                    surface.FilesAttached();
+                    if (surface == Diff)
+                        _ = HighlightShownDiffAsync(diffs);
+                    reloaded = true;
+                    continue;
+                }
+
+                if (!surface.Blocks.Contains(code))
+                    continue;
+                var (_, row) = surface.CursorPosition;
+                if (surface == Diff && ReferenceEquals(_shownCheckoutBlock, code))
+                    _shownCheckoutBlock = block;
+                if (EditorOf(surface) is { } view && ReferenceEquals(view.Block, code))
+                    view.Block = block;
+                surface.SetBlocks([block]);
+                CenterSoon(block, Math.Min(row, block.RowCount - 1), surface);
+                reloaded = true;
+            }
+
+            if (!reloaded)
+                return;
+            UpdateFileTitles();
+            Status.Text = $"Reloaded {file.Path}.";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Status.Text = $"Couldn't reload {file.Path}: {OneLine(error.Message)}";
+        }
+        finally
+        {
+            _fileWrites.Release();
+        }
+    }
+}
