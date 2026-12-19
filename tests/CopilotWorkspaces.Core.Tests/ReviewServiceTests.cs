@@ -82,6 +82,7 @@ public sealed class ReviewServiceTests
                 Task.FromResult("""[{"number":9,"title":"Typo","author":{"login":"dev"},"isDraft":false}]"""),
             ("gh", ["issue", "list", "--repo", "github.com/org/docs", ..]) => Task.FromResult("[]"),
             ("gh", ["pr", "diff", "9", ..]) => Task.FromResult("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n"),
+            ("gh", ["pr", "view", "9", .., "--json", "headRefOid"]) => Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
             ("gh", ["api", .., var path]) when path.Contains("/contents/f?ref=" + head, StringComparison.Ordinal) =>
                 Task.FromResult("b\n"),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
@@ -318,6 +319,51 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task RemotePatchIsForTheHeadItIsLabelledWith(bool labelledHeadAvailable)
+    {
+        var target = new string('b', 40);
+        var labelled = new string('a', 40);
+        var pushed = new string('c', 40);
+        var head = labelled;
+        var service = new ReviewService((_, program, args, _) => args switch
+        {
+            ["pr", "view", "42", "--repo", "github.com/org/main", "--json", "headRefOid"] =>
+                Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+            ["pr", "view", "42", "--repo", "github.com/org/main", "--json", _] =>
+                Task.FromResult($$"""{"baseRefOid":"{{target}}","headRefOid":"{{head}}"}"""),
+            ["pr", "diff", "42", ..] => PushThenDiff(),
+            ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var path]
+                when path == $"repos/org/main/compare/{target}...{labelled}" => labelledHeadAvailable
+                    ? Task.FromResult("@@ -0,0 +1 @@\n+labelled\n")
+                    : throw new CommandException("No commit found for SHA"),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        Task<string> PushThenDiff()
+        {
+            head = pushed;
+            return Task.FromResult("@@ -0,0 +1 @@\n+pushed\n");
+        }
+
+        var workspace = new ReviewWorkspace("remote", "", "github.com/org/main", [], [], HasCheckout: false);
+        var details = await service.LoadPullRequestDetailsAsync(workspace, 42, TestContext.CancellationToken);
+        if (labelledHeadAvailable)
+        {
+            var diff = await service.LoadPullRequestDiffAsync(workspace, 42, details, TestContext.CancellationToken);
+            Assert.AreEqual(labelled, diff.Head);
+            Assert.AreEqual("+labelled", diff.Rows.Single(row => row.IsAdded).Text);
+        }
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<CommandException>(
+                () => service.LoadPullRequestDiffAsync(workspace, 42, details, TestContext.CancellationToken));
+            StringAssert.Contains(error.Message, $"moved from {labelled[..12]} to {pushed[..12]}");
+        }
+    }
+
+    [TestMethod]
     [DataRow(true, true)]
     [DataRow(false, true)]
     [DataRow(true, false)]
@@ -331,7 +377,7 @@ public sealed class ReviewServiceTests
             (directory, program, args) switch
             {
                 ("checkout", "gh", ["pr", "view", "42", "--repo", "github.com/org/main", "--json", var fields])
-                    when fields.Split(',').Contains("baseRefOid") && fields.Split(',').Contains("headRefOid") =>
+                    when fields.Split(',').Contains("headRefOid") =>
                     Task.FromResult($$"""{"baseRefOid":"{{target}}","headRefOid":"{{head}}"}"""),
                 ("checkout", "git", ["worktree", "list", "--porcelain", "-z"]) =>
                     Task.FromResult($"worktree checkout\0HEAD {target}\0\0worktree {worktree}\0HEAD {(exactHead ? head : target)}\0detached\0\0"),
@@ -553,7 +599,7 @@ public sealed class ReviewServiceTests
             var baseTip = await Commit(origin, "b.txt", "base\n");
 
             var service = new ReviewService((directory, program, args, cancellationToken) => program == "gh"
-                ? Task.FromResult("@@ -0,0 +1 @@\n+remote\n")
+                ? Task.FromResult(args is ["pr", "view", .., "headRefOid"] ? $$"""{"headRefOid":"{{head}}"}""" : "@@ -0,0 +1 @@\n+remote\n")
                 : CommandRunner.RunAsync(directory, program, args, cancellationToken));
             var workspace = new ReviewWorkspace(local, "origin", "github.com/org/main", [], []);
             var details = new PullRequestDetails(baseTip, head, "main", "feature", "OPEN", "", null, null, null, null, null, null);
