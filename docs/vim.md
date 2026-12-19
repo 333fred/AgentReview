@@ -1,10 +1,10 @@
 # Vim support
 
-Editor surfaces use a native modal engine (`src/CopilotWorkspaces.Core/Editing`). It follows Neovim's defaults,
+Editor surfaces use a native modal engine (`src/AgentReview.Core/Editing`). It follows Neovim's defaults,
 plus the options from the user's configuration: `shiftwidth=4`, `tabstop=4`, `softtabstop=4`, `expandtab`,
 `nostartofline`, `wrapscan`, and `Y` as `y$`.
 
-`tests/CopilotWorkspaces.Core.Tests/Editing/VimCases.txt` holds the expected results, recorded from
+`tests/AgentReview.Core.Tests/Editing/VimCases.txt` holds the expected results, recorded from
 `nvim --clean`. To add a case, append it to that file and run `dotnet run tools/record-vim.cs` with Neovim on the
 path. CI only replays the recorded results.
 

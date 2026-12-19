@@ -7,9 +7,9 @@
 ## Validation
 
 - Before declaring a change or iteration done, all three must pass with no warnings:
-  - `dotnet build src/CopilotWorkspaces.Desktop -c Release`
-  - `dotnet test CopilotWorkspaces.slnx -c Release`
-  - `dotnet publish src/CopilotWorkspaces.Desktop -c Release --use-current-runtime -o <temp dir>`
+  - `dotnet build src/AgentReview.Desktop -c Release`
+  - `dotnet test AgentReview.slnx -c Release`
+  - `dotnet publish src/AgentReview.Desktop -c Release --use-current-runtime -o <temp dir>`
 - The Desktop app ships with NativeAOT, and some trim and AOT problems surface only when ILC compiles the publish, not in `dotnet build`. A failing publish blocks the change even if the error is in code it didn't touch.
 - To diagnose a failed CI run, open the run's **Summary** in GitHub Actions and download **`build-logs-<rid>`** for the failing job. It contains the MSBuild binlogs and any `.complog` files created on failure. Artifacts expire after seven days.
 

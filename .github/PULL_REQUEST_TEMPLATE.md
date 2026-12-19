@@ -7,6 +7,6 @@ Closes #
 **Tests run:**
 
 - [ ] The issue is a bug, or is labelled `accepted`
-- [ ] Build, tests, and NativeAOT publishes pass with no warnings in the [CI workflow](https://github.com/333fred/CopilotUI/actions/workflows/ci.yml)
+- [ ] Build, tests, and NativeAOT publishes pass with no warnings in the [CI workflow](https://github.com/333fred/AgentReview/actions/workflows/ci.yml)
 - [ ] New behavior or a fixed bug has a test that fails without the change
 - [ ] Anything visible was checked in a screenshot

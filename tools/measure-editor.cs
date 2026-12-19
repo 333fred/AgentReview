@@ -1,4 +1,4 @@
-#:project ../src/CopilotWorkspaces.Desktop/CopilotWorkspaces.Desktop.csproj
+#:project ../src/AgentReview.Desktop/AgentReview.Desktop.csproj
 #:package Avalonia.Headless@12.2.1
 #:property PublishAot=false
 // Measures the editor's performance gate: time from a key press to a rendered frame, and allocation per motion, on a
@@ -9,9 +9,9 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Threading;
-using CopilotWorkspaces.Core;
-using CopilotWorkspaces.Desktop;
-using CopilotWorkspaces.Desktop.Editor;
+using AgentReview.Core;
+using AgentReview.Desktop;
+using AgentReview.Desktop.Editor;
 
 var root = Directory.CreateTempSubdirectory("measure-editor-").FullName;
 var lines = Enumerable.Range(0, 10_000).Select(i =>

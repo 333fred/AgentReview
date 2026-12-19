@@ -1,0 +1,733 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:core="using:AgentReview.Core"
+        xmlns:desktop="using:AgentReview.Desktop"
+        xmlns:docking="using:AgentReview.Desktop.Docking"
+        xmlns:editor="using:AgentReview.Desktop.Editor"
+        xmlns:palette="using:AgentReview.Desktop.Palette"
+        x:Class="AgentReview.Desktop.ReviewWindow"
+        Title="Agent Review" Width="1340" Height="820" MinWidth="780" MinHeight="480"
+        Background="{StaticResource Base00}" Foreground="{StaticResource Base05}">
+  <Window.Styles>
+    <StyleInclude Source="avares://AgentReview.Desktop/Editor/MarkdownStyles.axaml" />
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
+    </Style>
+    <Style Selector="TextBlock.eyebrow">
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="LetterSpacing" Value="1.1" />
+    </Style>
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{StaticResource Float}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+    </Style>
+
+    <!-- Workspace rail -->
+    <Style Selector="Border.badge">
+      <Setter Property="Width" Value="36" />
+      <Setter Property="Height" Value="36" />
+      <Setter Property="CornerRadius" Value="9" />
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="2" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <BrushTransition Property="Background" Duration="0:0:0.12" />
+          <BrushTransition Property="BorderBrush" Duration="0:0:0.12" />
+        </Transitions>
+      </Setter>
+    </Style>
+    <Style Selector="Border.badge TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="ListBox">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+
+    <!-- Go-to palette -->
+    <Style Selector="TextBox.goToQuery">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="TextBox.goToQuery:pointerover /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="TextBox.goToQuery:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="ListBox.goTo">
+      <Setter Property="Padding" Value="6,4" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem">
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <Style Selector="ListBox.goTo TextBlock.goToDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
+    </Style>
+    <Style Selector="ListBox.goTo ListBoxItem:selected TextBlock.goToDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base05}" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem">
+      <Setter Property="Width" Value="48" />
+      <Setter Property="Height" Value="46" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem:pointerover Border.badge">
+      <Setter Property="Background" Value="{StaticResource Base02}" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem:selected Border.badge">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem:selected Border.badge TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Base07}" />
+    </Style>
+
+    <!-- Sidebar navigation -->
+    <Style Selector="ListBox.side ListBoxItem">
+      <Setter Property="Padding" Value="10,6" />
+      <Setter Property="Margin" Value="0,1" />
+      <Setter Property="CornerRadius" Value="6" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem:disabled">
+      <Setter Property="Padding" Value="10,8,10,2" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem.dropBefore">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,2,0,0" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem.dropAfter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem.dropBefore">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,2,0,0" />
+    </Style>
+    <Style Selector="ListBox.rail ListBoxItem.dropAfter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ListBox.side ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <!-- The review file list fills the file being shown and only outlines the selection, so moving through the list
+         doesn't hide which file is open. -->
+    <Style Selector="ListBox.reviewFiles ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="ListBox.reviewFiles ListBoxItem.active /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Visual}" />
+    </Style>
+    <Style Selector="ListBox.itemTabs ListBoxItem.activeTab /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="2,0,0,0" />
+    </Style>
+    <Style Selector="ListBox.itemTabs TextBlock.tabDetail">
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="Button.ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="7,3" />
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+    </Style>
+    <Style Selector="Button.ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="Button.danger">
+      <Setter Property="Foreground" Value="{StaticResource Red}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="7,5" />
+    </Style>
+    <Style Selector="ToggleButton.ghost /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource Base04}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CursorLine}" />
+    </Style>
+    <Style Selector="ToggleButton.ghost:checked /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Foreground" Value="{StaticResource Accent}" />
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+    </Style>
+    <Style Selector="ToggleButton.newIteration /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Foreground" Value="{StaticResource Yellow}" />
+      <Setter Property="FontWeight" Value="Bold" />
+    </Style>
+    <Style Selector="ToggleButton.view:checked /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
+
+    <Style Selector="Thumb.splitter">
+      <Setter Property="Width" Value="6" />
+      <Setter Property="HorizontalAlignment" Value="Right" />
+      <Setter Property="Margin" Value="0,0,-3,0" />
+      <Setter Property="ZIndex" Value="1" />
+      <Setter Property="Cursor" Value="SizeWestEast" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="Transparent">
+            <Border x:Name="PART_Line" Width="2" HorizontalAlignment="Center" Background="Transparent" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Thumb.splitter:pointerover /template/ Border#PART_Line">
+      <Setter Property="Background" Value="{StaticResource Blue}" />
+    </Style>
+    <Style Selector="Thumb.rowSplitter">
+      <Setter Property="Height" Value="6" />
+      <Setter Property="VerticalAlignment" Value="Top" />
+      <Setter Property="Margin" Value="0,-3,0,0" />
+      <Setter Property="ZIndex" Value="1" />
+      <Setter Property="Cursor" Value="SizeNorthSouth" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="Transparent">
+            <Border x:Name="PART_Line" Height="2" VerticalAlignment="Center" Background="Transparent" />
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Thumb.rowSplitter:pointerover /template/ Border#PART_Line">
+      <Setter Property="Background" Value="{StaticResource Blue}" />
+    </Style>
+
+    <Style Selector="Thumb.dockSplitter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" />
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="Thumb.dockSplitter:pointerover">
+      <Setter Property="Background" Value="{StaticResource Blue}" />
+    </Style>
+    <Style Selector="Border.dockTabs">
+      <Setter Property="Background" Value="{StaticResource Rail}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Line}" />
+      <Setter Property="BorderThickness" Value="0,0,0,1" />
+    </Style>
+    <Style Selector="Border.dockTabs.bottom">
+      <Setter Property="BorderThickness" Value="0,1,0,0" />
+    </Style>
+    <Style Selector="Border.dockTab">
+      <Setter Property="Padding" Value="10,3,4,3" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0,2,0,0" />
+      <Setter Property="MinHeight" Value="26" />
+    </Style>
+    <Style Selector="Border.dockTab.bottom">
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+    </Style>
+    <Style Selector="Border.dockTab:pointerover">
+      <Setter Property="Background" Value="{StaticResource Sidebar}" />
+    </Style>
+    <Style Selector="Border.dockTab.active">
+      <Setter Property="Background" Value="{StaticResource Base00}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Base02}" />
+    </Style>
+    <Style Selector="Border.dockTab.focused">
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+    </Style>
+    <Style Selector="Border.dockTab TextBlock.dockTabTitle">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
+      <Setter Property="MaxWidth" Value="260" />
+      <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    </Style>
+    <Style Selector="Border.dockTab.active TextBlock.dockTabTitle">
+      <Setter Property="Foreground" Value="{StaticResource Base06}" />
+    </Style>
+    <Style Selector="Button.dockTabClose">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="4,0" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{StaticResource Base03}" />
+      <Setter Property="Opacity" Value="0" />
+    </Style>
+    <Style Selector="Border.dockTab.active Button.dockTabClose, Border.dockTab:pointerover Button.dockTabClose">
+      <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.dockTabClose:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource Base01}" />
+      <Setter Property="Foreground" Value="{StaticResource Base06}" />
+    </Style>
+    <Style Selector="Border.dockPreview">
+      <Setter Property="Background" Value="#408FA1B3" />
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}" />
+      <Setter Property="BorderThickness" Value="2" />
+    </Style>
+
+    <Style Selector="ProgressBar.loading">
+      <Setter Property="Foreground" Value="{StaticResource Accent}" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="MinHeight" Value="2" />
+      <Setter Property="Transitions">
+        <Transitions>
+          <DoubleTransition Property="Opacity" Duration="0:0:0.2" />
+        </Transitions>
+      </Setter>
+    </Style>
+  </Window.Styles>
+
+  <DockPanel>
+    <!-- Shown when a GitHub CLI command fails because the stored sign-in has expired. -->
+    <Border x:Name="AuthBar" DockPanel.Dock="Top" IsVisible="False" Background="#3B3A33"
+            BorderBrush="{StaticResource Yellow}" BorderThickness="0,0,0,1" Padding="14,7">
+      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="12">
+        <Path Data="M 8,1.5 L 15,14.5 L 1,14.5 Z M 8,6 L 8,10 M 8,12.2 L 8,12.4" Stroke="{StaticResource Yellow}"
+              StrokeThickness="1.4" StrokeJoin="Round" StrokeLineCap="Round" Width="16" Height="16"
+              VerticalAlignment="Center" />
+        <TextBlock x:Name="AuthMessage" Grid.Column="1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                   Foreground="{StaticResource Base06}" AutomationProperties.LiveSetting="Assertive" />
+        <StackPanel x:Name="AuthCodePanel" Grid.Column="2" Orientation="Horizontal" Spacing="8" IsVisible="False">
+          <Border Background="{StaticResource Base00}" CornerRadius="5" Padding="10,3" VerticalAlignment="Center">
+            <TextBlock x:Name="AuthCode" FontFamily="{StaticResource CodeFont}" FontWeight="Bold" FontSize="14"
+                       LetterSpacing="1.5" Foreground="{StaticResource Yellow}" />
+          </Border>
+          <Button Content="Copy code" Click="CopyAuthCode" />
+          <Button Content="Open GitHub" Click="OpenAuthPage" />
+        </StackPanel>
+        <ProgressBar x:Name="AuthProgress" Classes="loading" Grid.Column="3" Width="70" IsIndeterminate="True"
+                     IsVisible="False" VerticalAlignment="Center" />
+        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="8">
+          <Button x:Name="AuthRefreshButton" Classes="accent" Content="Refresh sign-in" Click="StartAuthRefresh" />
+          <Button x:Name="AuthCancelButton" Content="Cancel" Click="CancelAuthRefresh" IsVisible="False" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <Grid ColumnDefinitions="60,Auto,*">
+      <!-- Workspace rail -->
+      <Border Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+        <Grid RowDefinitions="*,Auto,Auto" Margin="6,12">
+          <Button x:Name="CreateWorkspaceButton" Grid.Row="1" Classes="ghost" Content="+" FontSize="22" Width="44" Height="40"
+                  HorizontalAlignment="Center" HorizontalContentAlignment="Center" Click="CreateFromRail"
+                  ToolTip.Tip="Create workspace" AutomationProperties.Name="Create workspace" />
+          <ListBox x:Name="WorkspaceRail" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
+                   Tapped="WorkspaceTapped"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="desktop:WorkspaceEntry">
+                <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
+                        AutomationProperties.Name="{Binding Name}">
+                  <TextBlock Text="{Binding Icon}" />
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="2" Click="ToggleSettings" Width="44" Height="40"
+                        HorizontalAlignment="Center" HorizontalContentAlignment="Center"
+                        ToolTip.Tip="Workspace settings" ToolTip.Placement="Right"
+                        AutomationProperties.Name="Workspace settings">
+            <PathIcon Width="18" Height="18">
+              <PathIcon.Data>
+                <GeometryGroup FillRule="NonZero">
+                  <RectangleGeometry Rect="2,5,20,2" />
+                  <RectangleGeometry Rect="2,11,20,2" />
+                  <RectangleGeometry Rect="2,17,20,2" />
+                  <RectangleGeometry Rect="6,3,3,6" />
+                  <RectangleGeometry Rect="15,9,3,6" />
+                  <RectangleGeometry Rect="8,15,3,6" />
+                </GeometryGroup>
+              </PathIcon.Data>
+            </PathIcon>
+          </ToggleButton>
+        </Grid>
+      </Border>
+
+      <!-- Main content -->
+      <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="ReviewPage">
+        <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
+          <StackPanel Spacing="12">
+            <TextBlock Classes="eyebrow" Text="GET STARTED" />
+            <TextBlock Text="Your workspaces" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+            <TextBlock x:Name="WelcomeMessage" Classes="muted" TextWrapping="Wrap" Text="Loading saved workspaces..." />
+            <Button Content="Manage repositories" Classes="accent" Click="OpenSettings" />
+          </StackPanel>
+        </Border>
+
+        <Grid x:Name="WorkspacePage" RowDefinitions="Auto,2,*,Auto" IsVisible="False">
+          <Border Background="{StaticResource Base00}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" Margin="8,7" ColumnSpacing="8">
+              <ToggleButton x:Name="SidebarToggle" Classes="ghost" Click="ToggleSidebar" IsChecked="True"
+                            ToolTip.Tip="Toggle sidebar (Ctrl+B)" AutomationProperties.Name="Toggle sidebar">
+                <PathIcon Width="16" Height="16">
+                  <PathIcon.Data>
+                    <GeometryGroup FillRule="EvenOdd">
+                      <RectangleGeometry Rect="1,2,22,20" />
+                      <RectangleGeometry Rect="3,4,5,16" />
+                      <RectangleGeometry Rect="10,4,11,16" />
+                    </GeometryGroup>
+                  </PathIcon.Data>
+                </PathIcon>
+              </ToggleButton>
+              <TextBlock x:Name="DiffTitle" Grid.Column="1" Text="Diff" VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <TextBlock x:Name="ChatTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <TextBlock x:Name="IssueTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
+                         TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <StackPanel x:Name="DiffViewBar" Grid.Column="2" Orientation="Horizontal" Spacing="2" IsVisible="False">
+                <ToggleButton x:Name="ChangedOnlyToggle" Classes="ghost view" Content="Changed lines" Click="DiffViewToggled"
+                              ToolTip.Tip="Show only changed lines and nearby context"
+                              AutomationProperties.Name="Show only changed lines" />
+                <ToggleButton x:Name="InlineToggle" Classes="ghost view" Content="Inline" Click="DiffViewToggled"
+                              ToolTip.Tip="Stack removed and added lines in one column"
+                              AutomationProperties.Name="Inline diff" />
+                <ToggleButton x:Name="WhitespaceToggle" Classes="ghost view" Content="Whitespace" Click="DiffViewToggled"
+                              ToolTip.Tip="Mark spaces and tabs" AutomationProperties.Name="Show whitespace markers" />
+
+              </StackPanel>
+              <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6">
+                <Button x:Name="UpdateCheckoutButton" IsVisible="False" Content="Update checkout" Click="UpdateCheckout"
+                        AutomationProperties.Name="Update checkout" />
+                <Button x:Name="EnableRoslynButton" IsVisible="False"
+                        Content="Trust checkout for C# highlighting" Click="EnableRoslyn"
+                        ToolTip.Tip="Roslyn loads local projects, which can run code. Enable only for a trusted checkout." />
+              </StackPanel>
+              <Button x:Name="ItemMenuButton" Grid.Column="4" Classes="ghost" Content="Workspace ▾" IsVisible="False"
+                      Click="OpenItemMenu" ToolTip.Tip="Pin this item or add it to another workspace"
+                      AutomationProperties.Name="Workspace membership" />
+            </Grid>
+          </Border>
+
+          <ProgressBar x:Name="Loading" Classes="loading" Grid.Row="1" Opacity="0" />
+          <docking:DockHost x:Name="Dock" Grid.Row="2" />
+
+          <!-- The panes, which the dock host takes from here. -->
+          <Panel x:Name="PaneStore" IsVisible="False">
+            <Border x:Name="Sidebar" IsVisible="False" Background="{StaticResource Sidebar}">
+              <Grid RowDefinitions="Auto,Auto,*">
+                <Grid Margin="16,14,12,10" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                  <StackPanel Spacing="2">
+                    <TextBlock x:Name="WorkspaceTitle" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Base06}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <Button x:Name="AddWorkspaceItemsButton" Grid.Column="1" Content="Add items…" Click="AddWorkspaceItems" />
+                  <Button Grid.Column="2" Classes="ghost" Click="RefreshWorkspaceItems" ToolTip.Tip="Refresh workspace items"
+                          AutomationProperties.Name="Refresh workspace items" Content="↻" />
+                </Grid>
+                <TextBlock x:Name="ItemTabsHint" Grid.Row="1" Classes="muted" FontSize="12" TextWrapping="Wrap" Margin="16,4" />
+                <ListBox x:Name="ItemTabs" Grid.Row="2" Classes="side itemTabs" Margin="6,0,6,6" Tapped="ItemTabTapped"
+                         AutomationProperties.Name="Workspace item tabs">
+                  <ListBox.DataTemplates>
+                    <DataTemplate x:DataType="core:Issue">
+                      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" Background="Transparent" ToolTip.Tip="{Binding Repository}">
+                        <Grid.ContextMenu><ContextMenu><MenuItem Header="Unpin from workspace" /></ContextMenu></Grid.ContextMenu>
+                        <Path Classes="itemIcon github issue" Data="{StaticResource IssueIcon}"
+                              Classes.closed="{Binding State, Converter={x:Static desktop:GitHubIconState.IsClosed}}" />
+                        <StackPanel Grid.Column="1" Spacing="2">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Summary, StringFormat='Issue {0}'}" Classes="tabDetail" />
+                        </StackPanel>
+                      </Grid>
+                    </DataTemplate>
+                    <DataTemplate x:DataType="core:PullRequest">
+                      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" Background="Transparent" ToolTip.Tip="{Binding Repository}">
+                        <Grid.ContextMenu><ContextMenu><MenuItem Header="Unpin from workspace" /></ContextMenu></Grid.ContextMenu>
+                        <Path Classes="itemIcon github pullRequest" Data="{StaticResource PullRequestIcon}"
+                              Classes.draft="{Binding IsDraft}"
+                              Classes.closed="{Binding State, Converter={x:Static desktop:GitHubIconState.IsClosed}}"
+                              Classes.merged="{Binding State, Converter={x:Static desktop:GitHubIconState.IsMerged}}" />
+                        <StackPanel Grid.Column="1" Spacing="2">
+                        <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Summary, StringFormat='PR {0}'}" Classes="tabDetail" />
+                        </StackPanel>
+                      </Grid>
+                    </DataTemplate>
+                    <DataTemplate x:DataType="core:CopilotSession">
+                      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" Background="Transparent" ToolTip.Tip="{Binding Directory}">
+                        <Grid.ContextMenu><ContextMenu><MenuItem Header="Unpin from workspace" /></ContextMenu></Grid.ContextMenu>
+                        <Path Classes="itemIcon" Data="{StaticResource ChatIcon}" Stroke="{StaticResource Cyan}" />
+                        <StackPanel Grid.Column="1" Spacing="2">
+                          <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding Detail, StringFormat='Chat · {0}'}" Classes="tabDetail" />
+                        </StackPanel>
+                        <Ellipse Grid.Column="2" Width="7" Height="7" Margin="0,6,0,0" VerticalAlignment="Top"
+                                 Fill="{StaticResource Green}" IsVisible="{Binding IsActive}" ToolTip.Tip="Running" />
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.DataTemplates>
+                </ListBox>
+              </Grid>
+            </Border>
+            <Border x:Name="ReviewBrowser" IsVisible="False" Background="{StaticResource Sidebar}">
+              <Grid Margin="8" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="6">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <TextBlock x:Name="ReviewBrowserHeading" Classes="eyebrow" Text="CHANGED FILES" Margin="4,2"
+                             VerticalAlignment="Center" />
+                  <TextBlock x:Name="ViewedCount" Grid.Column="1" Classes="muted" FontSize="11.5" Margin="2,0"
+                             VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="Files you marked viewed. Press v to mark the selected file or folder." />
+                  <ToggleButton x:Name="AllFilesToggle" Grid.Column="2" Classes="ghost" Content="All files"
+                                FontSize="11.5" Padding="6,2" Click="AllFilesToggled"
+                                ToolTip.Tip="Show every file at the pull request head"
+                                AutomationProperties.Name="Show all repository files" />
+                </Grid>
+                <TextBox x:Name="ReviewFileSearch" Grid.Row="1" PlaceholderText="Search by path"
+                         AutomationProperties.Name="Search files" TextChanged="ReviewFileSearchChanged" />
+                <ListBox x:Name="ReviewFiles" Classes="side reviewFiles" Grid.Row="2" Tapped="ReviewFileTapped"
+                         AutomationProperties.Name="Pull request overview and changed files">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="desktop:ReviewBrowserItem">
+                      <Grid ColumnDefinitions="14,*,Auto" ColumnSpacing="6" Margin="{Binding Indent}"
+                            ToolTip.Tip="{Binding ToolTip}" AutomationProperties.Name="{Binding ToolTip}">
+                        <TextBlock Text="{Binding Marker}" Foreground="{Binding MarkerBrush}" FontSize="11.5"
+                                   FontWeight="Bold" FontFamily="{StaticResource CodeFont}" IsVisible="{Binding !IsDirectory}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        <Path Data="M 2,0 L 6,4 L 2,8" Stroke="{StaticResource Base04}" StrokeThickness="1.5"
+                              Width="8" Height="8" HorizontalAlignment="Center" VerticalAlignment="Center"
+                              IsVisible="{Binding IsDirectory}">
+                          <Path.RenderTransform>
+                            <RotateTransform Angle="{Binding ChevronAngle}" />
+                          </Path.RenderTransform>
+                        </Path>
+                        <TextBlock Grid.Column="1" Text="{Binding Label}" Opacity="{Binding LabelOpacity}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="2" Text="✓" Foreground="{StaticResource Green}" FontSize="11.5"
+                                   VerticalAlignment="Center" IsVisible="{Binding IsViewed}"
+                                   AutomationProperties.Name="Viewed" />
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+                <TextBlock x:Name="ReviewFilesHint" Grid.Row="3" Classes="muted" FontSize="12"
+                           TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+              </Grid>
+            </Border>
+            <Grid x:Name="DiffPane" RowDefinitions="Auto,*">
+              <Border x:Name="IterationBar" IsVisible="False" Background="{StaticResource Base00}"
+                      BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="10,4">
+                <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto" ColumnSpacing="6">
+                  <TextBlock Classes="eyebrow" Text="ITERATIONS" VerticalAlignment="Center" Margin="0,0,4,0" />
+                  <ToggleButton x:Name="AllIterationsToggle" Grid.Column="1" Classes="ghost view" Content="All"
+                                Click="AllIterationsToggled" ToolTip.Tip="Review every commit in the pull request"
+                                AutomationProperties.Name="All iterations" />
+                  <Button x:Name="SinceReviewButton" Grid.Column="2" Classes="ghost" Content="Since my last review"
+                          Click="SinceReviewClicked" ToolTip.ShowOnDisabled="True" />
+                  <ScrollViewer Grid.Column="3" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="IterationButtons" Orientation="Horizontal" Spacing="2" />
+                  </ScrollViewer>
+                  <StackPanel x:Name="PendingReviewBar" Grid.Column="4" Orientation="Horizontal" Spacing="6" IsVisible="False">
+                    <TextBlock x:Name="PendingReviewText" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                    <Button Classes="ghost" Content="Finish review" Click="FinishPendingReview"
+                            ToolTip.Tip="Open the overview to submit or discard your pending review (\ru submits from anywhere)" />
+                  </StackPanel>
+                </Grid>
+              </Border>
+              <Panel Grid.Row="1">
+                <editor:ReviewOverviewView x:Name="ReviewOverview" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <ScrollViewer x:Name="DiffScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Hidden"
+                                IsVisible="False">
+                    <editor:DocumentSurface x:Name="Diff" AutomationProperties.Name="Pull request diff" />
+                  </ScrollViewer>
+                  <editor:OverviewRuler x:Name="DiffRuler" Grid.Column="1" IsVisible="{Binding #DiffScroll.IsVisible}"
+                                        AutomationProperties.Name="Document overview and scroll position" />
+                </Grid>
+                <TextBlock x:Name="DiffHint" Classes="muted" Text="Open a workspace item from the sidebar."
+                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              </Panel>
+
+            </Grid>
+            <Panel x:Name="ChatPane" IsVisible="False">
+              <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                <editor:DocumentSurface x:Name="Chat" AutomationProperties.Name="Read-only Copilot transcript" />
+              </ScrollViewer>
+              <TextBlock x:Name="ChatHint" Classes="muted" TextWrapping="Wrap" Margin="24"
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+            </Panel>
+            <ScrollViewer x:Name="IssuePane" IsVisible="False">
+              <StackPanel x:Name="IssueContent" Margin="24" Spacing="12" MaxWidth="900" HorizontalAlignment="Stretch" />
+            </ScrollViewer>
+            <Border x:Name="OutputPane" Background="{StaticResource Base00}">
+              <Grid RowDefinitions="Auto,*">
+                <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto" ColumnSpacing="8" Margin="10,4">
+                  <TextBlock Classes="eyebrow" Text="OUTPUT" VerticalAlignment="Center" />
+                  <ComboBox x:Name="OutputChannelPicker" Grid.Column="1" MinWidth="200" SelectionChanged="OutputChannelChanged"
+                            AutomationProperties.Name="Output channel" />
+                  <Button Grid.Column="3" Classes="ghost" Content="Clear" Click="ClearOutput"
+                          ToolTip.Tip="Clear this channel" AutomationProperties.Name="Clear output channel" />
+                  <Button Grid.Column="4" Classes="ghost" Content="✕" Click="CloseOutput"
+                          ToolTip.Tip="Close the output pane (,o)" AutomationProperties.Name="Close output pane" />
+                </Grid>
+                <ScrollViewer x:Name="OutputScroll" Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                  <editor:DocumentSurface x:Name="OutputView" AutomationProperties.Name="Output" />
+                </ScrollViewer>
+                <TextBlock x:Name="OutputHint" Grid.Row="1" Classes="muted" Text="Nothing has been written to this channel."
+                           HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              </Grid>
+            </Border>
+          </Panel>
+
+          <Border Grid.Row="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="Auto,3*,2*" ColumnSpacing="10">
+              <Border Background="{StaticResource Accent}" Padding="10,3">
+                <TextBlock x:Name="RemoteBadge" Foreground="{StaticResource Rail}" FontWeight="Bold" FontSize="11.5"
+                           VerticalAlignment="Center" />
+              </Border>
+              <TextBlock x:Name="Status" Grid.Column="1" FontSize="12" Foreground="{StaticResource Base04}"
+                         VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                         AutomationProperties.LiveSetting="Polite" ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+              <TextBlock Grid.Column="2" Classes="muted" FontSize="11.5" Margin="0,0,10,0" VerticalAlignment="Center"
+                         HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
+                         Text="j/k move · Space fold · \ca comment · ,p pin · M-h/l pane · ,? keys" />
+            </Grid>
+          </Border>
+        </Grid>
+      </Grid>
+
+      <!-- Settings -->
+      <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="SettingsPage" IsVisible="False" RowDefinitions="Auto,*,Auto" Margin="28,22">
+        <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,18">
+          <StackPanel Spacing="5">
+            <TextBlock Classes="eyebrow" Text="PREFERENCES" />
+            <TextBlock Text="Workspace settings" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+            <TextBlock Classes="muted" Text="Manage your workspaces and the repositories they draw from." />
+          </StackPanel>
+          <Button Grid.Column="1" VerticalAlignment="Center" Content="Done" Click="CloseSettings" />
+        </Grid>
+        <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="16">
+          <Border Classes="card" Padding="18">
+            <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="Workspaces" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="NewWorkspaceButton" Content="New workspace" Click="NewWorkspace"
+                          ToolTip.Tip="Create an empty workspace" />
+                  <Button x:Name="AddCheckoutButton" Content="New from checkout..." Classes="accent" Click="AddCheckout"
+                          ToolTip.Tip="Create a workspace for a local Git checkout" />
+                </StackPanel>
+              </Grid>
+              <ListBox x:Name="SavedWorkspaces" Classes="side" Grid.Row="1" SelectionChanged="SavedWorkspaceSelectionChanged"
+                       AutomationProperties.Name="Workspaces">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="desktop:WorkspaceEntry">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                      <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
+                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Detail}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis"
+                                   ToolTip.Tip="{Binding Detail}" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="SavedWorkspacesHint" Grid.Row="1" Classes="muted" Text="No workspaces yet."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                <TextBox x:Name="WorkspaceName" PlaceholderText="Workspace name" AutomationProperties.Name="Workspace name" />
+                <Button x:Name="RenameWorkspaceButton" Grid.Column="1" Content="Save name" Click="RenameWorkspace" />
+                <Button x:Name="RemoveWorkspaceButton" Grid.Column="2" Content="Remove" Click="RemoveWorkspace"
+                        ToolTip.Tip="Remove the workspace. Its repositories stay in the app." />
+              </Grid>
+            </Grid>
+          </Border>
+          <Border Grid.Column="1" Classes="card" Padding="18">
+            <Grid RowDefinitions="Auto,*,Auto" RowSpacing="12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="Repositories" FontWeight="SemiBold" FontSize="15" VerticalAlignment="Center" />
+                <Button x:Name="AddRepositoryButton" Grid.Column="1" Content="Add repository..." Click="AddRepository"
+                        ToolTip.Tip="Add a local Git checkout without creating a workspace" />
+              </Grid>
+              <ListBox x:Name="RepositoryList" Classes="side" Grid.Row="1" SelectionChanged="RepositorySelectionChanged"
+                       AutomationProperties.Name="Repositories">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="desktop:RepositoryEntry">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" Background="Transparent">
+                      <Grid.ContextMenu>
+                        <ContextMenu>
+                          <MenuItem Header="Add to workspace" />
+                        </ContextMenu>
+                      </Grid.ContextMenu>
+                      <Border Classes="badge"><TextBlock Text="{Binding Icon}" /></Border>
+                      <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Checkout}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding Usage}" Foreground="{StaticResource Base04}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+              <TextBlock x:Name="RepositoryListHint" Grid.Row="1" Classes="muted" Text="No repositories yet."
+                         HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
+              <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                <SelectableTextBlock x:Name="RepositoryDetails" Foreground="{StaticResource Base04}" FontSize="12" TextWrapping="Wrap"
+                                     VerticalAlignment="Center" AutomationProperties.Name="Selected repository checkout" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                  <Button x:Name="LocateRepositoryButton" Content="Locate checkout..." Click="LocateRepository"
+                          ToolTip.Tip="Choose the local checkout this repository reviews from" />
+                  <Button x:Name="RemoveRepositoryButton" Content="Remove" Click="RemoveRepository"
+                          ToolTip.Tip="Remove the repository and its items from every workspace. Its checkout is not changed." />
+                </StackPanel>
+              </Grid>
+            </Grid>
+          </Border>
+        </Grid>
+        <TextBlock x:Name="SettingsStatus" Grid.Row="2" Margin="0,12,0,0" Classes="muted" TextWrapping="Wrap"
+                   AutomationProperties.LiveSetting="Polite" />
+      </Grid>
+
+      <!-- Go to anything: ,, and the source-specific openers such as ,f -->
+      <palette:GoToPalette x:Name="GoTo" Grid.ColumnSpan="3" />
+
+      <!-- Choices and summaries for keyboard actions, such as \rd's confirmation -->
+      <palette:SelectPrompt x:Name="Prompt" Grid.ColumnSpan="3" />
+
+      <!-- Which-key hints for a pending key sequence, or every binding for ,? -->
+      <Border x:Name="KeyHintsPanel" Grid.ColumnSpan="3" Classes="card" IsVisible="False" IsHitTestVisible="False"
+              HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,40" Padding="14,10" MaxWidth="760"
+              BoxShadow="0 6 24 0 #66000000">
+        <StackPanel Spacing="8">
+          <TextBlock x:Name="KeyHintsTitle" Classes="eyebrow" />
+          <ScrollViewer MaxHeight="420" VerticalScrollBarVisibility="Auto">
+            <WrapPanel x:Name="KeyHintsItems" ItemWidth="240" />
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
