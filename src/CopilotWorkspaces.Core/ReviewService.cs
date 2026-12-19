@@ -302,6 +302,10 @@ public sealed partial class ReviewService(RunCommand run)
     public Task<IReadOnlyList<DiffRow>> LoadDiffAsync(ReviewWorkspace workspace, int number, CancellationToken cancellationToken) =>
         LoadDiffAsync(workspace, number, null, cancellationToken);
 
+    /// <param name="details">
+    /// The details the patch will be shown against. When given, the patch is confirmed to be for their head, since
+    /// gh pr diff shows whatever the head is now.
+    /// </param>
     internal async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
         ReviewWorkspace workspace, int number, PullRequestDetails? details, CancellationToken cancellationToken)
     {
@@ -315,19 +319,56 @@ public sealed partial class ReviewService(RunCommand run)
         catch (CommandException error) when (error is not GitHubAuthException && IsTooLarge(error.Message))
         {
             details ??= await LoadPullRequestDetailsAsync(workspace, number, cancellationToken).ConfigureAwait(false);
-            var slash = workspace.Repository.IndexOf('/');
-            diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-                ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
-                    $"repos/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
-                cancellationToken).ConfigureAwait(false);
+            diff = await CompareAsync(details).ConfigureAwait(false);
+            details = null;
+        }
+
+        // Reading the head again shows whether the patch matches the details or a head pushed since they were read.
+        if (details is not null)
+        {
+            var current = await LoadHeadAsync(workspace, number, cancellationToken).ConfigureAwait(false);
+            if (!string.Equals(current, details.Head, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    diff = await CompareAsync(details).ConfigureAwait(false);
+                }
+                catch (CommandException error) when (error is not GitHubAuthException)
+                {
+                    throw new CommandException(
+                        $"The pull request's head moved from {details.Head[..12]} to {current[..12]} "
+                        + $"while its patch was loading, and the patch for {details.Head[..12]} is unavailable: {error.Message} "
+                        + "Refresh to load the latest head.", error);
+                }
+            }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
         return DiffProjection.Parse(diff, cancellationToken);
 
+        Task<string> CompareAsync(PullRequestDetails details)
+        {
+            var slash = workspace.Repository.IndexOf('/');
+            return RunGitHubAsync(workspace.Directory, workspace.Repository,
+                ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
+                    $"repos/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
+                cancellationToken);
+        }
+
         static bool IsTooLarge(string message) =>
             message.Contains("too_large", StringComparison.Ordinal)
             || message.Contains("diff exceeded the maximum", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<string> LoadHeadAsync(ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
+    {
+        var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
+            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--json", "headRefOid"],
+            cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.TryGetProperty("headRefOid", out var head) && head.GetString() is { } oid && IsObjectId(oid)
+            ? oid
+            : throw new JsonException("GitHub did not return a valid pull request head.");
     }
 
     internal async Task<PullRequestDetails> LoadPullRequestDetailsAsync(
