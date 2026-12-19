@@ -4,9 +4,6 @@ using System.Text.Json.Nodes;
 
 namespace CopilotWorkspaces.Core.Language;
 
-/// <param name="Command">The lens's command, or null until it's resolved.</param>
-public sealed record CodeLensInfo(TextRange Range, string? Title, JsonElement? Command, JsonElement Raw);
-
 /// <param name="Kind">1 for a type, 2 for a parameter name, or 0 when the server doesn't say.</param>
 public sealed record InlayHintInfo(TextPoint Position, string Label, int Kind, bool PaddingLeft, bool PaddingRight);
 
@@ -17,27 +14,9 @@ public sealed record HierarchyItem(string Name, int Kind, string? Detail, string
 /// <param name="Ranges">Where the calls are: in the caller for incoming calls, and in the item asked about for outgoing ones.</param>
 public sealed record HierarchyCall(HierarchyItem Item, IReadOnlyList<TextRange> Ranges);
 
-/// <summary>Code lenses, inlay hints, call and type hierarchies, and formatting.</summary>
+/// <summary>Inlay hints, call and type hierarchies, and formatting.</summary>
 internal static partial class LanguageFeatures
 {
-    public static async Task<IReadOnlyList<CodeLensInfo>> CodeLensesAsync(LanguageWorkspace workspace, string path,
-        CancellationToken token)
-    {
-        var result = await workspace.RequestDocumentAsync(path, "textDocument/codeLens", [], token).ConfigureAwait(false);
-        return ParseCodeLenses(result);
-    }
-
-    /// <summary>Fills in a lens's command when the server sends it on request.</summary>
-    public static async Task<CodeLensInfo> ResolveCodeLensAsync(LanguageWorkspace workspace, CodeLensInfo lens,
-        CancellationToken token)
-    {
-        if (lens.Command is not null || !ProviderFlag(workspace, "codeLensProvider", "resolveProvider"))
-            return lens;
-        var result = await workspace.RequestAsync("codeLens/resolve", JsonNode.Parse(lens.Raw.GetRawText())!.AsObject(), token)
-            .ConfigureAwait(false);
-        return ParseCodeLens(result) ?? lens;
-    }
-
     public static async Task<IReadOnlyList<InlayHintInfo>> InlayHintsAsync(LanguageWorkspace workspace, string path,
         TextRange range, CancellationToken token)
     {
@@ -110,34 +89,6 @@ internal static partial class LanguageFeatures
         ["trimTrailingWhitespace"] = true,
         ["insertFinalNewline"] = true,
     };
-
-    private static bool ProviderFlag(LanguageWorkspace workspace, string provider, string flag) =>
-        workspace.Capabilities.TryGetProperty(provider, out var value) && value.ValueKind == JsonValueKind.Object
-        && value.TryGetProperty(flag, out var set) && set.ValueKind == JsonValueKind.True;
-
-    internal static IReadOnlyList<CodeLensInfo> ParseCodeLenses(JsonElement result)
-    {
-        var lenses = new List<CodeLensInfo>();
-        if (result.ValueKind != JsonValueKind.Array)
-            return lenses;
-        foreach (var item in result.EnumerateArray())
-        {
-            if (ParseCodeLens(item) is { } lens)
-                lenses.Add(lens);
-        }
-
-        return lenses;
-    }
-
-    private static CodeLensInfo? ParseCodeLens(JsonElement item)
-    {
-        if (item.ValueKind != JsonValueKind.Object || ReadRange(item, "range") is not { } range)
-            return null;
-        if (item.TryGetProperty("command", out var command) && command.ValueKind == JsonValueKind.Object
-            && String(command, "title") is { } title)
-            return new(range, title, command.Clone(), item.Clone());
-        return new(range, null, null, item.Clone());
-    }
 
     internal static IReadOnlyList<InlayHintInfo> ParseInlayHints(JsonElement result)
     {

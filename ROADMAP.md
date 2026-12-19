@@ -188,10 +188,10 @@ Keys follow the user's Neovim configuration, with Visual Studio's function keys 
 - [x] Workspace symbols from the language server in the palette when the workspace has a trusted checkout, merged with Tree-sitter's index.
 - [x] Roslyn's miscellaneous-files workspace for GitHub-only C# diffs. The PR head's text opens under a private temp folder the app trusts. Findings: it never reports the workspace ready and returns no semantic tokens, so colors stay syntactic; hover, signature help, completion, document highlight, and same-file definitions, references, and rename work for names declared in the file, and anything from a referenced assembly beyond the framework is unknown. Results outside the file are dropped, its diagnostics aren't shown (unresolved references make most of them noise), and edits aren't applied since the diff isn't editable.
 - [x] Syntax-only best effort for other files: same-word highlight, document symbols and sticky scroll from Roslyn's syntax tree for C# and Visual Basic and from indentation elsewhere, and same-file go to definition by name.
-- [x] Code lenses at the end of their lines (`,cc` runs one), inlay hints (`,ch`), call and type hierarchies, and document, range (`gq`), and on-type formatting from the language server. Settings come from `workspace/configuration`, with Roslyn's inlay hint and reference lens options on.
+- [x] Inlay hints (`,ch`), call and type hierarchies, and document, range (`gq`), and on-type formatting from the language server. Inlay hint settings come from `workspace/configuration`.
 - [x] Snippet completions: placeholders, choices, and mirrors, with Tab and Shift+Tab between tabstops. Completion item commands run after insertion, including Roslyn's complex edits for overrides and partial members.
 - [ ] Folding ranges, selection ranges, and linked editing from the language server.
-- [ ] Code lenses and inlay hints in checkout diffs; they show in files opened from the checkout today.
+- [ ] Inlay hints in checkout diffs; they show in files opened from the checkout today.
 - [ ] Visual Basic beyond syntax. The Roslyn language server opens `.vb` files but lacks Visual Basic's feature services (hover fails for want of `QuickInfoService`, and definitions come back empty, checked December 2026), so Visual Basic stays on the syntax tier.
 
 ### Phase 6: window composition

@@ -17,7 +17,7 @@ internal sealed record LanguageServerDefinition(
         "--stdio --daemon-mode --autoLoadProjects --telemetryLevel off --logLevel Warning",
         "csharp", [".cs"], "workspace/projectInitializationComplete")
     {
-        // roslyn.nvim's suggested hints, and the references lens; test lenses run through an editor's test explorer.
+        // roslyn.nvim's suggested inlay hints.
         Settings = """
             {
               "csharp|inlay_hints": {
@@ -33,10 +33,6 @@ internal sealed record LanguageServerDefinition(
                 "dotnet_suppress_inlay_hints_for_parameters_that_differ_only_by_suffix": true,
                 "dotnet_suppress_inlay_hints_for_parameters_that_match_argument_name": true,
                 "dotnet_suppress_inlay_hints_for_parameters_that_match_method_intent": true
-              },
-              "csharp|code_lens": {
-                "dotnet_enable_references_code_lens": true,
-                "dotnet_enable_tests_code_lens": false
               }
             }
             """,

@@ -114,19 +114,8 @@ public sealed class LanguageFeaturesTests
     }
 
     [TestMethod]
-    public void LensesHintsAndHierarchiesRead()
+    public void HintsAndHierarchiesRead()
     {
-        var lenses = LanguageFeatures.ParseCodeLenses(Json($$$"""
-            [{"range":{{{Range(2, 4, 2, 9)}}},"command":{"title":"3 references","command":"roslyn.client.peekReferences","arguments":[1]}},
-             {"range":{{{Range(5, 0, 5, 1)}}},"data":{"id":7}},
-             {"command":{"title":"no range"}}]
-            """));
-        Assert.HasCount(2, lenses);
-        Assert.AreEqual("3 references", lenses[0].Title);
-        Assert.AreEqual("roslyn.client.peekReferences", lenses[0].Command!.Value.GetProperty("command").GetString());
-        Assert.IsNull(lenses[1].Title);
-        Assert.IsNull(lenses[1].Command);
-
         var hints = LanguageFeatures.ParseInlayHints(Json("""
             [{"position":{"line":1,"character":9},"label":[{"value":"int"},{"value":"[]"}],"kind":1,"paddingLeft":true},
              {"position":{"line":1,"character":2},"label":"count:","kind":2,"paddingRight":true},

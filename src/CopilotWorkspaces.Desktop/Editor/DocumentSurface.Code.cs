@@ -17,9 +17,6 @@ internal enum DecorationKind
     Information,
     Hint,
 
-    /// <summary>A code lens, shown after the end of its line as Neovim does; its message is the lens's title.</summary>
-    Lens,
-
     /// <summary>A snippet placeholder that typing replaces, marked as selected text is.</summary>
     Placeholder,
 }
@@ -379,8 +376,6 @@ public sealed partial class DocumentSurface
             return;
         foreach (var decoration in decorations)
         {
-            if (decoration.Kind == DecorationKind.Lens)
-                continue;
             var isReference = decoration.Kind is DecorationKind.Reference or DecorationKind.Placeholder;
             if (isReference == underlines)
                 continue;
@@ -402,10 +397,7 @@ public sealed partial class DocumentSurface
         }
     }
 
-    /// <summary>
-    /// Neovim's virtual text after the end of a line: the first warning or error's message, then the line's code
-    /// lenses, separated by bars.
-    /// </summary>
+    /// <summary>Neovim's virtual text after the end of a line: the first warning or error's message.</summary>
     private void DrawVirtualText(DrawingContext context, double x, double rowY, List<LineDecoration>? decorations, double right)
     {
         if (decorations is null || x >= right)
@@ -417,15 +409,6 @@ public sealed partial class DocumentSurface
             using var layout = CreateText($"■ {message.Split('\n')[0]}", SeverityBrush(shown.Kind));
             using (context.PushOpacity(0.8))
                 layout.Draw(context, new Point(x, rowY));
-            x += layout.Width + 2 * _characterWidth;
-        }
-
-        var lenses = decorations.Where(decoration => decoration.Kind == DecorationKind.Lens && !string.IsNullOrEmpty(decoration.Message))
-            .Select(decoration => decoration.Message!).ToList();
-        if (lenses.Count > 0)
-        {
-            using var layout = CreateText(string.Join(" | ", lenses), InlayBrush);
-            layout.Draw(context, new Point(x, rowY));
         }
     }
 

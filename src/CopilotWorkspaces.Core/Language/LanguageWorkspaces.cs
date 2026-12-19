@@ -31,7 +31,6 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             "symbol": { "dynamicRegistration": false },
             "semanticTokens": { "refreshSupport": true },
             "diagnostics": { "refreshSupport": true },
-            "codeLens": { "refreshSupport": true },
             "inlayHint": { "refreshSupport": true }
           },
           "textDocument": {
@@ -74,7 +73,6 @@ internal sealed class LanguageWorkspaces(FileWatchService watchers) : IAsyncDisp
             "formatting": {},
             "rangeFormatting": {},
             "onTypeFormatting": {},
-            "codeLens": { "resolveSupport": { "properties": ["command"] } },
             "inlayHint": {},
             "callHierarchy": {},
             "typeHierarchy": {},

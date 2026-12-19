@@ -103,7 +103,6 @@ public sealed class LanguageWorkspaceTests
             Settings = JsonNode.Parse(LanguageServerDefinition.Roslyn.Settings!)!.AsObject(),
         };
         Assert.IsTrue(connection.Setting("csharp|inlay_hints.dotnet_enable_inlay_hints_for_parameters")!.GetValue<bool>());
-        Assert.IsTrue(connection.Setting("csharp|code_lens")!["dotnet_enable_references_code_lens"]!.GetValue<bool>());
         Assert.IsNull(connection.Setting("csharp|inlay_hints.missing"));
         Assert.IsNull(connection.Setting("other.section"));
     }
