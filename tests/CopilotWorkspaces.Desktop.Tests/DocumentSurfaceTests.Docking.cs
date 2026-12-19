@@ -128,8 +128,34 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(Path.Combine(checkout, "notes.txt"), status.Text);
 
             // :vsplit opens the file again to the right, sharing its buffer, with its own caret.
+            var before = dock.FocusedPane;
+            var command = diff.CommandHandler!;
+            var commands = new List<string>();
+            diff.CommandHandler = request =>
+            {
+                commands.Add(request.Name);
+                return command(request);
+            };
+            var focus = dock.FocusContent!;
+            var editorFocus = new List<string>();
+            dock.FocusContent = id =>
+            {
+                if (!id.StartsWith("editor-", StringComparison.Ordinal))
+                    return focus(id);
+
+                var attached = window.EditorSurface(id) is { } editor && TopLevel.GetTopLevel(editor) == window;
+                var focused = focus(id);
+                editorFocus.Add($"{id} attached={attached} focused={focused}");
+                return focused;
+            };
             KeyInput.Send(diff, "j:vs<CR>");
-            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal));
+            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal),
+                () => $"Status: {status.Text}; pane focus: {before} -> {dock.FocusedPane}; "
+                    + $"focused control: {window.FocusManager?.GetFocusedElement()}; layout: {dock.Layout.Describe()}; "
+                    + $"submitted commands: {string.Join(", ", commands)}; command line: {diff.Vim.CommandLine}; "
+                    + $"editor focus attempts: {string.Join(", ", editorFocus)}");
+            dock.FocusContent = focus;
+            diff.CommandHandler = command;
             var pane = dock.FocusedPane!;
             var side = window.EditorSurface(pane)!;
             Assert.AreSame(buffer, side.Blocks.Single());

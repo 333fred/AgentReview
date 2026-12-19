@@ -150,13 +150,15 @@ public sealed class FileWatchServiceTests
         var temp = Directory.CreateTempSubdirectory("watch").FullName;
         try
         {
+            // Linux installs recursive watches for newly created directories asynchronously.
+            var source = Directory.CreateDirectory(Path.Combine(temp, "src")).FullName;
+            var file = Path.Combine(source, "A.cs");
             using var service = new FileWatchService();
             var seen = new System.Collections.Concurrent.ConcurrentQueue<FileChange>();
             using (service.Watch(temp, recursive: true, seen.Enqueue))
             {
-                Directory.CreateDirectory(Path.Combine(temp, "src"));
-                await File.WriteAllTextAsync(Path.Combine(temp, "src", "A.cs"), "class A {}");
-                await WaitForAsync(() => seen.Any(change => change.Path.EndsWith("A.cs", StringComparison.Ordinal)));
+                await File.WriteAllTextAsync(file, "class A {}");
+                await WaitForAsync(() => seen.Any(change => change.Path == file));
             }
 
             Assert.AreEqual(0, service.WatcherCount);
