@@ -24,3 +24,7 @@
 - Work from an issue labelled `accepted`; its **Done when** list is the bar for finishing. Issues labelled `needs design` need a decision first, so write up options rather than implementing.
 - A pull request closes its issue with `Closes #N`.
 - Follow-ups found along the way become new issues, not edits to a checklist file.
+
+## Branches
+
+- Agent-driven contributions must be pushed to a branch named `automation/<name>`. Pushes to any other branch name are rejected.
