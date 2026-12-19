@@ -108,7 +108,7 @@ public sealed partial class DocumentSurface : IKeySink
     private VimEngine CreateEngine()
     {
         var engine = new VimEngine(new SurfaceBuffer(this), new SurfaceHost(this),
-            new VimOptions { UseSystemClipboard = true, SemicolonOpensCommandLine = true });
+            new VimOptions { UseSystemClipboard = true, SemicolonOpensCommandLine = true, CtrlVPastes = true });
         engine.StateChanged += () =>
         {
             if (_engineDepth > 0)
@@ -897,7 +897,9 @@ public sealed partial class DocumentSurface : IKeySink
 
         public void ReadClipboard(Action<string?> received)
         {
-            if (owner.EditableFile is not { } code || TopLevel.GetTopLevel(owner)?.Clipboard is not { } clipboard)
+            // Read-only text still pastes into the command line and search prompts.
+            var code = owner.EditableFile;
+            if (TopLevel.GetTopLevel(owner)?.Clipboard is not { } clipboard)
             {
                 received(null);
                 return;
@@ -931,6 +933,7 @@ public sealed partial class DocumentSurface : IKeySink
                 }
 
                 owner.SyncFromEngine();
+                owner.ShowCommandLine();
             }
         }
 

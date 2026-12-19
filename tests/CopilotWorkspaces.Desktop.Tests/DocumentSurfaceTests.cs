@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Input.TextInput;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
@@ -1919,6 +1920,91 @@ public sealed partial class DocumentSurfaceTests
                 {
                     window.Close();
                 }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task CtrlVPastesTheClipboardInEveryMode()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-paste").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "    one\r\ntwo\r\n", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(async () =>
+            {
+                var code = new CodeBlock(file);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([code]);
+                var window = Show(surface);
+                try
+                {
+                    surface.Focus();
+                    var clipboard = window.Clipboard!;
+
+                    // The clipboard answers asynchronously, so each paste waits for what it should produce.
+                    async Task Paste(Func<string?> actual, string expected, string? message = null)
+                    {
+                        KeyInput.Send(surface, "<C-v>");
+                        for (var i = 0; i < 100 && actual() != expected; i++)
+                        {
+                            Pump();
+                            await Task.Delay(10);
+                        }
+
+                        Assert.AreEqual(expected, actual(), message);
+                    }
+
+                    string Text() => code.Document.Text;
+
+                    await clipboard.SetTextAsync("A\r\nB");
+                    await Paste(Text, "A\nB    one\ntwo", "Normal mode puts before the cursor, as \"+P does, in the file's line endings.");
+                    Assert.AreEqual(Core.Editing.VimMode.Normal, surface.Vim.Mode);
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    KeyInput.Send(surface, "A");
+                    KeyInput.Type(surface, "x");
+                    await Paste(Text, "    onexA\nB\ntwo", "Insert mode pastes at the caret without autoindent.");
+                    Assert.AreEqual(Core.Editing.VimMode.Insert, surface.Vim.Mode);
+                    KeyInput.Send(surface, "<Esc>");
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    onex\ntwo", code.Document.Text, "The paste is its own undo step.");
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    await clipboard.SetTextAsync("X");
+                    KeyInput.Send(surface, "j0vl");
+                    await Paste(Text, "    one\nXo", "Visual mode replaces the selection.");
+                    Assert.AreEqual(Core.Editing.VimMode.Normal, surface.Vim.Mode);
+                    KeyInput.Send(surface, "lv");
+                    await Paste(Text, "    one\nXX", "The replaced text doesn't take the clipboard's place.");
+                    Assert.AreEqual("X", await clipboard.TryGetTextAsync());
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\nXo", code.Document.Text);
+                    KeyInput.Send(surface, "u");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+
+                    await clipboard.SetTextAsync("first\nsecond");
+                    KeyInput.Send(surface, ":");
+                    await Paste(() => surface.Vim.CommandLine, ":first");
+                    KeyInput.Send(surface, "<Esc>/");
+                    await Paste(() => surface.Vim.CommandLine, "/first");
+                    KeyInput.Send(surface, "<Esc>");
+                    Assert.AreEqual("    one\ntwo", code.Document.Text);
+                }
+                finally
+                {
+                    window.Close();
+                }
+
+                // Returning a result picks the overload that awaits the whole test, not just its first step.
+                return true;
             }, TestContext.CancellationToken);
         }
         finally

@@ -109,6 +109,12 @@ public sealed class VimOptions
 
     /// <summary>Yanks, deletes, and puts without a register use the system clipboard too, like <c>clipboard=unnamedplus</c>.</summary>
     public bool UseSystemClipboard { get; set; }
+
+    /// <summary>
+    /// <c>Ctrl+V</c> pastes the system clipboard in every mode instead of starting Visual block mode, as editors
+    /// outside Vim do. Hosts with their own paste leave it off.
+    /// </summary>
+    public bool CtrlVPastes { get; set; }
 }
 
 /// <summary>The contents of a register.</summary>

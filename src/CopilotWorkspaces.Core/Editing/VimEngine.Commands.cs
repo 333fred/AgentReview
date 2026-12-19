@@ -268,6 +268,8 @@ public sealed partial class VimEngine
             case "v" or "V":
                 EnterVisual(key == "v" ? VimMode.Visual : VimMode.VisualLine);
                 return Parse.Done;
+            case "<C-v>" when Options.CtrlVPastes:
+                return Put('+', count, after: false, moveAfter: false, command);
             case "<C-v>":
                 Host.ShowMessage("Visual block mode isn't supported yet.");
                 return Parse.Done;

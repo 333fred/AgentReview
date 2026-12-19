@@ -276,6 +276,9 @@ public sealed partial class VimEngine
             case "<C-u>":
                 search.Clear();
                 break;
+            case "<C-v>" when Options.CtrlVPastes:
+                PasteInPrompt(search);
+                break;
             default:
                 if (CharArgument(key) is { } c)
                     search.Append(c);
@@ -293,6 +296,22 @@ public sealed partial class VimEngine
     {
         _search?.Append(text);
         StateChanged?.Invoke();
+    }
+
+    /// <summary>Ctrl+V on the command line or a search prompt: appends the clipboard's first line.</summary>
+    private void PasteInPrompt(StringBuilder search)
+    {
+        _pendingClipboard = true;
+        var request = ++_clipboardRequest;
+        Host.ReadClipboard(text =>
+        {
+            if (request != _clipboardRequest)
+                return;
+            _pendingClipboard = false;
+            if (text is not null && ReferenceEquals(_search, search))
+                search.Append(text.Split(['\r', '\n'], 2)[0]);
+            StateChanged?.Invoke();
+        });
     }
 
     private Motion? SearchAgain(bool reverse, int count)
