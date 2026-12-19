@@ -3,6 +3,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using CopilotWorkspaces.Core;
+using CopilotWorkspaces.Desktop.Palette;
 
 namespace CopilotWorkspaces.Desktop;
 
@@ -183,6 +184,9 @@ public sealed partial class ReviewWindow
         ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null && tabs.Length == 0
             ? "Loading chats..." : "Use Add items to build this workspace.");
         ItemTabsHint.IsVisible = tabs.Length == 0 || _sessionFailure is not null;
+        _goTo?.Invalidate(GoToSources.PullRequests);
+        _goTo?.Invalidate(GoToSources.Issues);
+        _goTo?.Invalidate(GoToSources.Tabs);
 
         void AddRemoteItems(Guid repository, ReviewWorkspace source)
         {

@@ -83,9 +83,15 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(GoToSources.All, palette.Sources);
             palette.Query.Text = "parser";
             await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs");
-            // Enter right after typing opens the match for the new text, not the row still shown from the old one.
-            palette.Query.Text = "readme";
-            KeyInput.Send(palette.Query, "<CR>");
+            // Enter on a new query as an older rank finishes, before its results can consume the pending open.
+            palette.ResultsShown += OpenReadme;
+            KeyInput.Send(palette.Query, "<M-p>");
+            void OpenReadme()
+            {
+                palette.ResultsShown -= OpenReadme;
+                palette.Query.Text = "readme";
+                KeyInput.Send(palette.Query, "<CR>");
+            }
             var diff = window.FindControl<DocumentSurface>("Diff")!;
             await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
             Assert.IsFalse(palette.IsOpen);
@@ -143,5 +149,52 @@ public sealed partial class DocumentSurfaceTests
         static IEnumerable<string> TextsIn(Control root) =>
             Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(root).OfType<TextBlock>()
                 .Select(block => block.Inlines?.Text ?? block.Text ?? "");
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task GoToPaletteShowsItemsListedAfterItOpens() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("goto-late").FullName;
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var issues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "list", ..]) => issues.Task,
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Issues));
+            await WaitFor(() => palette.EmptyText == "No issues in this workspace.");
+
+            issues.SetResult("""[{"number":3,"title":"Crash on empty input","author":{"login":"c"},"labels":[]}]""");
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]));
+        }
+        finally
+        {
+            issues.TrySetCanceled();
+            window.Close();
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
     }, TestContext.CancellationToken);
 }

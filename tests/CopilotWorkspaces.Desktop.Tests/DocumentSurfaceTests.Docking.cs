@@ -77,7 +77,8 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     /// <summary>A window showing a workspace of one repository, checked out in a new temporary directory.</summary>
-    private static (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow()
+    private static (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow(
+        Task<string>? pendingPullRequests = null)
     {
         var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
@@ -91,12 +92,13 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
-            ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":1,"title":"Parser cleanup","author":{"login":"a"},"isDraft":false}]"""),
+            ("gh", ["pr", "list", ..]) => pendingPullRequests?.WaitAsync(token)
+                ?? Task.FromResult("""[{"number":1,"title":"Parser cleanup","author":{"login":"a"},"isDraft":false}]"""),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
@@ -108,16 +110,22 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     public Task EditorsBesideTheDocumentShareBuffersAndCloseAway() => s_session.Dispatch<bool>(async () =>
     {
-        var (window, checkout, _, _) = DockWindow();
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (window, checkout, _, _) = DockWindow(listing.Task);
         try
         {
             File.WriteAllText(Path.Combine(checkout, "notes.txt"), "one\ntwo\nthree\n");
             var dock = window.FindControl<DockHost>("Dock")!;
             var diff = window.FindControl<DocumentSurface>("Diff")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var remote = window.FindControl<TextBlock>("RemoteBadge")!;
+            await WaitFor(() => status.Text == "Loading pull requests and issues...");
             await window.OpenCheckoutFileAsync(checkout, "notes.txt");
-            await WaitFor(() => diff.Blocks is [CodeBlock]);
+            Assert.IsTrue(diff.Blocks is [CodeBlock], status.Text);
             var buffer = (CodeBlock)diff.Blocks[0];
+            listing.SetResult("[]");
+            await WaitFor(() => remote.Text == "ORIGIN");
+            Assert.AreEqual(Path.Combine(checkout, "notes.txt"), status.Text);
 
             // :vsplit opens the file again to the right, sharing its buffer, with its own caret.
             KeyInput.Send(diff, "j:vs<CR>");

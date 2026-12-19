@@ -1651,7 +1651,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");
             Assert.AreEqual("topic", ((CopilotSession)sessions.SelectedItem!).Id);
             ((MenuItem)sessionMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.Contains("#1", StringComparison.Ordinal) == true);
+            Assert.AreEqual("#1 Topic", window.FindControl<TextBlock>("DiffTitle")!.Text);
             Assert.AreEqual(1, ((PullRequest)requests.SelectedItem!).Number);
         }
         finally
@@ -1873,6 +1873,47 @@ public sealed partial class DocumentSurfaceTests
                     KeyInput.Send(surface, "<C-w>hx");
                     Assert.AreEqual("This text is read-only.", messages[^1], "The base is never editable.");
                     Assert.IsNull(surface.EditableFile);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task KeysAfterACommandReplacesTheFileEditTheNewBuffer()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-reload-keys").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "one\ntwo\nthree", TestContext.CancellationToken);
+            var before = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "reloaded", TestContext.CancellationToken);
+            var after = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(() =>
+            {
+                var surface = new DocumentSurface();
+                surface.SetBlocks([new CodeBlock(before)]);
+                var reloaded = new CodeBlock(after);
+                // As :e! does when the file loads before the command returns.
+                surface.CommandHandler = _ =>
+                {
+                    surface.SetBlocks([reloaded]);
+                    return true;
+                };
+                var window = Show(surface);
+                try
+                {
+                    surface.Focus();
+                    KeyInput.Send(surface, "jjl:e!<CR>");
+                    KeyInput.Send(surface, "dd");
+                    Assert.AreEqual("", reloaded.Document.Text, "dd deletes the reloaded file's only line, not a line that's gone.");
                 }
                 finally
                 {

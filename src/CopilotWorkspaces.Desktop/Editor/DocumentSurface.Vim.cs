@@ -281,7 +281,9 @@ public sealed partial class DocumentSurface : IKeySink
 
     private void SyncFromEngine()
     {
-        if (_vim is not { } engine || _lines.Count == 0)
+        // The surface moved or replaced its blocks since the engine last saw them, as a command that reloads the file
+        // does mid-key; the engine catches up on the next key rather than putting back where it was.
+        if (_vim is not { } engine || _lines.Count == 0 || _engineStale)
             return;
 
         (_caret, _caretColumn) = FromVim(engine.Cursor);
