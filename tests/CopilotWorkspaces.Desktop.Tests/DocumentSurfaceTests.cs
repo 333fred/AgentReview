@@ -1798,12 +1798,11 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
-    private static async Task WaitFor(Func<bool> done, Func<string>? diagnostic = null)
+    private static async Task WaitFor(Func<bool> done)
     {
         for (var wait = 0; !done(); wait++)
         {
-            if (wait >= 500)
-                Assert.Fail($"Timed out waiting for the window. {diagnostic?.Invoke()}");
+            Assert.IsLessThan(500, wait, "Timed out waiting for the window.");
             await Task.Delay(10);
         }
     }
