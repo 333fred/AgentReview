@@ -1649,7 +1649,18 @@ public sealed partial class DocumentSurfaceTests
         private readonly System.Collections.Concurrent.ConcurrentQueue<string> _comments = new();
         private int _diffs;
 
-        public char Head { get; set; } = '3';
+        /// <summary>The pull request's commits, one character each; the last is the head.</summary>
+        public string History { get; set; } = "123";
+
+        /// <summary>Appends commits up to <paramref name="value"/>, counting from 1.</summary>
+        public char Head
+        {
+            get => History[^1];
+            set => History = string.Concat(Enumerable.Range('1', value - '0').Select(c => (char)c));
+        }
+
+        /// <summary>The commit of the viewer's last submitted review, if any.</summary>
+        public char? Reviewed { get; set; }
         public string? Checkout { get; init; }
 
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
@@ -1707,14 +1718,18 @@ public sealed partial class DocumentSurfaceTests
             {
                 case ("gh", ["pr", "view", "42", ..]):
                     var head = Head;
-                    var commits = Enumerable.Range('1', head - '0')
-                        .Select(c => $$"""{"oid":"{{Sha((char)c)}}","messageHeadline":"Commit {{(char)c}}"}""");
+                    var commits = History
+                        .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""");
+                    var reviews = Reviewed is { } reviewed
+                        ? $$$"""{"author":{"login":"viewer"},"state":"COMMENTED","submittedAt":"2026-12-15T01:00:00Z","commit":{"oid":"{{{Sha(reviewed)}}}"}}"""
+                        : "";
                     var comments = _comments.Select((body, i) =>
                         $$"""{"id":"IC_{{i}}","author":{"login":"viewer"},"body":"{{body}}","createdAt":"2026-12-16T00:00:00Z"}""");
                     return $$"""
                         {"id":"PR_42","number":42,"title":"Iterate","author":{"login":"author"},"isDraft":false,
                          "baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
-                         "state":"OPEN","body":"","commits":[{{string.Join(',', commits)}}],"comments":[{{string.Join(',', comments)}}]}
+                         "state":"OPEN","body":"","commits":[{{string.Join(',', commits)}}],"comments":[{{string.Join(',', comments)}}],
+                         "reviews":[{{reviews}}]}
                         """;
                 case ("gh", ["pr", "diff", "42", ..]):
                     Interlocked.Increment(ref _diffs);
@@ -1810,6 +1825,60 @@ public sealed partial class DocumentSurfaceTests
             await MovingPullRequest.CommentAsync(window, "Pushed");
             await MovingPullRequest.AssertKeptAfterPushAsync(window);
             Assert.AreEqual(2, pullRequest.Diffs);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RefreshFollowsSelectedCommitsThroughRewrittenHistory() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var pullRequest = new MovingPullRequest { Reviewed = '2' };
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, pullRequest.Service(), store) { Width = 1200, Height = 800 };
+        window.Show();
+        var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+        var since = window.FindControl<Button>("SinceReviewButton")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await MovingPullRequest.SelectFirstAndThirdAsync(window);
+
+            // Commit 3 is replaced by 4: the selection keeps commit 1, and the replacement still needs review.
+            pullRequest.History = "124";
+            await MovingPullRequest.CommentAsync(window, "Replaced the last commit");
+            await WaitFor(() => window.FindControl<Border>("IterationBar")!.IsEnabled
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "a1.txt"]));
+            CollectionAssert.AreEqual(new[] { true, false, false }, MovingPullRequest.Checked(window));
+            CollectionAssert.AreEqual(new[] { false, false, true }, MovingPullRequest.IterationButtons(window)
+                .Select(button => button.Classes.Contains("newIteration")).ToArray());
+            Assert.IsTrue(since.IsEnabled);
+            since.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => MovingPullRequest.Files(window).SequenceEqual(["Overview", "24.txt"]));
+            CollectionAssert.AreEqual(new[] { false, false, true }, MovingPullRequest.Checked(window));
+
+            // Commit 4 moves to the front and its old neighbours are gone.
+            pullRequest.History = "43";
+            await MovingPullRequest.CommentAsync(window, "Reordered");
+            await WaitFor(() => MovingPullRequest.IterationButtons(window).Length == 2
+                && window.FindControl<Border>("IterationBar")!.IsEnabled
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "a4.txt"]));
+            CollectionAssert.AreEqual(new[] { true, false }, MovingPullRequest.Checked(window));
+            Assert.IsFalse(since.IsEnabled, "The reviewed commit is no longer in the history.");
+
+            // No selected commit survives, so the whole pull request is shown.
+            pullRequest.History = "56";
+            await MovingPullRequest.CommentAsync(window, "Rewrote everything");
+            await WaitFor(() => window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "app.txt"]));
+            CollectionAssert.AreEqual(new[] { false, false }, MovingPullRequest.Checked(window));
             return true;
         }
         finally

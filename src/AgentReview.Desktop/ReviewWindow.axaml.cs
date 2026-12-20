@@ -1013,7 +1013,7 @@ public sealed partial class ReviewWindow : Window
             SelectedIterations.Clear();
             SelectedIterations.UnionWith(selected);
             IterationAnchor = IterationAnchor is { } anchor ? Map(anchor) : null;
-            ReviewIterations = [.. ReviewIterations.Select(Map).OfType<int>()];
+            UpdateReviewIterations();
             NewIterations = [.. NewIterations.Select(Map).OfType<int>(),
                 .. previous.Count == 0 ? [] : Iterations.Where(iteration => !known.Contains(iteration.Commit)).Select(iteration => iteration.Number)];
         }
@@ -1065,6 +1065,27 @@ public sealed partial class ReviewWindow : Window
         public HashSet<int> NewIterations { get; set; } = [];
         public int? IterationAnchor { get; set; }
         public HashSet<int> ReviewIterations { get; set; } = [];
+
+        /// <summary>The commit of the viewer's last submitted review, which <see cref="ReviewIterations"/> follow.</summary>
+        public string? ReviewedCommit { get; set; }
+
+        /// <summary>Selects the iterations after <see cref="ReviewedCommit"/>, so pushes and rewrites since then count.</summary>
+        public void UpdateReviewIterations()
+        {
+            if (ReviewedCommit is not { } oid)
+                return;
+
+            ReviewIterations = [];
+            if (string.Equals(oid, Details.Head, StringComparison.OrdinalIgnoreCase))
+                ReviewIterationHint = "No commits since your last review.";
+            else if (Iterations.FirstOrDefault(i => string.Equals(i.Commit, oid, StringComparison.OrdinalIgnoreCase)) is { } baseline)
+            {
+                ReviewIterations = [.. Iterations.Skip(baseline.Number).Select(i => i.Number)];
+                ReviewIterationHint = $"Select {ReviewIterations.Count} new iteration(s) since your last review.";
+            }
+            else
+                ReviewIterationHint = "Your last reviewed commit isn't in the available iteration history.";
+        }
         public string ReviewIterationHint { get; set; } = "Looking up your last submitted review…";
         public string? VisitNotice { get; set; }
 
