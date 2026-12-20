@@ -191,7 +191,7 @@ Keys follow the user's Neovim configuration, with Visual Studio's function keys 
 - [x] Inlay hints (`,ch`), call and type hierarchies, and document, range (`gq`), and on-type formatting from the language server. Inlay hint settings come from `workspace/configuration`.
 - [x] Snippet completions: placeholders, choices, and mirrors, with Tab and Shift+Tab between tabstops. Completion item commands run after insertion, including Roslyn's complex edits for overrides and partial members.
 - [ ] Folding ranges, selection ranges, and linked editing from the language server.
-- [ ] Inlay hints in checkout diffs; they show in files opened from the checkout today.
+- [x] Inlay hints on the editable side of checkout diffs.
 - [ ] Visual Basic beyond syntax. The Roslyn language server opens `.vb` files but lacks Visual Basic's feature services (hover fails for want of `QuickInfoService`, and definitions come back empty, checked December 2026), so Visual Basic stays on the syntax tier.
 
 ### Phase 6: window composition

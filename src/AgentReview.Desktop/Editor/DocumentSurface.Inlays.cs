@@ -46,6 +46,16 @@ public sealed partial class DocumentSurface
     private IReadOnlyList<Inlay>? InlaysOn(CodeBlock code, int row) =>
         _inlays.TryGetValue(code, out var lines) && lines.TryGetValue(row, out var inlays) && inlays.Count > 0 ? inlays : null;
 
+    private IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? DiffInlays(DiffBlock diff) =>
+        !_readOnly && _blocks is [DiffBlock { IsEditable: true } only] && ReferenceEquals(diff, only)
+            ? Inlays(diff.File!) : null;
+
+    private IReadOnlyList<Inlay>? DiffInlaysOn(DiffBlock diff, int row, int side) =>
+        side is 1 or InlineSide ? DiffBlock.RightInlays(diff.Lines[row], DiffInlays(diff)) : null;
+
+    private static InlayLine? SegmentInlays(string segment, int start, int lineLength, IReadOnlyList<Inlay>? inlays) =>
+        inlays is null ? null : new InlayLine(segment, start, inlays, includeEnd: start + segment.Length == lineLength);
+
     /// <summary>How many columns the inlays before <paramref name="column"/> take, and those at it unless it's an end.</summary>
     private static int InlayWidth(IReadOnlyList<Inlay>? inlays, int column, bool end = false)
     {
@@ -67,12 +77,12 @@ public sealed partial class DocumentSurface
     {
         private readonly List<(int Display, string Text)> _inserted = [];
 
-        public InlayLine(string text, int start, IReadOnlyList<Inlay> inlays)
+        public InlayLine(string text, int start, IReadOnlyList<Inlay> inlays, bool includeEnd = true)
         {
             Text = text;
             foreach (var inlay in inlays)
             {
-                if (inlay.Column >= start && inlay.Column <= start + text.Length)
+                if (inlay.Column >= start && (inlay.Column < start + text.Length || includeEnd && inlay.Column == start + text.Length))
                     _inserted.Add((DisplayColumn(text, inlay.Column - start), inlay.Text));
             }
         }

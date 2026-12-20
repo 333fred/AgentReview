@@ -61,8 +61,9 @@ public sealed partial class DocumentSurface : IKeySink
             if (_readOnly == value)
                 return;
             _readOnly = value;
+            ClearLayouts();
             LinesChanged();
-            InvalidateVisual();
+            RebuildHeights();
         }
     }
 
@@ -587,7 +588,8 @@ public sealed partial class DocumentSurface : IKeySink
                     ? _blockFirstLine[position.Block] + position.Row : 0);
                 var columns = header ? DiffFullColumns(diff, Viewport.Width)
                     : side == InlineSide ? DiffInlineColumns(diff, Viewport.Width) : DiffColumns(diff, Viewport.Width);
-                var segments = TextWrap.Segments(text, columns);
+                var inlays = DiffInlaysOn(diff, position.Row, side);
+                var segments = TextWrap.Segments(text, columns, inlays);
                 var segment = segments.Count - 1;
                 for (var i = 0; i < segments.Count; i++)
                 {
@@ -601,7 +603,9 @@ public sealed partial class DocumentSurface : IKeySink
                 var (start, segmentLength) = segments[segment];
                 var x = section.X + (header ? 12 : side == InlineSide ? 2 * Gutter : Gutter + side * section.Width / 2);
                 var within = text.Substring(start, segmentLength);
-                return new Rect(x + DisplayColumn(within, column - start) * _characterWidth, rowY + segment * LineHeight,
+                var drawnColumn = DisplayColumn(within, column - start)
+                    + InlayWidth(inlays, column) - InlayWidth(inlays, start, end: true);
+                return new Rect(x + drawnColumn * _characterWidth, rowY + segment * LineHeight,
                     CaretWidth(text, column), LineHeight);
             }
             default:

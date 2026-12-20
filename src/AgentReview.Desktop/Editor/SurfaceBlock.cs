@@ -126,6 +126,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     private int _inlineColumns = -1;
     private int[] _rowTops = [];
     private int[] _annotationLines = [];
+    private IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? _rightInlays;
     private IReadOnlyList<ProjectedDiffLine>? _lines;
     private (int Source, int Side)[] _sources = [];
 
@@ -163,7 +164,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     /// <summary>Recomputes row positions after an annotation's height changed.</summary>
     internal void AnnotationsResized() => _wrapColumns = -1;
 
-    /// <summary>The visual lines annotations take up below <paramref name="row"/>, as of the last <see cref="RowTops(int, int, int)"/>.</summary>
+    /// <summary>The visual lines annotations take up below <paramref name="row"/>, as of the last row layout.</summary>
     internal int AnnotationLines(int row) => row >= 0 && row < _annotationLines.Length ? _annotationLines[row] : 0;
 
     /// <summary>
@@ -547,15 +548,20 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     /// <summary>The text an inline row shows: its single side, or the shared text of an unchanged line.</summary>
     internal static string InlineText(ProjectedDiffLine line) => line.RightNumber.HasValue ? line.Right : line.Left;
 
+    internal static IReadOnlyList<Inlay>? RightInlays(ProjectedDiffLine line, IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? inlays) =>
+        !line.IsHeader && line.RightNumber is { } number ? inlays?.GetValueOrDefault(number - 1) : null;
+
     internal int[] RowTops(int columns, int fullColumns) => RowTops(columns, fullColumns, fullColumns);
 
     /// <summary>
     /// Visual-line offsets of each row when sides wrap at <paramref name="columns"/>, inline rows at
     /// <paramref name="inlineColumns"/>, and full-width rows at <paramref name="fullColumns"/>; the last entry is the total.
     /// </summary>
-    internal int[] RowTops(int columns, int fullColumns, int inlineColumns)
+    internal int[] RowTops(int columns, int fullColumns, int inlineColumns,
+        IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? rightInlays = null)
     {
-        if (columns != _wrapColumns || fullColumns != _fullColumns || inlineColumns != _inlineColumns)
+        if (columns != _wrapColumns || fullColumns != _fullColumns || inlineColumns != _inlineColumns
+            || !ReferenceEquals(rightInlays, _rightInlays))
         {
             var tops = new int[RowCount + 1];
             var below = new int[RowCount];
@@ -573,7 +579,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
 
             for (var row = 0; row < RowCount; row++)
             {
-                tops[row + 1] = tops[row] + VisualLines(row, columns, fullColumns, inlineColumns) + below[row];
+                tops[row + 1] = tops[row] + VisualLines(row, columns, fullColumns, inlineColumns, rightInlays) + below[row];
             }
 
             _annotationLines = below;
@@ -582,12 +588,14 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
             _wrapColumns = columns;
             _fullColumns = fullColumns;
             _inlineColumns = inlineColumns;
+            _rightInlays = rightInlays;
         }
 
         return _rowTops;
     }
 
-    private int VisualLines(int row, int columns, int fullColumns, int inlineColumns)
+    private int VisualLines(int row, int columns, int fullColumns, int inlineColumns,
+        IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? rightInlays)
     {
         if (Lines.Count == 0 || Lines[row].IsHeader)
         {
@@ -595,8 +603,9 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         }
 
         var line = Lines[row];
-        return IsInline ? TextWrap.Segments(InlineText(line), inlineColumns).Count
-            : Math.Max(TextWrap.Segments(line.Left, columns).Count, TextWrap.Segments(line.Right, columns).Count);
+        var inlays = RightInlays(line, rightInlays);
+        return IsInline ? TextWrap.Segments(InlineText(line), inlineColumns, inlays).Count
+            : Math.Max(TextWrap.Segments(line.Left, columns).Count, TextWrap.Segments(line.Right, columns, inlays).Count);
     }
 
     public override string GetRow(int row)
@@ -618,26 +627,33 @@ internal static class TextWrap
     public const int TabWidth = 4;
 
     /// <summary>Greedy monospace wrap that prefers breaking after whitespace and never splits a surrogate pair.</summary>
-    public static List<(int Start, int Length)> Segments(string text, int columns)
+    public static List<(int Start, int Length)> Segments(string text, int columns, IReadOnlyList<Inlay>? inlays = null)
     {
         columns = Math.Max(1, columns);
         var segments = new List<(int Start, int Length)>();
         var start = 0;
+        var inlayStart = 0;
         while (true)
         {
             var column = 0;
             var index = start;
             var lastBreak = -1;
+            var hint = inlayStart;
             while (index < text.Length)
             {
                 var width = text[index] == '\t' ? TabWidth : 1;
+                var next = index + (char.IsHighSurrogate(text[index]) && index + 1 < text.Length ? 2 : 1);
+                // A hint stays with the character it precedes; end-of-line hints stay with the last character.
+                while (inlays is not null && hint < inlays.Count && (inlays[hint].Column < next
+                    || next == text.Length && inlays[hint].Column == next))
+                    width += inlays[hint++].Text.Length;
                 if (column + width > columns && index > start)
                 {
                     break;
                 }
 
                 column += width;
-                index += char.IsHighSurrogate(text[index]) && index + 1 < text.Length ? 2 : 1;
+                index = next;
                 if (text[index - 1] is ' ' or '\t')
                 {
                     lastBreak = index;
@@ -653,6 +669,8 @@ internal static class TextWrap
             var end = lastBreak > start ? lastBreak : index;
             segments.Add((start, end - start));
             start = end;
+            while (inlays is not null && inlayStart < inlays.Count && inlays[inlayStart].Column < start)
+                inlayStart++;
         }
     }
 }
