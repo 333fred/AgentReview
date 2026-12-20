@@ -1067,7 +1067,7 @@ public sealed partial class ReviewWindow : Window
             var changed = new Dictionary<string, ReviewBrowserItem>(StringComparer.Ordinal);
             foreach (var file in files)
                 if (file.Blocks.FirstOrDefault(block => ReviewDiffPaths.Change(block) != FileChange.Deleted) is { } head)
-                    changed.TryAdd(ReviewDiffPaths.SidePath(head, right: true) ?? file.Path, file);
+                    changed.TryAdd(ReviewDiffPaths.HeadPath(head) ?? file.Path, file);
             return paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
         }

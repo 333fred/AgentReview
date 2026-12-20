@@ -1383,6 +1383,79 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task RenameToANameThatBreaksTheLineKeepsItsAllFilesRowAndMarksItWhenEdited() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string Sha(char c) => new(c, 40);
+        const string Name = "a\u2028b.txt";
+        const string Quoted = "\"a\\342\\200\\250b.txt\"";
+        const string Patch = $"diff --git a/old.txt \"b/a\\342\\200\\250b.txt\"\nsimilarity index 100%\nrename from old.txt\nrename to {Quoted}\n";
+        var checkout = Directory.CreateTempSubdirectory("review-rename-separator-");
+        var file = Path.Combine(checkout.FullName, Name);
+        File.WriteAllText(file, "same\n");
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('1')}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[{"oid":"{{Sha('1')}}","messageHeadline":"Rename"}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('1')}\0\0"),
+            ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('1') + "\n"),
+            ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
+            ("git", ["diff", ..]) => Task.FromResult(Patch),
+            ("git", ["status", ..]) => Task.FromResult(""),
+            ("git", ["ls-files", "-z", "--cached", ..]) => Task.FromResult($"{Name}\0readme.md\0"),
+            ("git", ["ls-files", "-z", "--deleted"]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Rename", "author", false));
+            await WaitFor(() => Row() is { Change: FileChange.Renamed });
+            var allFiles = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!;
+            await Click(allFiles, () => browser.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "readme.md"));
+            Assert.AreEqual(1, Row()?.Blocks.Count, "All files keeps the rename's diff on its row.");
+
+            browser.SelectedItem = Row();
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => diff.Blocks.Count == 1);
+
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            KeyInput.Send(diff, ":vs<CR>");
+            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal));
+            var side = window.EditorSurface(dock.FocusedPane!)!;
+            var buffer = (CodeBlock)side.Blocks.Single();
+            KeyInput.Send(side, "A");
+            KeyInput.Type(side, "!");
+            KeyInput.Send(side, "<Esc>");
+            Assert.IsTrue(buffer.IsDirty);
+            Assert.IsTrue(Row()!.IsDirty, "The row marks the renamed file its one-line name stands for.");
+
+            KeyInput.Send(side, ":w<CR>");
+            await WaitFor(() => !buffer.IsDirty && ReadShared(file) == "same!\n");
+            Assert.IsFalse(Row()!.IsDirty);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+
+        ReviewBrowserItem? Row() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == "a b.txt");
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
     {
         string Sha(char c) => new(c, 40);

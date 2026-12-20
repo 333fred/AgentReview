@@ -10,15 +10,17 @@ internal static class ReviewDiffPaths
 
     public static string? SidePath(DiffBlock block, bool right) => SidePath(block.Metadata, right);
 
-    public static string? DisplayPath(IReadOnlyList<string> metadata)
-    {
-        var path = SidePath(metadata, right: true) ?? SidePath(metadata, right: false)
-            ?? HeaderValue(metadata, "rename to ") ?? HeaderValue(metadata, "copy to ");
-        if (path is not null)
-        {
-            return path;
-        }
+    public static string? DisplayPath(IReadOnlyList<string> metadata) =>
+        SidePath(metadata, right: true) ?? SidePath(metadata, right: false)
+            ?? HeaderValue(metadata, "rename to ") ?? HeaderValue(metadata, "copy to ") ?? UnchangedPath(metadata);
 
+    /// <summary>The decoded path a file that survives the change has at the head, including patches with no hunks.</summary>
+    public static string? HeadPath(DiffBlock block) =>
+        SidePath(block.Metadata, right: true) ?? HeaderValue(block.Metadata, "rename to ")
+            ?? HeaderValue(block.Metadata, "copy to ") ?? UnchangedPath(block.Metadata);
+
+    private static string? UnchangedPath(IReadOnlyList<string> metadata)
+    {
         // Binary and mode-only patches may have no side markers. Without a rename/copy
         // the two spellings in the file header have the same length, even with spaces.
         const string prefix = "diff --git ";
