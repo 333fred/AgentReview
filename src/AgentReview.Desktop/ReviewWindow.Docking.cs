@@ -96,7 +96,6 @@ public sealed partial class ReviewWindow
         Dock.Register(Panes.Chat, "Chat", ChatPane);
         Dock.Register(Panes.Issue, "Issue", IssuePane);
         Dock.Register(Panes.Output, "Output", OutputPane);
-        TrackTitle(DiffTitle, Panes.Document, "Diff", title => title);
         TrackTitle(ChatTitle, Panes.Chat, "Chat", title => title.StartsWith("Chat / ", StringComparison.Ordinal) ? title["Chat / ".Length..] : title);
         TrackTitle(IssueTitle, Panes.Issue, "Issue", title => title);
         Dock.FocusContent = FocusPaneContent;

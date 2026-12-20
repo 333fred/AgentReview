@@ -401,8 +401,12 @@
                   </PathIcon.Data>
                 </PathIcon>
               </ToggleButton>
-              <TextBlock x:Name="DiffTitle" Grid.Column="1" Text="Diff" VerticalAlignment="Center"
-                         TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              <Grid x:Name="DiffTitleArea" Grid.Column="1" ColumnDefinitions="*,Auto" HorizontalAlignment="Left">
+                <TextBlock x:Name="DiffTitle" Text="Diff" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+                <TextBlock x:Name="DiffTitleDirtyMark" Grid.Column="1" Text="[+]" IsVisible="False"
+                           Margin="4,0,0,0" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+              </Grid>
               <TextBlock x:Name="ChatTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
                          TextTrimming="CharacterEllipsis" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
               <TextBlock x:Name="IssueTitle" Grid.Column="1" IsVisible="False" VerticalAlignment="Center"
@@ -511,7 +515,7 @@
                          AutomationProperties.Name="Pull request overview and changed files">
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="desktop:ReviewBrowserItem">
-                      <Grid ColumnDefinitions="14,*,Auto" ColumnSpacing="6" Margin="{Binding Indent}"
+                      <Grid ColumnDefinitions="14,*,Auto,Auto" ColumnSpacing="6" Margin="{Binding Indent}"
                             ToolTip.Tip="{Binding ToolTip}" AutomationProperties.Name="{Binding ToolTip}">
                         <TextBlock Text="{Binding Marker}" Foreground="{Binding MarkerBrush}" FontSize="11.5"
                                    FontWeight="Bold" FontFamily="{StaticResource CodeFont}" IsVisible="{Binding !IsDirectory}"
@@ -523,9 +527,11 @@
                             <RotateTransform Angle="{Binding ChevronAngle}" />
                           </Path.RenderTransform>
                         </Path>
-                        <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Opacity="{Binding LabelOpacity}"
+                        <TextBlock Grid.Column="1" Text="{Binding Label}" Opacity="{Binding LabelOpacity}"
                                    TextTrimming="CharacterEllipsis" />
-                        <TextBlock Grid.Column="2" Text="✓" Foreground="{StaticResource Green}" FontSize="11.5"
+                        <TextBlock x:Name="ReviewFileDirtyMark" Grid.Column="2" Text="[+]" IsVisible="{Binding IsDirty}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="3" Text="✓" Foreground="{StaticResource Green}" FontSize="11.5"
                                    VerticalAlignment="Center" IsVisible="{Binding IsViewed}"
                                    AutomationProperties.Name="Viewed" />
                       </Grid>

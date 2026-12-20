@@ -319,7 +319,7 @@ public sealed partial class ReviewWindow : Window
         ClearPullRequest();
         UpdateHeaderControls();
         Diff.SetBlocks([]);
-        DiffTitle.Text = "Diff";
+        SetDocumentTitle("Diff");
         DiffHint.Text = "Open a workspace item from the sidebar.";
         DiffHint.IsVisible = true;
     }
@@ -357,7 +357,7 @@ public sealed partial class ReviewWindow : Window
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         UpdateHeaderControls();
-        DiffTitle.Text = title;
+        SetDocumentTitle(title);
         DiffHint.Text = "Loading pull request...";
         DiffHint.IsVisible = true;
         Diff.SetBlocks([]);
@@ -594,6 +594,7 @@ public sealed partial class ReviewWindow : Window
         CancelFileLoad();
         _shownReview?.AllFilesLoad?.Cancel();
         _shownReview = null;
+        _reviewFileRows.Clear();
         _showDiffHint = true;
         ReviewFiles.ItemsSource = null;
         ReviewFileSearch.Text = "";
@@ -606,7 +607,7 @@ public sealed partial class ReviewWindow : Window
     {
         _shownReview = document;
         _showDiffHint = false;
-        DiffTitle.Text = document.Title;
+        SetDocumentTitle(document.Title);
         DiffHint.IsVisible = false;
         ReviewBrowser.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
@@ -641,7 +642,7 @@ public sealed partial class ReviewWindow : Window
         var hadFocus = ReviewFiles.IsKeyboardFocusWithin;
         var shown = new[] { ReviewBrowserItem.Overview }.Concat(items).ToArray();
         ShowViewedState(document, shown);
-        UpdateReviewFileLabels(document, shown);
+        IndexReviewFileRows(document, shown);
         ReviewFiles.ItemsSource = shown;
         ReviewFiles.SelectedItem = selectDirectory is not null
             ? shown.FirstOrDefault(item => item.IsDirectory && item.Path == selectDirectory)

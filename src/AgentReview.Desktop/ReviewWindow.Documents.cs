@@ -90,7 +90,7 @@ public sealed partial class ReviewWindow
     {
         ChatPane.IsVisible = _shownSession is not null;
         IssuePane.IsVisible = _shownIssue is not null;
-        DiffTitle.IsVisible = DocumentShown;
+        DiffTitleArea.IsVisible = DocumentShown;
         ChatTitle.IsVisible = _showingChat;
         IssueTitle.IsVisible = _showingIssue;
         if (activate)

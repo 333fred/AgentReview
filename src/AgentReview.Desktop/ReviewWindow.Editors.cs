@@ -180,17 +180,14 @@ public sealed partial class ReviewWindow
     private void UpdateEditorTitle(EditorView view)
     {
         var name = Path.GetFileName(view.File.Path);
-        var title = view.Block is not { } block ? name
-            : block.IsDirty ? $"{name} [+]" : block.IsEditable ? name : $"{name} [RO]";
-        Dock.SetTitle(view.Pane, title);
+        var title = view.Block is { IsEditable: false } ? $"{name} [RO]" : name;
+        Dock.SetTitle(view.Pane, title, view.Block?.IsDirty == true);
     }
 
     /// <summary>Updates the titles of the document and the editors, which mark unsaved and read-only files.</summary>
     private void UpdateFileTitles()
     {
         UpdateFileTitle();
-        if (_shownReview is { } review)
-            UpdateReviewFileLabels(review, ReviewFiles.Items.Cast<ReviewBrowserItem>());
         foreach (var view in _editors)
             UpdateEditorTitle(view);
     }
@@ -229,6 +226,7 @@ public sealed partial class ReviewWindow
 
         ActiveEditor.EditFile(buffer, edit, caret);
         BufferEdited(buffer, except: null);
+        UpdateReviewFileLabel(buffer);
     }
 
     /// <summary>Sets a layer of decorations, such as diagnostics, on a file wherever it's shown.</summary>

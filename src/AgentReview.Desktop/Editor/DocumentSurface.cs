@@ -755,12 +755,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 context.FillRectangle(HeaderBrush, new Rect(x, section.Y, width, foldHeight));
             }
 
-            var dirty = block is DiffBlock { File.IsDirty: true } or CodeBlock { IsDirty: true } ? " [+]" : "";
-            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}{dirty}", AccentBrush,
-                width - 2 * TextInset,
-                prose: activity);
+            using var dirty = block is DiffBlock { File.IsDirty: true } or CodeBlock { IsDirty: true }
+                ? CreateText(" [+]", AccentBrush) : null;
+            var titleWidth = Math.Max(0, width - 2 * TextInset - (dirty?.WidthIncludingTrailingWhitespace ?? 0));
+            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush, titleWidth,
+                prose: activity, trimming: dirty is null ? null : TextTrimming.CharacterEllipsis);
             var titleInset = block.Transcript is null ? 9 : (foldHeight - title.Height) / 2;
-            title.Draw(context, new Point(x + 12, section.Y + titleInset));
+            var titleStart = new Point(x + 12, section.Y + titleInset);
+            title.Draw(context, titleStart);
+            dirty?.Draw(context, titleStart.WithX(titleStart.X + Math.Min(titleWidth, title.WidthIncludingTrailingWhitespace)));
             if (block is DiffBlock headerDiff && headerDiff.Marks.Where(mark => mark.Line is null).ToArray() is { Length: > 0 } fileMarks)
             {
                 DrawMark(context, x + width - HeaderMarkInset, section.Y + (foldHeight - 21) / 2,
@@ -2034,10 +2037,11 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     }
 
     private TextLayout CreateText(string text, IBrush foreground, double width = double.PositiveInfinity,
-        bool wrap = false, bool prose = false, IReadOnlyList<ValueSpan<TextRunProperties>>? styles = null) =>
+        bool wrap = false, bool prose = false, IReadOnlyList<ValueSpan<TextRunProperties>>? styles = null,
+        TextTrimming? trimming = null) =>
         new(text, prose ? Typeface.Default : _codeFont, prose ? 14 : 13, foreground,
             textWrapping: wrap ? TextWrapping.Wrap : TextWrapping.NoWrap, maxWidth: width,
-            lineHeight: LineHeight, textStyleOverrides: styles);
+           lineHeight: LineHeight, textStyleOverrides: styles, textTrimming: trimming);
 
     private void ClearLayouts()
     {

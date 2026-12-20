@@ -8,6 +8,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _fileLoad;
+    private readonly Dictionary<string, ReviewBrowserItem> _reviewFileRows = new(WorkspaceStore.PathComparer);
 
     private async void AllFilesToggled(object? sender, RoutedEventArgs args)
     {
@@ -60,16 +61,32 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    private void UpdateReviewFileLabels(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
+    private void IndexReviewFileRows(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
     {
-        var dirtyPaths = document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 }
-            ? UnsavedFiles.Select(block => Path.GetRelativePath(worktree, block.File!.FullPath).Replace(Path.DirectorySeparatorChar, '/'))
-                .ToHashSet(WorkspaceStore.PathComparer)
-            : null;
+        _reviewFileRows.Clear();
+        var workingTree = ReviewWorkingTree(document);
         foreach (var row in rows)
-            row.IsDirty = !row.IsOverview && !row.IsDirectory && row.Change != FileChange.Deleted
-                && dirtyPaths?.Contains(row.Path) == true;
+        {
+            row.IsDirty = false;
+            if (workingTree is not null && !row.IsOverview && !row.IsDirectory && row.Change != FileChange.Deleted)
+                _reviewFileRows.TryAdd(row.Path, row);
+        }
+
+        if (workingTree is not null)
+            foreach (var buffer in UnsavedFiles)
+                UpdateReviewFileLabel(buffer);
     }
+
+    private void UpdateReviewFileLabel(CodeBlock buffer)
+    {
+        if (_reviewFileRows.Count != 0 && _shownReview is { } review && ReviewWorkingTree(review) is { } worktree
+            && buffer.File is { } file
+            && _reviewFileRows.TryGetValue(Path.GetRelativePath(worktree, file.FullPath).Replace(Path.DirectorySeparatorChar, '/'), out var row))
+            row.IsDirty = buffer.IsDirty;
+    }
+
+    private static string? ReviewWorkingTree(ReviewDocument document) =>
+        document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 } ? worktree : null;
 
     private void UpdateReviewBrowserHeading(ReviewDocument document)
     {

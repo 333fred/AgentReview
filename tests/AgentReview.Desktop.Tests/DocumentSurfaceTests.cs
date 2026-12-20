@@ -850,7 +850,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     public Task UnchangedReviewFileShowsDirtyTitleAndEntryUntilSaved() => s_session.Dispatch(async Task<bool> () =>
     {
-        const string fileName = "notes.txt";
+        var fileName = "Working-tree-notes-" + string.Concat(Enumerable.Repeat("long-file-name-", 9)) + "end.txt";
         var checkout = Directory.CreateTempSubdirectory("review-edit-");
         var file = Path.Combine(checkout.FullName, fileName);
         File.WriteAllText(file, "notes\n");
@@ -873,7 +873,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store) { Width = 900, Height = 800 };
         window.Show();
         try
         {
@@ -885,24 +885,35 @@ public sealed partial class DocumentSurfaceTests
             var title = window.FindControl<TextBlock>("DiffTitle")!;
             var status = window.FindControl<TextBlock>("Status")!;
             ReviewBrowserItem? Entry() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == fileName);
-            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!, () => Entry() is not null);
+            var allFiles = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!;
+            await Click(allFiles, () => Entry() is not null);
             var entry = Entry()!;
             browser.SelectedItem = entry;
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
             await WaitFor(() => surface.EditableFile?.File?.Path == fileName);
-            window.UpdateLayout();
-            var label = browser.ContainerFromItem(entry)!.GetVisualDescendants().OfType<TextBlock>()
-                .Single(text => Grid.GetColumn(text) == 1);
+            TextBlock RowText(Func<TextBlock, bool> predicate) => browser.ContainerFromItem(entry)!
+                .GetVisualDescendants().OfType<TextBlock>().Single(predicate);
+            TextBlock RowMark() => RowText(text => text.Name == "ReviewFileDirtyMark");
+            var titleMark = window.FindControl<TextBlock>("DiffTitleDirtyMark")!;
 
             KeyInput.Send(surface, "A");
             KeyInput.Type(surface, "!");
             KeyInput.Send(surface, "<Esc>");
             Assert.AreEqual("notes!", surface.EditableFile!.GetRow(0));
-            Assert.AreEqual(("notes.txt [+]", "notes.txt [+]"), (title.Text, label.Text), "Document title and file entry");
+            window.UpdateLayout();
+            AssertUnclippedMarker(title, titleMark);
+            AssertUnclippedMarker(RowText(text => Grid.GetColumn(text) == 1), RowMark());
 
+            await Click(allFiles, () => Entry() is null);
+            await Click(allFiles, () => Entry() is not null);
+            window.UpdateLayout();
+            AssertUnclippedMarker(RowText(text => Grid.GetColumn(text) == 1), RowMark());
+
+            surface.Focus();
             KeyInput.Send(surface, ":w<CR>");
-            await WaitFor(() => status.Text == "Saved notes.txt.");
-            Assert.AreEqual((fileName, fileName), (title.Text, label.Text), "Both marks clear after saving");
+            await WaitFor(() => status.Text == $"Saved {fileName}.");
+            Assert.IsFalse(titleMark.IsVisible);
+            Assert.IsFalse(RowMark().IsVisible);
             Assert.AreEqual("notes!\n", File.ReadAllText(file));
             return true;
         }
@@ -911,6 +922,21 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
             window.Close();
             checkout.Delete(recursive: true);
+        }
+
+        static void AssertUnclippedMarker(TextBlock name, TextBlock marker)
+        {
+            using var fullName = new TextLayout(name.Text!, new Typeface(name.FontFamily, name.FontStyle, name.FontWeight),
+                name.FontSize, name.Foreground);
+            Assert.IsLessThan(fullName.Width, name.Bounds.Width, "The file name must not fit untrimmed.");
+            Assert.IsTrue(marker.IsVisible);
+            Assert.AreEqual("[+]", marker.Text);
+            var parent = (Control)marker.Parent!;
+            using var fullMarker = new TextLayout(marker.Text, new Typeface(marker.FontFamily, marker.FontStyle, marker.FontWeight),
+                marker.FontSize, marker.Foreground);
+            Assert.IsLessThanOrEqualTo(marker.Bounds.Width, fullMarker.Width, "The complete marker must fit.");
+            Assert.IsLessThanOrEqualTo(parent.Bounds.Width, marker.Bounds.Right, "The marker must fit inside the title or row.");
+            Assert.IsGreaterThanOrEqualTo(name.Bounds.Right, marker.Bounds.Left, "The marker must not overlap the name.");
         }
     }, TestContext.CancellationToken);
 

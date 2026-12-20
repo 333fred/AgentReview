@@ -143,7 +143,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(side, "<Esc>");
             Assert.AreEqual("zero one", buffer.GetRow(0));
             Assert.AreEqual("notes.txt [+]", dock.TitleOf(pane));
-            Assert.AreEqual("notes.txt [+]", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            Assert.IsTrue(window.FindControl<TextBlock>("DiffTitleDirtyMark")!.IsVisible);
             KeyInput.Send(diff, "x");
             Assert.AreEqual("zero one", buffer.GetRow(0), "The document's caret stayed on the second line.");
             Assert.AreEqual("wo", buffer.GetRow(1));

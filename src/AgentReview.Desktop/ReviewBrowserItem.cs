@@ -46,17 +46,15 @@ public sealed class ReviewBrowserItem : INotifyPropertyChanged
 
     /// <summary>The text shown in the browser: a file or directory name in the tree, or the root's title.</summary>
     public string Label { get; private set; }
-    public string DisplayLabel => IsDirty ? $"{Label} [+]" : Label;
-
-    internal bool IsDirty
+    public bool IsDirty
     {
         get => _isDirty;
-        set
+        internal set
         {
             if (_isDirty == value)
                 return;
             _isDirty = value;
-            PropertyChanged?.Invoke(this, new(nameof(DisplayLabel)));
+            PropertyChanged?.Invoke(this, new(nameof(IsDirty)));
         }
     }
 

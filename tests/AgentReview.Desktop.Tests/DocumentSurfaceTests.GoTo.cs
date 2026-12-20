@@ -106,14 +106,16 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Type(diff, "added");
             KeyInput.Send(diff, "<Esc>");
             Assert.AreEqual("added", diff.Blocks[0].GetRow(1));
-            Assert.AreEqual("docs/readme.md [+]", title.Text);
+            var dirtyMark = window.FindControl<TextBlock>("DiffTitleDirtyMark")!;
+            Assert.IsTrue(dirtyMark.IsVisible);
             KeyInput.Send(diff, "u");
             Assert.AreEqual("", diff.Blocks[0].GetRow(1));
             Assert.AreEqual("docs/readme.md", title.Text, "Undoing back to the file's text leaves it unmodified.");
+            Assert.IsFalse(dirtyMark.IsVisible);
             KeyInput.Send(diff, "<C-r>");
             KeyInput.Send(diff, ":w<CR>");
             await WaitFor(() => ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
-            await WaitFor(() => title.Text == "docs/readme.md");
+            await WaitFor(() => !dirtyMark.IsVisible);
 
             File.WriteAllText(readme, "Changed elsewhere.\n");
             KeyInput.Send(diff, "x");
