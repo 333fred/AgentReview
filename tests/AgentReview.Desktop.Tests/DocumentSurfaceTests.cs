@@ -1936,7 +1936,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "    one\r\ntwo\r\n", TestContext.CancellationToken);
             var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
-            await s_session.Dispatch(async () =>
+            await s_session.Dispatch(async Task<bool> () =>
             {
                 var code = new CodeBlock(file);
                 var surface = new DocumentSurface();
@@ -2003,7 +2003,6 @@ public sealed partial class DocumentSurfaceTests
                     window.Close();
                 }
 
-                // Returning a result picks the overload that awaits the whole test, not just its first step.
                 return true;
             }, TestContext.CancellationToken);
         }

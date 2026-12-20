@@ -29,11 +29,12 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
-    public Task SelectPromptOwnsTheKeyboardUntilAChoiceOrCancel() => s_session.Dispatch(async () =>
+    public Task SelectPromptOwnsTheKeyboardUntilAChoiceOrCancel() => s_session.Dispatch(async Task<bool> () =>
     {
         var behind = new Border { Focusable = true };
         var prompt = new Palette.SelectPrompt();
         var window = new Window { Width = 600, Height = 400, Content = new Panel { Children = { behind, prompt } } };
+        KeyRouter.For(window);
         window.Show();
         Pump();
         try
@@ -58,6 +59,8 @@ public sealed partial class DocumentSurfaceTests
         {
             window.Close();
         }
+
+        return true;
     }, TestContext.CancellationToken);
     [TestMethod]
     public Task RouterRunsSequencesInnermostContextFirst() => s_session.Dispatch(() =>
