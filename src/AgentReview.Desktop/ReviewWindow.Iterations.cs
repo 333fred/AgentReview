@@ -161,15 +161,11 @@ public partial class ReviewWindow
                 document.ReviewIterationHint = "You haven't submitted a review for this pull request.";
             else if (review.Commit?.Oid is not { } oid)
                 document.ReviewIterationHint = "GitHub didn't report a commit for your last review.";
-            else if (string.Equals(oid, document.Details.Head, StringComparison.OrdinalIgnoreCase))
-                document.ReviewIterationHint = "No commits since your last review.";
-            else if (document.Iterations.FirstOrDefault(i => string.Equals(i.Commit, oid, StringComparison.OrdinalIgnoreCase)) is { } baseline)
-            {
-                document.ReviewIterations = [.. document.Iterations.Skip(baseline.Number).Select(i => i.Number)];
-                document.ReviewIterationHint = $"Select {document.ReviewIterations.Count} new iteration(s) since your last review.";
-            }
             else
-                document.ReviewIterationHint = "Your last reviewed commit isn't in the available iteration history.";
+            {
+                document.ReviewedCommit = oid;
+                document.UpdateReviewIterations();
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)

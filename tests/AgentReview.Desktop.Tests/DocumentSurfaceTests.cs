@@ -1643,6 +1643,341 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    /// <summary>A pull request whose head can move, for tests of how iterations survive refreshes.</summary>
+    private sealed class MovingPullRequest
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _comments = new();
+        private int _diffs;
+
+        /// <summary>The pull request's commits, one character each; the last is the head.</summary>
+        public string History { get; set; } = "123";
+
+        /// <summary>Appends commits up to <paramref name="value"/>, counting from 1.</summary>
+        public char Head
+        {
+            get => History[^1];
+            set => History = string.Concat(Enumerable.Range('1', value - '0').Select(c => (char)c));
+        }
+
+        /// <summary>The commit of the viewer's last submitted review, if any.</summary>
+        public char? Reviewed { get; set; }
+        public string? Checkout { get; init; }
+
+        /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
+        public string? Worktree { get; init; }
+        public bool Dirty { get; set; }
+
+        /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
+        public TaskCompletionSource? Gate { get; set; }
+        public int Diffs => Volatile.Read(ref _diffs);
+
+        public ReviewService Service() => new((_, program, args, _) => Run(program, args));
+
+        private async Task<string> Run(string program, IReadOnlyList<string> args)
+        {
+            static string Sha(char c) => new(c, 40);
+            static string Patch(string path, string @new) =>
+                $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{@new}\n";
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                    return """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""";
+                if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                    return """{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""";
+                if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                    return """{"data":{"nodes":[]}}""";
+                _comments.Enqueue(call.Body!);
+                return """{"data":{"addComment":{"commentEdge":{"node":{"id":"IC_1"}}}}}""";
+            }
+
+            if (program == "git" && Worktree is not null)
+            {
+                switch (args)
+                {
+                    case ["worktree", "list", "--porcelain", "-z"]:
+                        return $"worktree {Worktree}\0HEAD {Sha(Head)}\0\0";
+                    case ["rev-parse", "HEAD"]:
+                        return Sha(Head) + "\n";
+                    case ["cat-file", "-e", _]:
+                        return "";
+                    case ["merge-base", _, _]:
+                        return Sha('a');
+                    case ["status", ..]:
+                        return Dirty ? " M app.txt\0" : "";
+                    case ["ls-files", ..]:
+                        return "";
+                    case ["diff", ..]:
+                        var shas = args.Where(arg => arg.Length == 40).ToArray();
+                        return args.FirstOrDefault(arg => arg.Contains("...", StringComparison.Ordinal)) is { } range
+                            ? Patch($"{range[0]}{range[^1]}.txt", "y")
+                            : Patch(shas.Length == 2 ? "app.txt" : "local.txt", $"{Head}");
+                }
+            }
+
+            switch (program, args)
+            {
+                case ("gh", ["pr", "view", "42", ..]):
+                    var head = Head;
+                    var commits = History
+                        .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""");
+                    var reviews = Reviewed is { } reviewed
+                        ? $$$"""{"author":{"login":"viewer"},"state":"COMMENTED","submittedAt":"2026-12-15T01:00:00Z","commit":{"oid":"{{{Sha(reviewed)}}}"}}"""
+                        : "";
+                    var comments = _comments.Select((body, i) =>
+                        $$"""{"id":"IC_{{i}}","author":{"login":"viewer"},"body":"{{body}}","createdAt":"2026-12-16T00:00:00Z"}""");
+                    return $$"""
+                        {"id":"PR_42","number":42,"title":"Iterate","author":{"login":"author"},"isDraft":false,
+                         "baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
+                         "state":"OPEN","body":"","commits":[{{string.Join(',', commits)}}],"comments":[{{string.Join(',', comments)}}],
+                         "reviews":[{{reviews}}]}
+                        """;
+                case ("gh", ["pr", "diff", "42", ..]):
+                    Interlocked.Increment(ref _diffs);
+                    if (Gate is { } gate)
+                    {
+                        Gate = null;
+                        await gate.Task;
+                    }
+
+                    return Patch("app.txt", $"{Head}");
+                case ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var url]):
+                    return Patch($"{url[url.LastIndexOf('/') + 1]}{url[^1]}.txt", "y");
+                case ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]):
+                    return "viewer\n";
+                case ("gh", ["pr", "list", ..] or ["issue", "list", ..]):
+                    return "[]";
+                case ("git", ["worktree", "list", "--porcelain", "-z"]):
+                    return "";
+                case ("git", ["rev-parse", "--show-toplevel"]) when Checkout is not null:
+                    return Checkout + "\n";
+                case ("git", ["remote"]):
+                    return "origin\n";
+                case ("git", ["remote", "get-url", "origin"]):
+                    return "https://github.com/org/main.git\n";
+                default:
+                    throw new CommandException($"No {program} {string.Join(' ', args)}");
+            }
+        }
+
+        /// <summary>Selects iterations 1 and 3, waiting for each selection's files.</summary>
+        public static async Task SelectFirstAndThirdAsync(ReviewWindow window)
+        {
+            await WaitFor(() => IterationButtons(window).Length == 3 && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            await Click(IterationButtons(window)[0], () => Files(window).Contains("a1.txt"));
+            await Click(IterationButtons(window)[2], () => Files(window).Contains("23.txt"));
+            CollectionAssert.AreEqual(new[] { true, false, true }, Checked(window));
+        }
+
+        /// <summary>Posts an overview comment, which reloads the details, and waits for the overview to show it.</summary>
+        public static async Task CommentAsync(ReviewWindow window, string text)
+        {
+            StackPanel Overview() => window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            // A composer stays read-only until its previous post's refresh finishes, and ignores posts until then.
+            (await Find<DraftEditor>(Overview(), box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = text;
+            DocumentSurfaceTests.Click(await FindButton(Overview(), "Comment"));
+            await WaitFor(() => Overview().GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == text)
+                && Overview().GetVisualDescendants().OfType<DraftEditor>()
+                    .Any(box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly));
+        }
+
+        /// <summary>Waits for the files of iterations 1 and 3 after a push of iteration 4, with only 4 marked new.</summary>
+        public static async Task AssertKeptAfterPushAsync(ReviewWindow window)
+        {
+            await WaitFor(() => IterationButtons(window).Length == 4 && window.FindControl<Border>("IterationBar")!.IsEnabled
+                && Files(window).SequenceEqual(["Overview", "23.txt", "a1.txt"]));
+            CollectionAssert.AreEqual(new[] { true, false, true, false }, Checked(window));
+            CollectionAssert.AreEqual(new[] { false, false, false, true },
+                IterationButtons(window).Select(button => button.Classes.Contains("newIteration")).ToArray());
+            Assert.IsFalse(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!.IsChecked);
+        }
+
+        public static Avalonia.Controls.Primitives.ToggleButton[] IterationButtons(ReviewWindow window) =>
+            window.FindControl<StackPanel>("IterationButtons")!.Children.OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
+
+        public static bool[] Checked(ReviewWindow window) => IterationButtons(window).Select(button => button.IsChecked == true).ToArray();
+
+        public static string[] Files(ReviewWindow window) => window.FindControl<ListBox>("ReviewFiles")!.Items.Cast<ReviewBrowserItem>()
+            .Select(item => item.Path.Length == 0 ? item.Label : item.Path).ToArray();
+    }
+
+    [TestMethod]
+    public Task RefreshKeepsTheIterationSelection() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var pullRequest = new MovingPullRequest();
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, pullRequest.Service(), store) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await MovingPullRequest.SelectFirstAndThirdAsync(window);
+
+            await MovingPullRequest.CommentAsync(window, "No push");
+            Assert.AreEqual(1, pullRequest.Diffs, "Without a push the files aren't reloaded.");
+            CollectionAssert.AreEqual(new[] { true, false, true }, MovingPullRequest.Checked(window));
+            CollectionAssert.AreEqual(new[] { "Overview", "23.txt", "a1.txt" }, MovingPullRequest.Files(window));
+
+            pullRequest.Head = '4';
+            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await MovingPullRequest.AssertKeptAfterPushAsync(window);
+            Assert.AreEqual(2, pullRequest.Diffs);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RefreshFollowsSelectedCommitsThroughRewrittenHistory() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var pullRequest = new MovingPullRequest { Reviewed = '2' };
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, pullRequest.Service(), store) { Width = 1200, Height = 800 };
+        window.Show();
+        var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+        var since = window.FindControl<Button>("SinceReviewButton")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await MovingPullRequest.SelectFirstAndThirdAsync(window);
+
+            // Commit 3 is replaced by 4: the selection keeps commit 1, and the replacement still needs review.
+            pullRequest.History = "124";
+            await MovingPullRequest.CommentAsync(window, "Replaced the last commit");
+            await WaitFor(() => window.FindControl<Border>("IterationBar")!.IsEnabled
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "a1.txt"]));
+            CollectionAssert.AreEqual(new[] { true, false, false }, MovingPullRequest.Checked(window));
+            CollectionAssert.AreEqual(new[] { false, false, true }, MovingPullRequest.IterationButtons(window)
+                .Select(button => button.Classes.Contains("newIteration")).ToArray());
+            Assert.IsTrue(since.IsEnabled);
+            since.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => MovingPullRequest.Files(window).SequenceEqual(["Overview", "24.txt"]));
+            CollectionAssert.AreEqual(new[] { false, false, true }, MovingPullRequest.Checked(window));
+
+            // Commit 4 moves to the front and its old neighbours are gone.
+            pullRequest.History = "43";
+            await MovingPullRequest.CommentAsync(window, "Reordered");
+            await WaitFor(() => MovingPullRequest.IterationButtons(window).Length == 2
+                && window.FindControl<Border>("IterationBar")!.IsEnabled
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "a4.txt"]));
+            CollectionAssert.AreEqual(new[] { true, false }, MovingPullRequest.Checked(window));
+            Assert.IsFalse(since.IsEnabled, "The reviewed commit is no longer in the history.");
+
+            // No selected commit survives, so the whole pull request is shown.
+            pullRequest.History = "56";
+            await MovingPullRequest.CommentAsync(window, "Rewrote everything");
+            await WaitFor(() => window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
+                && MovingPullRequest.Files(window).SequenceEqual(["Overview", "app.txt"]));
+            CollectionAssert.AreEqual(new[] { false, false }, MovingPullRequest.Checked(window));
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task InterruptedRefreshReloadsOnReturn() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "interrupted-refresh");
+        var pullRequest = new MovingPullRequest { Checkout = checkout };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            await MovingPullRequest.SelectFirstAndThirdAsync(window);
+
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pullRequest.Gate = gate;
+            pullRequest.Head = '4';
+            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await WaitFor(() => pullRequest.Diffs == 2);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Other");
+            gate.SetResult();
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main");
+            await MovingPullRequest.AssertKeptAfterPushAsync(window);
+            Assert.AreEqual(3, pullRequest.Diffs, "Returning reloads the files the interrupted refresh didn't finish.");
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ShiftClickAfterUncommittedChangesGoAwaySelectsARange() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("review-anchor-");
+        var pullRequest = new MovingPullRequest { Head = '2', Worktree = checkout.FullName, Dirty = true };
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, pullRequest.Service(), store) { Width = 1200, Height = 800 };
+        window.Show();
+        var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await WaitFor(() => MovingPullRequest.IterationButtons(window) is [_, _, { Name: "UncommittedIteration" }]
+                && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            await Click(MovingPullRequest.IterationButtons(window)[2], () => MovingPullRequest.Files(window).Contains("local.txt"));
+
+            pullRequest.Head = '3';
+            pullRequest.Dirty = false;
+            await MovingPullRequest.CommentAsync(window, "Pushed and committed");
+            await WaitFor(() => MovingPullRequest.IterationButtons(window).Select(button => button.Content).SequenceEqual(["1", "2", "3"])
+                && window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
+                && MovingPullRequest.Files(window).Contains("app.txt"));
+
+            var first = MovingPullRequest.IterationButtons(window)[0];
+            window.UpdateLayout();
+            var point = first.TranslatePoint(new Point(first.Bounds.Width / 2, first.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseUp(point, MouseButton.Left, RawInputModifiers.Shift);
+            await WaitFor(() => all.IsChecked == false && MovingPullRequest.Files(window).Contains("a1.txt"));
+            CollectionAssert.AreEqual(new[] { true, false, false }, MovingPullRequest.Checked(window));
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
     [TestMethod]
     public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
     {

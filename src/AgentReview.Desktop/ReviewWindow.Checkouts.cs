@@ -35,7 +35,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Reloads the pull request's changed files and diffs from scratch, after its head or checkout moved, keeping the
-    /// page shown. Iteration selections are dropped, since their commits may no longer be the pull request's.
+    /// page shown and the selected iterations that still exist.
     /// </summary>
     private async Task RefreshReviewFilesAsync(ReviewDocument document)
     {
@@ -43,17 +43,32 @@ public sealed partial class ReviewWindow
             return;
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
-        document.FilesStale = false;
+        // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
+        document.FilesStale = true;
         document.AllFilesLoad?.Cancel();
         document.AllPaths = null;
         document.FileContents.Clear();
-        document.SelectedIterations.Clear();
         document.FileSets.Clear();
         document.FileSets[""] = new("", []);
-        document.Current = document.FileSets[""];
+        // The selection's diffs need the whole pull request's, so it waits on a placeholder until those load.
+        var waiting = document.SelectedIterations.Count > 0 ? new ReviewFileSet("", []) : null;
+        document.Current = waiting ?? document.FileSets[""];
         UpdateIterationBar();
         await LoadAsync("Reloading changed files...", _ => Task.FromResult(document), _ => { },
             () => FailFileSet(document, document.Current),
-            (document, token) => LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true)));
+            async (document, token) =>
+            {
+                await LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true));
+                // Uncommitted changes may have gone with the reload.
+                if (document.IterationAnchor > document.RangeIterations.Count)
+                    document.IterationAnchor = null;
+                if (waiting is null || _shownReview != document || document.Current != waiting)
+                    return;
+
+                document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
+                _ = EnsureAllFilesAsync(document);
+                UpdateHeaderControls();
+                await ApplyIterationSelectionAsync(document);
+            });
     }
 }

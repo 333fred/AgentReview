@@ -396,10 +396,11 @@ public sealed partial class ReviewWindow : Window
         (string? Path, bool Reopen) reopen = default)
     {
         var key = StateKey(document) ?? workspace.Repository;
+        var details = document.Details;
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
             var remembered = RememberedCheckout(key, number);
-            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token, remembered);
+            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
@@ -421,6 +422,9 @@ public sealed partial class ReviewWindow : Window
         whole.Files = files;
         whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
         whole.Loaded = true;
+        // The head may have moved again while this loaded, and then another reload is due.
+        if (details.Head == document.Details.Head && details.Base == document.Details.Base)
+            document.FilesStale = false;
         UpdateIterationBar();
         if (document.Current != whole)
         {
@@ -980,13 +984,39 @@ public sealed partial class ReviewWindow : Window
             get => _details;
             set
             {
+                var previous = RangeIterations;
                 _details = value;
                 _iterations = null;
                 _withWorkingTree = null;
+                CarryIterations(previous);
             }
         }
 
         private PullRequestDetails _details = Details;
+
+        /// <summary>
+        /// Renumbers iteration state by commit after the details change, dropping iterations that no longer exist and
+        /// marking newly pushed ones unseen.
+        /// </summary>
+        private void CarryIterations(IReadOnlyList<PullRequestIteration> previous)
+        {
+            var numbers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var iteration in Iterations)
+                numbers.TryAdd(iteration.Commit, iteration.Number);
+            var known = previous.Select(iteration => iteration.Commit).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            int? Map(int number) => number < 1 || number > previous.Count ? null
+                : previous[number - 1].Commit == PullRequestIterations.WorkingTree ? Iterations.Count + 1
+                : numbers.TryGetValue(previous[number - 1].Commit, out var mapped) ? mapped : null;
+
+            var selected = SelectedIterations.Select(Map).OfType<int>().ToArray();
+            SelectedIterations.Clear();
+            SelectedIterations.UnionWith(selected);
+            IterationAnchor = IterationAnchor is { } anchor ? Map(anchor) : null;
+            UpdateReviewIterations();
+            NewIterations = [.. NewIterations.Select(Map).OfType<int>(),
+                .. previous.Count == 0 ? [] : Iterations.Where(iteration => !known.Contains(iteration.Commit)).Select(iteration => iteration.Number)];
+        }
         public PullRequestConversation? Conversation { get; set; }
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }
@@ -1035,6 +1065,27 @@ public sealed partial class ReviewWindow : Window
         public HashSet<int> NewIterations { get; set; } = [];
         public int? IterationAnchor { get; set; }
         public HashSet<int> ReviewIterations { get; set; } = [];
+
+        /// <summary>The commit of the viewer's last submitted review, which <see cref="ReviewIterations"/> follow.</summary>
+        public string? ReviewedCommit { get; set; }
+
+        /// <summary>Selects the iterations after <see cref="ReviewedCommit"/>, so pushes and rewrites since then count.</summary>
+        public void UpdateReviewIterations()
+        {
+            if (ReviewedCommit is not { } oid)
+                return;
+
+            ReviewIterations = [];
+            if (string.Equals(oid, Details.Head, StringComparison.OrdinalIgnoreCase))
+                ReviewIterationHint = "No commits since your last review.";
+            else if (Iterations.FirstOrDefault(i => string.Equals(i.Commit, oid, StringComparison.OrdinalIgnoreCase)) is { } baseline)
+            {
+                ReviewIterations = [.. Iterations.Skip(baseline.Number).Select(i => i.Number)];
+                ReviewIterationHint = $"Select {ReviewIterations.Count} new iteration(s) since your last review.";
+            }
+            else
+                ReviewIterationHint = "Your last reviewed commit isn't in the available iteration history.";
+        }
         public string ReviewIterationHint { get; set; } = "Looking up your last submitted review…";
         public string? VisitNotice { get; set; }
 
