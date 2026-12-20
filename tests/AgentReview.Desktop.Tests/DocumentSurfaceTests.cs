@@ -1000,9 +1000,9 @@ public sealed partial class DocumentSurfaceTests
 
             surface.Focus();
             KeyInput.Send(surface, ":w<CR>");
-            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text == "Saved app.txt.");
+            // The iteration's background highlighting may replace the save message as soon as it's shown.
+            await WaitFor(() => surface.EditableFile is { IsDirty: false } && ReadShared(file) == "two!\n");
             Assert.IsFalse(App()!.IsDirty);
-            Assert.AreEqual("two!\n", File.ReadAllText(file));
             return true;
         }
         finally
