@@ -34,28 +34,6 @@ public sealed partial class DocumentSurfaceTests
     [ClassCleanup]
     public static async Task Cleanup() => await s_session.DisposeAsync();
 
-    // An async lambda passed to Dispatch binds to Dispatch<Task>, which stops pumping the dispatcher at the
-    // lambda's first await, so anything after it, including failed assertions, never reaches the test.
-    private static Task DispatchAsync(Func<Task> action, CancellationToken cancellationToken) =>
-        s_session.Dispatch(async () =>
-        {
-            await action();
-            return true;
-        }, cancellationToken);
-
-    [TestMethod]
-    public async Task DispatchAsyncReportsFailuresAfterTheFirstAwait()
-    {
-        var ran = false;
-        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => DispatchAsync(async () =>
-        {
-            await Task.Yield();
-            ran = true;
-            throw new InvalidOperationException();
-        }, TestContext.CancellationToken));
-        Assert.IsTrue(ran);
-    }
-
     [TestMethod]
     public Task SelectionStartsInTheBlankSpacePastAShortLine() => s_session.Dispatch(() =>
     {
@@ -1958,7 +1936,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), "    one\r\ntwo\r\n", TestContext.CancellationToken);
             var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, TestContext.CancellationToken);
-            await DispatchAsync(async () =>
+            await s_session.Dispatch(async Task<bool> () =>
             {
                 var code = new CodeBlock(file);
                 var surface = new DocumentSurface();
@@ -2024,6 +2002,8 @@ public sealed partial class DocumentSurfaceTests
                 {
                     window.Close();
                 }
+
+                return true;
             }, TestContext.CancellationToken);
         }
         finally
