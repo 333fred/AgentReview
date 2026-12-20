@@ -9,6 +9,7 @@ namespace AgentReview.Desktop;
 public sealed class ReviewBrowserItem : INotifyPropertyChanged
 {
     private bool _isViewed;
+    private bool _isDirty;
 
     private static readonly IBrush AddedBrush = Brush.Parse("#A3BE8C");
     private static readonly IBrush DeletedBrush = Brush.Parse("#BF616A");
@@ -45,6 +46,18 @@ public sealed class ReviewBrowserItem : INotifyPropertyChanged
 
     /// <summary>The text shown in the browser: a file or directory name in the tree, or the root's title.</summary>
     public string Label { get; private set; }
+    public bool IsDirty
+    {
+        get => _isDirty;
+        internal set
+        {
+            if (_isDirty == value)
+                return;
+            _isDirty = value;
+            PropertyChanged?.Invoke(this, new(nameof(IsDirty)));
+        }
+    }
+
     public string Path { get; }
     public DiffBlock? Block { get; }
 

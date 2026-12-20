@@ -599,7 +599,7 @@ public sealed partial class ReviewWindow
             MarkActiveTab(row, row.DataContext);
         _shownCheckoutFile = file;
         _shownCheckoutBlock = block as CodeBlock;
-        DiffTitle.Text = file.Path;
+        SetDocumentTitle(file.Path);
         UpdateFileTitle();
         ShowDocument(chat: false);
         Diff.IsReadOnly = false;

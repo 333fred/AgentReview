@@ -50,9 +50,10 @@ public sealed partial class ReviewWindow
     private void AttachEditing(DocumentSurface surface)
     {
         surface.CommandHandler = command => RunFileCommand(surface, command);
-        surface.CodeEdited += _ =>
+        surface.CodeEdited += buffer =>
         {
             _discardUnsaved = false;
+            UpdateReviewFileLabel(buffer);
             UpdateFileTitles();
         };
     }
@@ -226,8 +227,25 @@ public sealed partial class ReviewWindow
     }
     private void UpdateFileTitle()
     {
-        if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
-            DiffTitle.Text = block.IsDirty ? $"{file.Path} [+]" : block.IsEditable ? file.Path : $"{file.Path} [RO]";
+        if (_shownReview is { } review)
+        {
+            var page = review.ActivePage;
+            if (!page.IsOverview && page.Blocks.Count == 0
+                && Diff.Blocks is [CodeBlock { File: { } local } code]
+                && WorkspaceStore.PathComparer.Equals(local.Path, page.Path))
+                SetDocumentTitle(page.Path, code.IsDirty);
+            else
+                SetDocumentTitle(review.Title);
+        }
+        else if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
+            SetDocumentTitle(block.IsEditable ? file.Path : $"{file.Path} [RO]", block.IsDirty);
+    }
+
+    private void SetDocumentTitle(string title, bool dirty = false)
+    {
+        DiffTitle.Text = title;
+        DiffTitleDirtyMark.IsVisible = dirty;
+        Dock.SetTitle(Panes.Document, title, dirty);
     }
 
     private bool RunFileCommand(DocumentSurface surface, VimCommand command)
@@ -344,6 +362,8 @@ public sealed partial class ReviewWindow
                     await Task.Run(() => file.SaveAsync(text, force, WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
                     block.SavedRevision = revision;
                     _languages.Saved(block, snapshot);
+                    UpdateReviewFileLabel(block);
+                    UpdateFileTitles();
                     saved++;
                 }
                 catch (LocalFileChangedException)
@@ -359,7 +379,6 @@ public sealed partial class ReviewWindow
             }
 
             _discardUnsaved = false;
-            UpdateFileTitles();
             foreach (var surface in EditorSurfaces)
                 surface.InvalidateVisual();
             Status.Text = blocks.Count == 1 ? $"Saved {blocks[0].File!.Path}." : $"Saved {saved} files.";
@@ -389,6 +408,7 @@ public sealed partial class ReviewWindow
             var block = new CodeBlock(loaded);
             if (_openFiles.TryGetValue(file.FullPath, out var registered) && ReferenceEquals(registered, code))
                 RegisterBuffer(file.FullPath, block);
+            UpdateReviewFileLabel(block);
             var reloaded = false;
             foreach (var surface in EditorSurfaces)
             {

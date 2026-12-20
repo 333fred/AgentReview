@@ -36,7 +36,9 @@ public sealed partial class ReviewWindow
             CodeBlock => row + 1,
             _ => 1,
         };
-        return (checkout, page.Path, line);
+        // The page's path is flattened onto one line for display; the file is at the head side's real path.
+        var head = page.Blocks.FirstOrDefault(block => ReviewDiffPaths.Change(block) != FileChange.Deleted);
+        return (checkout, (head is null ? null : ReviewDiffPaths.HeadPath(head)) ?? page.Path, line);
     }
 
     private bool OpenInNeovim()

@@ -9,15 +9,12 @@ public static class CheckoutPaths
     /// </summary>
     public static string? Resolve(string root, string relativePath)
     {
-        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
-        var full = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
-        var relative = Path.GetRelativePath(fullRoot, full);
-        if (Path.IsPathRooted(relative) || relative == ".." || relative == "."
-            || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+        if (Combine(root, relativePath) is not { } full)
         {
             return null;
         }
 
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         for (var path = full; path.Length > fullRoot.Length; path = Path.GetDirectoryName(path)!)
         {
             FileSystemInfo info = Directory.Exists(path) ? new DirectoryInfo(path) : new FileInfo(path);
@@ -28,6 +25,20 @@ public static class CheckoutPaths
         }
 
         return full;
+    }
+
+    /// <summary>
+    /// The full path <see cref="Resolve"/> returns for <paramref name="relativePath"/>, computed without touching the
+    /// disk, or null when it leaves the checkout lexically. Links aren't checked, so this only names files.
+    /// </summary>
+    public static string? Combine(string root, string relativePath)
+    {
+        var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var full = Path.GetFullPath(Path.Combine(fullRoot, relativePath));
+        var relative = Path.GetRelativePath(fullRoot, full);
+        return Path.IsPathRooted(relative) || relative == ".." || relative == "."
+            || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+            ? null : full;
     }
 
     /// <summary>Reads a checkout file's text, failing when it's outside the checkout or larger than <paramref name="maximumBytes"/>.</summary>

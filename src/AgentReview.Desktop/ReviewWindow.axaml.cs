@@ -319,7 +319,7 @@ public sealed partial class ReviewWindow : Window
         ClearPullRequest();
         UpdateHeaderControls();
         Diff.SetBlocks([]);
-        DiffTitle.Text = "Diff";
+        SetDocumentTitle("Diff");
         DiffHint.Text = "Open a workspace item from the sidebar.";
         DiffHint.IsVisible = true;
     }
@@ -357,7 +357,7 @@ public sealed partial class ReviewWindow : Window
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         UpdateHeaderControls();
-        DiffTitle.Text = title;
+        SetDocumentTitle(title);
         DiffHint.Text = "Loading pull request...";
         DiffHint.IsVisible = true;
         Diff.SetBlocks([]);
@@ -594,6 +594,7 @@ public sealed partial class ReviewWindow : Window
         CancelFileLoad();
         _shownReview?.AllFilesLoad?.Cancel();
         _shownReview = null;
+        _reviewFileRows.Clear();
         _showDiffHint = true;
         ReviewFiles.ItemsSource = null;
         ReviewFileSearch.Text = "";
@@ -606,7 +607,7 @@ public sealed partial class ReviewWindow : Window
     {
         _shownReview = document;
         _showDiffHint = false;
-        DiffTitle.Text = document.Title;
+        SetDocumentTitle(document.Title);
         DiffHint.IsVisible = false;
         ReviewBrowser.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
@@ -641,6 +642,7 @@ public sealed partial class ReviewWindow : Window
         var hadFocus = ReviewFiles.IsKeyboardFocusWithin;
         var shown = new[] { ReviewBrowserItem.Overview }.Concat(items).ToArray();
         ShowViewedState(document, shown);
+        IndexReviewFileRows(document, shown);
         ReviewFiles.ItemsSource = shown;
         ReviewFiles.SelectedItem = selectDirectory is not null
             ? shown.FirstOrDefault(item => item.IsDirectory && item.Path == selectDirectory)
@@ -779,6 +781,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         UpdatePullRequestView();
+        UpdateFileTitle();
         UpdateDiffStatus(document);
         UpdateHeaderControls();
     }
@@ -1058,10 +1061,13 @@ public sealed partial class ReviewWindow : Window
 
         private static ReviewBrowserItem[] AllFilesFor(IReadOnlyList<string> paths, ReviewBrowserItem[] files)
         {
-            // A type change can split one path into a deletion and an addition; the head side wins.
-            var changed = files.Where(file => file.Change != FileChange.Deleted)
-                .GroupBy(file => file.Path, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            // A type change can split one path into a deletion and an addition, and a selection can delete a file and
+            // recreate it in a later run; the head side wins. Rows show their path on one line, so they're matched to
+            // the listing by the head side's real path.
+            var changed = new Dictionary<string, ReviewBrowserItem>(StringComparer.Ordinal);
+            foreach (var file in files)
+                if (file.Blocks.FirstOrDefault(block => ReviewDiffPaths.Change(block) != FileChange.Deleted) is { } head)
+                    changed.TryAdd(ReviewDiffPaths.HeadPath(head) ?? file.Path, file);
             return paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
         }

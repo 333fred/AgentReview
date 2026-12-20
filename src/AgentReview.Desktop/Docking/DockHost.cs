@@ -99,15 +99,20 @@ public sealed class DockHost : Panel
         Refresh();
     }
 
-    public string? TitleOf(string id) => _panes.TryGetValue(id, out var pane) ? pane.Title : null;
+    public string? TitleOf(string id) => _panes.TryGetValue(id, out var pane) ? pane.DisplayTitle : null;
 
-    public void SetTitle(string id, string title)
+    public void SetTitle(string id, string title, bool dirty = false)
     {
-        if (!_panes.TryGetValue(id, out var pane) || pane.Title == title)
+        if (!_panes.TryGetValue(id, out var pane) || (pane.Title == title && pane.IsDirty == dirty))
             return;
         pane.Title = title;
+        pane.IsDirty = dirty;
         if (pane.TitleText is { } text)
             text.Text = title;
+        if (pane.DirtyMark is { } marker)
+            marker.IsVisible = dirty;
+        if (pane.Tab is { } tab)
+            AutomationProperties.SetName(tab, pane.DisplayTitle);
     }
 
     /// <summary>Replaces the layout without raising <see cref="LayoutChanged"/>, as when a workspace's own one loads.</summary>
@@ -501,8 +506,14 @@ public sealed class DockHost : Panel
     private Border CreateTab(DockPane pane, GroupView group)
     {
         var title = new TextBlock { Text = pane.Title, Classes = { "dockTabTitle" }, VerticalAlignment = VerticalAlignment.Center };
+        var marker = new TextBlock
+        {
+            Text = "[+]", Classes = { "dockTabTitle" }, VerticalAlignment = VerticalAlignment.Center,
+            IsVisible = pane.IsDirty, TextTrimming = TextTrimming.None,
+        };
         pane.TitleText = title;
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { title } };
+        pane.DirtyMark = marker;
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { title, marker } };
         if (pane.Closable)
         {
             var close = new Button { Content = "×", Classes = { "dockTabClose" }, Focusable = false };
@@ -517,9 +528,10 @@ public sealed class DockHost : Panel
         }
 
         var tab = new Border { Classes = { "dockTab" }, Child = row, Tag = pane.Id };
+        pane.Tab = tab;
         if (group.Group.Tabs == DockTabs.Bottom)
             tab.Classes.Add("bottom");
-        AutomationProperties.SetName(tab, pane.Title);
+        AutomationProperties.SetName(tab, pane.DisplayTitle);
         tab.ContextRequested += (_, args) =>
         {
             args.Handled = true;
@@ -771,6 +783,10 @@ public sealed class DockHost : Panel
 
         public string Title { get; set; }
 
+        public bool IsDirty { get; set; }
+
+        public string DisplayTitle => IsDirty ? $"{Title} [+]" : Title;
+
         public Control Content { get; }
 
         public bool Closable { get; }
@@ -782,6 +798,10 @@ public sealed class DockHost : Panel
         public Border Frame { get; }
 
         public TextBlock? TitleText { get; set; }
+
+        public TextBlock? DirtyMark { get; set; }
+
+        public Border? Tab { get; set; }
     }
 
     private sealed class GroupView(DockGroup group, Control view, Control strip, StackPanel tabs)

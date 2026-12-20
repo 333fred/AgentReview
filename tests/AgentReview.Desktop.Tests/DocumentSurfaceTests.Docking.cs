@@ -1,5 +1,7 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using AgentReview.Core;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Docking;
@@ -76,6 +78,32 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task DockTabNamesFollowUnsavedState() => s_session.Dispatch(() =>
+    {
+        var host = new DockHost();
+        host.Register("a", "notes.txt", new Border());
+        host.SetTitle("a", "notes.txt", dirty: true);
+        var window = new Window { Width = 400, Height = 300, Content = host };
+        window.Show();
+        try
+        {
+            host.SetLayout(new DockLayout(new DockGroup("g", ["a"], "a")));
+            Pump();
+            string? Name() => AutomationProperties.GetName(host.GetVisualDescendants().OfType<Border>()
+                .Single(border => border.Classes.Contains("dockTab") && Equals(border.Tag, "a")));
+            Assert.AreEqual("notes.txt [+]", Name(), "A tab built while its file is unsaved says so.");
+            host.SetTitle("a", "notes.txt");
+            Assert.AreEqual("notes.txt", Name());
+            host.SetTitle("a", "notes.txt", dirty: true);
+            Assert.AreEqual("notes.txt [+]", Name());
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
     /// <summary>A window showing a workspace of one repository, checked out in a new temporary directory.</summary>
     private static (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow(
         Task<string>? pendingPullRequests = null)
@@ -143,7 +171,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(side, "<Esc>");
             Assert.AreEqual("zero one", buffer.GetRow(0));
             Assert.AreEqual("notes.txt [+]", dock.TitleOf(pane));
-            Assert.AreEqual("notes.txt [+]", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            Assert.IsTrue(window.FindControl<TextBlock>("DiffTitleDirtyMark")!.IsVisible);
             KeyInput.Send(diff, "x");
             Assert.AreEqual("zero one", buffer.GetRow(0), "The document's caret stayed on the second line.");
             Assert.AreEqual("wo", buffer.GetRow(1));

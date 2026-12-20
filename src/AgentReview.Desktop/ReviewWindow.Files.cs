@@ -8,6 +8,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _fileLoad;
+    private readonly Dictionary<string, ReviewBrowserItem> _reviewFileRows = new(WorkspaceStore.PathComparer);
 
     private async void AllFilesToggled(object? sender, RoutedEventArgs args)
     {
@@ -50,6 +51,7 @@ public sealed partial class ReviewWindow
         if (_shownReview == document && document.ActivePage == page)
         {
             Diff.SetBlocks([block]);
+            UpdateFileTitle();
             ApplyPendingReveal(page.Path, block);
             UpdateDiffStatus(document);
             if (notice is not null)
@@ -58,6 +60,52 @@ public sealed partial class ReviewWindow
 
         return true;
     }
+
+    /// <summary>
+    /// Indexes the rows whose files are working-tree buffers by full path, so an edit marks its row without a scan.
+    /// Changed files belong to the selection's working-tree runs, which may be any explicitly selected iterations, when
+    /// one of those runs leaves the file on disk; unchanged files open from the working tree only when the whole pull
+    /// request is. Rebuilding the list runs on every search keystroke, so paths are combined without the disk checks
+    /// that loading a buffer makes; a path those checks reject never has a buffer to match.
+    /// </summary>
+    private void IndexReviewFileRows(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
+    {
+        _reviewFileRows.Clear();
+        var unchangedTree = ReviewWorkingTree(document);
+        var workingTreeBlocks = new Dictionary<DiffBlock, string>(ReferenceEqualityComparer.Instance);
+        foreach (var (diff, blocks) in document.Current.Runs)
+            if (diff is { IsWorkingTree: true, Worktree: { } worktree })
+                foreach (var block in blocks)
+                    if (ReviewDiffPaths.Change(block) != FileChange.Deleted)
+                        workingTreeBlocks.TryAdd(block, worktree);
+
+        foreach (var row in rows)
+        {
+            row.IsDirty = false;
+            if (row.IsOverview || row.IsDirectory)
+                continue;
+            // A changed row's path is flattened onto one line for display; its buffer opens at the diff's own path.
+            var (tree, path) = row.Blocks.Count == 0 ? (unchangedTree, row.Path)
+                : row.Blocks.Where(workingTreeBlocks.ContainsKey)
+                    .Select(block => (workingTreeBlocks[block], ReviewDiffPaths.HeadPath(block) ?? row.Path))
+                    .FirstOrDefault();
+            if (tree is not null && path is not null && CheckoutPaths.Combine(tree, path) is { } full)
+                _reviewFileRows.TryAdd(full, row);
+        }
+
+        if (_reviewFileRows.Count != 0)
+            foreach (var buffer in UnsavedFiles)
+                UpdateReviewFileLabel(buffer);
+    }
+
+    private void UpdateReviewFileLabel(CodeBlock buffer)
+    {
+        if (buffer.File is { } file && _reviewFileRows.TryGetValue(file.FullPath, out var row))
+            row.IsDirty = buffer.IsDirty;
+    }
+
+    private static string? ReviewWorkingTree(ReviewDocument document) =>
+        document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 } ? worktree : null;
 
     private void UpdateReviewBrowserHeading(ReviewDocument document)
     {
