@@ -111,6 +111,8 @@ public sealed class DockHost : Panel
             text.Text = title;
         if (pane.DirtyMark is { } marker)
             marker.IsVisible = dirty;
+        if (pane.Tab is { } tab)
+            AutomationProperties.SetName(tab, pane.DisplayTitle);
     }
 
     /// <summary>Replaces the layout without raising <see cref="LayoutChanged"/>, as when a workspace's own one loads.</summary>
@@ -526,6 +528,7 @@ public sealed class DockHost : Panel
         }
 
         var tab = new Border { Classes = { "dockTab" }, Child = row, Tag = pane.Id };
+        pane.Tab = tab;
         if (group.Group.Tabs == DockTabs.Bottom)
             tab.Classes.Add("bottom");
         AutomationProperties.SetName(tab, pane.DisplayTitle);
@@ -797,6 +800,8 @@ public sealed class DockHost : Panel
         public TextBlock? TitleText { get; set; }
 
         public TextBlock? DirtyMark { get; set; }
+
+        public Border? Tab { get; set; }
     }
 
     private sealed class GroupView(DockGroup group, Control view, Control strip, StackPanel tabs)

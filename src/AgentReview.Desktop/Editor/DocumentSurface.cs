@@ -755,19 +755,18 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 context.FillRectangle(HeaderBrush, new Rect(x, section.Y, width, foldHeight));
             }
 
-            using var dirty = block is DiffBlock { File.IsDirty: true } or CodeBlock { IsDirty: true }
-                ? CreateText(" [+]", AccentBrush) : null;
-            var titleWidth = Math.Max(0, width - 2 * TextInset - (dirty?.WidthIncludingTrailingWhitespace ?? 0));
-            using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush, titleWidth,
-                prose: activity, trimming: dirty is null ? null : TextTrimming.CharacterEllipsis);
-            var titleInset = block.Transcript is null ? 9 : (foldHeight - title.Height) / 2;
-            var titleStart = new Point(x + 12, section.Y + titleInset);
-            title.Draw(context, titleStart);
-            dirty?.Draw(context, titleStart.WithX(titleStart.X + Math.Min(titleWidth, title.WidthIncludingTrailingWhitespace)));
-            if (block is DiffBlock headerDiff && headerDiff.Marks.Where(mark => mark.Line is null).ToArray() is { Length: > 0 } fileMarks)
+            var header = LayOutHeader(block, section);
+            using (header.Title)
+            using (header.Dirty)
             {
-                DrawMark(context, x + width - HeaderMarkInset, section.Y + (foldHeight - 21) / 2,
-                    fileMarks.Any(mark => mark.Open), fileMarks.All(mark => mark.Muted));
+                header.Title.Draw(context, header.TitleAt);
+                header.Dirty?.Draw(context, header.DirtyAt);
+            }
+
+            if (header.MarkAt is { } markAt && block is DiffBlock headerDiff)
+            {
+                var fileMarks = headerDiff.Marks.Where(mark => mark.Line is null).ToArray();
+                DrawMark(context, markAt.X, markAt.Y, fileMarks.Any(mark => mark.Open), fileMarks.All(mark => mark.Muted));
             }
         }
 
@@ -1897,6 +1896,44 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     }
 
     private const double HeaderMarkInset = 28;
+
+    /// <summary>The space a file's comment bubble takes from the header title: the bubble and a gap before it.</summary>
+    private const double HeaderMarkSpace = 16;
+
+    /// <summary>
+    /// Lays out a block's header: its title, trimmed when needed so the unsaved-changes marker and the file's comment
+    /// bubble after it stay whole and don't overlap.
+    /// </summary>
+    private (TextLayout Title, TextLayout? Dirty, Point TitleAt, Point DirtyAt, Point? MarkAt) LayOutHeader(SurfaceBlock block, Rect section)
+    {
+        var (x, width) = (section.X, section.Width);
+        var foldHeight = FoldHeaderHeight(block);
+        var hasMark = block is DiffBlock diff && diff.Marks.Any(mark => mark.Line is null);
+        var dirty = block is DiffBlock { File.IsDirty: true } or CodeBlock { IsDirty: true }
+            ? CreateText(" [+]", AccentBrush) : null;
+        var titleWidth = Math.Max(0, width - 2 * TextInset - (dirty?.WidthIncludingTrailingWhitespace ?? 0)
+            - (hasMark ? HeaderMarkSpace : 0));
+        var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}", AccentBrush, titleWidth,
+            prose: block is ActivityBlock, trimming: dirty is null ? null : TextTrimming.CharacterEllipsis);
+        var titleAt = new Point(x + 12, section.Y + (block.Transcript is null ? 9 : (foldHeight - title.Height) / 2));
+        return (title, dirty, titleAt, titleAt.WithX(titleAt.X + Math.Min(titleWidth, title.WidthIncludingTrailingWhitespace)),
+            hasMark ? new Point(x + width - HeaderMarkInset, section.Y + (foldHeight - 21) / 2) : null);
+    }
+
+    /// <summary>Where a block's header draws its title, unsaved-changes marker, and file comment bubble.</summary>
+    internal (Rect Title, Rect? Dirty, Rect? Mark) HeaderBounds(int index)
+    {
+        var header = LayOutHeader(_blocks[index], GetSectionBounds(index));
+        using (header.Title)
+        using (header.Dirty)
+        {
+            var title = new Rect(header.TitleAt, new Size(header.Title.WidthIncludingTrailingWhitespace, header.Title.Height));
+            Rect? dirty = header.Dirty is { } marker
+                ? new Rect(header.DirtyAt, new Size(marker.WidthIncludingTrailingWhitespace, marker.Height)) : null;
+            Rect? mark = header.MarkAt is { } at ? new Rect(at.X, at.Y + 5, 12, 12) : null;
+            return (title, dirty, mark);
+        }
+    }
 
     /// <summary>The left edge of a gutter mark: the start of the left half for the left side of a split diff.</summary>
     private static double MarkLeft(double x, double width, DiffBlock diff, bool left) =>

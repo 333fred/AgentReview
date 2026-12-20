@@ -1,5 +1,7 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using AgentReview.Core;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Docking;
@@ -69,6 +71,32 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("a", host.FocusedPane, "Focus moves to the tab shown in the closed one's place.");
             host.Close("a");
             Assert.IsFalse(host.Layout.IsClosed("a"), "Panes registered as not closable stay open.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DockTabNamesFollowUnsavedState() => s_session.Dispatch(() =>
+    {
+        var host = new DockHost();
+        host.Register("a", "notes.txt", new Border());
+        host.SetTitle("a", "notes.txt", dirty: true);
+        var window = new Window { Width = 400, Height = 300, Content = host };
+        window.Show();
+        try
+        {
+            host.SetLayout(new DockLayout(new DockGroup("g", ["a"], "a")));
+            Pump();
+            string? Name() => AutomationProperties.GetName(host.GetVisualDescendants().OfType<Border>()
+                .Single(border => border.Classes.Contains("dockTab") && Equals(border.Tag, "a")));
+            Assert.AreEqual("notes.txt [+]", Name(), "A tab built while its file is unsaved says so.");
+            host.SetTitle("a", "notes.txt");
+            Assert.AreEqual("notes.txt", Name());
+            host.SetTitle("a", "notes.txt", dirty: true);
+            Assert.AreEqual("notes.txt [+]", Name());
         }
         finally
         {

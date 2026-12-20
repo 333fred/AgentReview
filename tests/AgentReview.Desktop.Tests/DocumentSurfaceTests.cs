@@ -1981,6 +1981,52 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public async Task LongDirtyDiffTitleKeepsItsMarkerClearOfTheFileCommentBubble()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-dirty-header").FullName;
+        try
+        {
+            var path = string.Concat(Enumerable.Repeat("long-directory/", 12)) + "f.cs";
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, path))!);
+            await File.WriteAllTextAsync(Path.Combine(root, path), "one", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, path, 1000, TestContext.CancellationToken);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock(path, LineDiff.Rows(["one"], ["one"]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                var window = Show(surface);
+                try
+                {
+                    surface.SetAnnotations(diff, [], [new(null, false, false, false, "file")]);
+                    code.Document.Replace(0, 0, "x");
+                    Assert.IsTrue(code.IsDirty);
+                    Pump();
+
+                    var (title, dirty, mark) = surface.HeaderBounds(0);
+                    Assert.IsNotNull(dirty);
+                    Assert.IsNotNull(mark);
+                    Assert.IsLessThan(path.Length * 5.0, surface.GetSectionBounds(0).Width,
+                        "The title is too long for the header, so it's trimmed.");
+                    Assert.IsLessThanOrEqualTo(dirty.Value.Left, title.Right, "The marker follows the title.");
+                    Assert.IsLessThanOrEqualTo(mark.Value.Left, dirty.Value.Right, "The comment bubble doesn't cover the marker.");
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, TestContext.CancellationToken);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task KeysAfterACommandReplacesTheFileEditTheNewBuffer()
     {
         var root = Directory.CreateTempSubdirectory("cw-reload-keys").FullName;
