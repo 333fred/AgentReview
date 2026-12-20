@@ -475,7 +475,7 @@ public sealed partial class ReviewWindow
 
         actions.Add(new("Cancel", _ =>
         {
-            _drafts.Remove(key);
+            _drafts.Text.Remove(key);
             Dismiss();
             return Task.CompletedTask;
         }, AllowEmpty: true, Writes: false));
@@ -580,7 +580,7 @@ public sealed partial class ReviewWindow
             return CommentSurface.Muted("Refresh to reply: GitHub didn't say whether you have a pending review.", 12);
 
         var key = $"reply:{thread.Id}";
-        if (!_drafts.ContainsKey(key) && !document.OpenReplies.Contains(key))
+        if (!_drafts.Text.ContainsKey(key) && !document.OpenReplies.Contains(key))
         {
             var reply = new Button { Content = "Reply…" };
             reply.Click += (_, _) =>
@@ -603,7 +603,7 @@ public sealed partial class ReviewWindow
             new("Cancel", _ =>
             {
                 document.OpenReplies.Remove(key);
-                _drafts.Remove(key);
+                _drafts.Text.Remove(key);
                 UpdateInlineComments(force: true);
                 Diff.Focus();
                 return Task.CompletedTask;
