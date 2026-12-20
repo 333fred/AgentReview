@@ -980,13 +980,39 @@ public sealed partial class ReviewWindow : Window
             get => _details;
             set
             {
+                var previous = RangeIterations;
                 _details = value;
                 _iterations = null;
                 _withWorkingTree = null;
+                CarryIterations(previous);
             }
         }
 
         private PullRequestDetails _details = Details;
+
+        /// <summary>
+        /// Renumbers iteration state by commit after the details change, dropping iterations that no longer exist and
+        /// marking newly pushed ones unseen.
+        /// </summary>
+        private void CarryIterations(IReadOnlyList<PullRequestIteration> previous)
+        {
+            var numbers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var iteration in Iterations)
+                numbers.TryAdd(iteration.Commit, iteration.Number);
+            var known = previous.Select(iteration => iteration.Commit).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            int? Map(int number) => number < 1 || number > previous.Count ? null
+                : previous[number - 1].Commit == PullRequestIterations.WorkingTree ? Iterations.Count + 1
+                : numbers.TryGetValue(previous[number - 1].Commit, out var mapped) ? mapped : null;
+
+            var selected = SelectedIterations.Select(Map).OfType<int>().ToArray();
+            SelectedIterations.Clear();
+            SelectedIterations.UnionWith(selected);
+            IterationAnchor = IterationAnchor is { } anchor ? Map(anchor) : null;
+            ReviewIterations = [.. ReviewIterations.Select(Map).OfType<int>()];
+            NewIterations = [.. NewIterations.Select(Map).OfType<int>(),
+                .. previous.Count == 0 ? [] : Iterations.Where(iteration => !known.Contains(iteration.Commit)).Select(iteration => iteration.Number)];
+        }
         public PullRequestConversation? Conversation { get; set; }
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }

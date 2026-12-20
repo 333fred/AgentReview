@@ -1644,6 +1644,101 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task RefreshKeepsTheIterationSelection() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string path, string @new) =>
+            $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{@new}\n";
+        var head = '3';
+        var conversations = 0;
+        var diffs = 0;
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""");
+                if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""");
+                if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                {
+                    conversations++;
+                    return Task.FromResult("""{"data":{"nodes":[]}}""");
+                }
+
+                return Task.FromResult("""{"data":{"addComment":{"commentEdge":{"node":{"id":"IC_1"}}}}}""");
+            }
+
+            return (program, args) switch
+            {
+                ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                    {"id":"PR_42","baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
+                     "state":"OPEN","body":"","commits":[{{string.Join(',', Enumerable.Range('1', head - '0')
+                        .Select(c => $$"""{"oid":"{{Sha((char)c)}}","messageHeadline":"Commit {{(char)c}}"}"""))}}]}
+                    """),
+                ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("viewer\n"),
+                ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+                ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(Patch("app.txt", $"{++diffs}")),
+                ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", var url]) =>
+                    Task.FromResult(Patch($"{url[url.LastIndexOf('/') + 1]}{url[^1]}.txt", "y")),
+                _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+            };
+        });
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await WaitFor(() => Buttons().Length == 3 && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            await Click(Buttons()[0], () => Files().Contains("a1.txt"));
+            await Click(Buttons()[2], () => Files().Contains("23.txt"));
+            CollectionAssert.AreEqual(new[] { true, false, true }, Checked());
+
+            await Comment("No push");
+            Assert.AreEqual(1, diffs, "Without a push the files aren't reloaded.");
+            CollectionAssert.AreEqual(new[] { true, false, true }, Checked());
+            CollectionAssert.AreEqual(new[] { "Overview", "23.txt", "a1.txt" }, Files());
+
+            head = '4';
+            await Comment("Pushed");
+            await WaitFor(() => diffs == 2 && Buttons().Length == 4 && Files().Contains("a1.txt") && Files().Contains("23.txt"));
+            CollectionAssert.AreEqual(new[] { true, false, true, false }, Checked());
+            CollectionAssert.AreEqual(new[] { "Overview", "23.txt", "a1.txt" }, Files());
+            CollectionAssert.AreEqual(new[] { false, false, false, true },
+                Buttons().Select(button => button.Classes.Contains("newIteration")).ToArray());
+            Assert.IsFalse(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!.IsChecked);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        async Task Comment(string text)
+        {
+            var before = conversations;
+            (await Find<DraftEditor>(Overview(), box => box.Placeholder == "Leave a comment (Markdown)")).Text = text;
+            Click(await FindButton(Overview(), "Comment"));
+            await WaitFor(() => conversations > before);
+        }
+
+        StackPanel Overview() => window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+
+        Avalonia.Controls.Primitives.ToggleButton[] Buttons() => window.FindControl<StackPanel>("IterationButtons")!.Children
+            .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
+
+        bool[] Checked() => Buttons().Select(button => button.IsChecked == true).ToArray();
+
+        string[] Files() => browser.Items.Cast<ReviewBrowserItem>().Select(item => item.Path.Length == 0 ? item.Label : item.Path).ToArray();
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
