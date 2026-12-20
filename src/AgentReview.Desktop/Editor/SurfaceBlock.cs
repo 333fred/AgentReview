@@ -648,13 +648,16 @@ internal static class TextWrap
             {
                 if (left == 0)
                     break;
-                var text = inlay.Text.Length <= left ? inlay.Text : inlay.Text[..(left - 1)] + "…";
+                var text = inlay.Text.Length <= left ? inlay.Text : Shorten(inlay.Text, left - 1) + "…";
                 fitted.Add(inlay with { Text = text });
                 left -= text.Length;
             }
         }
 
         return fitted;
+
+        static string Shorten(string text, int length) =>
+            text[..(length > 0 && char.IsHighSurrogate(text[length - 1]) ? length - 1 : length)];
     }
 
     /// <summary>Greedy monospace wrap that prefers breaking after whitespace and never splits a surrogate pair.</summary>

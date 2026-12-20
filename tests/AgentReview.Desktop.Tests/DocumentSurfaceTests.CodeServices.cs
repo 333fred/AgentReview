@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -134,6 +135,54 @@ public sealed partial class DocumentSurfaceTests
                     Assert.AreEqual(right, surface.GetSelectedText(), "The hint shortens so the line's text shares its first visual line.");
 
                     Point At(double x) => surface.TranslatePoint(new Point(x, y), window)!.Value;
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, token);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void ShortenedInlaysKeepSurrogatePairsWhole() =>
+        Assert.AreEqual("A…", TextWrap.FitInlays([new(0, "A\U0001D518LongType")], 10)![0].Text);
+
+    [TestMethod]
+    public async Task EditableInlineDiffCaretFollowsTheRowItIsOn()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-caret").FullName;
+        try
+        {
+            var wrapping = string.Join(' ', Enumerable.Repeat("word", 60));
+            var token = TestContext.CancellationToken;
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), $"{wrapping}\nx", token);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 10_000, token);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(["gone", wrapping, "x"], [wrapping, "x"]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                diff.SetView(new(Inline: true));
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                var window = Show(surface);
+                try
+                {
+                    var assist = new Border { Width = 40, Height = 10 };
+                    surface.MoveCaretTo(diff, 0, 0);
+                    surface.ShowAssist(assist);
+                    Pump();
+                    var start = assist.Bounds.Y;
+                    surface.MoveCaretTo(diff, 0, wrapping.Length - 1);
+                    surface.ShowAssist(assist);
+                    Pump();
+                    Assert.IsGreaterThan(start, assist.Bounds.Y, "The caret at the end of the wrapped line sits on its last visual line.");
                 }
                 finally
                 {
