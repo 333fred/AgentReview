@@ -63,8 +63,10 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Indexes the rows whose files are working-tree buffers by full path, so an edit marks its row without a scan.
-    /// Changed files belong to the selection's working-tree runs, which may be any explicitly selected iterations;
-    /// unchanged files open from the working tree only when the whole pull request is.
+    /// Changed files belong to the selection's working-tree runs, which may be any explicitly selected iterations, when
+    /// one of those runs leaves the file on disk; unchanged files open from the working tree only when the whole pull
+    /// request is. Rebuilding the list runs on every search keystroke, so paths are combined without the disk checks
+    /// that loading a buffer makes; a path those checks reject never has a buffer to match.
     /// </summary>
     private void IndexReviewFileRows(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
     {
@@ -74,16 +76,17 @@ public sealed partial class ReviewWindow
         foreach (var (diff, blocks) in document.Current.Runs)
             if (diff is { IsWorkingTree: true, Worktree: { } worktree })
                 foreach (var block in blocks)
-                    workingTreeBlocks.TryAdd(block, worktree);
+                    if (ReviewDiffPaths.Change(block) != FileChange.Deleted)
+                        workingTreeBlocks.TryAdd(block, worktree);
 
         foreach (var row in rows)
         {
             row.IsDirty = false;
-            if (row.IsOverview || row.IsDirectory || row.Change == FileChange.Deleted)
+            if (row.IsOverview || row.IsDirectory)
                 continue;
             var tree = row.Blocks.Count == 0 ? unchangedTree
                 : row.Blocks.Select(block => workingTreeBlocks.GetValueOrDefault(block)).FirstOrDefault(found => found is not null);
-            if (tree is not null && CheckoutPaths.Resolve(tree, row.Path) is { } full)
+            if (tree is not null && CheckoutPaths.Combine(tree, row.Path) is { } full)
                 _reviewFileRows.TryAdd(full, row);
         }
 

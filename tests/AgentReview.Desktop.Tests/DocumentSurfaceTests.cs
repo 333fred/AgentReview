@@ -1016,6 +1016,85 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task FileRecreatedInALaterSelectedIterationMarksItsRowWhenEdited() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string Sha(char c) => new(c, 40);
+        const string Deleted = "diff --git a/app.txt b/app.txt\ndeleted file mode 100644\n--- a/app.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-zero\n";
+        const string Added = "diff --git a/app.txt b/app.txt\nnew file mode 100644\n--- /dev/null\n+++ b/app.txt\n@@ -0,0 +1 @@\n+three\n";
+        const string Other = "diff --git a/other.txt b/other.txt\n--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-x\n+y\n";
+        const string Whole = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-zero\n+three\n";
+        var checkout = Directory.CreateTempSubdirectory("review-recreated-");
+        var file = Path.Combine(checkout.FullName, "app.txt");
+        File.WriteAllText(file, "three\n");
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[
+                   {"oid":"{{Sha('1')}}","messageHeadline":"Delete"},
+                   {"oid":"{{Sha('2')}}","messageHeadline":"Other"},
+                   {"oid":"{{Sha('3')}}","messageHeadline":"Recreate"}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('3')}\0\0"),
+            ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('3') + "\n"),
+            ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
+            ("git", ["diff", ..]) => Task.FromResult(
+                args.Contains($"{Sha('a')}...{Sha('1')}") ? Deleted
+                : args.Contains($"{Sha('2')}...{Sha('3')}") ? Added
+                : args.Contains($"{Sha('1')}...{Sha('2')}") ? Other
+                : Whole + Other),
+            ("git", ["status", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
+                .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
+            await Click(buttons[0], () => App() is { Change: FileChange.Deleted, Blocks.Count: 1 });
+            await Click(buttons[2], () => App() is { Blocks.Count: 2 });
+            Assert.AreEqual(FileChange.Deleted, App()!.Change, "The row's first block is the deletion.");
+            browser.SelectedItem = App();
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => diff.Blocks.Count == 2);
+
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            KeyInput.Send(diff, ":vs<CR>");
+            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal));
+            var side = window.EditorSurface(dock.FocusedPane!)!;
+            var buffer = (CodeBlock)side.Blocks.Single();
+            KeyInput.Send(side, "A");
+            KeyInput.Type(side, "!");
+            KeyInput.Send(side, "<Esc>");
+            Assert.IsTrue(buffer.IsDirty);
+            Assert.IsTrue(App()!.IsDirty, "The file recreated at the head is a working-tree buffer, so its row is marked.");
+
+            KeyInput.Send(side, ":w<CR>");
+            await WaitFor(() => !buffer.IsDirty && File.ReadAllText(file) == "three!\n");
+            Assert.IsFalse(App()!.IsDirty);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+
+        ReviewBrowserItem? App() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == "app.txt");
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
     {
         string Sha(char c) => new(c, 40);
