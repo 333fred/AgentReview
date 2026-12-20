@@ -59,10 +59,12 @@ public sealed partial class ReviewWindow
             async (document, token) =>
             {
                 await LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true));
+                // Uncommitted changes may have gone with the reload.
+                if (document.IterationAnchor > document.RangeIterations.Count)
+                    document.IterationAnchor = null;
                 if (waiting is null || _shownReview != document || document.Current != waiting)
                     return;
 
-                // Uncommitted changes may have gone with the reload.
                 document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
                 _ = EnsureAllFilesAsync(document);
                 UpdateHeaderControls();

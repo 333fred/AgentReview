@@ -1652,6 +1652,10 @@ public sealed partial class DocumentSurfaceTests
         public char Head { get; set; } = '3';
         public string? Checkout { get; init; }
 
+        /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
+        public string? Worktree { get; init; }
+        public bool Dirty { get; set; }
+
         /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
         public TaskCompletionSource? Gate { get; set; }
         public int Diffs => Volatile.Read(ref _diffs);
@@ -1673,6 +1677,30 @@ public sealed partial class DocumentSurfaceTests
                     return """{"data":{"nodes":[]}}""";
                 _comments.Enqueue(call.Body!);
                 return """{"data":{"addComment":{"commentEdge":{"node":{"id":"IC_1"}}}}}""";
+            }
+
+            if (program == "git" && Worktree is not null)
+            {
+                switch (args)
+                {
+                    case ["worktree", "list", "--porcelain", "-z"]:
+                        return $"worktree {Worktree}\0HEAD {Sha(Head)}\0\0";
+                    case ["rev-parse", "HEAD"]:
+                        return Sha(Head) + "\n";
+                    case ["cat-file", "-e", _]:
+                        return "";
+                    case ["merge-base", _, _]:
+                        return Sha('a');
+                    case ["status", ..]:
+                        return Dirty ? " M app.txt\0" : "";
+                    case ["ls-files", ..]:
+                        return "";
+                    case ["diff", ..]:
+                        var shas = args.Where(arg => arg.Length == 40).ToArray();
+                        return args.FirstOrDefault(arg => arg.Contains("...", StringComparison.Ordinal)) is { } range
+                            ? Patch($"{range[0]}{range[^1]}.txt", "y")
+                            : Patch(shas.Length == 2 ? "app.txt" : "local.txt", $"{Head}");
+                }
             }
 
             switch (program, args)
@@ -1835,6 +1863,49 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ShiftClickAfterUncommittedChangesGoAwaySelectsARange() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("review-anchor-");
+        var pullRequest = new MovingPullRequest { Head = '2', Worktree = checkout.FullName, Dirty = true };
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, pullRequest.Service(), store) { Width = 1200, Height = 800 };
+        window.Show();
+        var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await WaitFor(() => MovingPullRequest.IterationButtons(window) is [_, _, { Name: "UncommittedIteration" }]
+                && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            await Click(MovingPullRequest.IterationButtons(window)[2], () => MovingPullRequest.Files(window).Contains("local.txt"));
+
+            pullRequest.Head = '3';
+            pullRequest.Dirty = false;
+            await MovingPullRequest.CommentAsync(window, "Pushed and committed");
+            await WaitFor(() => MovingPullRequest.IterationButtons(window).Select(button => button.Content).SequenceEqual(["1", "2", "3"])
+                && window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
+                && MovingPullRequest.Files(window).Contains("app.txt"));
+
+            var first = MovingPullRequest.IterationButtons(window)[0];
+            window.UpdateLayout();
+            var point = first.TranslatePoint(new Point(first.Bounds.Width / 2, first.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseUp(point, MouseButton.Left, RawInputModifiers.Shift);
+            await WaitFor(() => all.IsChecked == false && MovingPullRequest.Files(window).Contains("a1.txt"));
+            CollectionAssert.AreEqual(new[] { true, false, false }, MovingPullRequest.Checked(window));
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            checkout.Delete(recursive: true);
         }
     }, TestContext.CancellationToken);
 
