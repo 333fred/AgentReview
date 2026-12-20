@@ -61,27 +61,40 @@ public sealed partial class ReviewWindow
         return true;
     }
 
+    /// <summary>
+    /// Indexes the rows whose files are working-tree buffers by full path, so an edit marks its row without a scan.
+    /// Changed files belong to the selection's working-tree runs, which may be any explicitly selected iterations;
+    /// unchanged files open from the working tree only when the whole pull request is.
+    /// </summary>
     private void IndexReviewFileRows(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
     {
         _reviewFileRows.Clear();
-        var workingTree = ReviewWorkingTree(document);
+        var unchangedTree = ReviewWorkingTree(document);
+        var workingTreeBlocks = new Dictionary<DiffBlock, string>(ReferenceEqualityComparer.Instance);
+        foreach (var (diff, blocks) in document.Current.Runs)
+            if (diff is { IsWorkingTree: true, Worktree: { } worktree })
+                foreach (var block in blocks)
+                    workingTreeBlocks.TryAdd(block, worktree);
+
         foreach (var row in rows)
         {
             row.IsDirty = false;
-            if (workingTree is not null && !row.IsOverview && !row.IsDirectory && row.Change != FileChange.Deleted)
-                _reviewFileRows.TryAdd(row.Path, row);
+            if (row.IsOverview || row.IsDirectory || row.Change == FileChange.Deleted)
+                continue;
+            var tree = row.Blocks.Count == 0 ? unchangedTree
+                : row.Blocks.Select(block => workingTreeBlocks.GetValueOrDefault(block)).FirstOrDefault(found => found is not null);
+            if (tree is not null && CheckoutPaths.Resolve(tree, row.Path) is { } full)
+                _reviewFileRows.TryAdd(full, row);
         }
 
-        if (workingTree is not null)
+        if (_reviewFileRows.Count != 0)
             foreach (var buffer in UnsavedFiles)
                 UpdateReviewFileLabel(buffer);
     }
 
     private void UpdateReviewFileLabel(CodeBlock buffer)
     {
-        if (_reviewFileRows.Count != 0 && _shownReview is { } review && ReviewWorkingTree(review) is { } worktree
-            && buffer.File is { } file
-            && _reviewFileRows.TryGetValue(Path.GetRelativePath(worktree, file.FullPath).Replace(Path.DirectorySeparatorChar, '/'), out var row))
+        if (buffer.File is { } file && _reviewFileRows.TryGetValue(file.FullPath, out var row))
             row.IsDirty = buffer.IsDirty;
     }
 

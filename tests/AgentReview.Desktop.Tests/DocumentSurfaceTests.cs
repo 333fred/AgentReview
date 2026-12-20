@@ -941,6 +941,81 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task SelectedWorkingTreeIterationMarksEditedRowsUntilSaved() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string Sha(char c) => new(c, 40);
+        string Patch(string old, string @new) =>
+            $"diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
+        var checkout = Directory.CreateTempSubdirectory("review-iteration-edit-");
+        var file = Path.Combine(checkout.FullName, "app.txt");
+        File.WriteAllText(file, "two\n");
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('2')}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[
+                   {"oid":"{{Sha('1')}}","messageHeadline":"One"},
+                   {"oid":"{{Sha('2')}}","messageHeadline":"Two"}]}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('2')}\0\0"),
+            ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('2') + "\n"),
+            ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
+            ("git", ["diff", ..]) => Task.FromResult(args.Contains($"{Sha('1')}...{Sha('2')}")
+                ? Patch("one", "two") : Patch("zero", "two")),
+            ("git", ["status", ..]) => Task.FromResult(""),
+            ("git", ["ls-files", "-z", "--cached", ..]) => Task.FromResult("app.txt\0readme.md\0"),
+            ("git", ["ls-files", "-z", "--deleted"]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            var latest = window.FindControl<StackPanel>("IterationButtons")!.Children
+                .OfType<Avalonia.Controls.Primitives.ToggleButton>().Last();
+            await Click(latest, () => App()?.Blocks.Any(block => block.Lines.Any(line => line.Left == "one")) == true);
+            browser.SelectedItem = App();
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            var surface = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => surface.EditableFile?.File?.Path == "app.txt");
+
+            surface.Focus();
+            KeyInput.Send(surface, "A");
+            KeyInput.Type(surface, "!");
+            KeyInput.Send(surface, "<Esc>");
+            Assert.IsTrue(surface.EditableFile!.IsDirty);
+            Assert.IsTrue(App()!.IsDirty, "An edited file in a selected working-tree iteration marks its row.");
+
+            var allFiles = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!;
+            await Click(allFiles, () => browser.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "readme.md"));
+            Assert.IsTrue(App()!.IsDirty, "Rebuilding the list keeps the mark.");
+
+            surface.Focus();
+            KeyInput.Send(surface, ":w<CR>");
+            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text == "Saved app.txt.");
+            Assert.IsFalse(App()!.IsDirty);
+            Assert.AreEqual("two!\n", File.ReadAllText(file));
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+
+        ReviewBrowserItem? App() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == "app.txt");
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
     {
         string Sha(char c) => new(c, 40);
