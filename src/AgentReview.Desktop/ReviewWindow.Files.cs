@@ -84,9 +84,12 @@ public sealed partial class ReviewWindow
             row.IsDirty = false;
             if (row.IsOverview || row.IsDirectory)
                 continue;
-            var tree = row.Blocks.Count == 0 ? unchangedTree
-                : row.Blocks.Select(block => workingTreeBlocks.GetValueOrDefault(block)).FirstOrDefault(found => found is not null);
-            if (tree is not null && CheckoutPaths.Combine(tree, row.Path) is { } full)
+            // A changed row's path is flattened onto one line for display; its buffer opens at the diff's own path.
+            var (tree, path) = row.Blocks.Count == 0 ? (unchangedTree, row.Path)
+                : row.Blocks.Where(workingTreeBlocks.ContainsKey)
+                    .Select(block => (workingTreeBlocks[block], ReviewDiffPaths.SidePath(block, right: true)))
+                    .FirstOrDefault();
+            if (tree is not null && path is not null && CheckoutPaths.Combine(tree, path) is { } full)
                 _reviewFileRows.TryAdd(full, row);
         }
 
