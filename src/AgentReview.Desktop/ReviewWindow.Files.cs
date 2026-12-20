@@ -50,6 +50,7 @@ public sealed partial class ReviewWindow
         if (_shownReview == document && document.ActivePage == page)
         {
             Diff.SetBlocks([block]);
+            UpdateFileTitle();
             ApplyPendingReveal(page.Path, block);
             UpdateDiffStatus(document);
             if (notice is not null)
@@ -57,6 +58,17 @@ public sealed partial class ReviewWindow
         }
 
         return true;
+    }
+
+    private void UpdateReviewFileLabels(ReviewDocument document, IEnumerable<ReviewBrowserItem> rows)
+    {
+        var dirtyPaths = document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 }
+            ? UnsavedFiles.Select(block => Path.GetRelativePath(worktree, block.File!.FullPath).Replace(Path.DirectorySeparatorChar, '/'))
+                .ToHashSet(WorkspaceStore.PathComparer)
+            : null;
+        foreach (var row in rows)
+            row.IsDirty = !row.IsOverview && !row.IsDirectory && row.Change != FileChange.Deleted
+                && dirtyPaths?.Contains(row.Path) == true;
     }
 
     private void UpdateReviewBrowserHeading(ReviewDocument document)

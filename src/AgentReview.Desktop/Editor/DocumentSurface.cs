@@ -755,7 +755,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 context.FillRectangle(HeaderBrush, new Rect(x, section.Y, width, foldHeight));
             }
 
-            var dirty = block is DiffBlock { File.IsDirty: true } ? " [+]" : "";
+            var dirty = block is DiffBlock { File.IsDirty: true } or CodeBlock { IsDirty: true } ? " [+]" : "";
             using var title = CreateText($"{(block.IsCollapsed ? "+" : "-")}  {block.Title}{dirty}", AccentBrush,
                 width - 2 * TextInset,
                 prose: activity);

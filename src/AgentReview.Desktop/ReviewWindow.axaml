@@ -523,7 +523,7 @@
                             <RotateTransform Angle="{Binding ChevronAngle}" />
                           </Path.RenderTransform>
                         </Path>
-                        <TextBlock Grid.Column="1" Text="{Binding Label}" Opacity="{Binding LabelOpacity}"
+                        <TextBlock Grid.Column="1" Text="{Binding DisplayLabel}" Opacity="{Binding LabelOpacity}"
                                    TextTrimming="CharacterEllipsis" />
                         <TextBlock Grid.Column="2" Text="✓" Foreground="{StaticResource Green}" FontSize="11.5"
                                    VerticalAlignment="Center" IsVisible="{Binding IsViewed}"

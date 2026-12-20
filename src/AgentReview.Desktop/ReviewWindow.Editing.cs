@@ -226,7 +226,16 @@ public sealed partial class ReviewWindow
     }
     private void UpdateFileTitle()
     {
-        if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
+        if (_shownReview is { } review)
+        {
+            var page = review.ActivePage;
+            DiffTitle.Text = !page.IsOverview && page.Blocks.Count == 0
+                && Diff.Blocks is [CodeBlock { File: { } local } code]
+                && WorkspaceStore.PathComparer.Equals(local.Path, page.Path)
+                ? code.IsDirty ? $"{page.Path} [+]" : page.Path
+                : review.Title;
+        }
+        else if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block)
             DiffTitle.Text = block.IsDirty ? $"{file.Path} [+]" : block.IsEditable ? file.Path : $"{file.Path} [RO]";
     }
 

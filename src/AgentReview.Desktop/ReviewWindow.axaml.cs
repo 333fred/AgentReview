@@ -641,6 +641,7 @@ public sealed partial class ReviewWindow : Window
         var hadFocus = ReviewFiles.IsKeyboardFocusWithin;
         var shown = new[] { ReviewBrowserItem.Overview }.Concat(items).ToArray();
         ShowViewedState(document, shown);
+        UpdateReviewFileLabels(document, shown);
         ReviewFiles.ItemsSource = shown;
         ReviewFiles.SelectedItem = selectDirectory is not null
             ? shown.FirstOrDefault(item => item.IsDirectory && item.Path == selectDirectory)
@@ -779,6 +780,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         UpdatePullRequestView();
+        UpdateFileTitle();
         UpdateDiffStatus(document);
         UpdateHeaderControls();
     }

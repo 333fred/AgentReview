@@ -848,6 +848,73 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task UnchangedReviewFileShowsDirtyTitleAndEntryUntilSaved() => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string fileName = "notes.txt";
+        var checkout = Directory.CreateTempSubdirectory("review-edit-");
+        var file = Path.Combine(checkout.FullName, fileName);
+        File.WriteAllText(file, "notes\n");
+        var head = new string('b', 40);
+        var baseRevision = new string('a', 40);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{baseRevision}}","headRefOid":"{{head}}","state":"OPEN","body":""}
+                """),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {head}\0\0"),
+            ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["merge-base", _, _]) => Task.FromResult(baseRevision),
+            ("git", ["diff", ..]) => Task.FromResult(""),
+            ("git", ["status", ..]) => Task.FromResult(""),
+            ("git", ["ls-files", "-z", "--cached", ..]) => Task.FromResult(fileName + "\0"),
+            ("git", ["ls-files", "-z", "--deleted"]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Load();
+        store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Review", "author", false));
+            var browser = window.FindControl<ListBox>("ReviewFiles")!;
+            var surface = window.FindControl<DocumentSurface>("Diff")!;
+            var title = window.FindControl<TextBlock>("DiffTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            ReviewBrowserItem? Entry() => browser.Items.Cast<ReviewBrowserItem>().SingleOrDefault(item => item.Path == fileName);
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!, () => Entry() is not null);
+            var entry = Entry()!;
+            browser.SelectedItem = entry;
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await WaitFor(() => surface.EditableFile?.File?.Path == fileName);
+            window.UpdateLayout();
+            var label = browser.ContainerFromItem(entry)!.GetVisualDescendants().OfType<TextBlock>()
+                .Single(text => Grid.GetColumn(text) == 1);
+
+            KeyInput.Send(surface, "A");
+            KeyInput.Type(surface, "!");
+            KeyInput.Send(surface, "<Esc>");
+            Assert.AreEqual("notes!", surface.EditableFile!.GetRow(0));
+            Assert.AreEqual(("notes.txt [+]", "notes.txt [+]"), (title.Text, label.Text), "Document title and file entry");
+
+            KeyInput.Send(surface, ":w<CR>");
+            await WaitFor(() => status.Text == "Saved notes.txt.");
+            Assert.AreEqual((fileName, fileName), (title.Text, label.Text), "Both marks clear after saving");
+            Assert.AreEqual("notes!\n", File.ReadAllText(file));
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NonadjacentIterationsStackOneDiffPerRun() => s_session.Dispatch<bool>(async () =>
     {
         string Sha(char c) => new(c, 40);

@@ -189,6 +189,8 @@ public sealed partial class ReviewWindow
     private void UpdateFileTitles()
     {
         UpdateFileTitle();
+        if (_shownReview is { } review)
+            UpdateReviewFileLabels(review, ReviewFiles.Items.Cast<ReviewBrowserItem>());
         foreach (var view in _editors)
             UpdateEditorTitle(view);
     }
