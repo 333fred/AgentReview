@@ -1062,10 +1062,12 @@ public sealed partial class ReviewWindow : Window
         private static ReviewBrowserItem[] AllFilesFor(IReadOnlyList<string> paths, ReviewBrowserItem[] files)
         {
             // A type change can split one path into a deletion and an addition, and a selection can delete a file and
-            // recreate it in a later run; the head side wins.
-            var changed = files.Where(file => file.Blocks.Any(block => ReviewDiffPaths.Change(block) != FileChange.Deleted))
-                .GroupBy(file => file.Path, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            // recreate it in a later run; the head side wins. Rows show their path on one line, so they're matched to
+            // the listing by the head side's real path.
+            var changed = new Dictionary<string, ReviewBrowserItem>(StringComparer.Ordinal);
+            foreach (var file in files)
+                if (file.Blocks.FirstOrDefault(block => ReviewDiffPaths.Change(block) != FileChange.Deleted) is { } head)
+                    changed.TryAdd(ReviewDiffPaths.SidePath(head, right: true) ?? file.Path, file);
             return paths.Select(path => changed.GetValueOrDefault(path) ?? ReviewBrowserItem.ForFile(path))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
         }
