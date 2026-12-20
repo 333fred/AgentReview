@@ -396,10 +396,11 @@ public sealed partial class ReviewWindow : Window
         (string? Path, bool Reopen) reopen = default)
     {
         var key = StateKey(document) ?? workspace.Repository;
+        var details = document.Details;
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
             var remembered = RememberedCheckout(key, number);
-            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, document.Details, token, remembered);
+            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
@@ -421,6 +422,9 @@ public sealed partial class ReviewWindow : Window
         whole.Files = files;
         whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
         whole.Loaded = true;
+        // The head may have moved again while this loaded, and then another reload is due.
+        if (details.Head == document.Details.Head && details.Base == document.Details.Base)
+            document.FilesStale = false;
         UpdateIterationBar();
         if (document.Current != whole)
         {

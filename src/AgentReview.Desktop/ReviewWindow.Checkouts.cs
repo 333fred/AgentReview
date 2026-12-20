@@ -43,7 +43,8 @@ public sealed partial class ReviewWindow
             return;
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
-        document.FilesStale = false;
+        // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
+        document.FilesStale = true;
         document.AllFilesLoad?.Cancel();
         document.AllPaths = null;
         document.FileContents.Clear();
