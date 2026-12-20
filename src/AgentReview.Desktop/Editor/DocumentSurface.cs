@@ -885,13 +885,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         var inlineSyntax = diff.Syntax(row, inlineSide);
                         var inlineChanges = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, inlineSide) : null;
                         var inlineDecorations = line.RightNumber is { } inlineNumber ? LineDecorations(DecorationKey(diff), inlineNumber - 1) : null;
+                        var inlineInlays = DiffInlaysOn(diff, row, InlineSide);
                         var inlineY = rowY;
-                        foreach (var (start, length) in TextWrap.Segments(inlineText, DiffInlineColumns(diff, Viewport.Width)))
+                        foreach (var (start, length) in TextWrap.Segments(inlineText, DiffInlineColumns(diff, Viewport.Width), inlineInlays))
                         {
-                            DrawLine(row, InlineSide, inlineText.Substring(start, length), x + 2 * Gutter, inlineY,
+                            var segment = inlineText.Substring(start, length);
+                            DrawLine(row, InlineSide, segment, x + 2 * Gutter, inlineY,
                                 new Rect(x + 2 * Gutter, inlineY, Math.Max(0, width - 2 * Gutter - 2), LineHeight), start,
                                 inlineText.Length, inlineSyntax, inlineChanges, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush,
-                                inlineDecorations);
+                                inlineDecorations, SegmentInlays(segment, start, inlineText.Length, inlineInlays));
                             inlineY += LineHeight;
                         }
 
@@ -923,12 +925,15 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                         var syntax = diff.Syntax(row, side);
                         var changes = kind is DiffKind.Added or DiffKind.Removed ? diff.Changes(row, side) : null;
                         var decorations = side == 1 && number is { } fileNumber ? LineDecorations(DecorationKey(diff), fileNumber - 1) : null;
+                        var inlays = DiffInlaysOn(diff, row, side);
                         var segmentY = rowY;
-                        foreach (var (start, length) in TextWrap.Segments(text, sideColumns))
+                        foreach (var (start, length) in TextWrap.Segments(text, sideColumns, inlays))
                         {
-                            DrawLine(row, side, text.Substring(start, length), sideX + Gutter, segmentY,
+                            var segment = text.Substring(start, length);
+                            DrawLine(row, side, segment, sideX + Gutter, segmentY,
                                 new Rect(sideX + Gutter, segmentY, Math.Max(0, half - Gutter - 2), LineHeight), start,
-                                text.Length, syntax, changes, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush, decorations);
+                                text.Length, syntax, changes, kind == DiffKind.Added ? AddedChangeBrush : RemovedChangeBrush, decorations,
+                                SegmentInlays(segment, start, text.Length, inlays));
                             segmentY += LineHeight;
                         }
                     }
@@ -992,15 +997,16 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             using (context.PushClip(clip))
             {
                 var origin = new Point(x, rowY);
-                foreach (var (inlayStart, inlayLength) in inlays?.Spans() ?? [])
-                    DrawTextHighlight(context, layout, origin, inlayStart, inlayStart + inlayLength, InlayBackground);
                 foreach (var change in changes ?? [])
                 {
                     var from = Math.Max(change.Start, start) - start;
                     var to = Math.Min(change.Start + change.Length, start + text.Length) - start;
                     if (to > from)
-                        DrawTextHighlight(context, layout, origin, DisplayColumn(text, from), DisplayColumn(text, to), changeBrush!);
+                        DrawTextHighlight(context, layout, origin, column(from, false), column(to, true), changeBrush!);
                 }
+
+                foreach (var (inlayStart, inlayLength) in inlays?.Spans() ?? [])
+                    DrawTextHighlight(context, layout, origin, inlayStart, inlayStart + inlayLength, InlayBackground);
 
                 DrawDecorations(context, layout, origin, text, start, decorations, underlines: false, column);
 
@@ -1146,7 +1152,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             var relativeY = y - DiffTops(diff)[position.Row] * LineHeight;
             var columns = side == InlineSide ? DiffInlineColumns(diff, Viewport.Width)
                 : side.HasValue ? DiffColumns(diff, Viewport.Width) : DiffFullColumns(diff, Viewport.Width);
-            var segments = TextWrap.Segments(text, columns);
+            var inlays = DiffInlaysOn(diff, position.Row, side ?? -1);
+            var segments = TextWrap.Segments(text, columns, inlays);
             if (relativeY >= segments.Count * LineHeight)
             {
                 return text.Length;
@@ -1155,7 +1162,9 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
             var visualLine = Math.Max(0, (int)Math.Floor(relativeY / LineHeight));
             var (start, length) = segments[visualLine];
             var inset = side == InlineSide ? 2 * Gutter : side.HasValue ? Gutter + side.Value * section.Width / 2 : 12;
-            return HitLineColumn(position, side ?? -1, start, text.Substring(start, length), point.X - x - inset);
+            var segment = text.Substring(start, length);
+            return HitLineColumn(position, side ?? -1, start, segment, point.X - x - inset,
+                SegmentInlays(segment, start, text.Length, inlays));
         }
 
         var (codeStart, codeText, _) = CodeWindow((CodeBlock)block, position.Row);
@@ -1822,7 +1831,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
 
     private int[] DiffTops(DiffBlock diff) =>
         diff.RowTops(DiffColumns(diff, Viewport.Width), DiffFullColumns(diff, Viewport.Width),
-            DiffInlineColumns(diff, Viewport.Width));
+            DiffInlineColumns(diff, Viewport.Width), DiffInlays(diff));
 
     private (Position Start, Position End) Selection() =>
         _anchor.CompareTo(_cursor) <= 0 ? (_anchor, _cursor) : (_cursor, _anchor);

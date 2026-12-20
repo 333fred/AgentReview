@@ -164,9 +164,10 @@ In code, from a checkout's file or a pull request diff, Normal mode has:
 In Insert mode, Ctrl+Space completes (Tab or Enter accepts, Up/Down or Ctrl+N/Ctrl+P move, Ctrl+E or Esc dismisses),
 Ctrl+S shows the signature of the call, which typing `(` or `,` also shows, and Ctrl+. lists code actions. Accepting a
 snippet selects its first placeholder: typing replaces it, and Tab and Shift+Tab move between placeholders. Servers that
-format as you type do so after characters such as `;` and `}`. Inlay hints appear between characters in files opened
-from a checkout. A single result jumps straight there; several open in the palette. Resting the cursor on a name
-marks its other uses on screen, and the headers of the type, member, and blocks the view is inside stay pinned at its top.
+format as you type do so after characters such as `;` and `}`. Inlay hints appear between characters in checkout files
+and on the editable side of checkout diffs. A single result jumps straight there; several open in the palette.
+Resting the cursor on a name marks its other uses on screen, and the headers of the type, member, and blocks the view
+is inside stay pinned at its top.
 
 Files in a trusted checkout use its language server; asking for a feature in an untrusted one offers to trust it. C#
 files on GitHub only, such as a pull request without a checkout, use Roslyn without a project, which knows the names

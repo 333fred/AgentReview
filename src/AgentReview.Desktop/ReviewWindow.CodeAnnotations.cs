@@ -67,9 +67,8 @@ public sealed partial class ReviewWindow
             return;
         foreach (var buffer in due)
         {
-            // Hints draw in files' own views, not in diffs.
             if (buffer.File is not { } file || !_languages.IsTrusted(file.Root) || LanguageServerDefinition.For(file.FullPath) is null
-                || !EditorSurfaces.Any(surface => surface.Blocks.Contains(buffer)))
+                || !IsBufferShown(buffer))
                 continue;
             _ = AnnotateAsync(buffer, file.Root, file.FullPath);
         }
@@ -199,7 +198,7 @@ public sealed partial class ReviewWindow
         _showInlayHints = !_showInlayHints;
         if (_showInlayHints)
         {
-            Status.Text = ActiveEditor.Blocks.Any(block => block is DiffBlock) ? "Inlay hints on; they show in files opened from the checkout." : "Inlay hints on.";
+            Status.Text = "Inlay hints on.";
             AnnotateShown();
         }
         else

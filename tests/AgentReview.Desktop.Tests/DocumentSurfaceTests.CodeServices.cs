@@ -1,8 +1,10 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
+using AgentReview.Core;
 using AgentReview.Core.Text;
 using AgentReview.Desktop.Editor;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -40,6 +42,159 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CheckoutDiffInlaysAdjustSelectionOnlyOnEditableRows(bool inline)
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-inlays").FullName;
+        try
+        {
+            const string right = "Add(1, 2);";
+            const string left = "Add(3, 4);";
+            var token = TestContext.CancellationToken;
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), right, token);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, token);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows([left], [right]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                diff.SetView(new(Inline: inline));
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                surface.SetInlays(code, new Dictionary<int, IReadOnlyList<Inlay>> { [0] = [new(4, "a: "), new(7, "b: ")] });
+                var window = Show(surface);
+                try
+                {
+                    var section = surface.GetSectionBounds(0);
+                    var rightX = inline ? section.Left + 116 : section.Center.X + 58;
+                    var leftX = section.Left + (inline ? 116 : 58);
+                    var rightY = section.Top + 54 + 21 * diff.RowOf(1, left: false);
+                    var leftY = section.Top + 54 + 21 * diff.RowOf(1, left: true);
+
+                    Assert.AreEqual("1, 2", Drag("Add(a: 1, b: 2);", rightX, rightY, 7, 14));
+                    Assert.AreEqual("3, 4", Drag(left, leftX, leftY, 4, 8));
+
+                    surface.IsReadOnly = true;
+                    Pump();
+                    Assert.AreEqual("1, 2", Drag(right, rightX, rightY, 4, 8));
+                }
+                finally
+                {
+                    window.Close();
+                }
+
+                string Drag(string drawn, double x, double y, int start, int end)
+                {
+                    using var layout = new TextLayout(drawn, Typeface.Default, 13, Brushes.White, lineHeight: 21);
+                    Point At(int index) => surface.TranslatePoint(new Point(x + layout.HitTestTextPosition(index).X, y), window)!.Value;
+                    window.MouseDown(At(start), MouseButton.Left, RawInputModifiers.None);
+                    window.MouseMove(At(end), RawInputModifiers.LeftMouseButton);
+                    window.MouseUp(At(end), MouseButton.Left, RawInputModifiers.None);
+                    return surface.GetSelectedText();
+                }
+            }, token);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task OverwideCheckoutDiffInlaysLeaveTheirLineInThePane()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-wide-inlay").FullName;
+        try
+        {
+            const string right = "Foo bar;";
+            var token = TestContext.CancellationToken;
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), right, token);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, token);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(["Foo baz;"], [right]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                surface.SetInlays(code, new Dictionary<int, IReadOnlyList<Inlay>> { [0] = [new(0, new string('T', 94) + " ")] });
+                var window = Show(surface);
+                try
+                {
+                    var section = surface.GetSectionBounds(0);
+                    var y = section.Top + 54 + 21 * diff.RowOf(1, left: false);
+                    var end = At(section.Right - 5);
+                    window.MouseDown(end, MouseButton.Left, RawInputModifiers.None);
+                    window.MouseMove(At(section.Center.X + 58), RawInputModifiers.LeftMouseButton);
+                    window.MouseUp(At(section.Center.X + 58), MouseButton.Left, RawInputModifiers.None);
+                    Assert.AreEqual(right, surface.GetSelectedText(), "The hint shortens so the line's text shares its first visual line.");
+
+                    Point At(double x) => surface.TranslatePoint(new Point(x, y), window)!.Value;
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, token);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void ShortenedInlaysKeepSurrogatePairsWhole() =>
+        Assert.AreEqual("A…", TextWrap.FitInlays([new(0, "A\U0001D518LongType")], 10)![0].Text);
+
+    [TestMethod]
+    public async Task EditableInlineDiffCaretFollowsTheRowItIsOn()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-caret").FullName;
+        try
+        {
+            var wrapping = string.Join(' ', Enumerable.Repeat("word", 60));
+            var token = TestContext.CancellationToken;
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), $"{wrapping}\nx", token);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 10_000, token);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(["gone", wrapping, "x"], [wrapping, "x"]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                diff.SetView(new(Inline: true));
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                var window = Show(surface);
+                try
+                {
+                    var assist = new Border { Width = 40, Height = 10 };
+                    surface.MoveCaretTo(diff, 0, 0);
+                    surface.ShowAssist(assist);
+                    Pump();
+                    var start = assist.Bounds.Y;
+                    surface.MoveCaretTo(diff, 0, wrapping.Length - 1);
+                    surface.ShowAssist(assist);
+                    Pump();
+                    Assert.IsGreaterThan(start, assist.Bounds.Y, "The caret at the end of the wrapped line sits on its last visual line.");
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, token);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 
     [TestMethod]
     public void FormattingEditsKeepTheCaretByItsText()
