@@ -104,6 +104,50 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public async Task OverwideCheckoutDiffInlaysLeaveTheirLineInThePane()
+    {
+        var root = Directory.CreateTempSubdirectory("cw-diff-wide-inlay").FullName;
+        try
+        {
+            const string right = "Foo bar;";
+            var token = TestContext.CancellationToken;
+            await File.WriteAllTextAsync(Path.Combine(root, "f.cs"), right, token);
+            var file = await LocalTextFile.LoadAsync(root, "f.cs", 1000, token);
+            await s_session.Dispatch(() =>
+            {
+                var code = new CodeBlock(file);
+                var diff = new DiffBlock("f.cs", LineDiff.Rows(["Foo baz;"], [right]));
+                diff.ShowWholeFile(diff.SourceLines);
+                diff.AttachFile(code);
+                var surface = new DocumentSurface();
+                surface.SetBlocks([diff]);
+                surface.SetInlays(code, new Dictionary<int, IReadOnlyList<Inlay>> { [0] = [new(0, new string('T', 94) + " ")] });
+                var window = Show(surface);
+                try
+                {
+                    var section = surface.GetSectionBounds(0);
+                    var y = section.Top + 54 + 21 * diff.RowOf(1, left: false);
+                    var end = At(section.Right - 5);
+                    window.MouseDown(end, MouseButton.Left, RawInputModifiers.None);
+                    window.MouseMove(At(section.Center.X + 58), RawInputModifiers.LeftMouseButton);
+                    window.MouseUp(At(section.Center.X + 58), MouseButton.Left, RawInputModifiers.None);
+                    Assert.AreEqual(right, surface.GetSelectedText(), "The hint shortens so the line's text shares its first visual line.");
+
+                    Point At(double x) => surface.TranslatePoint(new Point(x, y), window)!.Value;
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }, token);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public void FormattingEditsKeepTheCaretByItsText()
     {
         // "if(x){y;}" formatted to "if (x) { y; }", with the caret on y.

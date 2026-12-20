@@ -548,8 +548,10 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     /// <summary>The text an inline row shows: its single side, or the shared text of an unchanged line.</summary>
     internal static string InlineText(ProjectedDiffLine line) => line.RightNumber.HasValue ? line.Right : line.Left;
 
-    internal static IReadOnlyList<Inlay>? RightInlays(ProjectedDiffLine line, IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? inlays) =>
-        !line.IsHeader && line.RightNumber is { } number ? inlays?.GetValueOrDefault(number - 1) : null;
+    /// <summary>A right-side row's inlays, shortened by <see cref="TextWrap.FitInlays"/> to wrap at <paramref name="columns"/>.</summary>
+    internal static IReadOnlyList<Inlay>? RightInlays(ProjectedDiffLine line, IReadOnlyDictionary<int, IReadOnlyList<Inlay>>? inlays,
+        int columns) =>
+        !line.IsHeader && line.RightNumber is { } number ? TextWrap.FitInlays(inlays?.GetValueOrDefault(number - 1), columns) : null;
 
     internal int[] RowTops(int columns, int fullColumns) => RowTops(columns, fullColumns, fullColumns);
 
@@ -603,7 +605,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         }
 
         var line = Lines[row];
-        var inlays = RightInlays(line, rightInlays);
+        var inlays = RightInlays(line, rightInlays, IsInline ? inlineColumns : columns);
         return IsInline ? TextWrap.Segments(InlineText(line), inlineColumns, inlays).Count
             : Math.Max(TextWrap.Segments(line.Left, columns).Count, TextWrap.Segments(line.Right, columns, inlays).Count);
     }
@@ -625,6 +627,35 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
 internal static class TextWrap
 {
     public const int TabWidth = 4;
+
+    /// <summary>
+    /// Shortens inlays so a character and the inlays that wrap with it (those before it, and at the line's end) fit on
+    /// one wrapped line; a longer hint would push the text and caret past the clipped pane.
+    /// </summary>
+    public static IReadOnlyList<Inlay>? FitInlays(IReadOnlyList<Inlay>? inlays, int columns)
+    {
+        if (inlays is null)
+            return null;
+        var budget = Math.Max(1, (columns - TabWidth) / 2);
+        if (inlays.GroupBy(inlay => inlay.Column).All(group => group.Sum(inlay => inlay.Text.Length) <= budget))
+            return inlays;
+
+        var fitted = new List<Inlay>(inlays.Count);
+        foreach (var group in inlays.GroupBy(inlay => inlay.Column))
+        {
+            var left = budget;
+            foreach (var inlay in group)
+            {
+                if (left == 0)
+                    break;
+                var text = inlay.Text.Length <= left ? inlay.Text : inlay.Text[..(left - 1)] + "…";
+                fitted.Add(inlay with { Text = text });
+                left -= text.Length;
+            }
+        }
+
+        return fitted;
+    }
 
     /// <summary>Greedy monospace wrap that prefers breaking after whitespace and never splits a surrogate pair.</summary>
     public static List<(int Start, int Length)> Segments(string text, int columns, IReadOnlyList<Inlay>? inlays = null)

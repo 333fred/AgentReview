@@ -51,7 +51,8 @@ public sealed partial class DocumentSurface
             ? Inlays(diff.File!) : null;
 
     private IReadOnlyList<Inlay>? DiffInlaysOn(DiffBlock diff, int row, int side) =>
-        side is 1 or InlineSide ? DiffBlock.RightInlays(diff.Lines[row], DiffInlays(diff)) : null;
+        side is 1 or InlineSide ? DiffBlock.RightInlays(diff.Lines[row], DiffInlays(diff),
+            side == InlineSide ? DiffInlineColumns(diff, Viewport.Width) : DiffColumns(diff, Viewport.Width)) : null;
 
     private static InlayLine? SegmentInlays(string segment, int start, int lineLength, IReadOnlyList<Inlay>? inlays) =>
         inlays is null ? null : new InlayLine(segment, start, inlays, includeEnd: start + segment.Length == lineLength);
