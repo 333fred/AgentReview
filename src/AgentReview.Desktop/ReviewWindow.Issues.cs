@@ -14,7 +14,7 @@ public sealed partial class ReviewWindow
 {
     private Issue? _shownIssue;
     private string? _issueNotice;
-    private readonly Dictionary<string, string> _drafts = new(StringComparer.Ordinal);
+    private readonly CommentDrafts _drafts = new();
 
     private sealed record IssueView(GitHubIssue Details, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
@@ -174,7 +174,7 @@ public sealed partial class ReviewWindow
 
             await _reviews.AddCommentAsync(directory, repository, subject, text, CancellationToken.None);
             // The comment is posted, so retrying must not post it again; report a state failure in the status bar.
-            _drafts.Remove(key);
+            _drafts.Text.Remove(key);
             try
             {
                 await _reviews.SetIssueStateAsync(directory, repository, subject, reason, CancellationToken.None);

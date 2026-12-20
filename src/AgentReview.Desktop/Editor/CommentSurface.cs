@@ -27,11 +27,35 @@ internal sealed record CommentCardModel(string Heading, string? Body, string? Su
 internal sealed record ComposerAction(string Label, Func<string, Task> Submit, bool Accent = false,
     bool AllowEmpty = false, string? Tip = null, bool Writes = true);
 
+/// <summary>Draft text and writes shared by all comment surfaces in a window. Only used on the UI thread.</summary>
+internal sealed class CommentDrafts
+{
+    private readonly Dictionary<string, TaskCompletionSource<string?>> _writes = new(StringComparer.Ordinal);
+
+    public Dictionary<string, string> Text { get; } = new(StringComparer.Ordinal);
+
+    public Task<string?>? PendingWrite(string key) => _writes.GetValueOrDefault(key)?.Task;
+
+    public Task<string?> BeginWrite(string key)
+    {
+        var write = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _writes.Add(key, write);
+        return write.Task;
+    }
+
+    public void EndWrite(string key, string? failure)
+    {
+        var write = _writes[key];
+        _writes.Remove(key);
+        write.SetResult(failure);
+    }
+}
+
 /// <summary>
 /// Builds comment cards and composers shared by issues, PR conversations, and review threads. A successful write clears
 /// its draft and then calls <see cref="Refresh"/>; a failed one is reported and keeps the user's text so they can retry.
 /// </summary>
-internal sealed class CommentSurface(Action<string> report, IDictionary<string, string> drafts)
+internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts)
 {
     public Func<string, string, bool, Task>? React { get; init; }
     public Func<string, string, Task>? Edit { get; init; }
@@ -41,12 +65,6 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
     public Func<Task>? Refresh { get; init; }
 
     public Action<string> Report { get; } = report;
-
-    /// <summary>Unsent text by composer key. It outlives the controls, which are rebuilt on every refresh.</summary>
-    public IDictionary<string, string> Drafts { get; } = drafts;
-
-    /// <summary>Composer keys with a write or its refresh still running. Only touched on the UI thread.</summary>
-    private static readonly HashSet<string> s_inFlight = new(StringComparer.Ordinal);
 
     public Border Card(CommentCardModel model, params Control[] footer)
     {
@@ -96,8 +114,8 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             void BeginEdit()
             {
                 var key = $"edit:{editable}";
-                if (!Drafts.ContainsKey(key))
-                    Drafts[key] = model.Body ?? "";
+                if (!drafts.Text.ContainsKey(key))
+                    drafts.Text[key] = model.Body ?? "";
                 editButton.IsEnabled = false;
                 var index = body.Children.IndexOf(rendered);
                 Control? composer = null;
@@ -108,7 +126,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
                     }, Accent: true),
                     new("Cancel", _ =>
                     {
-                        Drafts.Remove(key);
+                        drafts.Text.Remove(key);
                         body.Children.Remove(composer!);
                         body.Children.Insert(index, rendered);
                         editButton.IsEnabled = true;
@@ -122,7 +140,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             }
 
             // A refresh rebuilds the card; reopen an edit that was in progress.
-            if (Drafts.ContainsKey($"edit:{editable}"))
+            if (drafts.Text.ContainsKey($"edit:{editable}"))
                 BeginEdit();
         }
 
@@ -205,7 +223,7 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
     public StackPanel Composer(string key, string placeholder, IReadOnlyList<ComposerAction> actions, string? note = null,
         IReadOnlyList<string>? suggestion = null)
     {
-        var document = new VersionedDocument(Drafts.TryGetValue(key, out var draft) ? draft : "");
+        var document = new VersionedDocument(DraftText());
         var box = new DraftEditor(document)
         {
             Placeholder = placeholder,
@@ -220,17 +238,20 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
         document.Changed += change =>
         {
             // A composer a refresh replaced can still finish a late edit, such as a clipboard put; it no longer owns the draft.
-            if (!box.IsAttachedToVisualTree())
+            if (!box.IsAttachedToVisualTree() || box.IsReadOnly)
                 return;
             var text = change.Snapshot.Text.Text;
             if (text.Length == 0)
-                Drafts.Remove(key);
+                drafts.Text.Remove(key);
             else
-                Drafts[key] = text;
+                drafts.Text[key] = text;
         };
         var frame = new Border { Classes = { "composer-editor" }, Child = box };
+        var progress = Muted("Posting…", 12);
+        progress.IsVisible = false;
         var error = new SelectableTextBlock { Classes = { "composer-error" }, TextWrapping = TextWrapping.Wrap, IsVisible = false };
         var buttons = new WrapPanel { ItemSpacing = 8, LineSpacing = 6 };
+        var panel = new StackPanel { Classes = { "composer" }, Spacing = 8 };
         var all = new List<Button>();
         foreach (var action in actions)
         {
@@ -288,7 +309,6 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
                     return false;
             }
         };
-        var panel = new StackPanel { Classes = { "composer" }, Spacing = 8 };
         if (note is not null)
             panel.Children.Add(Muted(note, 12));
         if (suggestion is not null)
@@ -297,12 +317,44 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
             ToolTip.SetTip(suggest, "Insert a suggested change for these lines (Ctrl+G)");
             suggest.Click += (_, _) => InsertSuggestion();
             panel.Children.Add(suggest);
+            all.Add(suggest);
         }
 
         panel.Children.Add(frame);
+        panel.Children.Add(progress);
         panel.Children.Add(error);
         panel.Children.Add(buttons);
+        if (drafts.PendingWrite(key) is { } write)
+            _ = ObserveWriteAsync(write);
         return panel;
+
+        string DraftText() => drafts.Text.GetValueOrDefault(key, "");
+
+        void SetWriting(bool writing)
+        {
+            foreach (var button in all)
+                button.IsEnabled = !writing;
+            box.IsReadOnly = writing;
+            progress.IsVisible = writing;
+            if (writing)
+                error.IsVisible = false;
+        }
+
+        async Task ObserveWriteAsync(Task<string?> write)
+        {
+            SetWriting(true);
+            var failure = await write;
+            SetWriting(false);
+            if (failure is not null)
+                ShowError(failure);
+            else
+            {
+                var text = DraftText();
+                if (box.Text != text)
+                    box.Text = text;
+                box.StartInsert();
+            }
+        }
 
         void InsertSuggestion()
         {
@@ -320,23 +372,9 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
 
         async Task Submit(ComposerAction action)
         {
-            // Ctrl+Enter bypasses the disabled buttons, and a refresh rebuilds this composer, so the guard is per key
-            // and lasts until the refresh finishes.
-            if (!s_inFlight.Add(key))
+            // Keyboard shortcuts bypass the buttons, and refresh can rebuild this composer before it finishes.
+            if (box.IsReadOnly || drafts.PendingWrite(key) is not null)
                 return;
-
-            try
-            {
-                await SubmitCore(action);
-            }
-            finally
-            {
-                s_inFlight.Remove(key);
-            }
-        }
-
-        async Task SubmitCore(ComposerAction action)
-        {
             var text = box.Text;
             if (!action.AllowEmpty && string.IsNullOrWhiteSpace(text))
             {
@@ -344,44 +382,41 @@ internal sealed class CommentSurface(Action<string> report, IDictionary<string, 
                 return;
             }
 
-            foreach (var button in all)
-                button.IsEnabled = false;
-            box.IsReadOnly = true;
-            error.IsVisible = false;
+            string? message = null;
+            _ = ObserveWriteAsync(drafts.BeginWrite(key));
             try
             {
-                await action.Submit(text);
-            }
-            catch (Exception failure) when (IsExpected(failure))
-            {
-                ShowError(Describe(failure));
-                return;
+                try
+                {
+                    await action.Submit(text);
+                }
+                catch (Exception failure) when (IsExpected(failure))
+                {
+                    message = Describe(failure);
+                    return;
+                }
+
+                drafts.Text.Remove(key);
+                if (action.Writes && Refresh is not null)
+                {
+                    var hadFocus = box.IsKeyboardFocusWithin;
+                    var root = TopLevel.GetTopLevel(box);
+                    await Refresh();
+                    // The refresh rebuilds the pane; keep typing in the composer that replaced this one.
+                    if (hadFocus && root is not null && !box.IsAttachedToVisualTree())
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (root.FocusManager?.GetFocusedElement() is null or ScrollViewer or TopLevel
+                                && root.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(editor => Equals(editor.Tag, key)) is { } replacement)
+                                replacement.Focus();
+                        }, DispatcherPriority.Loaded);
+                    }
+                }
             }
             finally
             {
-                foreach (var button in all)
-                    button.IsEnabled = true;
-                box.IsReadOnly = false;
-            }
-
-            Drafts.Remove(key);
-            box.Text = "";
-            box.StartInsert();
-            if (action.Writes && Refresh is not null)
-            {
-                var hadFocus = box.IsKeyboardFocusWithin;
-                var root = TopLevel.GetTopLevel(box);
-                await Refresh();
-                // The refresh rebuilds the pane; keep typing in the composer that replaced this one.
-                if (hadFocus && root is not null && !box.IsAttachedToVisualTree())
-                {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (root.FocusManager?.GetFocusedElement() is null or ScrollViewer or TopLevel
-                            && root.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault(editor => Equals(editor.Tag, key)) is { } replacement)
-                            replacement.Focus();
-                    }, DispatcherPriority.Loaded);
-                }
+                drafts.EndWrite(key, message);
             }
         }
 

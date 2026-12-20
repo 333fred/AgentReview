@@ -278,6 +278,115 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task RebuiltReviewCommentStaysLockedDuringPost() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var firstPost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posts = 0;
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""");
+                if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""");
+                if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"nodes":[]}}""");
+                if (call.Is("addPullRequestReview"))
+                    return ++posts == 1 ? firstPost.Task
+                        : Task.FromResult("""{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""");
+            }
+
+            return (program, args) switch
+            {
+                ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                    {"id":"PR_42","baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
+                     "baseRefName":"main","headRefName":"topic","state":"OPEN","body":"Fix."}
+                    """),
+                ("gh", ["pr", "diff", "42", ..]) => Task.FromResult("""
+                    diff --git a/app.txt b/app.txt
+                    index 1111111..2222222 100644
+                    --- a/app.txt
+                    +++ b/app.txt
+                    @@ -1 +1 @@
+                    -old
+                    +new
+                    diff --git a/other.txt b/other.txt
+                    index 3333333..4444444 100644
+                    --- a/other.txt
+                    +++ b/other.txt
+                    @@ -1 +1 @@
+                    -before
+                    +after
+                    """),
+                ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("dev"),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        store.Save(store.Load().AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        var browser = window.FindControl<ListBox>("ReviewFiles")!;
+        var diff = window.FindControl<DocumentSurface>("Diff")!;
+        Task<DraftEditor> Composer() => Find<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
+        void OpenFile(string path)
+        {
+            browser.SelectedItem = browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == path);
+            browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+        }
+
+        try
+        {
+            window.Show();
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Fix the build", "author", false));
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            await FindButton(overview, "Approve");
+            OpenFile("app.txt");
+            await WaitFor(() => diff.Blocks.SingleOrDefault() is DiffBlock);
+            KeyInput.Route(window, diff, "\\ca");
+            var original = await Composer();
+            original.Text = "Why?";
+            Click(await FindButton(diff, "Comment now"));
+            await WaitFor(() => posts == 1);
+
+            OpenFile("other.txt");
+            Assert.AreEqual("other.txt", diff.Blocks.Single().Title);
+            OpenFile("app.txt");
+            var rebuilt = await Composer();
+            Assert.AreNotSame(original, rebuilt);
+            Assert.AreEqual("Why?", rebuilt.Text);
+            Assert.IsTrue(rebuilt.IsReadOnly, "The rebuilt draft must stay read-only during its write.");
+            Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.IsVisible && text.Text == "Posting…"));
+            var send = await Find<Button>(diff, button => Equals(button.Content, "Comment now"));
+            Assert.IsFalse(send.IsEnabled);
+            Assert.IsFalse((await Find<Button>(diff, button => Equals(button.Content, "Cancel"))).IsEnabled);
+            Click(send);
+            KeyInput.Send(rebuilt, "<C-CR>");
+            Assert.AreEqual(1, posts);
+
+            firstPost.SetException(new CommandException("Could not post the comment."));
+            await WaitFor(() => !rebuilt.IsReadOnly && send.IsEnabled);
+            Assert.AreEqual("Why?", rebuilt.Text);
+            Assert.IsFalse(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.IsVisible && text.Text == "Posting…"));
+            Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.IsVisible && text.Text == "Could not post the comment."));
+            Click(send);
+            await WaitFor(() => posts == 2 && !diff.GetVisualDescendants().OfType<DraftEditor>().Any());
+        }
+        finally
+        {
+            firstPost.TrySetException(new CommandException("Could not post the comment."));
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public void CommentTargetsAnchorInsideHunksAndFallBackToFileCommentsOutside()
     {
         var lines = Enumerable.Range(1, 20).Select(i => new ProjectedDiffLine($"l{i}", i == 10 ? "changed" : $"l{i}", i, i,
