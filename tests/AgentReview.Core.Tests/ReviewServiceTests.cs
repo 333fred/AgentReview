@@ -241,10 +241,10 @@ public sealed class ReviewServiceTests
             return repository["repos/".Length..];
         });
         var token = TestContext.CancellationToken;
-        string[] repositories = [.. Enumerable.Range(0, 3 * ReviewService.RenameLookupLimit).Select(i => $"github.com/org/r{i}")];
+        string[] repositories = [.. Enumerable.Range(0, 12).Select(i => $"github.com/org/r{i}")];
 
         Assert.IsNull(await service.FindRenamedFromAsync(repositories, "github.com/org/new", token));
-        Assert.AreEqual(ReviewService.RenameLookupLimit, most, "Lookups wait for a free slot rather than all starting at once.");
+        Assert.AreEqual(4, most, "Lookups wait for a free slot rather than all starting at once.");
 
         var failure = await Assert.ThrowsExactlyAsync<CommandException>(() =>
             service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
