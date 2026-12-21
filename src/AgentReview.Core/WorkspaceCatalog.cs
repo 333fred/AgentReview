@@ -62,7 +62,10 @@ public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? Reposi
         new(Guid.NewGuid(), WorkspaceItemKind.Session, repository, SessionId: sessionId);
 }
 
-public sealed record WorkspaceRecord(Guid Id, string Name, WorkspaceItem[] Items);
+public sealed record WorkspaceRecord(Guid Id, string Name, WorkspaceItem[] Items)
+{
+    public bool HideFinishedItems { get; init; }
+}
 
 public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, WorkspaceRecord[] Workspaces)
 {

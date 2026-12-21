@@ -22,6 +22,9 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     // Orders head responses by when their requests started, so a slow response can't supersede a later visit.
     internal long HeadObservation { get; init; }
 
+    // Live list and detail requests share an order; a listing restored from disk has no live observation.
+    internal long StateObservation { get; init; }
+
     // A cached head's observation is when the cache was read, after the writes queued before it.
     internal bool HeadIsCached { get; init; }
 
@@ -56,6 +59,8 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
 public sealed record Issue(int Number, string Title, string Author, IReadOnlyList<string> Labels, string? State = null)
 {
     public bool IsPinned { get; init; }
+
+    internal long StateObservation { get; init; }
 
     /// <summary>The <c>host/owner/name</c> repository the issue belongs to.</summary>
     public string? Repository { get; init; }
@@ -182,19 +187,21 @@ public sealed partial class ReviewService(RunCommand run)
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => pr.ToPullRequest(repository, observation)).ToArray();
+        return requests.Select(pr => pr.ToPullRequest(repository, observation) with { StateObservation = observation }).ToArray();
     }
 
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
             ["issue", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,labels"],
             cancellationToken).ConfigureAwait(false);
         var issues = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueArray)
             ?? throw new JsonException("GitHub CLI returned no issue list.");
         return issues.Select(issue => new Issue(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
-            issue.Labels?.Select(label => label.Name).ToArray() ?? []) { Repository = repository }).ToArray();
+            issue.Labels?.Select(label => label.Name).ToArray() ?? [])
+            { Repository = repository, StateObservation = observation }).ToArray();
     }
 
     /// <summary>Loads one pull request in any state, for pinned items that the open list doesn't include.</summary>
@@ -208,7 +215,7 @@ public sealed partial class ReviewService(RunCommand run)
             cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return pr.ToPullRequest(repository, observation);
+        return pr.ToPullRequest(repository, observation) with { StateObservation = observation };
     }
 
     /// <summary>The Markdown description of a pull request or issue, for previews that don't need the conversation.</summary>
@@ -229,6 +236,7 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<Issue> LoadIssueAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
             ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
                 "number,title,author,labels,state"],
@@ -236,7 +244,8 @@ public sealed partial class ReviewService(RunCommand run)
         var issue = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
         return new(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
-            issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State) { Repository = repository };
+            issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State)
+            { Repository = repository, StateObservation = observation };
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(

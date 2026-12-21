@@ -63,6 +63,13 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         PRAGMA user_version = 2;
         """;
 
+    // This optional table leaves both older schemas readable, including by builds that don't know the preference.
+    private const string HiddenFinishedItems = """
+        CREATE TABLE IF NOT EXISTS hide_finished_items (
+            workspace_id BLOB PRIMARY KEY NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        """;
+
     private readonly Lock _gate = new();
     private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "workspace catalog");
     private WorkspaceCatalog _saved = WorkspaceCatalog.Empty;
@@ -255,6 +262,18 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
 
     private long DataVersion() => _database.Scalar("PRAGMA data_version");
 
+    private HashSet<Guid> ReadHiddenFinishedItems()
+    {
+        var hidden = new HashSet<Guid>();
+        if (_database.Scalar("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'hide_finished_items'") != 0)
+        {
+            _database.Query("SELECT workspace_id FROM hide_finished_items", statement =>
+                hidden.Add(_database.ReadId(statement, 0)));
+        }
+
+        return hidden;
+    }
+
     private WorkspaceCatalog Read()
     {
         var db = _database;
@@ -308,16 +327,25 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 db.ReadText(statement, 5)));
         });
 
+        var hidden = ReadHiddenFinishedItems();
         var workspaces = new List<WorkspaceRecord>();
         db.Query("SELECT id, name FROM workspaces ORDER BY position", statement =>
         {
             var id = db.ReadId(statement, 0);
-            workspaces.Add(new(id, db.ReadText(statement, 1)!, items.Remove(id, out var list) ? [.. list] : []));
+            workspaces.Add(new(id, db.ReadText(statement, 1)!, items.Remove(id, out var list) ? [.. list] : [])
+            {
+                HideFinishedItems = hidden.Remove(id),
+            });
         });
 
         if (items.Count != 0)
         {
             throw new InvalidDataException("Invalid workspace catalog: items belong to a missing workspace.");
+        }
+
+        if (hidden.Count != 0)
+        {
+            throw new InvalidDataException("Invalid workspace catalog: finished-item preferences belong to a missing workspace.");
         }
 
         return new([.. repositories], [.. workspaces]);
@@ -391,6 +419,16 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
             {
                 _database.Run("UPDATE workspaces SET name = ?2, position = ?3 WHERE id = ?1", id, workspace.Name,
                     position);
+            }
+
+            if (workspace.HideFinishedItems && (!existed || !previous.workspace.HideFinishedItems))
+            {
+                _database.Exec(HiddenFinishedItems);
+                _database.Run("INSERT INTO hide_finished_items (workspace_id) VALUES (?1)", id);
+            }
+            else if (!workspace.HideFinishedItems && existed && previous.workspace.HideFinishedItems)
+            {
+                _database.Run("DELETE FROM hide_finished_items WHERE workspace_id = ?1", id);
             }
 
             if (!existed || !previous.workspace.Items.SequenceEqual(workspace.Items))
