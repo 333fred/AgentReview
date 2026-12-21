@@ -11,6 +11,7 @@ using Avalonia.VisualTree;
 using AgentReview.Core;
 using AgentReview.Core.Text;
 using AgentReview.Desktop.Editor;
+using AgentReview.Desktop.Palette;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 [assembly: DoNotParallelize]
@@ -3833,6 +3834,609 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PickerAndPaletteAddItemsByReference() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var mainName = "org/main";
+        var asked = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var service = new ReviewService((_, program, args, _) => { asked.Enqueue(string.Join(' ', args)); return (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult("""
+                {"number":7,"title":"Rendering bug","html_url":"https://github.com/org/docs/issues/7"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult("""
+                {"number":2,"title":"Fix rendering","html_url":"https://github.com/Org/Main/pull/2","pull_request":{}}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/404"]) =>
+                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/11"]) => Task.FromResult("""
+                {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/11"]) => Task.FromResult("""
+                {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/15"]) => Task.FromResult("""
+                {"number":15,"title":"Taken","html_url":"https://github.com/org/renamed/issues/15"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/13"]) => Task.FromResult("""
+                {"number":13,"title":"Linked","html_url":"https://github.com/org/renamed/pull/13","pull_request":{}}
+                """),
+            ("gh", ["pr", "view", "13", .., "closingIssuesReferences"]) => Task.FromResult(
+                """{"closingIssuesReferences":[{"url":"https://github.com/org/renamed/issues/14"}]}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/12"]) => Task.FromResult("""
+                {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Task.FromResult(mainName + "\n"),
+            ("gh", ["api", "--hostname", "github.com", var other, "--jq", ".full_name"]) => Task.FromResult(other["repos/".Length..] + "\n"),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
+                """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
+                """{"number":7,"title":"Rendering bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }; });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            Assert.IsFalse(add.IsEnabled, "There's nothing to add until a reference is typed.");
+
+            await AddReference("org/main#abc", "'abc' isn't a pull request or issue number.");
+            Assert.AreEqual("org/main#abc", reference.Text, "A bad reference stays so it can be corrected.");
+            await AddReference("org/main#404", "Couldn't add org/main#404: org/main#404 doesn't exist on github.com");
+            await AddReference("https://attacker.example/org/x/issues/1",
+                "Couldn't add attacker.example/org/x#1: attacker.example isn't a GitHub host you work with yet.");
+            Assert.IsFalse(asked.Any(args => args.Contains("attacker.example")), "An unknown host isn't contacted.");
+            await AddReference("https://github.com/org/docs/issues/7", "Added issue org/docs#7 to Main.");
+            Assert.AreEqual("", reference.Text);
+            await AddReference("org/docs#7", "Issue org/docs#7 is already in Main.");
+
+            await WaitFor(() => Find<Button>("PickerDone").IsEnabled);
+            picker.Close();
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var docs = saved.FindRepositoryBySlug("github.com/org/docs");
+                Assert.IsNotNull(docs, "An unknown repository joins the catalog.");
+                Assert.IsNull(docs.LocalPath, "It's added as remote-only.");
+                CollectionAssert.AreEqual(new[] { (main.Id, (int?)null), (docs.Id, null), (docs.Id, 7) },
+                    saved.Workspaces.Single().Items.Select(item => (item.RepositoryId!.Value, item.Number)).ToArray());
+            }
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#x";
+            await WaitFor(() => FirstRow() is { Text: "Can't add org/main#x", Detail: "'x' isn't a pull request or issue number." });
+            var status = window.FindControl<TextBlock>("Status")!;
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "'x' isn't a pull request or issue number.");
+            await AssertFocusReturned();
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "https://github.com/org/main/pull/2";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#2 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Added pull request org/main#2 to Main.");
+            await AssertFocusReturned();
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(2, saved.Repositories, "A known repository isn't added again, whatever its case.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 } && item.RepositoryId == main.Id));
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#12";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#12 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            // Loading the new repository's listing replaces the status line with its summary, so wait for the save.
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().FindRepositoryBySlug("github.com/org/dest") is not null;
+            });
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var dest = saved.FindRepositoryBySlug("github.com/org/dest");
+                Assert.IsNotNull(dest, "An issue transferred out of a known repository joins its new repository.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 34 } && item.RepositoryId == dest.Id));
+            }
+
+            mainName = "org/renamed";
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Added issue org/main#11 to Main.");
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(3, saved.Repositories, "The new name of a repository GitHub renamed finds the record the catalog knows it by.");
+                Assert.AreEqual("github.com/org/main", saved.FindRepository(main.Id)!.Slug, "The record keeps the name its review state is under.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Issue org/main#11 is already in Main.");
+            await AssertFocusReturned();
+            using (var store = new WorkspaceCatalogStore(database))
+                Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#13";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#13 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().Workspaces.Single().Items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 14 });
+            });
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(3, saved.Repositories, "A linked issue under the repository's new name joins the record it's known by.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.PullRequest, Number: 13 } && item.RepositoryId == main.Id));
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 14 } && item.RepositoryId == main.Id));
+            }
+
+            // Renamed again, with another repository taking the name it had: that name now means the other repository.
+            mainName = "org/third";
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#15";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#15 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().Workspaces.Single().Items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 15 });
+            });
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var taken = saved.FindRepositoryBySlug("github.com/org/renamed");
+                Assert.IsNotNull(taken, "The repository that took the name joins the catalog.");
+                Assert.AreNotEqual(main.Id, taken.Id);
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 15 } && item.RepositoryId == taken.Id),
+                    "A remembered rename is checked again rather than sending the item to the renamed repository.");
+            }
+
+            GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
+
+            // Adding opens nothing, so focus has to land back on something visible rather than the closed palette.
+            async Task AssertFocusReturned()
+            {
+                await WaitFor(() => !palette.IsVisible);
+                Assert.IsTrue(window.FocusManager?.GetFocusedElement() is Control { IsEffectivelyVisible: true } focused
+                    && TopLevel.GetTopLevel(focused) == window, "Focus returns to the window after a reference is chosen.");
+            }
+
+            async Task AddReference(string text, string message)
+            {
+                reference.Text = text;
+                add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                // The add is done once the button reflects the field again rather than the work in progress.
+                await WaitFor(() => hint.Text?.StartsWith(message, StringComparison.Ordinal) == true
+                    && add.IsEnabled == !string.IsNullOrEmpty(reference.Text));
+            }
+
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PickerReferenceKeepsNewPasteAndResultDuringSlowWork() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lookup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        static string Issue(int number) =>
+            $$"""{"number":{{number}},"title":"Issue {{number}}","html_url":"https://github.com/org/main/issues/{{number}}"}""";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
+            ("gh", ["issue", "list", ..]) => listing.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(Issue(3)),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => lookup.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
+                """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
+            ("gh", ["api", "--hostname", "github.com", var slug, "--jq", ".full_name"]) => Task.FromResult(slug["repos/".Length..] + "\n"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            await WaitFor(() => hint.Text == "Loading…");
+
+            reference.Text = "org/main#3";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && add.IsEnabled == false && reference.Text == "");
+
+            // A new repository refreshes the listing, which is still held, but the dialog doesn't wait for it.
+            var done = Find<Button>("PickerDone");
+            reference.Text = "org/docs#7";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/docs#7 to Main." && done.IsEnabled);
+            Assert.IsFalse(listing.Task.IsCompleted);
+
+            listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
+            // Discovery lists its rows right after it tries to write its hint, so the row shows that attempt was made.
+            var rows = Find<ListBox>("PickerItems");
+            await WaitFor(() => rows.ItemCount == 1);
+            Assert.AreEqual("Added issue org/docs#7 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
+
+            reference.Text = "org/main#4";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !add.IsEnabled);
+            reference.Text = "org/main#5";
+            lookup.SetResult(Issue(4));
+            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main.");
+            Assert.AreEqual("org/main#5", reference.Text, "A reference pasted during the lookup isn't cleared.");
+        }
+        finally
+        {
+            listing.TrySetResult("[]");
+            lookup.TrySetResult(Issue(4));
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing(bool listingFails) => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [])));
+        }
+
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
+            ("gh", ["issue", "list", ..]) => listing.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
+                """{"number":3,"title":"First","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
+                """{"number":4,"title":"Second","html_url":"https://github.com/org/main/issues/4"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+
+            // The workspace's first repository becomes the one it lists, and that listing is still held.
+            reference.Text = "org/main#3";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && reference.Text == "");
+            Assert.IsFalse(listing.Task.IsCompleted);
+            Assert.IsTrue(window.FindControl<TextBlock>("RepositoryLabel")!.Text?.Contains("org/main", StringComparison.Ordinal) == true,
+                "The workspace switches to its new repository while that repository's listing loads.");
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text == "Loading pull requests and issues...");
+            // A second add while that listing still runs doesn't start one of its own, but the listing would still
+            // replace its message.
+            reference.Text = "org/main#4";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main." && reference.Text == "");
+            if (listingFails)
+            {
+                listing.SetException(new CommandException("gh: listing failed"));
+                await window.ItemChangeMessage!;
+                Assert.Contains("listing failed", status.Text ?? "", "The listing's failure is newer than the add and stays.");
+            }
+            else
+            {
+                listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
+                await window.ItemChangeMessage!;
+                Assert.AreEqual("Added issue org/main#4 to Main.", status.Text, "The add's message replaces the listing's summary again.");
+            }
+        }
+        finally
+        {
+            listing.TrySetResult("[]");
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PickerReferenceSaysWhyRenameCheckFailedAndCanBeAbandoned() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var limited = true;
+        var held = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Answers only when the test says so, as gh might if it finished just as the dialog closed.
+        var linksAsked = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
+                """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) when limited =>
+                Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Hold(token),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
+                """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => HoldLinks(token),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        Task<string> Hold(CancellationToken token)
+        {
+            var answer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            token.Register(() => answer.TrySetCanceled(token));
+            held.TrySetResult(token);
+            return answer.Task;
+        }
+
+        Task<string> HoldLinks(CancellationToken token)
+        {
+            linksAsked.TrySetResult(token);
+            return links.Task;
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var done = Find<Button>("PickerDone");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            await WaitFor(() => hint.Text == "No items found.");
+
+            reference.Text = "org/docs#7";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Couldn't add org/docs#7: Couldn't check whether org/main is a renamed repository: "
+                + "gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled);
+            AssertNotAdded("A failed rename check doesn't guess that the repository is new.");
+
+            limited = false;
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => held.Task.IsCompleted && !add.IsEnabled);
+            Assert.IsTrue(done.IsEnabled, "A slow lookup can be abandoned.");
+            done.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            Assert.IsTrue((await held.Task).IsCancellationRequested, "Closing the dialog cancels the lookup.");
+
+            // A pull request's linked issues load after the lookup; closing then cancels that too, and saves nothing.
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            picker = window.WorkspaceItemPicker!;
+            reference = Find<TextBox>("PickerReference");
+            reference.Text = "org/main#2";
+            Find<Button>("PickerReferenceAdd").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => linksAsked.Task.IsCompleted);
+            Find<Button>("PickerDone").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            Assert.IsTrue((await linksAsked.Task).IsCancellationRequested, "Closing the dialog cancels loading linked issues.");
+            var rail = window.FindControl<Control>("WorkspaceRail")!;
+            Assert.IsFalse(rail.IsEnabled, "The add is still waiting for its linked issues.");
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => rail.IsEnabled);
+            AssertNotAdded("An add abandoned while loading linked issues isn't saved when they arrive.");
+        }
+        finally
+        {
+            links.TrySetResult("""{"closingIssuesReferences":[]}""");
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+
+        void AssertNotAdded(string message)
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            var saved = store.Load();
+            Assert.IsNull(saved.FindRepositoryBySlug("github.com/org/docs"), message);
+            Assert.HasCount(1, saved.Workspaces.Single().Items, message);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PaletteReferenceWaitsForAnAddStillSaving() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
+                """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
+                """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
+                """{"number":4,"title":"Later","html_url":"https://github.com/org/main/issues/4"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/5"]) => Task.FromResult(
+                """{"number":5,"title":"Second","html_url":"https://github.com/org/main/pull/5","pull_request":{}}"""),
+            ("gh", ["pr", "view", "2" or "5", .., "closingIssuesReferences"]) => Links(),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
+                """{"number":2,"title":"Fix","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
+                """{"number":5,"title":"Second","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["issue", "view", "3", ..]) => Task.FromResult(
+                """{"number":3,"title":"Bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        Task<string> Links()
+        {
+            linksAsked.TrySetResult();
+            return links.Task;
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await WaitFor(() => window.FindControl<Control>("WorkspaceRail")!.IsEnabled);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await Add("org/main#2");
+            await linksAsked.Task;
+
+            // The first add is saving, so this one reaches the catalog while that change is still running. Only once it
+            // has does the first add finish.
+            var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.SettingsChangeBusy += () => busy.TrySetResult();
+            await Add("org/main#3");
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => status.Text == "Added issue org/main#3 to Main.");
+            using var store = new WorkspaceCatalogStore(database);
+            var items = store.Load().Workspaces.Single().Items;
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 }));
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }),
+                "An add that reaches the save during another change waits for it rather than being dropped.");
+
+            // An add given up while it waits, as closing the Add items dialog gives up on one, stops waiting at once and
+            // never starts its own change.
+            links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await Add("org/main#5");
+            await linksAsked.Task;
+            busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = 0;
+            window.SettingsChangeStarted += () => started++;
+            using var abandon = new CancellationTokenSource();
+            var workspaceId = store.Load().Workspaces.Single().Id;
+            var abandoned = window.AddReferenceAsync(workspaceId, "org/main#4", abandon.Token);
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            abandon.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => abandoned.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+            Assert.IsFalse(links.Task.IsCompleted, "The abandoned add ends while the change it waited for still runs.");
+            var rail = window.FindControl<Control>("WorkspaceRail")!;
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => rail.IsEnabled);
+            await Task.Yield();
+            Assert.AreEqual(0, started, "The abandoned add never takes the settings lock.");
+            Assert.IsFalse(store.Load().Workspaces.Single().Items.Any(item => item.Number == 4), "Nothing is saved for it.");
+
+            async Task Add(string text)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+                palette.Query.Text = text;
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == $"Add {text} to Main");
+                KeyInput.Send(palette.Query, "<CR>");
+                await WaitFor(() => !palette.IsVisible);
+            }
+        }
+        finally
+        {
+            links.TrySetResult("""{"closingIssuesReferences":[]}""");
             window.Close();
         }
 

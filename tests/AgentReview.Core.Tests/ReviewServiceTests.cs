@@ -138,6 +138,125 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow("org/repo#12", "github.com/org/repo", 12, null)]
+    [DataRow("  github.example.com/Org/repo.js#3 ", "github.example.com/Org/repo.js", 3, null)]
+    [DataRow("https://github.com/org/repo/pull/12/files?w=1#r9", "github.com/org/repo", 12, WorkspaceItemKind.PullRequest)]
+    [DataRow("http://GitHub.com/org/repo/issues/7#issuecomment-1", "github.com/org/repo", 7, WorkspaceItemKind.Issue)]
+    [DataRow("github.com/org/repo/pull/5", "github.com/org/repo", 5, WorkspaceItemKind.PullRequest)]
+    [DataRow("github.com/org/repo/pull/5#discussion_r1", "github.com/org/repo", 5, WorkspaceItemKind.PullRequest)]
+    public void ReferencesParseFromUrlsAndShortForms(string text, string repository, int number, WorkspaceItemKind? kind)
+    {
+        Assert.IsTrue(ItemReference.LooksLikeReference(text));
+        Assert.IsTrue(ItemReference.TryParse(text, out var reference, out var error), error);
+        Assert.AreEqual(new ItemReference(repository, number, kind), reference);
+    }
+
+    [TestMethod]
+    [DataRow("", "Paste a pull request")]
+    [DataRow("org/repo", "isn't a reference")]
+    [DataRow("#12", "needs a repository before the number")]
+    [DataRow("org/repo#", "needs a pull request or issue number")]
+    [DataRow("org/repo#0", "'0' isn't a pull request or issue number")]
+    [DataRow("org/repo#-1", "'-1' isn't a pull request or issue number")]
+    [DataRow("org/repo#12a", "'12a' isn't a pull request or issue number")]
+    [DataRow("a/b/c/d#1", "isn't a repository")]
+    [DataRow("org/re po#1", "isn't a valid GitHub repository name")]
+    [DataRow("org/..#1", "isn't a valid GitHub repository name")]
+    [DataRow("https://github.com/org/repo", "doesn't point at a pull request or issue")]
+    [DataRow("https://github.com/org/repo/commit/abc", "doesn't point at a pull request or issue")]
+    [DataRow("https://github.com:8443/org/repo/pull/1", "don't have a user name or port")]
+    [DataRow("https://me@github.com/org/repo/pull/1", "don't have a user name or port")]
+    [DataRow("https://github.com/org/repo/pull/x", "'x' isn't a pull request or issue number")]
+    public void BadReferencesSayWhy(string text, string reason)
+    {
+        Assert.IsFalse(ItemReference.TryParse(text, out _, out var error));
+        StringAssert.Contains(error, reason);
+    }
+
+    [TestMethod]
+    [DataRow("parser")]
+    [DataRow("#12")]
+    [DataRow("src/Parser.cs")]
+    [DataRow("fix org/repo#1")]
+    public void SearchesAreNotReferences(string text) => Assert.IsFalse(ItemReference.LooksLikeReference(text));
+
+    [TestMethod]
+    public async Task ReferencesResolveThroughGitHubToTheirKindAndCurrentRepository()
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old/issues/12"]) => Task.FromResult("""
+                {"number":12,"title":"Fix parser","html_url":"https://github.com/org/new/pull/12","pull_request":{"url":"x"}}
+                """),
+            ("gh", ["api", "--hostname", "github.example.com", "repos/core/main/issues/7"]) => Task.FromResult("""
+                {"number":7,"title":"Crash","html_url":"https://github.example.com/core/main/issues/7","pull_request":null}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/new/issues/99"]) =>
+                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".full_name"]) => Task.FromResult("org/New\n"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/gone", "--jq", ".full_name"]) =>
+                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/source/issues/12"]) => Task.FromResult("""
+                {"number":34,"title":"Moved","html_url":"https://github.com/org/destination/issues/34"}
+                """),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+        var token = TestContext.CancellationToken;
+
+        Assert.AreEqual(new ResolvedItem("github.com/org/new", 12, WorkspaceItemKind.PullRequest, "Fix parser"),
+            await service.ResolveReferenceAsync(new("github.com/org/old", 12, null), token),
+            "A renamed repository resolves to its current name.");
+        Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
+            await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
+            "A transferred issue resolves to where it is now.");
+        Assert.AreEqual("github.com/org/old",
+            await service.FindRenamedFromAsync(["github.com/org/gone", "github.com/org/old"], "github.com/org/new", token),
+            "A repository GitHub now knows by the name is the one renamed; a missing one isn't.");
+        Assert.IsNull(await service.FindRenamedFromAsync(["github.com/org/old"], "github.com/org/other", token));
+        Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
+            await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
+            "GitHub's answer decides the kind, whatever the URL said.");
+        var missing = await Assert.ThrowsExactlyAsync<CommandException>(
+            () => service.ResolveReferenceAsync(new("github.com/org/new", 99, null), token));
+        Assert.AreEqual("org/new#99 doesn't exist on github.com, or you don't have access to it.", missing.Message);
+    }
+
+    [TestMethod]
+    public async Task RenameLookupsRunAFewAtATimeAndSayWhenTheyFail()
+    {
+        var active = 0;
+        var most = 0;
+        var gate = new Lock();
+        var service = new ReviewService(async (_, _, args, cancellationToken) =>
+        {
+            var repository = args[3];
+            if (repository == "repos/org/limited")
+                throw new CommandException("gh: API rate limit exceeded (HTTP 403)");
+            if (repository == "repos/sso/private")
+                throw new CommandException("gh: Resource protected by organization SAML enforcement. (HTTP 403)");
+            lock (gate)
+                most = Math.Max(most, ++active);
+            await Task.Delay(20, cancellationToken);
+            lock (gate)
+                active--;
+            return repository["repos/".Length..];
+        });
+        var token = TestContext.CancellationToken;
+        string[] repositories = [.. Enumerable.Range(0, 12).Select(i => $"github.com/org/r{i}")];
+
+        Assert.IsNull(await service.FindRenamedFromAsync(repositories, "github.com/org/new", token));
+        Assert.AreEqual(4, most, "Lookups wait for a free slot rather than all starting at once.");
+
+        var failure = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
+        Assert.AreEqual("Couldn't check whether org/limited is a renamed repository: gh: API rate limit exceeded (HTTP 403)",
+            failure.Message, "A failed lookup isn't taken to mean the repository wasn't renamed.");
+        Assert.AreEqual("github.com/org/new",
+            await service.FindRenamedFromAsync(["github.com/sso/private", "github.com/org/new"], "github.com/org/new", token),
+            "A repository GitHub won't show can't be the one it resolved, so it doesn't stop the lookup.");
+    }
+
+    [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
         string Sha(char c) => new(c, 40);

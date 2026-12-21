@@ -33,8 +33,16 @@ public sealed partial class ReviewWindow
     }
 
     private async Task<(WorkspaceCatalog Catalog, string? Warning)> AddItemWithLinksAsync(
-        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target)
+        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target, CancellationToken cancellationToken = default)
     {
+        if (target.NewRepository is { } added)
+        {
+            // Another change may have added the repository since the target was made, so the item follows the record
+            // the catalog keeps.
+            (catalog, var kept) = catalog.AddRepository(added);
+            target = target with { Item = target.Item with { RepositoryId = kept.Id }, Repository = kept.Id };
+        }
+
         if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repositoryId)
             catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repositoryId));
         catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
@@ -50,17 +58,25 @@ public sealed partial class ReviewWindow
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(catalog.FindRepository(id)?.LocalPath ?? Path.GetTempPath(),
-                    repository, number, CancellationToken.None));
+                    repository, number, cancellationToken), cancellationToken);
             foreach (var reference in linked)
             {
                 if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
                     continue;
 
-                var parts = slug.Split('/');
-                var (updated, issueRepository) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-                    parts[0], parts[1], parts[2]));
-                catalog = updated.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository.Id))
-                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository.Id, issue));
+                Guid issueRepository;
+                if (string.Equals(slug, target.CurrentName, StringComparison.OrdinalIgnoreCase))
+                {
+                    issueRepository = id;
+                }
+                else
+                {
+                    var parts = slug.Split('/');
+                    (catalog, var record) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]));
+                    issueRepository = record.Id;
+                }
+                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository))
+                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, issue));
             }
             return (catalog, null);
         }
@@ -118,11 +134,15 @@ public sealed partial class ReviewWindow
         var chat = dialog.PickerChat;
         var done = dialog.PickerDone;
         var checkout = dialog.PickerCheckout;
+        var reference = dialog.PickerReference;
+        var addReference = dialog.PickerReferenceAdd;
         using var lifetime = new CancellationTokenSource();
         dialog.Closed += (_, _) => lifetime.Cancel();
         CancellationTokenSource? discovery = null;
+        var hintVersion = 0;
         PickerRow[] candidates = [];
         var working = false;
+        CancellationTokenSource? referenceAdd = null;
         string? chatDirectory = null;
         RepositoryRecord? SelectedRepository() => repository.SelectedIndex is var index && index >= 0 && index < repositories.Length
             ? repositories[index].Repository : null;
@@ -162,7 +182,8 @@ public sealed partial class ReviewWindow
             search.PlaceholderText = category is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest
                 ? "Filter by title or number" : category == WorkspaceItemKind.Session ? "Filter chats" : "Filter repositories";
             kind.IsEnabled = checkout.IsEnabled = !working;
-            done.IsEnabled = !working;
+            addReference.IsEnabled = !working && !string.IsNullOrWhiteSpace(reference.Text);
+            done.IsEnabled = !working || referenceAdd is not null;
         }
 
         void Filter()
@@ -183,11 +204,18 @@ public sealed partial class ReviewWindow
             discovery?.Cancel();
             using var load = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             discovery = load;
+            // A reference added while this loads reports its result in the hint, which this mustn't overwrite.
+            var version = ++hintVersion;
+            void Hint(string text)
+            {
+                if (version == hintVersion)
+                    hint.Text = text;
+            }
             var selectedKind = Category();
             var selected = SelectedRepository();
             candidates = [];
             Filter();
-            hint.Text = "Loading…";
+            Hint("Loading…");
             try
             {
                 if (selectedKind == WorkspaceItemKind.Session)
@@ -221,20 +249,20 @@ public sealed partial class ReviewWindow
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
                             new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];
                 }
-                hint.Text = candidates.Length != 0 ? "" : selectedKind switch
+                Hint(candidates.Length != 0 ? "" : selectedKind switch
                 {
                     WorkspaceItemKind.Repository => "No repositories yet. Register an existing Git folder, then select its repository to add it to this workspace.",
                     WorkspaceItemKind.Session => "No existing chats. Start a new chat in your terminal.",
                     _ when selected is null => "Choose a repository to browse its GitHub items.",
                     _ => "No items found.",
-                };
+                });
                 Filter();
             }
             catch (OperationCanceledException) when (load.IsCancellationRequested) { }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or JsonException or FormatException)
             {
                 if (!load.IsCancellationRequested)
-                    hint.Text = $"Couldn't find items: {OneLine(error.Message)}";
+                    Hint($"Couldn't find items: {OneLine(error.Message)}");
             }
             finally
             {
@@ -263,6 +291,42 @@ public sealed partial class ReviewWindow
             }
         }
 
+        Task AddReferenceFromFieldAsync() => ApplyAsync(async () =>
+        {
+            if (reference.Text is not { } submitted || string.IsNullOrWhiteSpace(submitted))
+                return;
+            using var adding = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            referenceAdd = adding;
+            Buttons();
+            bool added;
+            string message;
+            try
+            {
+                (added, message) = await AddReferenceAsync(workspaceId, submitted, adding.Token);
+            }
+            catch (OperationCanceledException) when (adding.IsCancellationRequested)
+            {
+                return;
+            }
+            finally
+            {
+                referenceAdd = null;
+            }
+            // The field stays editable during the lookup, so keep anything pasted since.
+            if (added && reference.Text == submitted)
+                reference.Text = "";
+            // The reference may have added or renamed a repository, even when its item was already in the workspace.
+            // The change is already saved, so the dialog doesn't wait for the refreshed list; the hint keeps the result.
+            if (!RepositoryEntry.From(_catalog).Select(entry => entry.Repository)
+                    .SequenceEqual(repositories.Select(entry => entry.Repository)))
+            {
+                SetRepositories(SelectedRepository()?.Id);
+                _ = DiscoverAsync();
+            }
+            hint.Text = message;
+            hintVersion++;
+        });
+
         repository.SelectionChanged += async (_, _) =>
         {
             if (Category() is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest)
@@ -271,8 +335,24 @@ public sealed partial class ReviewWindow
         kind.SelectionChanged += async (_, _) => await DiscoverAsync();
         rows.SelectionChanged += (_, _) => Buttons();
         search.TextChanged += (_, _) => Filter();
+        reference.TextChanged += (_, _) => Buttons();
+        reference.KeyDown += async (_, e) =>
+        {
+            if (e.Key != Avalonia.Input.Key.Enter)
+                return;
+            e.Handled = true;
+            await AddReferenceFromFieldAsync();
+        };
+        addReference.Click += async (_, _) => await AddReferenceFromFieldAsync();
         done.Click += (_, _) => dialog.Close();
-        dialog.Closing += (_, e) => e.Cancel = working;
+        dialog.Closing += (_, e) =>
+        {
+            // Looking a reference up can take as long as GitHub does, so closing gives up on it rather than waiting.
+            if (referenceAdd is { } running)
+                running.Cancel();
+            else
+                e.Cancel = working;
+        };
         add.Click += async (_, _) => await ApplyAsync(async () =>
         {
             if (rows.SelectedItem is PickerRow row && !Contains(Current(), row.Target.Item))
