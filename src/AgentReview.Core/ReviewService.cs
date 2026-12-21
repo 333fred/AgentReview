@@ -19,6 +19,9 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
 
     public string? HeadCommit { get; init; }
 
+    // Order head responses within this process, independently of when their containing lists are displayed.
+    internal long HeadObservation { get; init; }
+
     public bool HasNewPushes { get; init; }
 
     public string? PushNotice => HasNewPushes ? "New pushes" : null;
@@ -101,6 +104,8 @@ public sealed record DiffRow(string Text, DiffKind Kind)
 
 public sealed partial class ReviewService(RunCommand run)
 {
+    private static long s_headObservation;
+
     /// <summary>The runner the service's commands go through, for helpers that should share it.</summary>
     internal RunCommand Run => run;
 
@@ -169,9 +174,10 @@ public sealed partial class ReviewService(RunCommand run)
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
+        var observation = Interlocked.Increment(ref s_headObservation);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => pr.ToPullRequest(repository)).ToArray();
+        return requests.Select(pr => pr.ToPullRequest(repository) with { HeadObservation = observation }).ToArray();
     }
 
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
@@ -194,9 +200,10 @@ public sealed partial class ReviewService(RunCommand run)
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
                 "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
+        var observation = Interlocked.Increment(ref s_headObservation);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return pr.ToPullRequest(repository);
+        return pr.ToPullRequest(repository) with { HeadObservation = observation };
     }
 
     /// <summary>The Markdown description of a pull request or issue, for previews that don't need the conversation.</summary>
@@ -384,13 +391,14 @@ public sealed partial class ReviewService(RunCommand run)
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
                 "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
             cancellationToken).ConfigureAwait(false);
+        var observation = Interlocked.Increment(ref s_headObservation);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
         {
             throw new JsonException("GitHub did not return valid pull request revisions.");
         }
 
-        return details;
+        return details with { HeadObservation = observation };
     }
 
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
@@ -665,6 +673,8 @@ internal sealed record PullRequestDetails(
 
     [JsonPropertyName("url")]
     public string? Url { get; init; }
+
+    internal long HeadObservation { get; init; }
 }
 
 internal sealed record GitHubCommit(

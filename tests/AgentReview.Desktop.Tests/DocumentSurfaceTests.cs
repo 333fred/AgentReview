@@ -2051,7 +2051,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task CachedPullRequestsMarkNewPushesUntilVisited() => s_session.Dispatch<bool>(async () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task CachedPullRequestsMarkNewPushesUntilVisited(bool refreshCompletesAfterVisit) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/docs";
         var oldHead = new string('a', 40);
@@ -2074,8 +2076,13 @@ public sealed partial class DocumentSurfaceTests
             state.SetSeenHead(repository, 43, oldHead);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var refreshWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
+            ("gh", ["pr", "list", ..]) when refreshCompletesAfterVisit =>
+                Task.FromResult($$"""[{"number":42,"title":"Refreshed title","headRefOid":"{{newHead}}"}]"""),
+            ("gh", ["issue", "list", ..]) when refreshCompletesAfterVisit => HoldIssues(token),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 Task.FromResult($$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
@@ -2114,23 +2121,42 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(Listing(44).Detail.StartsWith("New pushes", StringComparison.Ordinal), "An unvisited PR has no visit to compare.");
             KeyInput.Send(palette.Query, "<Esc>");
 
+            if (refreshCompletesAfterVisit)
+                await refreshWaiting.Task.WaitAsync(TestContext.CancellationToken);
+
             sidebar.SelectedIndex = 0;
             KeyInput.Send(sidebar, "<CR>");
             await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
                 && sidebar.ContainerFromIndex(0) is not null);
             Assert.IsFalse(VisibleMark(), "Visiting clears the mark even when the cached listing is behind the visit.");
+
+            if (refreshCompletesAfterVisit)
+            {
+                // The PR list has already returned, but the issues list holds the combined refresh open.
+                issues.SetResult("[]");
+                await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
+                    && sidebar.ContainerFromIndex(0) is not null);
+                Assert.IsFalse(VisibleMark(), "A late refresh must not restore the superseded mark.");
+            }
+
+            using var persisted = new ReviewStateStore(statePath);
+            await WaitFor(() => persisted.Load(repository, 42).SeenHead == visitHead);
         }
         finally
         {
             window.Close();
         }
 
-        using var persisted = new ReviewStateStore(statePath);
-        Assert.AreEqual(visitHead, persisted.Load(repository, 42).SeenHead);
         using var refreshed = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
         Assert.AreEqual(visitHead, refreshed.Load(null, repository)!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
             "Restarting offline must not restore the superseded mark.");
         return true;
+
+        Task<string> HoldIssues(CancellationToken token)
+        {
+            refreshWaiting.SetResult();
+            return issues.Task.WaitAsync(token);
+        }
 
         bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()
             .Any(text => text.IsVisible && text.Text == "New pushes") == true;

@@ -137,7 +137,8 @@ public sealed partial class ReviewWindow
         if (saved.Length > 0)
         {
             var name = workspace.Repository;
-            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),
+            var requests = saved.OfType<PullRequest>().Select(WithVisitedHead).ToArray();
+            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, requests, saved.OfType<Issue>()),
                 "Couldn't update the metadata cache");
         }
 

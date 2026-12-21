@@ -374,7 +374,8 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
-            _ = LoadReviewStateAsync(document, workspace, repositoryId, pinned);
+            RecordVisitHead(document, workspace, repositoryId, pinned);
+            _ = LoadReviewStateAsync(document);
             if (DocumentShown)
             {
                 FocusList(ReviewFiles);
