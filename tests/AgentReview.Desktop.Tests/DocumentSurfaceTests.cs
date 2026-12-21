@@ -2051,6 +2051,57 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task StartupPrunesOnlyStaleCacheRows() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+            [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        const string retained = "github.com/org/docs";
+        const string removed = "github.com/org/removed";
+        var cachePath = Path.ChangeExtension(database, ".cache.db");
+        using (var cache = new MetadataCacheStore(cachePath))
+        {
+            foreach (var repository in new[] { retained, removed })
+            {
+                cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", repository,
+                    [new(5, "Cached guide", "octocat", false) { Repository = repository }], [], HasCheckout: false),
+                    DateTimeOffset.UtcNow.AddHours(-3));
+                cache.SaveDetails(repository,
+                    [new(3, "Pinned fix", "monalisa", false, "MERGED"), new(4, "Unpinned", "monalisa", false)], []);
+            }
+        }
+
+        var service = new ReviewService((_, _, _, _) => Task.FromException<string>(new CommandException("offline")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        try
+        {
+            window.Show();
+            await WaitFor(() =>
+            {
+                using var cache = new MetadataCacheStore(cachePath);
+                return cache.Load(null, removed) is null;
+            });
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using var pruned = new MetadataCacheStore(cachePath);
+        Assert.AreEqual(5, pruned.Load(null, retained)!.Workspace.PullRequests.Single().Number);
+        CollectionAssert.AreEqual(new[] { 3 }, pruned.LoadPullRequestDetails(retained, [3, 4]).Keys.ToArray());
+        Assert.IsEmpty(pruned.LoadPullRequestDetails(removed, [3, 4]));
+        return true;
+    }, TestContext.CancellationToken);
+
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
     {
         button.IsChecked = button.IsChecked != true;

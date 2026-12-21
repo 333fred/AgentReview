@@ -28,6 +28,7 @@ public sealed partial class ReviewWindow
         try
         {
             var catalog = await Task.Run(_store.Load);
+            _ = PruneCacheAsync();
             _settingsReady = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
             SetWorkspaceLists(catalog, first, first);

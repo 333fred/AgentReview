@@ -89,6 +89,93 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
+    public void PruneKeepsCatalogListingsAndOnlyDetailsPinnedInAnyWorkspace()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "cache.db");
+        var checkout = Path.Combine(directory.Root, "Parser");
+        var worktree = Path.Combine(directory.Root, "worktree");
+        var removedCheckout = Path.Combine(directory.Root, "removed");
+        var parser = new RepositoryRecord(Guid.NewGuid(), "GitHub.com", "Example", "Parser", checkout)
+        {
+            OtherCheckouts = [worktree],
+        };
+        var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs");
+        const string parserSlug = "github.com/example/parser";
+        const string upstreamSlug = "github.com/upstream/parser";
+        const string removedSlug = "github.com/example/removed";
+        var catalog = new WorkspaceCatalog([parser, docs],
+            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(parser.Id, 1)]),
+                new(Guid.NewGuid(), "Triage", [WorkspaceItem.ForIssue(docs.Id, 1)])]);
+        var listing = new ReviewWorkspace(checkout, "origin", parserSlug, [new(10, "Open", "octocat", false)], []);
+        var cachedCheckout = OperatingSystem.IsWindows() ? checkout.ToLowerInvariant() : checkout;
+        using (var seed = new MetadataCacheStore(path))
+        {
+            foreach (var local in new[] { cachedCheckout, worktree, removedCheckout })
+            {
+                var repository = local == cachedCheckout ? upstreamSlug : local == worktree ? parserSlug : removedSlug;
+                seed.Save(local, listing with { Directory = local, Repository = repository }, DateTimeOffset.UnixEpoch);
+            }
+
+            foreach (var repository in new[] { docs.Slug!, removedSlug })
+            {
+                seed.Save(null, listing with { Repository = repository, HasCheckout = false }, DateTimeOffset.UnixEpoch);
+            }
+
+            foreach (var repository in new[] { parserSlug, upstreamSlug, docs.Slug!, removedSlug })
+            {
+                seed.SaveDetails(repository, [new(1, "Closed PR", "octocat", false), new(2, "Unpinned PR", "octocat", false)],
+                    [new(1, "Closed issue", "octocat", [])]);
+            }
+        }
+
+        using (var prune = new MetadataCacheStore(path))
+        {
+            prune.Prune(() => catalog);
+        }
+
+        using var cache = new MetadataCacheStore(path);
+        Assert.AreEqual(10, cache.Load(cachedCheckout, null)!.Workspace.PullRequests.Single().Number);
+        Assert.AreEqual(10, cache.Load(worktree, null)!.Workspace.PullRequests.Single().Number);
+        Assert.AreEqual(10, cache.Load(null, docs.Slug)!.Workspace.PullRequests.Single().Number);
+        Assert.IsNull(cache.Load(removedCheckout, null));
+        Assert.IsNull(cache.Load(null, removedSlug));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(parserSlug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(parserSlug, [1]));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(upstreamSlug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(upstreamSlug, [1]));
+        Assert.IsEmpty(cache.LoadPullRequestDetails(docs.Slug!, [1, 2]));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadIssueDetails(docs.Slug!, [1]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadPullRequestDetails(removedSlug, [1, 2]));
+        Assert.IsEmpty(cache.LoadIssueDetails(removedSlug, [1]));
+    }
+
+    [TestMethod]
+    public void PruneKeepsCheckoutOnlyPinsUnderTheirListedRemoteOnly()
+    {
+        using var directory = new TemporaryDirectory();
+        using var cache = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
+        var path = Path.Combine(directory.Root, "checkout");
+        var checkout = new RepositoryRecord(Guid.NewGuid(), LocalPath: path);
+        var catalog = new WorkspaceCatalog([checkout],
+            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(checkout.Id, 1)])]);
+        const string slug = "github.com/example/parser";
+        const string unrelated = "github.com/example/unrelated";
+        cache.Save(path, new ReviewWorkspace(path, "origin", slug, [], []), DateTimeOffset.UnixEpoch);
+        foreach (var repository in new[] { slug, unrelated })
+        {
+            cache.SaveDetails(repository, [new(1, "Pull request", "octocat", false), new(2, "Unpinned", "octocat", false)],
+                [new(1, "Unpinned", "octocat", [])]);
+        }
+
+        cache.Prune(() => catalog);
+
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(slug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(slug, [1]));
+        Assert.IsEmpty(cache.LoadPullRequestDetails(unrelated, [1, 2]));
+    }
+
+    [TestMethod]
     public void AnotherSchemaVersionIsAMissAndIsReplacedOnSave()
     {
         using var directory = new TemporaryDirectory();
