@@ -76,13 +76,17 @@ public sealed partial class ReviewWindow
 
         _goTo = new GoToProvider(this);
         var focused = FocusManager?.GetFocusedElement() as Control;
-        GoTo.Open(_goTo, sources, () =>
+        _goToRestoreFocus = () =>
         {
             if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
                 FocusPane(Panes.Document);
-        });
+        };
+        GoTo.Open(_goTo, sources, _goToRestoreFocus);
         return true;
     }
+
+    /// <summary>Puts focus back where it was before the palette opened, for choices that don't open anything.</summary>
+    private Action? _goToRestoreFocus;
 
     /// <summary>Searches the current item's checkout as well as the workspace's repository checkouts.</summary>
     private List<(string Root, string Label, string? Repository)> GoToRoots()
@@ -421,6 +425,8 @@ public sealed partial class ReviewWindow
             case CopilotSession session:
                 return new GoToControlPreview(session.Title, () => PreviewCard(session.Title,
                     [session.Detail, session.Directory, $"Updated {session.UpdatedAt.LocalDateTime:g}"], null));
+            case GoToReference reference:
+                return ReferencePreview(item.Text, reference);
             default:
                 return null;
         }
@@ -557,6 +563,9 @@ public sealed partial class ReviewWindow
                 break;
             case PullRequest request when ReviewFor(request.Repository) is null:
                 Status.Text = $"Couldn't find the repository for pull request #{request.Number}.";
+                break;
+            case GoToReference reference:
+                await OpenGoToReferenceAsync(reference);
                 break;
             default:
                 await OpenItemTabAsync(item.Target);
@@ -754,6 +763,8 @@ public sealed partial class ReviewWindow
                 Invalidate(GoToSources.Symbols);
             }
         }
+
+        public IReadOnlyList<GoToItem> QueryItems(string query, GoToSources sources) => window.GoToReferenceItems(query, sources);
 
         public IReadOnlyList<GoToItem> Items(GoToSources source)
         {

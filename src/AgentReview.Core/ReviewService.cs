@@ -256,6 +256,99 @@ public sealed partial class ReviewService(RunCommand run)
             { Repository = repository, StateObservation = observation };
     }
 
+    /// <summary>
+    /// Looks up a referenced pull request or issue. GitHub numbers both together, and its issues API answers for
+    /// either, with the repository's current name if it was renamed or transferred.
+    /// </summary>
+    public async Task<ResolvedItem> ResolveReferenceAsync(ItemReference reference, CancellationToken cancellationToken)
+    {
+        var parts = reference.Repository.Split('/');
+        string json;
+        try
+        {
+            json = await RunGitHubAsync(Path.GetTempPath(), reference.Repository,
+                ["api", "--hostname", parts[0],
+                    $"repos/{parts[1]}/{parts[2]}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (error is not GitHubAuthException
+            && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
+        {
+            throw new CommandException(
+                $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
+        }
+
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("number", out var number)
+            || !number.TryGetInt32(out var found))
+            throw new JsonException("GitHub CLI returned no pull request or issue.");
+
+        var kind = root.TryGetProperty("pull_request", out var pull) && pull.ValueKind == JsonValueKind.Object
+            ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue;
+        var title = root.TryGetProperty("title", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
+        var repository = root.TryGetProperty("html_url", out var url) && url.ValueKind == JsonValueKind.String
+            && ItemReference.TryParse(url.GetString(), out var canonical, out _)
+            && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
+                ? canonical.Repository : reference.Repository;
+        return new(repository, found, kind, title);
+    }
+
+    /// <summary>How many repositories <see cref="FindRenamedFromAsync"/> asks GitHub about at once.</summary>
+    internal const int RenameLookupLimit = 4;
+
+    /// <summary>
+    /// Which of these repositories GitHub now knows by <paramref name="repository"/>'s name, as it does after a rename,
+    /// or null if none. A repository an item was transferred from keeps its own name, so it doesn't match.
+    /// </summary>
+    /// <exception cref="CommandException">GitHub couldn't say what one of them is called now.</exception>
+    public async Task<string?> FindRenamedFromAsync(IReadOnlyList<string> repositories, string repository,
+        CancellationToken cancellationToken)
+    {
+        var matches = new bool[repositories.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, repositories.Count),
+            new ParallelOptions { MaxDegreeOfParallelism = RenameLookupLimit, CancellationToken = cancellationToken },
+            async (index, token) => matches[index] = string.Equals(
+                await FindCurrentNameAsync(repositories[index], token).ConfigureAwait(false), repository,
+                StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
+        var match = Array.IndexOf(matches, true);
+        return match < 0 ? null : repositories[match];
+    }
+
+    /// <summary>
+    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
+    /// won't show it.
+    /// </summary>
+    private async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
+    {
+        var parts = repository.Split('/');
+        try
+        {
+            var name = (await RunGitHubAsync(Path.GetTempPath(), repository,
+                ["api", "--hostname", parts[0], $"repos/{parts[1]}/{parts[2]}", "--jq", ".full_name"],
+                cancellationToken).ConfigureAwait(false)).Trim();
+            return name.Length == 0 ? null : $"{parts[0]}/{name}";
+        }
+        // A repository GitHub won't show can't be the one it just resolved the reference to, so only failures that
+        // might hide the answer, such as rate limits, stop the add.
+        catch (CommandException error) when (error is not GitHubAuthException && IsUnreadable(error.Message))
+        {
+            return null;
+        }
+        catch (CommandException error) when (error is not GitHubAuthException)
+        {
+            throw new CommandException(
+                $"Couldn't check whether {ItemReference.ShortRepository(repository)} is a renamed repository: {error.Message}",
+                error);
+        }
+
+        static bool IsUnreadable(string message) => message.Contains("(HTTP 404)", StringComparison.Ordinal)
+            || message.Contains("(HTTP 410)", StringComparison.Ordinal)
+            || message.Contains("(HTTP 451)", StringComparison.Ordinal)
+            || (message.Contains("(HTTP 403)", StringComparison.Ordinal)
+                && !message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
+    }
+
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {

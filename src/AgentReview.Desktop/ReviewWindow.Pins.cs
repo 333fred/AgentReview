@@ -324,7 +324,15 @@ public sealed partial class ReviewWindow
     };
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
-    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName);
+    /// <param name="NewRepository">
+    /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
+    /// </param>
+    /// <param name="CurrentName">
+    /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
+    /// so linked items GitHub lists under that name join the same record.
+    /// </param>
+    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
+        RepositoryRecord? NewRepository = null, string? CurrentName = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
@@ -439,7 +447,8 @@ public sealed partial class ReviewWindow
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
     /// when the workspace doesn't have it, so the item can be opened from that repository.
     /// </summary>
-    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false)
+    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
+        CancellationToken cancellationToken = default, bool wait = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var changed = false;
@@ -455,7 +464,7 @@ public sealed partial class ReviewWindow
                 var catalog = _catalog;
                 if (include && existing is null)
                 {
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target);
+                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
                 }
                 else if (!include && existing is not null)
                 {
@@ -468,8 +477,10 @@ public sealed partial class ReviewWindow
 
                 changed = true;
                 previouslyShown = _activeWorkspace;
+                // Whoever asked for the change may have given up while it waited for other work or loaded links.
+                cancellationToken.ThrowIfCancellationRequested();
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }))
+            }, wait: wait, cancellationToken: cancellationToken))
         {
             Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
             return;
@@ -481,13 +492,18 @@ public sealed partial class ReviewWindow
         }
 
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
+        Task? switching = null;
+        // A switch this change starts reloads the workspace, including any item whose checkout changed.
+        var reloadCheckouts = false;
         if (updated is not null && updated.Id == workspaceId
             && (previouslyShown!.Repository?.Id != updated.Repository?.Id
                 || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
         {
             // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
+            // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
             _activeWorkspace = previouslyShown;
-            await SwitchWorkspaceAsync(updated);
+            switching = SwitchWorkspaceAsync(updated);
+            _itemSwitch = (workspaceId, switching);
         }
         else
         {
@@ -495,20 +511,59 @@ public sealed partial class ReviewWindow
             if (updated?.Id == workspaceId)
             {
                 RefreshShownItems();
+                reloadCheckouts = true;
+            }
+
+            // A listing an earlier change started would still replace this change's message.
+            if (_itemSwitch is { } earlier && earlier.Workspace == workspaceId && !earlier.Switching.IsCompleted)
+            {
+                switching = earlier.Switching;
             }
         }
 
-        Status.Text = SettingsStatus.Text = ((include, pin) switch
+        var message = ((include, pin) switch
         {
             (true, true) => $"Pinned {target.Label} to {name}.",
             (false, true) => $"Unpinned {target.Label} from {name}.",
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
-        if (updated?.Id == workspaceId)
+        Status.Text = SettingsStatus.Text = message;
+        _reviewSummary = null;
+        var version = ++_itemChangeVersion;
+        if (switching is not null)
+        {
+            ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
+        }
+
+        if (reloadCheckouts)
         {
             await ReloadChangedItemCheckoutAsync();
             InvalidateCheckoutSearch();
+        }
+    }
+
+    /// <summary>Counts item changes, so an earlier change's message doesn't replace a later one's.</summary>
+    private int _itemChangeVersion;
+
+    /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>
+    private (Guid Workspace, Task Switching)? _itemSwitch;
+
+    /// <summary>Shows the latest item change's message again once the listing it waits for is shown.</summary>
+    internal Task? ItemChangeMessage { get; private set; }
+
+    /// <summary>
+    /// Shows an item change's message again once the repository listing it started has replaced it with its summary.
+    /// Anything else shown since, such as a document's progress or the listing's failure, is newer news and stays,
+    /// as does a later change's message or another workspace.
+    /// </summary>
+    private async Task ShowAfterSwitchAsync(Task switching, string message, int version, Guid workspaceId)
+    {
+        await switching;
+        if (version == _itemChangeVersion && _activeWorkspace?.Id == workspaceId
+            && _reviewSummary is not null && Status.Text == _reviewSummary)
+        {
+            Status.Text = message;
         }
     }
 
