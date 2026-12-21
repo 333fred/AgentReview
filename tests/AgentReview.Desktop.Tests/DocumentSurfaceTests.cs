@@ -2666,7 +2666,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ShowingAnOlderReloadKeepsANewerSeenHead() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ShowingAnOlderReloadKeepsANewerSeenHead(bool visited) => s_session.Dispatch(async Task<bool> () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "older-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
@@ -2707,23 +2709,27 @@ public sealed partial class DocumentSurfaceTests
             gate.SetResult();
             await WaitFor(() => pullRequest.ThreadLoads > loads);
 
-            // Then 5 is pushed and visited from the other workspace.
+            // Then 5 is pushed and listed, and maybe visited, from the other workspace.
             pullRequest.Head = '5';
             pullRequest.ListedHead = '5';
             window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('5', 40));
-            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
-            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('5', 40));
+            if (visited)
+            {
+                await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+                await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('5', 40));
+            }
 
-            // Returning shows the first document's reload at 4, which is older than the visit at 5.
+            // Returning shows the first document's reload at 4, which is older than the listing at 5.
             var diffs = pullRequest.Diffs;
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main" && pullRequest.Diffs > diffs && requests.ContainerFromIndex(0) is not null
                 && window.FindControl<Border>("IterationBar")!.IsEnabled);
-            Assert.AreEqual(new string('5', 40), state.Load("github.com/org/main", 42).SeenHead,
-                "Showing an older reload doesn't roll back the seen head.");
-            Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes);
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string(visited ? '5' : '4', 40));
+            Assert.AreEqual(new string(visited ? '5' : '4', 40), state.Load("github.com/org/main", 42).SeenHead,
+                "Showing an older reload records it as seen unless a newer head was seen.");
+            Assert.AreEqual(!visited, requests.Items.OfType<PullRequest>().Single().HasNewPushes);
             return true;
         }
         finally
