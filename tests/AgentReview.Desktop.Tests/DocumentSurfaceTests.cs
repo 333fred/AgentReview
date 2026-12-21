@@ -2806,6 +2806,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
+        var mainName = "org/main";
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
@@ -2826,7 +2827,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/12"]) => Task.FromResult("""
                 {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
                 """),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Task.FromResult("org/renamed\n"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Task.FromResult(mainName + "\n"),
             ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
                 """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
@@ -2905,16 +2906,17 @@ public sealed partial class DocumentSurfaceTests
                     item is { Kind: WorkspaceItemKind.Issue, Number: 34 } && item.RepositoryId == dest.Id));
             }
 
+            mainName = "org/renamed";
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/renamed#11";
             await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main");
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Added issue org/renamed#11 to Main.");
+            await WaitFor(() => status.Text == "Added issue org/main#11 to Main.");
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
                 Assert.HasCount(3, saved.Repositories, "The new name of a repository GitHub renamed finds the record the catalog knows it by.");
-                Assert.AreEqual("github.com/org/renamed", saved.FindRepository(main.Id)!.Slug, "The record takes the new name.");
+                Assert.AreEqual("github.com/org/main", saved.FindRepository(main.Id)!.Slug, "The record keeps the name its review state is under.");
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
             }
@@ -2923,7 +2925,7 @@ public sealed partial class DocumentSurfaceTests
             palette.Query.Text = "org/main#11";
             await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Issue org/renamed#11 is already in Main.");
+            await WaitFor(() => status.Text == "Issue org/main#11 is already in Main.");
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
 

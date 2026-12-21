@@ -43,25 +43,6 @@ public sealed partial class ReviewWindow
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
-        // A remote-only record takes the new name, so either name finds it later. A checkout's name comes from its
-        // remote, which other lookups compare it with, so it keeps that.
-        if (known is { LocalPath: null } stale
-            && !string.Equals(stale.Slug, resolved.Repository, StringComparison.OrdinalIgnoreCase))
-        {
-            if (!await RunSettingsChangeAsync(async () =>
-                {
-                    var current = _catalog.FindRepository(stale.Id) ?? throw new InvalidOperationException(
-                        $"{reference.Display} refers to a repository that was removed.");
-                    await SaveCatalogAsync(_catalog.ReplaceRepository(current with
-                    {
-                        Host = parts[0], Owner = parts[1], Name = parts[2],
-                    }), _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-                    _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == _activeWorkspace?.Id);
-                }))
-                return (false, $"Couldn't record the new name of {stale.Slug}: {SettingsStatus.Text}");
-            known = _catalog.FindRepository(stale.Id);
-        }
-
         var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
@@ -83,30 +64,32 @@ public sealed partial class ReviewWindow
         return (added, Status.Text ?? "");
     }
 
-    /// <summary>The names GitHub knows cataloged repositories by now, by the names the catalog has.</summary>
-    private readonly Dictionary<string, string> _currentRepositoryNames = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Cataloged repositories by the name GitHub knows them by now, for those found under a name from before a rename.
+    /// </summary>
+    private readonly Dictionary<string, Guid> _renamedRepositories = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The cataloged repository GitHub now knows by this name, which a checkout's remote or an earlier reference may
-    /// still call by its name before a rename. A repository an item was transferred from doesn't match.
+    /// The cataloged repository GitHub now knows by this name, which the catalog may still call by its name before a
+    /// rename. That name keeps working, since GitHub redirects it, and review state is kept under it, so the record
+    /// keeps it too. A repository an item was transferred from doesn't match.
     /// </summary>
     private async Task<RepositoryRecord?> FindRenamedRepositoryAsync(string repository, CancellationToken cancellationToken)
     {
+        if (_renamedRepositories.TryGetValue(repository, out var id) && _catalog.FindRepository(id) is { } cached)
+            return cached;
+
+        // Only matches are remembered, since a repository can be renamed to this name at any time.
         var host = repository[..repository.IndexOf('/')];
         var candidates = _catalog.Repositories.Where(candidate => candidate.Slug is not null
             && string.Equals(candidate.Host, host, StringComparison.OrdinalIgnoreCase)).ToArray();
-        var names = await Task.WhenAll(candidates.Select(async candidate =>
-        {
-            var slug = candidate.Slug!;
-            if (_currentRepositoryNames.TryGetValue(slug, out var cached))
-                return cached;
-            var name = await Task.Run(() => _reviews.FindCurrentNameAsync(slug, cancellationToken), cancellationToken);
-            if (name is not null)
-                _currentRepositoryNames[slug] = name;
-            return name;
-        }));
+        var names = await Task.WhenAll(candidates.Select(candidate =>
+            Task.Run(() => _reviews.FindCurrentNameAsync(candidate.Slug!, cancellationToken), cancellationToken)));
         var match = Array.FindIndex(names, name => string.Equals(name, repository, StringComparison.OrdinalIgnoreCase));
-        return match < 0 ? null : _catalog.FindRepository(candidates[match].Id);
+        if (match < 0)
+            return null;
+        _renamedRepositories[repository] = candidates[match].Id;
+        return _catalog.FindRepository(candidates[match].Id);
     }
 
     /// <summary>A reference typed into the palette, with why it can't be added when it can't.</summary>
