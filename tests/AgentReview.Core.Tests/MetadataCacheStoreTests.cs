@@ -151,21 +151,28 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
-    public void PrunePreservesMatchingDetailsForPinsWithoutAKnownRemote()
+    public void PruneKeepsCheckoutOnlyPinsUnderTheirListedRemoteOnly()
     {
         using var directory = new TemporaryDirectory();
         using var cache = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
-        var checkout = new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.Combine(directory.Root, "checkout"));
+        var path = Path.Combine(directory.Root, "checkout");
+        var checkout = new RepositoryRecord(Guid.NewGuid(), LocalPath: path);
         var catalog = new WorkspaceCatalog([checkout],
             [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(checkout.Id, 1)])]);
         const string slug = "github.com/example/parser";
-        cache.SaveDetails(slug, [new(1, "Pinned", "octocat", false), new(2, "Unpinned", "octocat", false)],
-            [new(1, "Unpinned", "octocat", [])]);
+        const string unrelated = "github.com/example/unrelated";
+        cache.Save(path, new ReviewWorkspace(path, "origin", slug, [], []), DateTimeOffset.UnixEpoch);
+        foreach (var repository in new[] { slug, unrelated })
+        {
+            cache.SaveDetails(repository, [new(1, "Pull request", "octocat", false), new(2, "Unpinned", "octocat", false)],
+                [new(1, "Unpinned", "octocat", [])]);
+        }
 
         cache.Prune(() => catalog);
 
         CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(slug, [1, 2]).Keys.ToArray());
         Assert.IsEmpty(cache.LoadIssueDetails(slug, [1]));
+        Assert.IsEmpty(cache.LoadPullRequestDetails(unrelated, [1, 2]));
     }
 
     [TestMethod]

@@ -293,7 +293,6 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 });
 
                 var pinned = new HashSet<(string Repository, int Kind, long Number)>();
-                var unresolved = new HashSet<(int Kind, long Number)>();
                 foreach (var item in catalog.Workspaces.SelectMany(workspace => workspace.Items))
                 {
                     if (item.Kind is not (WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue) ||
@@ -306,13 +305,9 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                     {
                         pinned.Add((repository, (int)item.Kind, number));
                     }
-                    else
-                    {
-                        // A checkout-only pin may have cached details under a remote the catalog doesn't know.
-                        unresolved.Add(((int)item.Kind, number));
-                    }
 
-                    // Detail fetches use the checkout's listed remote, which can differ from its catalog identity.
+                    // Details are saved under the checkout's listed remote, which can differ from its catalog
+                    // identity or be its only one.
                     if (checkoutRemotes.TryGetValue(id, out var remotes))
                     {
                         foreach (var remote in remotes)
@@ -333,7 +328,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                     var repository = _database.ReadText(statement, 0)!;
                     var kind = raw.sqlite3_column_int(statement, 1);
                     var number = raw.sqlite3_column_int64(statement, 2);
-                    if (!pinned.Contains((repository, kind, number)) && !unresolved.Contains((kind, number)))
+                    if (!pinned.Contains((repository, kind, number)))
                     {
                         staleDetails.Add((repository, kind, number));
                     }
