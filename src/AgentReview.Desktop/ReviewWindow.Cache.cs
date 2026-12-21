@@ -138,7 +138,7 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
-                fresh = WithVisitedHeads(fresh);
+                fresh = Reconcile(fresh, _workspace);
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
             }

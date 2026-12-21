@@ -59,6 +59,32 @@ public sealed partial class ReviewWindow
         workspace with { PullRequests = workspace.PullRequests.Select(WithVisitedHead).ToArray() };
 
     /// <summary>
+    /// Applies visits to a fetched listing, and keeps heads that <paramref name="shown"/> observed after the listing's
+    /// request started, so an older response can't replace a newer push.
+    /// </summary>
+    private ReviewWorkspace Reconcile(ReviewWorkspace fresh, ReviewWorkspace? shown)
+    {
+        fresh = WithVisitedHeads(fresh);
+        if (shown is null || !string.Equals(shown.Repository, fresh.Repository, StringComparison.OrdinalIgnoreCase))
+            return fresh;
+
+        var newer = new Dictionary<int, PullRequest>();
+        foreach (var request in shown.PullRequests)
+        {
+            if (!request.HeadIsCached && request.HeadCommit is { Length: > 0 })
+                newer.TryAdd(request.Number, request);
+        }
+
+        return newer.Count == 0 ? fresh : fresh with
+        {
+            PullRequests = fresh.PullRequests.Select(request =>
+                newer.TryGetValue(request.Number, out var seen) && seen.HeadObservation > request.HeadObservation
+                    ? request with { HeadCommit = seen.HeadCommit, HeadObservation = seen.HeadObservation, HeadIsCached = false }
+                    : request).ToArray(),
+        };
+    }
+
+    /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
     /// base branch keeps a file viewed while any change to its diff clears it.
     /// </summary>
