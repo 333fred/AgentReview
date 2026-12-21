@@ -22,6 +22,10 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
+    [DataRow("check out open PR from its menu")]
+    [DataRow("check out open issue with its shortcut")]
+    [DataRow("check out open issue with an existing branch")]
+    [DataRow("check out open PR at a taken path")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -29,6 +33,9 @@ public sealed partial class DocumentSurfaceTests
         var changesCheckout = scenario.StartsWith("change open PR", StringComparison.Ordinal);
         var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
         var behindIssue = scenario.Contains("behind an issue", StringComparison.Ordinal);
+        var directCheckout = scenario.StartsWith("check out open ", StringComparison.Ordinal);
+        var existingBranch = scenario.EndsWith("existing branch", StringComparison.Ordinal);
+        var takenPath = scenario.EndsWith("taken path", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -36,7 +43,8 @@ public sealed partial class DocumentSurfaceTests
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
         if (addsOpenPr || changesCheckout)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
-        var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
+        var item = scenario == "start existing issue branch" || scenario.StartsWith("check out open issue", StringComparison.Ordinal)
+            ? WorkspaceItem.ForIssue(repository.Id, 7)
             : WorkspaceItem.ForPullRequest(repository.Id, 42);
         var created = Path.Combine(root, item.Kind == WorkspaceItemKind.PullRequest ? "pr-42" : "issue-7");
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
@@ -64,6 +72,7 @@ public sealed partial class DocumentSurfaceTests
         var head = new string('b', 40);
         var diffDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reopenedOnWorktree = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewLoads = 0;
         var diffLoads = 0;
         var failListing = 0;
@@ -77,6 +86,8 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "add", "--detach", "--", var destination, "refs/agent-review/pull/42"])
                 when destination == created && item.Kind == WorkspaceItemKind.PullRequest =>
                 Task.FromResult(Directory.CreateDirectory(destination).FullName),
+            ("git", ["worktree", "add", "-b", "issue-7", "--", var destination, "HEAD"]) when destination == created && existingBranch =>
+                Task.FromException<string>(new CommandException("fatal: a branch named 'issue-7' already exists")),
             ("git", ["worktree", "add", "-b", "issue-7", "--", var destination, "HEAD"])
                 when destination == created && item.Kind == WorkspaceItemKind.Issue =>
                 Task.FromResult(Directory.CreateDirectory(destination).FullName),
@@ -96,7 +107,8 @@ public sealed partial class DocumentSurfaceTests
                 CountReviewLoad($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix rendering"}"""),
             ("gh", ["issue", "view", "7", .., "--json", var fields]) when fields.StartsWith("id,", StringComparison.Ordinal) =>
-                Record(issueDirectory, directory, """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
+                Record(directCheckout && directory == created ? reopenedOnWorktree : issueDirectory, directory,
+                    """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug"}"""),
             ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
@@ -115,6 +127,53 @@ public sealed partial class DocumentSurfaceTests
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
+            if (directCheckout)
+            {
+                await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
+                tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
+                KeyInput.Send(tabs, "<CR>");
+                var openStatus = item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
+                await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
+
+                if (takenPath)
+                    File.WriteAllText(created, "Not a worktree");
+                var target = window.DescribeItem(row)!;
+                var checkout = window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
+                    .Single(entry => Equals(entry.Header, "Check out"));
+                if (scenario.EndsWith("shortcut", StringComparison.Ordinal))
+                {
+                    await WaitFor(() => tabs.ContainerFromIndex(tabs.SelectedIndex) is not null);
+                    tabs.ContainerFromIndex(tabs.SelectedIndex)!.Focus();
+                    KeyInput.Send(tabs, ",?");
+                    Assert.IsTrue(window.FindControl<WrapPanel>("KeyHintsItems")!.GetVisualDescendants().OfType<TextBlock>()
+                        .Any(text => text.Text == "Check out item"));
+                    KeyInput.Send(tabs, "<Esc>");
+                    KeyInput.Send(tabs, ",c");
+                }
+                else
+                    checkout.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+                if (existingBranch || takenPath)
+                {
+                    var reason = existingBranch ? "a branch named 'issue-7' already exists" : "The worktree destination already exists";
+                    await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    StringAssert.Contains(status.Text, reason);
+                }
+                else
+                {
+                    Assert.AreEqual(created, await reopenedOnWorktree.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken),
+                        "The open item must reload on the new worktree without another open action.");
+                    await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
+                    Assert.IsFalse(window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
+                        .Any(entry => Equals(entry.Header, "Check out")));
+                }
+
+                using var reader = new WorkspaceCatalogStore(path);
+                var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
+                Assert.AreEqual(item.Id, saved.Id);
+                Assert.AreEqual(existingBranch || takenPath ? null : created, saved.Checkout);
+                return true;
+            }
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
             if (scenario != "legacy PR" && !addsOpenPr && !changesCheckout)
             {
@@ -305,7 +364,7 @@ public sealed partial class DocumentSurfaceTests
         Task<string> CountDiff(string directory)
         {
             Interlocked.Increment(ref diffLoads);
-            return Record(diffDirectory, directory, "");
+            return Record(directCheckout && directory == created ? reopenedOnWorktree : diffDirectory, directory, "");
         }
 
         Task<string> CountReviewLoad(string result)

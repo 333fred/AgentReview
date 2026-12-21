@@ -16,6 +16,7 @@ public sealed partial class ReviewWindow
 
         KeyMap.Map<ListBox>("item-tabs", "<CR>", "Open item", (_, request) => WindowOf(request)?.OpenSelectedTab() ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",p", "Pin or unpin item", (list, request) => WindowOf(request)?.TogglePinnedFromKey(list) ?? false);
+        KeyMap.Map<ListBox>("item-tabs", ",c", "Check out item", (list, request) => WindowOf(request)?.CheckoutWorkspaceItemFromKey(list) ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",C", "Choose item checkout", (list, request) => WindowOf(request)?.ChooseItemCheckoutFromKey(list) ?? false);
         KeyMap.Map<ListBox>("repositories", ",C", "Choose item checkout", (list, request) => WindowOf(request)?.ChooseItemCheckoutFromKey(list) ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",J", "Move pinned item down", (list, request) => WindowOf(request)?.MoveSelectedPin(list, 1) ?? false);

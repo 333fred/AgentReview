@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using AgentReview.Core;
@@ -47,6 +48,71 @@ public sealed partial class ReviewWindow
     }
 
     private sealed record ItemCheckout(string? Directory, string? Notice, bool IsAssigned);
+
+    private WorkspaceItem? UnassignedWorktreeItem(ItemTarget target) =>
+        SavedItem(target.Item) is { Checkout: null, Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue } item
+            ? item : null;
+
+    private bool CheckoutWorkspaceItemFromKey(ListBox list)
+    {
+        if (list.SelectedItem is not { } row || DescribeItem(row) is not { } target ||
+            ShownWorkspaceRecord is not { } workspace || UnassignedWorktreeItem(target) is not { } item)
+            return false;
+
+        _ = CheckoutWorkspaceItemAsync(workspace.Id, item.Id, target);
+        return true;
+    }
+
+    private bool _creatingItemWorktree;
+
+    private async Task CheckoutWorkspaceItemAsync(Guid workspaceId, Guid itemId, ItemTarget target)
+    {
+        if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || UnassignedWorktreeItem(target)?.Id != itemId)
+            return;
+
+        var navigation = _navigation;
+        var statusChanged = false;
+        void ObserveStatus(object? sender, AvaloniaPropertyChangedEventArgs args) =>
+            statusChanged |= args.Property == TextBlock.TextProperty;
+        void Report(string message)
+        {
+            if (!statusChanged && navigation == _navigation && _activeWorkspace?.Id == workspaceId)
+                Status.Text = message;
+        }
+
+        using var lifetime = new CancellationTokenSource();
+        void Cancel(object? sender, EventArgs args) => lifetime.Cancel();
+        _creatingItemWorktree = true;
+        Closed += Cancel;
+        Status.PropertyChanged += ObserveStatus;
+        try
+        {
+            var repository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
+            if (repository?.Slug is not { } slug || ReviewFor(slug) is not { HasCheckout: true, Remote.Length: > 0 } source)
+            {
+                Report("Couldn't check out item: Register an existing Git checkout for this repository first.");
+                return;
+            }
+
+            var path = await PickWorkspaceItemWorktreePathAsync(this, target);
+            if (path is not null)
+                Report(await CreateWorkspaceItemWorktreeAsync(workspaceId, target, source, path, lifetime.Token, itemId));
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or InvalidOperationException or NotSupportedException)
+        {
+            Report($"Couldn't check out item: {OneLine(error.Message)}");
+        }
+        finally
+        {
+            Status.PropertyChanged -= ObserveStatus;
+            Closed -= Cancel;
+            _creatingItemWorktree = false;
+        }
+    }
 
     /// <summary>
     /// The directory a view of the row opened with <paramref name="checkout"/> uses now. Without a saved item, that's its

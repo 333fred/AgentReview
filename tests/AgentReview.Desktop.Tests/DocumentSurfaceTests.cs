@@ -3558,7 +3558,7 @@ public sealed partial class DocumentSurfaceTests
             var row = requests.ContainerFromIndex(1)!.GetVisualDescendants().OfType<Control>()
                 .First(control => control.ContextMenu is not null);
             row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
-            CollectionAssert.AreEqual(new[] { "Item checkout", "Unpin from workspace", "Add to workspace" },
+            CollectionAssert.AreEqual(new[] { "Check out", "Item checkout", "Unpin from workspace", "Add to workspace" },
                 row.ContextMenu!.Items.OfType<MenuItem>().Select(item => item.Header).ToArray(),
                 "Right-clicking a row builds its menu from the row's item.");
             row.ContextMenu.Close();
@@ -3693,8 +3693,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Open pull request #1", ((MenuItem)sessionMenu[0]).Header);
             var requestMenu = window.BuildItemMenu(window.DescribeItem(topic)!, pinnable: true, topic);
             Assert.AreEqual("Open session: Session topic", ((MenuItem)requestMenu[0]).Header);
-            Assert.AreEqual("Item checkout", ((MenuItem)requestMenu[1]).Header);
-            Assert.IsInstanceOfType<Separator>(requestMenu[2]);
+            Assert.AreEqual("Check out", ((MenuItem)requestMenu[1]).Header);
+            Assert.AreEqual("Item checkout", ((MenuItem)requestMenu[2]).Header);
+            Assert.IsInstanceOfType<Separator>(requestMenu[3]);
 
             ((MenuItem)requestMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
             await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");
