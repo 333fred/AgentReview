@@ -75,8 +75,9 @@ public sealed partial class ReviewWindow
             {
                 items.Add(pin(item));
                 // A newer open listing supersedes finished details, even if an earlier detail request is still in flight.
-                if (wasFinished || _pinnedLoading.ContainsKey(key) &&
-                    (!hasDetails || StateObservation(item) > StateObservation(previous.Item)))
+                var observation = StateObservation(item);
+                if (wasFinished || observation > 0 && (!hasDetails ||
+                    _pinnedLoading.ContainsKey(key) && observation > StateObservation(previous.Item)))
                 {
                     _pinnedDetails[key] = (item, true);
                 }
