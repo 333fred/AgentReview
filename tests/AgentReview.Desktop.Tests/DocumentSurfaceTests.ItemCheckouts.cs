@@ -13,24 +13,26 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("legacy PR")]
     [DataRow("add open PR")]
+    [DataRow("add open PR, reload fails")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
+        var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
-        if (scenario == "add open PR")
+        if (addsOpenPr)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
             : WorkspaceItem.ForPullRequest(repository.Id, 42);
         var created = Path.Combine(root, item.Kind == WorkspaceItemKind.PullRequest ? "pr-42" : "issue-7");
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
-            [WorkspaceItem.ForRepository(repository.Id), .. scenario is "new PR" or "add open PR" ? [] : new[] { item }]);
+            [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" || addsOpenPr ? [] : new[] { item }]);
         using (var seed = new WorkspaceCatalogStore(path))
         {
             seed.Load();
@@ -91,7 +93,7 @@ public sealed partial class DocumentSurfaceTests
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
-            if (scenario is not ("legacy PR" or "add open PR"))
+            if (scenario != "legacy PR" && !addsOpenPr)
             {
                 var hint = await PickAsync();
                 if (usesCreated)
@@ -101,15 +103,15 @@ public sealed partial class DocumentSurfaceTests
             using (var reader = new WorkspaceCatalogStore(path))
             {
                 var saved = reader.Load().Workspaces.Single().Items.SingleOrDefault(entry => entry.Kind == item.Kind);
-                if (scenario == "add open PR")
+                if (addsOpenPr)
                     Assert.IsNull(saved);
                 else
                     Assert.AreEqual(usesCreated ? created : null, saved!.Checkout, "A remembered path must be registered before it is assigned.");
-                if (scenario is not ("new PR" or "add open PR"))
+                if (scenario != "new PR" && !addsOpenPr)
                     Assert.AreEqual(item.Id, saved!.Id, "Checking out an existing item must retain its identity.");
             }
 
-            if (scenario == "add open PR")
+            if (addsOpenPr)
             {
                 await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
             }
@@ -136,7 +138,7 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.StartsWith(status.Text, "Pinned");
                 Assert.AreEqual(loads, Volatile.Read(ref reviewLoads), "Pinning an unassigned PR doesn't change its checkout.");
             }
-            else if (scenario == "add open PR")
+            else if (addsOpenPr)
             {
                 var loads = Volatile.Read(ref reviewLoads);
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -144,6 +146,14 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
                 await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
                 Assert.IsFalse(window.ItemChangeMessage!.IsCompleted, "The add must not wait for the open PR to reload.");
+                if (scenario == "add open PR, reload fails")
+                {
+                    hold.SetException(new CommandException("GitHub is unavailable."));
+                    await window.ItemChangeMessage;
+                    StringAssert.Contains(status.Text, "GitHub is unavailable.", "A failed reload's error is newer than the change's message.");
+                    return true;
+                }
+
                 hold.SetResult();
                 await window.ItemChangeMessage;
                 using var reader = new WorkspaceCatalogStore(path);
@@ -188,7 +198,8 @@ public sealed partial class DocumentSurfaceTests
         Task<string> CountReviewLoad(string result)
         {
             Interlocked.Increment(ref reviewLoads);
-            return Volatile.Read(ref holdReviews) is { } hold ? hold.Task.ContinueWith(_ => result, TaskScheduler.Default)
+            return Volatile.Read(ref holdReviews) is { } hold
+                ? hold.Task.ContinueWith(held => { held.GetAwaiter().GetResult(); return result; }, TaskScheduler.Default)
                 : Task.FromResult(result);
         }
     }, TestContext.CancellationToken);

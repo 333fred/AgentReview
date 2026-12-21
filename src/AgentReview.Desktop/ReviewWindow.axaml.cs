@@ -920,9 +920,17 @@ public sealed partial class ReviewWindow : Window
 
     private void UpdateDiffStatus(ReviewDocument document)
     {
+        if (DiffStatusText(document) is { } text)
+        {
+            Status.Text = text;
+        }
+    }
+
+    private string? DiffStatusText(ReviewDocument document)
+    {
         if (!DocumentShown || document.Diff is not { } diff)
         {
-            return;
+            return null;
         }
 
         var origin = diff is { IsWorkingTree: true, Checkout.State: CheckoutState.Ahead } ? $"Working tree at {diff.LocalHead![..12]}, ahead of head {diff.Head[..12]}"
@@ -930,7 +938,7 @@ public sealed partial class ReviewWindow : Window
             : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
-        Status.Text = string.Join(" · ", new[] { document.ItemCheckout?.Notice, origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
+        return string.Join(" · ", new[] { document.ItemCheckout?.Notice, origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
 

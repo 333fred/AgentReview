@@ -532,6 +532,7 @@ public sealed partial class ReviewWindow
         var version = ++_itemChangeVersion;
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
         var reload = reloadCheckouts ? ReloadChangedItemCheckoutAsync() : Task.CompletedTask;
+        var navigation = _navigation;
         if (reloadCheckouts)
         {
             InvalidateCheckoutSearch();
@@ -543,7 +544,7 @@ public sealed partial class ReviewWindow
         }
         else
         {
-            ItemChangeMessage = ShowAfterReloadAsync(reload, message, version, workspaceId, switching);
+            ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, message, version, workspaceId, switching);
         }
 
         return message;
@@ -566,12 +567,15 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Shows an item change's message once the open item it moved to another checkout has reloaded there, so the
-    /// reload's progress doesn't replace it.
+    /// reload's progress doesn't replace it. A failed reload, another item opened since, or anything else the status
+    /// bar shows instead of the reloaded review's own status is newer news and stays.
     /// </summary>
-    private async Task ShowAfterReloadAsync(Task reload, string message, int version, Guid workspaceId, Task? switching)
+    private async Task ShowAfterReloadAsync(Task reload, int navigation, string message, int version, Guid workspaceId,
+        Task? switching)
     {
         await reload;
-        if (_activeWorkspace?.Id == workspaceId)
+        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && _shownReview is { } document
+            && DiffStatusText(document) is { } shown && Status.Text == shown)
         {
             ShowItemChange(message, version, workspaceId, switching);
         }
