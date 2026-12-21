@@ -57,7 +57,8 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(remote, workspace.Remote);
         Assert.AreEqual(repository, workspace.Repository);
         var request = workspace.PullRequests.Single();
-        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true) { Repository = repository }, request);
+        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true) { Repository = repository },
+            request with { StateObservation = 0 });
         var issue = workspace.Issues.Single();
         Assert.AreEqual("#7 · [deleted] · bug, P1", issue.Summary);
 
