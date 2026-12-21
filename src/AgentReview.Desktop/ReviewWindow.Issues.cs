@@ -15,6 +15,9 @@ public sealed partial class ReviewWindow
     private Issue? _shownIssue;
     private ItemCheckout? _shownIssueCheckout;
     private string? _shownIssueStatus;
+
+    /// <summary>Whether the shown issue's latest load failed, so its status is an error rather than the issue's own.</summary>
+    private bool _shownIssueFailed;
     private string? _issueNotice;
     private readonly CommentDrafts _drafts = new();
 
@@ -29,6 +32,7 @@ public sealed partial class ReviewWindow
 
         var checkout = ResolveItemCheckout(issue);
         var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
+        _shownIssueFailed = false;
         SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
         var offset = IssuePane.Offset;
         if (!refresh)
@@ -149,7 +153,11 @@ public sealed partial class ReviewWindow
                 var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
                 if (!token.IsCancellationRequested && notice is not null)
                     SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
-            }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: SetIssueStatus);
+            }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
+            {
+                _shownIssueFailed = true;
+                SetIssueStatus(failure);
+            });
     }
 
     private void SetIssueStatus(string? message)

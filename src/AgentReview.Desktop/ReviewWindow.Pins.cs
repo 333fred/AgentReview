@@ -568,14 +568,16 @@ public sealed partial class ReviewWindow
     /// <summary>
     /// Shows an item change's message once the open item it moved to another checkout has reloaded there, so the
     /// reload's progress doesn't replace it. A failed reload, another item opened since, or anything else the status
-    /// bar shows instead of the reloaded review's own status is newer news and stays.
+    /// bar shows instead of the reloaded pane's own settled status is newer news and stays.
     /// </summary>
     private async Task ShowAfterReloadAsync(Task reload, int navigation, string message, int version, Guid workspaceId,
         Task? switching)
     {
         await reload;
-        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && _shownReview is { } document
-            && DiffStatusText(document) is { } shown && Status.Text == shown)
+        var settled = DocumentShown
+            ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
+            : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
+        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && settled)
         {
             ShowItemChange(message, version, workspaceId, switching);
         }

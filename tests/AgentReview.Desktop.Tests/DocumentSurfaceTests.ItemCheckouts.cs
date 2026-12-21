@@ -138,6 +138,14 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.StartsWith(status.Text, "Pinned");
                 Assert.AreEqual(loads, Volatile.Read(ref reviewLoads), "Pinning an unassigned PR doesn't change its checkout.");
             }
+            else if (scenario == "start existing issue branch")
+            {
+                // Unpinning drops the worktree assignment, so the open issue reloads in the primary checkout.
+                await window.SetWorkspaceItemAsync(workspace.Id, window.DescribeItem(row)!, include: false, pin: true);
+                Assert.IsNotNull(window.ItemChangeMessage);
+                await window.ItemChangeMessage;
+                StringAssert.StartsWith(status.Text, "Unpinned", "The change's message follows the issue's reload.");
+            }
             else if (addsOpenPr)
             {
                 var loads = Volatile.Read(ref reviewLoads);
