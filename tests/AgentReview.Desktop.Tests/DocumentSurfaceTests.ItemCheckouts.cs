@@ -41,6 +41,7 @@ public sealed partial class DocumentSurfaceTests
         var head = new string('b', 40);
         var diffDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reviewLoads = 0;
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
@@ -64,7 +65,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
                 Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
-                Task.FromResult($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
+                CountReviewLoad($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix rendering"}"""),
             ("gh", ["issue", "view", "7", .., "--json", var fields]) when fields.StartsWith("id,", StringComparison.Ordinal) =>
                 Record(issueDirectory, directory, """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
@@ -125,6 +126,16 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => status.Text?.Contains(
                 item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
             Assert.IsFalse(status.Text?.Contains("no longer registered", StringComparison.Ordinal) == true);
+            if (scenario == "legacy PR")
+            {
+                var loads = Volatile.Read(ref reviewLoads);
+                var target = window.DescribeItem(row)!;
+                await window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true);
+                StringAssert.StartsWith(status.Text, "Unpinned");
+                await window.SetWorkspaceItemAsync(workspace.Id, target, include: true, pin: true);
+                StringAssert.StartsWith(status.Text, "Pinned");
+                Assert.AreEqual(loads, Volatile.Read(ref reviewLoads), "Pinning an unassigned PR doesn't change its checkout.");
+            }
         }
         finally
         {
@@ -136,6 +147,12 @@ public sealed partial class DocumentSurfaceTests
         static Task<string> Record(TaskCompletionSource<string> signal, string directory, string result)
         {
             signal.TrySetResult(directory);
+            return Task.FromResult(result);
+        }
+
+        Task<string> CountReviewLoad(string result)
+        {
+            Interlocked.Increment(ref reviewLoads);
             return Task.FromResult(result);
         }
     }, TestContext.CancellationToken);

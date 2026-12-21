@@ -190,7 +190,7 @@ public sealed partial class ReviewWindow : Window
             DisplayReview(cached.Workspace);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
-            if (cached.Document is { } document && document.ItemCheckout == ResolveItemCheckout(document.Request))
+            if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout))
             {
                 DisplayPullRequest(document);
                 SelectItemTab(document.Request);

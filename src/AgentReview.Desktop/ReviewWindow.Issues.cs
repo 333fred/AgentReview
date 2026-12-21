@@ -115,7 +115,7 @@ public sealed partial class ReviewWindow
                 {
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
                     if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository
-                        && ResolveItemCheckout(issue) == checkout)
+                        && UsesSameCheckout(issue, checkout))
                         return ShowIssueAsync(issue, refresh: true);
                     _issueNotice = null;
                     return Task.CompletedTask;

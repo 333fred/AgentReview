@@ -43,10 +43,28 @@ public sealed partial class ReviewWindow
             || _catalog.FindRepository(id) is not { } repository)
             return null;
 
-        return new(item.Id, item.ResolveCheckout(repository), ItemCheckoutNotice(item, repository), item.Checkout is not null);
+        return new(item.ResolveCheckout(repository), ItemCheckoutNotice(item, repository), item.Checkout is not null);
     }
 
-    private sealed record ItemCheckout(Guid ItemId, string? Directory, string? Notice, bool IsAssigned);
+    private sealed record ItemCheckout(string? Directory, string? Notice, bool IsAssigned);
+
+    /// <summary>
+    /// Whether opening the row now would use the same directory, notice, and worktree discovery as a view opened with
+    /// <paramref name="shown"/>. Without a saved item, a view uses its repository's listing directory.
+    /// </summary>
+    private bool UsesSameCheckout(object row, ItemCheckout? shown)
+    {
+        var current = ResolveItemCheckout(row);
+        return (current?.IsAssigned ?? false) == (shown?.IsAssigned ?? false)
+            && current?.Notice == shown?.Notice
+            && WorkspaceStore.PathComparer.Equals(DirectoryOf(current), DirectoryOf(shown));
+
+        string? DirectoryOf(ItemCheckout? checkout) => checkout is not null ? checkout.Directory
+            : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
+                ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
+                    : _catalog.FindRepositoryBySlug(slug)?.LocalPath
+                : null;
+    }
 
     private MenuItem[] ItemCheckoutChoices(ItemTarget target)
     {
@@ -122,9 +140,9 @@ public sealed partial class ReviewWindow
     private async Task ReloadChangedItemCheckoutAsync()
     {
         var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
-        var reloadReview = review is not null && review.Checkout != ResolveItemCheckout(review.Request);
+        var reloadReview = review is not null && !UsesSameCheckout(review.Request, review.Checkout);
         var issue = _shownIssue;
-        var reloadIssue = issue is not null && _shownIssueCheckout != ResolveItemCheckout(issue);
+        var reloadIssue = issue is not null && !UsesSameCheckout(issue, _shownIssueCheckout);
         var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
         if (reloadReview && reviewSource is null)
         {
