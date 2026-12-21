@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
 {
     private Issue? _shownIssue;
     private ItemCheckout? _shownIssueCheckout;
+    private string? _shownIssueDirectory;
     private string? _shownIssueStatus;
 
     /// <summary>Whether the shown issue's latest load failed, so its status is an error rather than the issue's own.</summary>
@@ -31,6 +32,7 @@ public sealed partial class ReviewWindow
             return;
 
         var checkout = ResolveItemCheckout(issue);
+        var checkoutDirectory = CheckoutDirectory(issue, checkout);
         var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
         _shownIssueFailed = false;
         SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
@@ -46,6 +48,7 @@ public sealed partial class ReviewWindow
             }
             _shownIssue = issue;
             _shownIssueCheckout = checkout;
+            _shownIssueDirectory = checkoutDirectory;
             IssueTitle.Text = $"#{issue.Number} {issue.Title}";
             IssueContent.Children.Clear();
             IssueContent.Children.Add(IssueText("Loading issue..."));
@@ -119,7 +122,7 @@ public sealed partial class ReviewWindow
                 {
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
                     if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository
-                        && UsesSameCheckout(issue, checkout))
+                        && UsesSameCheckout(issue, checkout, checkoutDirectory))
                         return ShowIssueAsync(issue, refresh: true);
                     _issueNotice = null;
                     return Task.CompletedTask;

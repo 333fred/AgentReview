@@ -26,6 +26,14 @@ public sealed record PullRequestCheckout(string Path, string LocalHead, string? 
     /// <summary>Whether its working tree is the pull request's right side, so its files are the ones reviewed and edited.</summary>
     public bool IsLocal => State is CheckoutState.AtHead or CheckoutState.Ahead;
 
+    /// <summary>
+    /// Whether it's detached or on the pull request's head branch, so moving it to the head, or finding it again for the
+    /// pull request, can't take over another branch's work. A fork's branch name says nothing about which local branch
+    /// tracks it.
+    /// </summary>
+    internal bool FollowsPullRequest(PullRequestDetails details) =>
+        Branch is null || (!details.IsCrossRepository && details.HeadBranch is { Length: > 0 } head && Branch == head);
+
     public string Describe(string head) => State switch
     {
         CheckoutState.AtHead => $"Checkout at head {head[..12]}",
@@ -40,15 +48,31 @@ public sealed partial class ReviewService
     /// <summary>
     /// Finds the worktree a pull request is checked out in: one at its head, else the one remembered for it, else one
     /// on its head branch or still at the commit "Checkout in worktree" fetched for it. A remembered or matched
-    /// worktree that has moved somewhere unrelated is reported only when nothing better is found.
+    /// worktree that has moved somewhere unrelated is reported only when nothing better is found. With
+    /// <paramref name="onlyWorkspaceCheckout"/>, only the workspace's directory is considered; with
+    /// <paramref name="chosenCheckout"/>, it's also reported however it relates to the head.
     /// </summary>
     internal async Task<PullRequestCheckout?> FindPullRequestCheckoutAsync(ReviewWorkspace workspace, int number,
-        PullRequestDetails details, string? remembered, CancellationToken token, bool onlyWorkspaceCheckout = false)
+        PullRequestDetails details, string? remembered, CancellationToken token, bool onlyWorkspaceCheckout = false,
+        bool chosenCheckout = false)
     {
         var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], token).ConfigureAwait(false);
-        var directory = onlyWorkspaceCheckout ? RepositoryRecord.NormalizePath(workspace.Directory) : null;
+        var directory = onlyWorkspaceCheckout || chosenCheckout ? RepositoryRecord.NormalizePath(workspace.Directory) : null;
         var worktrees = ParseWorktrees(listing).Where(worktree => !worktree.Prunable && worktree.Head is not null
             && (directory is null || WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(worktree.Path), directory))).ToArray();
+        // A fork's branch name says nothing about which local branch tracks it; "main" would match the user's own.
+        var headBranch = !details.IsCrossRepository && details.HeadBranch is { Length: > 0 } branch ? "refs/heads/" + branch : null;
+
+        // A chosen checkout is compared with the head whatever branch it's on, but only one that follows the pull request
+        // may be fast-forwarded to it.
+        if (chosenCheckout)
+        {
+            if (worktrees.Length == 0)
+                return null;
+            var assigned = await ClassifyAsync(workspace, number, details, worktrees[0], token).ConfigureAwait(false);
+            return assigned.State == CheckoutState.Behind && !assigned.FollowsPullRequest(details)
+                ? assigned with { State = CheckoutState.Elsewhere } : assigned;
+        }
 
         var rememberedWorktree = remembered is null ? null
             : worktrees.FirstOrDefault(worktree => WorkspaceStore.PathComparer.Equals(
@@ -58,8 +82,6 @@ public sealed partial class ReviewService
         if (atHead is not null)
             return new(atHead.Path, atHead.Head!, BranchName(atHead), CheckoutState.AtHead);
 
-        // A fork's branch name says nothing about which local branch tracks it; "main" would match the user's own.
-        var headBranch = !details.IsCrossRepository && details.HeadBranch is { Length: > 0 } branch ? "refs/heads/" + branch : null;
         PullRequestCheckout? unrelated = null;
         if (rememberedWorktree is not null)
         {

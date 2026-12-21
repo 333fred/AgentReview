@@ -190,7 +190,7 @@ public sealed partial class ReviewWindow : Window
             DisplayReview(cached.Workspace);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
-            if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout))
+            if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout, document.CheckoutDirectory))
             {
                 DisplayPullRequest(document);
                 SelectItemTab(document.Request);
@@ -367,16 +367,17 @@ public sealed partial class ReviewWindow : Window
 
     private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
-    private sealed record OpeningReview(PullRequest Request, ItemCheckout? Checkout);
+    private sealed record OpeningReview(PullRequest Request, ItemCheckout? Checkout, string? Directory);
     private OpeningReview? _openingReview;
     private string? _reviewLoadStatus;
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true)
     {
         var checkout = ResolveItemCheckout(request);
+        var checkoutDirectory = CheckoutDirectory(request, checkout);
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
-        var opening = _openingReview = new(request, checkout);
+        var opening = _openingReview = new(request, checkout, checkoutDirectory);
         var loading = $"Loading pull request #{request.Number}...";
         _reviewLoadStatus = WithCheckoutNotice(loading, checkout?.Notice);
         UpdateHeaderControls();
@@ -394,6 +395,9 @@ public sealed partial class ReviewWindow : Window
         {
             var source = checkout switch
             {
+                // A repository that hasn't listed yet has no remote, which fetching the pull request needs.
+                null when workspace.HasCheckout && workspace.Remote.Length == 0 =>
+                    await WithRemoteAsync(workspace, token),
                 null => workspace,
                 { Directory: null } => workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false },
                 { Directory: var directory } when !workspace.HasCheckout || workspace.Remote.Length == 0
@@ -402,7 +406,7 @@ public sealed partial class ReviewWindow : Window
                 _ => workspace,
             };
             var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
-            return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout };
+            return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
         }, document =>
         {
             DisplayPullRequest(document);
@@ -430,6 +434,19 @@ public sealed partial class ReviewWindow : Window
             _openingReview = null;
     }
 
+    /// <summary>The checkout with its GitHub remote, or as it was when it has none to fetch from.</summary>
+    private async Task<ReviewWorkspace> WithRemoteAsync(ReviewWorkspace workspace, CancellationToken token)
+    {
+        try
+        {
+            return await _reviews.UseCheckoutAsync(workspace, RepositoryRecord.NormalizePath(workspace.Directory), token);
+        }
+        catch (CommandException) when (!token.IsCancellationRequested)
+        {
+            return workspace;
+        }
+    }
+
     private async Task LoadReviewFilesAsync(
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
         (string? Path, bool Reopen) reopen = default)
@@ -439,8 +456,11 @@ public sealed partial class ReviewWindow : Window
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
             var remembered = RememberedCheckout(key, number);
+            var checkout = document.ItemCheckout;
             var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered,
-                onlyWorkspaceCheckout: document.ItemCheckout?.IsAssigned == true);
+                onlyWorkspaceCheckout: checkout?.IsAssigned == true,
+                // A saved checkout that's no longer registered falls back to the primary one, which nobody chose.
+                chosenCheckout: checkout is { IsAssigned: true, Notice: null });
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
@@ -450,7 +470,8 @@ public sealed partial class ReviewWindow : Window
             return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
-        if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && key is not null
+        // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
+        if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
             QueueReviewStateWrite(store => store.SetCheckout(key, number, found.Path));
         document.Workspace = workspace;
@@ -1085,6 +1106,9 @@ public sealed partial class ReviewWindow : Window
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewWorkspace? Workspace { get; set; }
         public ItemCheckout? ItemCheckout { get; init; }
+
+        /// <summary>The directory the pull request opened in, to notice when its item or repository moves elsewhere.</summary>
+        public string? CheckoutDirectory { get; init; }
         public IReadOnlyList<PullRequestIteration> Iterations => _iterations ??= PullRequestIterations.FromDetails(Details);
         private IReadOnlyList<PullRequestIteration>? _iterations;
 

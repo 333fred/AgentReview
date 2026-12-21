@@ -517,9 +517,11 @@ public sealed partial class ReviewService(RunCommand run)
     }
 
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
+    /// <param name="onlyWorkspaceCheckout">Whether to look for the pull request only in the workspace's directory.</param>
+    /// <param name="chosenCheckout">Whether the user chose that directory for this pull request, so it's reviewed whatever it holds.</param>
     internal async Task<PullRequestDiff> LoadPullRequestDiffAsync(
         ReviewWorkspace workspace, int number, PullRequestDetails details, CancellationToken cancellationToken,
-        string? remembered = null, bool onlyWorkspaceCheckout = false)
+        string? remembered = null, bool onlyWorkspaceCheckout = false, bool chosenCheckout = false)
     {
         string? notice = null;
         if (!workspace.HasCheckout)
@@ -531,7 +533,8 @@ public sealed partial class ReviewService(RunCommand run)
         PullRequestCheckout? checkout = null;
         try
         {
-            checkout = await FindPullRequestCheckoutAsync(workspace, number, details, remembered, cancellationToken, onlyWorkspaceCheckout)
+            checkout = await FindPullRequestCheckoutAsync(workspace, number, details, remembered, cancellationToken, onlyWorkspaceCheckout,
+                    chosenCheckout)
                 .ConfigureAwait(false);
             if (checkout is { IsLocal: true, Path: var worktree })
             {

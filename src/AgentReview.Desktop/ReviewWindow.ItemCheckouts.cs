@@ -49,21 +49,25 @@ public sealed partial class ReviewWindow
     private sealed record ItemCheckout(string? Directory, string? Notice, bool IsAssigned);
 
     /// <summary>
-    /// Whether opening the row now would use the same directory, notice, and worktree discovery as a view opened with
-    /// <paramref name="shown"/>. Without a saved item, a view uses its repository's listing directory.
+    /// The directory a view of the row opened with <paramref name="checkout"/> uses now. Without a saved item, that's its
+    /// repository's listing directory, which a repository item's checkout can change.
     /// </summary>
-    private bool UsesSameCheckout(object row, ItemCheckout? shown)
+    private string? CheckoutDirectory(object row, ItemCheckout? checkout) => checkout is not null ? checkout.Directory
+        : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
+            ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
+                : _catalog.FindRepositoryBySlug(slug)?.LocalPath
+            : null;
+
+    /// <summary>
+    /// Whether opening the row now would use the same directory, notice, and worktree discovery as a view opened with
+    /// <paramref name="shown"/> in <paramref name="shownDirectory"/>.
+    /// </summary>
+    private bool UsesSameCheckout(object row, ItemCheckout? shown, string? shownDirectory)
     {
         var current = ResolveItemCheckout(row);
         return (current?.IsAssigned ?? false) == (shown?.IsAssigned ?? false)
             && current?.Notice == shown?.Notice
-            && WorkspaceStore.PathComparer.Equals(DirectoryOf(current), DirectoryOf(shown));
-
-        string? DirectoryOf(ItemCheckout? checkout) => checkout is not null ? checkout.Directory
-            : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
-                ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
-                    : _catalog.FindRepositoryBySlug(slug)?.LocalPath
-                : null;
+            && WorkspaceStore.PathComparer.Equals(CheckoutDirectory(row, current), shownDirectory);
     }
 
     private MenuItem[] ItemCheckoutChoices(ItemTarget target)
@@ -151,10 +155,13 @@ public sealed partial class ReviewWindow
     /// <summary>Whether the open review and issue would now open in a different checkout than they show.</summary>
     private (bool Review, bool Issue) ChangedItemCheckouts()
     {
-        var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
-        return (review is not null && !UsesSameCheckout(review.Request, review.Checkout),
-            _shownIssue is { } issue && !UsesSameCheckout(issue, _shownIssueCheckout));
+        var review = OpenReview();
+        return (review is not null && !UsesSameCheckout(review.Request, review.Checkout, review.Directory),
+            _shownIssue is { } issue && !UsesSameCheckout(issue, _shownIssueCheckout, _shownIssueDirectory));
     }
+
+    private OpeningReview? OpenReview() => _openingReview
+        ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout, document.CheckoutDirectory) : null);
 
     /// <summary>Whether the pane in front settled and still shows its own status, so nothing newer has replaced it.</summary>
     private bool FrontPaneShowsItsOwnStatus() => DocumentShown
@@ -169,7 +176,7 @@ public sealed partial class ReviewWindow
     /// </summary>
     private (Task Reload, bool FrontReloads) ReloadChangedItemCheckouts()
     {
-        var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
+        var review = OpenReview();
         var (reloadReview, reloadIssue) = ChangedItemCheckouts();
         var issue = _shownIssue;
         var frontReloads = (DocumentShown && reloadReview) || (_showingIssue && reloadIssue);

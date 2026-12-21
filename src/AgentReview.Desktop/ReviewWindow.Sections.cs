@@ -147,9 +147,12 @@ public sealed partial class ReviewWindow
             ?? ItemSource(repository is null ? _activeWorkspace?.Repository : _catalog.FindRepositoryBySlug(repository));
     }
 
-    private static ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
+    /// <summary>A repository's items before its listing loads, in the checkout its repository item uses.</summary>
+    private ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
         repository?.Slug is { } slug
-            ? new(repository.LocalPath ?? Path.GetTempPath(), "", slug, [], [], repository.LocalPath is not null)
+            ? OtherRepositoryDirectory(repository) is { } directory
+                ? new(directory, "", slug, [], [], true)
+                : new(Path.GetTempPath(), "", slug, [], [], false)
             : null;
 
     /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>

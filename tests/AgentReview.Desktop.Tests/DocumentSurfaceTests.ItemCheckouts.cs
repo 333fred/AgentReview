@@ -518,4 +518,123 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => commands.Contains((checkout, command)));
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("unsaved")]
+    [DataRow("missing checkout")]
+    [DataRow("chosen issue branch")]
+    public Task PullRequestsWithoutAChosenCheckoutFollowTheirRepository(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/docs";
+        var root = Directory.CreateTempSubdirectory("item-checkouts-").FullName;
+        var main = Directory.CreateDirectory(Path.Combine(root, "main")).FullName;
+        var docs = Directory.CreateDirectory(Path.Combine(root, "docs")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "docs shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", main));
+        (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", docs));
+        (catalog, docsRepository) = catalog.AddRepository(docsRepository with { LocalPath = shared });
+        var pinned = WorkspaceItem.ForPullRequest(docsRepository.Id, 9);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(mainRepository.Id),
+            WorkspaceItem.ForRepository(docsRepository.Id), .. scenario == "unsaved" ? [] : new[] { pinned }]);
+        catalog = catalog.AddWorkspace(workspace);
+        if (scenario != "unsaved")
+            catalog = catalog.SetItemCheckout(workspace.Id, pinned.Id, shared);
+        if (scenario == "missing checkout")
+            catalog = catalog.RemoveCheckout(docsRepository.Id, shared);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog);
+        }
+
+        var commands = new ConcurrentQueue<(string Directory, string Command)>();
+        var head = new string('b', 40);
+        // A branch built on the head, which only a checkout chosen for the pull request reviews locally.
+        var stacked = new string('c', 40);
+        var worktrees = scenario switch
+        {
+            "missing checkout" => $"worktree {docs}\0HEAD {stacked}\0branch refs/heads/stacked\0\0",
+            "chosen issue branch" => $"worktree {docs}\0HEAD {new string('d', 40)}\0branch refs/heads/main\0\0"
+                + $"worktree {shared}\0HEAD {stacked}\0branch refs/heads/issue-7\0\0",
+            // A detached checkout at the commit an earlier "Checkout in worktree" fetched, which needs the head fetched to compare.
+            _ => $"worktree {docs}\0HEAD {new string('d', 40)}\0branch refs/heads/main\0\0worktree {shared}\0HEAD {stacked}\0\0",
+        };
+        var @base = new string('a', 40);
+        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) =>
+                Task.FromResult(directory == main ? "https://github.com/org/main.git\n" : "https://github.com/org/docs.git\n"),
+            ("gh", ["pr", "list", ..]) => Log(directory, "list", "[]"),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "9", .., "--json", "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "9", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Log(directory, "review", $$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","headRefName":"topic","state":"OPEN","body":""}"""),
+            ("gh", ["pr", "diff", "9", ..]) => Log(directory, "remote diff", ""),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(worktrees),
+            ("git", ["merge-base", var local, var other]) => Task.FromResult(local == stacked && other == head ? head : @base),
+            ("git", ["rev-parse", "-q", "--verify", var reference]) when reference.StartsWith("refs/agent-review/pull/9", StringComparison.Ordinal) =>
+                Task.FromResult(stacked),
+            ("git", ["fetch", "--quiet", "--no-tags", "--", var remote, _]) => Log(directory, $"fetch from '{remote}'", ""),
+            ("git", ["cat-file", "-e", var commit]) when scenario == "unsaved" && commit.StartsWith(head, StringComparison.Ordinal) =>
+                Task.FromException<string>(new CommandException("Not fetched.")),
+            ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
+            ("git", ["diff", ..]) => Log(directory, "diff", ""),
+            ("git", ["ls-tree", ..]) or ("git", ["ls-files", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => commands.Contains((docs, "list")));
+            var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug };
+            await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
+            if (scenario == "missing checkout")
+            {
+                await WaitFor(() => commands.Contains((docs, "remote diff")));
+                Assert.IsFalse(commands.Contains((docs, "diff")), "The fallback checkout's other branch isn't the review's local side.");
+                return true;
+            }
+
+            if (scenario == "chosen issue branch")
+            {
+                await WaitFor(() => commands.Contains((shared, "diff")));
+                window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
+                    .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
+                    .Items.OfType<MenuItem>().Single(choice => Equals(choice.Header, "Find PR checkout automatically"))
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                // The issue branch was chosen for the pull request, so finding its checkout automatically doesn't return to it.
+                await WaitFor(() => commands.Contains((docs, "remote diff")));
+                return true;
+            }
+
+            await WaitFor(() => commands.Contains((docs, "review")));
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            await WaitFor(() => repositories.Items.OfType<RepositoryEntry>().Any(entry => entry.Id == docsRepository.Id));
+            var entry = repositories.Items.OfType<RepositoryEntry>().Single(entry => entry.Id == docsRepository.Id);
+            window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry)
+                .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
+                .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => commands.Contains((shared, "review")));
+            // The reload starts before the repository lists again, and still fetches from the checkout's remote.
+            await WaitFor(() => commands.Contains((shared, "fetch from 'origin'")));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        Task<string> Log(string directory, string command, string result)
+        {
+            commands.Enqueue((directory, command));
+            return Task.FromResult(result);
+        }
+    }, TestContext.CancellationToken);
 }
