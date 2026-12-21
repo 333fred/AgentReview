@@ -38,12 +38,11 @@ public sealed partial class ReviewWindow
             return null;
         }
 
-        var observation = await AwaitQueuedWritesAsync();
         try
         {
             return await Task.Run(() => _metadataCache.Load(checkout, repository)) is { } cached
                 ? cached with { Workspace = cached.Workspace with { PullRequests = cached.Workspace.PullRequests
-                    .Select(request => Cached(request, observation)).ToArray() } }
+                    .Select(Cached).ToArray() } }
                 : null;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -52,28 +51,16 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>
-    /// Waits for the cache writes queued so far, returning a head observation that orders what's read next after them.
-    /// </summary>
-    private async Task<long> AwaitQueuedWritesAsync()
-    {
-        var observation = ReviewService.NextHeadObservation();
-        await _backgroundWrites.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
-        return observation;
-    }
-
-    private static PullRequest Cached(PullRequest request, long observation) =>
-        request with { HeadObservation = observation, HeadIsCached = true };
+    private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
 
     private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
         IReadOnlyList<int> numbers)
     {
-        var observation = await AwaitQueuedWritesAsync();
         try
         {
             return await Task.Run(() => kind == WorkspaceItemKind.PullRequest
                 ? _metadataCache.LoadPullRequestDetails(repository, numbers)
-                    .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value, observation))
+                    .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
                 : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -156,7 +143,7 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
-                fresh = Reconcile(fresh, _workspace);
+                fresh = Observe(fresh);
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
             }

@@ -1663,6 +1663,9 @@ public sealed partial class DocumentSurfaceTests
         public char? Reviewed { get; set; }
         public string? Checkout { get; init; }
 
+        /// <summary>When set, the open listing includes the pull request at this commit.</summary>
+        public char? ListedHead { get; set; }
+
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
         public string? Worktree { get; init; }
         public bool Dirty { get; set; }
@@ -1744,6 +1747,8 @@ public sealed partial class DocumentSurfaceTests
                     return Patch($"{url[url.LastIndexOf('/') + 1]}{url[^1]}.txt", "y");
                 case ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]):
                     return "viewer\n";
+                case ("gh", ["pr", "list", ..]) when ListedHead is { } listed:
+                    return $$"""[{"number":42,"title":"Iterate","author":{"login":"author"},"headRefOid":"{{Sha(listed)}}"}]""";
                 case ("gh", ["pr", "list", ..] or ["issue", "list", ..]):
                     return "[]";
                 case ("git", ["worktree", "list", "--porcelain", "-z"]):
@@ -2475,6 +2480,227 @@ public sealed partial class DocumentSurfaceTests
         CollectionAssert.AreEqual(new[] { 3 }, pruned.LoadPullRequestDetails(retained, [3, 4]).Keys.ToArray());
         Assert.IsEmpty(pruned.LoadPullRequestDetails(removed, [3, 4]));
         return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RestoredWorkspacesKeepNewerPushes() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "restored-pushes");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
+                await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+
+            pullRequest.Head = '4';
+            pullRequest.ListedHead = '4';
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins" && Marked());
+
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main" && requests.ContainerFromIndex(0) is not null);
+            Assert.AreEqual(new string('4', 40), requests.Items.OfType<PullRequest>().Single().HeadCommit);
+            Assert.IsTrue(Marked(), "Restoring the workspace keeps the push listed elsewhere.");
+            return true;
+
+            bool Marked() => requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true }
+                && requests.ContainerFromIndex(requests.Items.IndexOf(requests.Items.OfType<PullRequest>().Single()))?
+                    .GetVisualDescendants().OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "New pushes") == true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("late pin")]
+    [DataRow("pin after listing")]
+    [DataRow("startup listing")]
+    public Task PinnedHeadsStayNewest(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/docs";
+        static string Sha(char c) => new(c, 40);
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var statePath = Path.ChangeExtension(database, ".review-state.db");
+        var cachePath = Path.ChangeExtension(database, ".cache.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+            [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        using (var state = new ReviewStateStore(statePath))
+            state.SetSeenHead(repository, 42, Sha(scenario == "late pin" ? 'a' : 'b'));
+        using (var cache = new MetadataCacheStore(cachePath))
+        {
+            if (scenario == "startup listing")
+                cache.Save(null, new(Path.GetTempPath(), "", repository, [], [], HasCheckout: false), DateTimeOffset.UtcNow);
+            else
+                cache.SaveDetails(repository, [new PullRequest(42, "Cached pin", "dev", false, "OPEN")
+                    { HeadCommit = Sha(scenario == "late pin" ? 'a' : 'b') }], []);
+        }
+
+        var listCalls = 0;
+        var issueCalls = 0;
+        var pinCalls = 0;
+        var pinHead = 'b';
+        var startupWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startupIssues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pinWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pin = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var details = $$"""{"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('c')}}","state":"OPEN","body":""}""";
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromResult(Listing(Interlocked.Increment(ref listCalls))),
+            ("gh", ["issue", "list", ..]) when Interlocked.Increment(ref issueCalls) == 1 && scenario == "startup listing" =>
+                Hold(startupWaiting, startupIssues, token),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("number,", StringComparison.Ordinal) =>
+                Interlocked.Increment(ref pinCalls) switch
+                {
+                    1 when scenario != "startup listing" => Hold(pinWaiting, pin, token),
+                    > 1 when scenario == "pin after listing" => Task.FromException<string>(new CommandException("offline")),
+                    _ => Task.FromResult(Pin(pinHead)),
+                },
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromResult(details),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException("offline")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var sidebar = window.FindControl<ListBox>("ItemTabs")!;
+        window.Show();
+        try
+        {
+            switch (scenario)
+            {
+                case "late pin":
+                    // The pinned fetch starts before the visit and answers after it.
+                    await pinWaiting.Task.WaitAsync(TestContext.CancellationToken);
+                    await WaitFor(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null);
+                    sidebar.SelectedIndex = 0;
+                    KeyInput.Send(sidebar, "<CR>");
+                    await SeenHeadIs(Sha('c'));
+                    await WaitFor(() => Listed()?.HeadCommit == Sha('c') && sidebar.ContainerFromIndex(0) is not null);
+                    pin.SetResult(Pin('b'));
+                    await WaitFor(() => Listed()?.Title == "Fetched pin" && sidebar.ContainerFromIndex(0) is not null);
+                    Assert.AreEqual(Sha('c'), Listed()!.HeadCommit);
+                    Assert.IsFalse(VisibleMark(), "A pinned response older than the visit must not restore the mark.");
+                    await WaitFor(() => CachedPin() == Sha('c'));
+                    break;
+
+                case "pin after listing":
+                    // The pinned fetch starts before a refresh lists the newer push, and answers after it.
+                    await pinWaiting.Task.WaitAsync(TestContext.CancellationToken);
+                    await WaitFor(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null);
+                    await RefreshAsync(() => Listed()?.HeadCommit == Sha('d'));
+                    Assert.IsTrue(VisibleMark());
+                    pin.SetResult(Pin('b'));
+                    await WaitFor(() => CachedTitle() == "Fetched pin");
+
+                    // The pull request leaves the open listing and its fetch fails, so the cached pin shows.
+                    await RefreshAsync(() => Listed()?.Title == "Fetched pin");
+                    Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
+                    Assert.IsTrue(VisibleMark(), "The cached pin keeps the push the listing saw.");
+                    await WaitFor(() => CachedPin() == Sha('d'));
+                    break;
+
+                case "startup listing":
+                    // Startup lists the pull request at an older head while its issues are still loading.
+                    await startupWaiting.Task.WaitAsync(TestContext.CancellationToken);
+                    await WaitFor(() => Listed()?.HeadCommit == Sha('b') && sidebar.ContainerFromIndex(0) is not null);
+                    pinHead = 'd';
+                    await RefreshAsync(() => Listed()?.HeadCommit == Sha('d'));
+                    Assert.IsTrue(VisibleMark());
+                    startupIssues.SetResult("[]");
+                    await WaitFor(() => Listed()?.Title == "Startup listing" && sidebar.ContainerFromIndex(0) is not null);
+                    Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
+                    Assert.IsTrue(VisibleMark(), "A delayed startup listing must not hide the pinned push.");
+                    await WaitFor(() => CachedListing() == Sha('d'));
+                    break;
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        string Listing(int call) => (scenario, call) switch
+        {
+            ("pin after listing", 2) => $$"""[{"number":42,"title":"Listed","headRefOid":"{{Sha('d')}}"}]""",
+            ("startup listing", 1) => $$"""[{"number":42,"title":"Startup listing","headRefOid":"{{Sha('b')}}"}]""",
+            _ => "[]",
+        };
+
+        static string Pin(char head) =>
+            $$"""{"number":42,"title":"Fetched pin","author":{"login":"dev"},"isDraft":false,"state":"OPEN","headRefOid":"{{Sha(head)}}"}""";
+
+        PullRequest? Listed() => sidebar.Items.OfType<PullRequest>().SingleOrDefault();
+
+        string? CachedPin()
+        {
+            using var cache = new MetadataCacheStore(cachePath);
+            return cache.LoadPullRequestDetails(repository, [42]).GetValueOrDefault(42)?.HeadCommit;
+        }
+
+        string? CachedTitle()
+        {
+            using var cache = new MetadataCacheStore(cachePath);
+            return cache.LoadPullRequestDetails(repository, [42]).GetValueOrDefault(42)?.Title;
+        }
+
+        string? CachedListing()
+        {
+            using var cache = new MetadataCacheStore(cachePath);
+            return cache.Load(null, repository)?.Workspace.PullRequests.SingleOrDefault()?.HeadCommit;
+        }
+
+        async Task SeenHeadIs(string head)
+        {
+            using var persisted = new ReviewStateStore(statePath);
+            await WaitFor(() => persisted.Load(repository, 42).SeenHead == head);
+        }
+
+        async Task RefreshAsync(Func<bool> done)
+        {
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => done() && sidebar.ContainerFromIndex(0) is not null);
+        }
+
+        static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
+        {
+            waiting.TrySetResult();
+            return response.Task.WaitAsync(token);
+        }
+
+        bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()
+            .Any(text => text.IsVisible && text.Text == "New pushes") == true;
     }, TestContext.CancellationToken);
 
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)

@@ -271,7 +271,7 @@ public sealed partial class ReviewWindow : Window
                 && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory)
                 && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             {
-                _workspace = Reconcile(update(current, items), current);
+                _workspace = Observe(update(current, items));
                 DisplayItemTabs();
                 CacheListing(_activeWorkspace?.Directory, _workspace);
                 UpdateReviewStatus();

@@ -215,25 +215,8 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 Repository = repository,
             });
 
-    /// <summary>Updates a cached listing's head after a visit without making the rest of the listing look newer.</summary>
-    public void UpdateListedHead(string? checkout, string repository, int number, string previous, string head)
-    {
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if ((_database.IsOpen || File.Exists(FilePath)) && EnsureSchema(create: false))
-            {
-                _database.Run("""
-                    UPDATE items SET head_commit = ?1
-                    WHERE source = (SELECT id FROM sources WHERE key = ?2 AND repository = ?3 COLLATE NOCASE)
-                      AND kind = ?4 AND number = ?5 AND head_commit = ?6
-                    """, head, Key(checkout, repository), repository, (int)WorkspaceItemKind.PullRequest, number, previous);
-            }
-        }
-    }
-
-    /// <summary>Records a visited pull request's head in every cached listing and detail of its repository.</summary>
-    public void SetVisitedHead(string repository, int number, string head)
+    /// <summary>Records the newest known heads of a repository's pull requests in every cached listing and detail.</summary>
+    public void SetLatestHeads(string repository, IReadOnlyCollection<(int Number, string Head)> heads)
     {
         lock (_gate)
         {
@@ -244,15 +227,19 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             _database.Exec("BEGIN IMMEDIATE");
             try
             {
-                _database.Run("""
-                    UPDATE items SET head_commit = ?1
-                    WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
-                      AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
-                    """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
-                _database.Run("""
-                    UPDATE details SET head_commit = ?1
-                    WHERE repository = ?2 AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
-                    """, head, repository.ToLowerInvariant(), (int)WorkspaceItemKind.PullRequest, number);
+                foreach (var (number, head) in heads)
+                {
+                    _database.Run("""
+                        UPDATE items SET head_commit = ?1
+                        WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
+                          AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                        """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
+                    _database.Run("""
+                        UPDATE details SET head_commit = ?1
+                        WHERE repository = ?2 AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                        """, head, repository.ToLowerInvariant(), (int)WorkspaceItemKind.PullRequest, number);
+                }
+
                 _database.Exec("COMMIT");
             }
             catch
@@ -263,7 +250,6 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             }
         }
     }
-
     /// <summary>Replaces the cached details of individual pull requests and issues of a repository.</summary>
     public void SaveDetails(string repository, IEnumerable<PullRequest> requests, IEnumerable<Issue> issues)
     {

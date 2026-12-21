@@ -124,11 +124,14 @@ public sealed partial class ReviewWindow
         }
 
         var fetchedItems = await Task.WhenAll(fetches);
+        var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
+                .Select(result => result.Item).OfType<PullRequest>())
+            .ToDictionary(request => request.Number);
         var saved = new List<object>();
         foreach (var (number, item, fetched) in fetchedItems)
         {
             _pinnedLoading.Remove((repository, kind, number));
-            object current = item is PullRequest request ? WithVisitedHead(request) : item;
+            object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
             if (fetched || !cached.ContainsKey(number))
             {
                 _pinnedDetails[(repository, kind, number)] = current;
