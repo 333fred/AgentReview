@@ -13,8 +13,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
-    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number),
-        (List<int> Batch, bool SawOpenListing)> _pinnedLoading = [];
+    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), List<int>> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
     private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
     private string? _sessionFailure;
@@ -69,28 +68,25 @@ public sealed partial class ReviewWindow
         foreach (var pinnedNumber in pinned)
         {
             var key = (repository, kind, pinnedNumber);
-            if (byNumber.TryGetValue(pinnedNumber, out var item))
+            var hasDetails = _pinnedDetails.TryGetValue(key, out var previous);
+            var wasFinished = hasDetails && IsFinished(previous.Item);
+            if (byNumber.TryGetValue(pinnedNumber, out var item) &&
+                (!wasFinished || StateObservation(item) > StateObservation(previous.Item)))
             {
                 items.Add(pin(item));
                 // A newer open listing supersedes finished details, even if an earlier detail request is still in flight.
-                var replacesFinished = _pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item);
-                if (_pinnedLoading.TryGetValue(key, out var pending))
-                {
-                    _pinnedLoading[key] = (pending.Batch, true);
-                    _pinnedDetails[key] = (item, true);
-                }
-                else if (replacesFinished)
+                if (wasFinished || _pinnedLoading.ContainsKey(key) &&
+                    (!hasDetails || StateObservation(item) > StateObservation(previous.Item)))
                 {
                     _pinnedDetails[key] = (item, true);
                 }
-                if (replacesFinished)
+                if (wasFinished)
                     (reopened ??= []).Add(item);
             }
             else
             {
-                var hasDetails = _pinnedDetails.TryGetValue(key, out var loaded);
-                items.Add(hasDetails ? pin((T)loaded.Item) : loading(pinnedNumber));
-                if ((!hasDetails || loaded.NeedsRefresh) && _pinnedLoading.TryAdd(key, (missing, false)))
+                items.Add(hasDetails ? pin((T)previous.Item) : loading(pinnedNumber));
+                if ((!hasDetails || previous.NeedsRefresh) && _pinnedLoading.TryAdd(key, missing))
                 {
                     missing.Add(pinnedNumber);
                 }
@@ -148,13 +144,16 @@ public sealed partial class ReviewWindow
         foreach (var (number, item, fetched) in fetchedItems)
         {
             var key = (repository, kind, number);
-            _pinnedLoading.Remove(key, out var pending);
-            if (pending.SawOpenListing && IsFinished(item))
-                continue;
-
+            _pinnedLoading.Remove(key);
+            var hasDetails = _pinnedDetails.TryGetValue(key, out var previous);
             object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
-            _pinnedDetails[key] = (!fetched && _pinnedDetails.TryGetValue(key, out var previous)
-                ? previous.Item : current, false);
+            if (fetched && hasDetails && IsFinished(item) != IsFinished(previous.Item)
+                && StateObservation(item) < StateObservation(previous.Item))
+            {
+                continue;
+            }
+
+            _pinnedDetails[key] = (!fetched && hasDetails ? previous.Item : current, false);
 
             if (fetched)
                 saved.Add(current);
@@ -165,7 +164,7 @@ public sealed partial class ReviewWindow
 
         ShowPinned(repository);
 
-        bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)).Batch == numbers;
+        bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)) == numbers;
     }
 
     private void CachePinnedDetails(string repository, List<object> items) =>
@@ -254,6 +253,13 @@ public sealed partial class ReviewWindow
 
     private static bool IsFinished(object item) =>
         item is PullRequest { State: "MERGED" or "CLOSED" } or Issue { State: "CLOSED" };
+
+    private static long StateObservation(object item) => item switch
+    {
+        PullRequest request => request.StateObservation,
+        Issue issue => issue.StateObservation,
+        _ => 0,
+    };
 
     private void UpdateFinishedItemFilter(bool hideFinished, int? hidden = null)
     {

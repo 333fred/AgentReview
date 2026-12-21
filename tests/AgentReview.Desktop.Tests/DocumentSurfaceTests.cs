@@ -3350,6 +3350,8 @@ public sealed partial class DocumentSurfaceTests
                 {"number":1,"title":"Polish the sidebar","author":{"login":"dev"},"isDraft":false,"state":"MERGED"}
                 """),
             ("gh", ["issue", "view", "4", ..]) when Volatile.Read(ref issueListing) == 2 => FailIssueRefetch(),
+            ("gh", ["issue", "view", "4", ..]) when Volatile.Read(ref issueListing) == 1 =>
+                Task.FromException<string>(new CommandException("Only the listing is available.")),
             ("gh", ["issue", "view", "4", ..]) => Task.FromResult("""
                 {"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[],"state":"CLOSED"}
                 """),
