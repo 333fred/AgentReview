@@ -129,13 +129,37 @@ public sealed partial class ReviewWindow
         if (_activeWorkspace?.Id != workspaceId || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
             return;
 
-        var navigation = _navigation;
-        await SwitchWorkspaceAsync(workspace);
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
         SettingsStatus.Text = message;
-        if (_activeWorkspace?.Id == workspaceId && (navigation == _navigation || ShownItem is null))
-            Status.Text = message;
+        var version = ++_itemChangeVersion;
+        var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
+        var switching = SwitchWorkspaceAsync(workspace);
+        var navigation = _navigation;
+        if (!frontReloads)
+        {
+            // Nothing in front reports a reload's progress, so the message shows now and anything written later wins.
+            ShowItemChange(message, version, workspaceId, switching.IsCompleted ? null : switching);
+            await switching;
+            return;
+        }
+
+        await switching;
+        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && FrontPaneShowsItsOwnStatus())
+            ShowItemChange(message, version, workspaceId, null);
     }
+
+    /// <summary>Whether the open review and issue would now open in a different checkout than they show.</summary>
+    private (bool Review, bool Issue) ChangedItemCheckouts()
+    {
+        var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
+        return (review is not null && !UsesSameCheckout(review.Request, review.Checkout),
+            _shownIssue is { } issue && !UsesSameCheckout(issue, _shownIssueCheckout));
+    }
+
+    /// <summary>Whether the pane in front settled and still shows its own status, so nothing newer has replaced it.</summary>
+    private bool FrontPaneShowsItsOwnStatus() => DocumentShown
+        ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
+        : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
 
     private Task ReloadChangedItemCheckoutAsync() => ReloadChangedItemCheckouts().Reload;
 
@@ -146,9 +170,8 @@ public sealed partial class ReviewWindow
     private (Task Reload, bool FrontReloads) ReloadChangedItemCheckouts()
     {
         var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
-        var reloadReview = review is not null && !UsesSameCheckout(review.Request, review.Checkout);
+        var (reloadReview, reloadIssue) = ChangedItemCheckouts();
         var issue = _shownIssue;
-        var reloadIssue = issue is not null && !UsesSameCheckout(issue, _shownIssueCheckout);
         var frontReloads = (DocumentShown && reloadReview) || (_showingIssue && reloadIssue);
         var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
         if (reloadReview && reviewSource is null)

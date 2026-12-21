@@ -18,6 +18,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("add open PR behind a chat, refresh error recurs")]
     [DataRow("add open PR behind an issue, after a refresh error")]
     [DataRow("add open PR, reopened during reload")]
+    [DataRow("change open PR checkout behind a chat")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
@@ -25,6 +26,7 @@ public sealed partial class DocumentSurfaceTests
     {
         const string slug = "github.com/org/main";
         var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
+        var changesCheckout = scenario.StartsWith("change open PR", StringComparison.Ordinal);
         var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
         var behindIssue = scenario.Contains("behind an issue", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
@@ -32,7 +34,7 @@ public sealed partial class DocumentSurfaceTests
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
-        if (addsOpenPr)
+        if (addsOpenPr || changesCheckout)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
             : WorkspaceItem.ForPullRequest(repository.Id, 42);
@@ -114,7 +116,7 @@ public sealed partial class DocumentSurfaceTests
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
-            if (scenario != "legacy PR" && !addsOpenPr)
+            if (scenario != "legacy PR" && !addsOpenPr && !changesCheckout)
             {
                 var hint = await PickAsync();
                 if (usesCreated)
@@ -166,6 +168,26 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsNotNull(window.ItemChangeMessage);
                 await window.ItemChangeMessage;
                 StringAssert.StartsWith(status.Text, "Unpinned", "The change's message follows the issue's reload.");
+            }
+            else if (changesCheckout)
+            {
+                tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
+                KeyInput.Send(tabs, "<CR>");
+                await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
+                var loads = Volatile.Read(ref reviewLoads);
+                var diffs = Volatile.Read(ref diffLoads);
+                var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref holdReviews, hold);
+                var pr = tabs.Items.OfType<PullRequest>().Single();
+                window.BuildItemMenu(window.DescribeItem(pr)!, pinnable: true, pr)
+                    .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
+                    .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), remembered))
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
+                await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+                hold.SetResult();
+                await WaitFor(() => Volatile.Read(ref diffLoads) > diffs);
+                StringAssert.StartsWith(status.Text, "Item checkout:", "A reload behind the chat leaves its status to the change's message.");
             }
             else if (addsOpenPr)
             {

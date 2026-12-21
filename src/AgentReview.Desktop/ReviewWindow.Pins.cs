@@ -576,10 +576,7 @@ public sealed partial class ReviewWindow
         Task? switching)
     {
         await reload;
-        var settled = DocumentShown
-            ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
-            : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
-        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && settled)
+        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && FrontPaneShowsItsOwnStatus())
         {
             ShowItemChange(message, version, workspaceId, switching);
         }
