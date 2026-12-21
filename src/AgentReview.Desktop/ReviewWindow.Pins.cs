@@ -123,22 +123,25 @@ public sealed partial class ReviewWindow
             ShowPinned(repository);
         }
 
-        var results = await Task.WhenAll(fetches);
-        foreach (var (number, item, fetched) in results)
+        var fetchedItems = await Task.WhenAll(fetches);
+        var saved = new List<object>();
+        foreach (var (number, item, fetched) in fetchedItems)
         {
             _pinnedLoading.Remove((repository, kind, number));
+            object current = item is PullRequest request ? WithVisitedHead(request) : item;
             if (fetched || !cached.ContainsKey(number))
             {
-                _pinnedDetails[(repository, kind, number)] = item;
+                _pinnedDetails[(repository, kind, number)] = current;
             }
+
+            if (fetched)
+                saved.Add(current);
         }
 
-        var saved = results.Where(result => result.Fetched).Select(result => result.Item).ToArray();
-        if (saved.Length > 0)
+        if (saved.Count > 0)
         {
             var name = workspace.Repository;
-            var requests = saved.OfType<PullRequest>().Select(WithVisitedHead).ToArray();
-            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, requests, saved.OfType<Issue>()),
+            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),
                 "Couldn't update the metadata cache");
         }
 

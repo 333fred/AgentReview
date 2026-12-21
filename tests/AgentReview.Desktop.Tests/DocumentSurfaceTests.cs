@@ -2060,6 +2060,7 @@ public sealed partial class DocumentSurfaceTests
         var oldHead = new string('a', 40);
         var newHead = new string('b', 40);
         var visitHead = new string('c', 40);
+        var expectedHead = visitHead;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
         var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
@@ -2146,10 +2147,17 @@ public sealed partial class DocumentSurfaceTests
                 // The PR list has already returned, but the issues list holds the combined refresh open.
                 await ReleaseRefreshAsync();
                 Assert.IsFalse(VisibleMark(), "A late refresh must not restore the superseded mark.");
+                using (var stateAfterFirstVisit = new ReviewStateStore(statePath))
+                    await WaitFor(() => stateAfterFirstVisit.Load(repository, 42).SeenHead == visitHead);
+
+                expectedHead = new string('d', 40);
+                details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{expectedHead}}","state":"OPEN","body":""}""";
+                sidebar.SelectedIndex = 0;
+                KeyInput.Send(sidebar, "<CR>");
             }
 
             using var persisted = new ReviewStateStore(statePath);
-            await WaitFor(() => persisted.Load(repository, 42).SeenHead == visitHead);
+            await WaitFor(() => persisted.Load(repository, 42).SeenHead == expectedHead);
         }
         finally
         {
@@ -2157,7 +2165,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var refreshed = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-        Assert.AreEqual(visitHead, refreshed.Load(null, repository)!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
+        Assert.AreEqual(expectedHead, refreshed.Load(null, repository)!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
             "Restarting offline must not restore the superseded mark.");
         return true;
 

@@ -53,6 +53,9 @@ public sealed partial class ReviewWindow
         return request;
     }
 
+    private ReviewWorkspace WithVisitedHeads(ReviewWorkspace workspace) =>
+        workspace with { PullRequests = workspace.PullRequests.Select(WithVisitedHead).ToArray() };
+
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
     /// base branch keeps a file viewed while any change to its diff clears it.

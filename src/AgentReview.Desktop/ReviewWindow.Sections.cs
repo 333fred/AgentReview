@@ -112,6 +112,7 @@ public sealed partial class ReviewWindow
         _otherSources[repository.Id] = repository;
         if (review is not null)
         {
+            review = WithVisitedHeads(review);
             _otherReviews[repository.Id] = review;
             ClearAuthExpired(review.Repository);
             CacheListing(repository.LocalPath, review);

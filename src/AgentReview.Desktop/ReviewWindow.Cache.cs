@@ -51,7 +51,6 @@ public sealed partial class ReviewWindow
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
         var fetched = DateTimeOffset.UtcNow;
-        workspace = workspace with { PullRequests = workspace.PullRequests.Select(WithVisitedHead).ToArray() };
         QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache");
     }
 
@@ -120,6 +119,7 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
+                fresh = WithVisitedHeads(fresh);
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
             }
