@@ -176,6 +176,8 @@ public sealed partial class DocumentSurfaceTests
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+                ("gh", ["pr", "list", ..]) when Volatile.Read(ref refreshed) == 2 =>
+                    Task.FromException<string>(new CommandException("Listing unavailable.")),
                 ("gh", ["pr", "list", ..]) => Task.FromResult(Volatile.Read(ref refreshed) == 1
                     ? """[{"number":42,"title":"Fix rendering after refresh","author":{"login":"dev"}}]"""
                     : """[{"number":42,"title":"Fix rendering","author":{"login":"dev"}}]"""),
@@ -273,11 +275,16 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal)
                 && StatusOf(window).Contains("Local checkout", StringComparison.Ordinal));
             Volatile.Write(ref refreshed, 1);
-            window.GetVisualDescendants().OfType<Button>().Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"))
-                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var refresh = window.GetVisualDescendants().OfType<Button>()
+                .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
             await WaitFor(() => tabs.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering after refresh"
                 && tabs.Items.OfType<Issue>().SingleOrDefault()?.Title == "Rendering bug after refresh");
+            StringAssert.Contains(StatusOf(window), $"using primary checkout {primary}");
+            Volatile.Write(ref refreshed, 2);
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => StatusOf(window).Contains("Couldn't refresh pull requests: Listing unavailable.", StringComparison.Ordinal));
             StringAssert.Contains(StatusOf(window), $"using primary checkout {primary}");
         }
         finally

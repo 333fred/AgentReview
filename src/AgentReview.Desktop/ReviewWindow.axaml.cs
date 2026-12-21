@@ -291,9 +291,12 @@ public sealed partial class ReviewWindow : Window
         {
             if (refresh.Load == load)
             {
-                Status.Text = error is GitHubAuthException
+                var message = error is GitHubAuthException
                     ? $"Couldn't refresh {noun}: GitHub sign-in expired."
                     : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
+                var notice = _showingIssue ? _shownIssueCheckout?.Notice
+                    : DocumentShown ? (_openingReview?.Checkout ?? _shownReview?.ItemCheckout)?.Notice : null;
+                Status.Text = WithCheckoutNotice(message, notice);
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);
