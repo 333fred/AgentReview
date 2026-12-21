@@ -2882,7 +2882,8 @@ public sealed partial class DocumentSurfaceTests
             $$"""{"number":{{number}},"title":"Issue {{number}}","html_url":"https://github.com/org/main/issues/{{number}}"}""";
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
-            ("gh", ["pr" or "issue", "list", ..]) => listing.Task,
+            ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
+            ("gh", ["issue", "list", ..]) => listing.Task,
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(Issue(3)),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => lookup.Task,
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
@@ -2907,12 +2908,10 @@ public sealed partial class DocumentSurfaceTests
             reference.Text = "org/main#3";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && add.IsEnabled == false && reference.Text == "");
-            listing.SetResult("[]");
-            for (var i = 0; i < 20; i++)
-            {
-                await Task.Delay(10);
-                Dispatcher.UIThread.RunJobs();
-            }
+            listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
+            // Discovery lists its rows right after it tries to write its hint, so the row shows that attempt was made.
+            var rows = Find<ListBox>("PickerItems");
+            await WaitFor(() => rows.ItemCount == 1);
             Assert.AreEqual("Added issue org/main#3 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
 
             reference.Text = "org/main#4";
