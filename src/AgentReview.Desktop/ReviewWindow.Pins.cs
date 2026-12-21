@@ -490,8 +490,9 @@ public sealed partial class ReviewWindow
                 || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
         {
             // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
+            // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
             _activeWorkspace = previouslyShown;
-            await SwitchWorkspaceAsync(updated);
+            _ = SwitchWorkspaceAsync(updated);
         }
         else
         {

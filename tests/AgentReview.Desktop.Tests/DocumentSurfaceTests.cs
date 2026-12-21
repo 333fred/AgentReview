@@ -4143,6 +4143,58 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [])));
+        }
+
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => listing.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
+                """{"number":3,"title":"First","html_url":"https://github.com/org/main/issues/3"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+
+            // The workspace's first repository becomes the one it lists, and that listing is still held.
+            reference.Text = "org/main#3";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && reference.Text == "");
+            Assert.IsFalse(listing.Task.IsCompleted);
+            Assert.IsTrue(window.FindControl<TextBlock>("RepositoryLabel")!.Text?.Contains("org/main", StringComparison.Ordinal) == true,
+                "The workspace switches to its new repository while that repository's listing loads.");
+        }
+        finally
+        {
+            listing.TrySetResult("[]");
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task PickerReferenceSaysWhyRenameCheckFailedAndCanBeAbandoned() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
