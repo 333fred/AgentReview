@@ -222,9 +222,10 @@ public partial class ReviewWindow
 
         if (ranges.Count == 0)
         {
-            await LoadAsync("Loading changed files...", _ => Task.FromResult(document), _ => { },
+            const string progress = "Loading changed files...";
+            await LoadAsync(progress, _ => Task.FromResult(document), _ => { },
                 () => FailFileSet(document, set),
-                (document, token) => LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true)));
+                (document, token) => LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, progress)));
             return;
         }
 
@@ -232,7 +233,8 @@ public partial class ReviewWindow
         var head = document.Details.Head;
         var clean = document.Diff is { IsWorkingTree: true, HasLocalChanges: false };
         var localCheckout = document.Diff?.Checkout;
-        await LoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async token =>
+        var iterationProgress = $"Loading {IterationsLabel(set).ToLowerInvariant()}...";
+        await LoadAsync(iterationProgress, async token =>
         {
             var runs = await Task.WhenAll(ranges.Select(async range =>
             {
@@ -258,7 +260,10 @@ public partial class ReviewWindow
             set.Loaded = true;
             if (_shownReview == document && document.Current == set)
             {
-                ShowFileSet(document, path);
+                var refreshStatus = Status.Text == iterationProgress;
+                ShowFileSet(document, path, showStatus: false);
+                if (refreshStatus)
+                    UpdateDiffStatus(document, refinement: true);
             }
         }, () => FailFileSet(document, set), (_, token) => FinishFileSetAsync(document, set, token));
     }
@@ -273,7 +278,7 @@ public partial class ReviewWindow
     }
 
     /// <summary>Opens the same file in the new selection when it changed there, and the overview otherwise.</summary>
-    private void ShowFileSet(ReviewDocument document, string? path)
+    private void ShowFileSet(ReviewDocument document, string? path, bool showStatus = true)
     {
         if (_shownReview != document)
         {
@@ -285,7 +290,7 @@ public partial class ReviewWindow
                 ?? (document.ShowAllFiles ? document.AllFiles?.FirstOrDefault(file => file.Path == path) : null)
                 ?? ReviewBrowserItem.Overview;
         UpdateReviewFiles();
-        DisplayReviewPage(document);
+        DisplayReviewPage(document, showStatus);
     }
 
     /// <summary>Groups each run's files by path; a file changed in several runs stacks one titled block per run.</summary>

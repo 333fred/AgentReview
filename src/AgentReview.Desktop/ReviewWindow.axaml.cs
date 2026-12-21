@@ -450,7 +450,7 @@ public sealed partial class ReviewWindow : Window
 
     private async Task LoadReviewFilesAsync(
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
-        (string? Path, bool Reopen) reopen = default)
+        (string? Path, string Progress)? reopen = null)
     {
         var key = StateKey(document) ?? workspace.Repository;
         var details = document.Details;
@@ -472,7 +472,7 @@ public sealed partial class ReviewWindow : Window
         }, token);
         token.ThrowIfCancellationRequested();
         var refreshStatus = DiffPane.IsVisible && _shownReview == document
-            && (document.Diff is null ? Status.Text == _reviewLoadStatus : ShowsDiffStatus(document));
+            && (Status.Text == (reopen?.Progress ?? _reviewLoadStatus) || ShowsDiffStatus(document));
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
         if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
@@ -495,9 +495,9 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        if (reopen.Reopen)
+        if (reopen is { } page)
         {
-            ShowFileSet(document, reopen.Path);
+            ShowFileSet(document, page.Path, showStatus: false);
         }
         else
         {
@@ -829,7 +829,7 @@ public sealed partial class ReviewWindow : Window
         return true;
     }
 
-    private void DisplayReviewPage(ReviewDocument document)
+    private void DisplayReviewPage(ReviewDocument document, bool showStatus = true)
     {
         MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
@@ -854,7 +854,8 @@ public sealed partial class ReviewWindow : Window
 
         UpdatePullRequestView();
         UpdateFileTitle();
-        UpdateDiffStatus(document);
+        if (showStatus)
+            UpdateDiffStatus(document);
         UpdateHeaderControls();
     }
 
