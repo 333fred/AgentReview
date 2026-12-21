@@ -226,6 +226,40 @@ public sealed class WorkspaceCatalogTests
     }
 
     [TestMethod]
+    public void ItemCheckoutsAndTheFinishedItemFilterSurviveEachOthersSaves()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "catalog.db");
+        var main = Path.Combine(directory.Root, "parser");
+        var tree = Path.Combine(directory.Root, "parser-tree");
+        var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", main) { OtherCheckouts = [tree] });
+        var issue = WorkspaceItem.ForIssue(parser.Id, 3);
+        var request = WorkspaceItem.ForPullRequest(parser.Id, 4);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [issue, request]) { HideFinishedItems = true };
+        using (var store = new WorkspaceCatalogStore(path))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+            store.Save(store.Load().SetItemCheckout(workspace.Id, issue.Id, tree).SetItemCheckout(workspace.Id, request.Id, tree));
+        }
+
+        using (var store = new WorkspaceCatalogStore(path))
+        {
+            var loaded = store.Load().Workspaces.Single();
+            Assert.IsTrue(loaded.HideFinishedItems, "Assigning a checkout must keep the workspace's filter.");
+            CollectionAssert.AreEqual(new[] { tree, tree }, loaded.Items.Select(item => item.Checkout).ToArray());
+            store.Save(store.Load().UpdateWorkspace(workspace.Id, record => record with { HideFinishedItems = false }));
+        }
+
+        using var reopened = new WorkspaceCatalogStore(path);
+        var reloaded = reopened.Load().Workspaces.Single();
+        Assert.IsFalse(reloaded.HideFinishedItems);
+        CollectionAssert.AreEqual(new[] { tree, tree }, reloaded.Items.Select(item => item.Checkout).ToArray(),
+            "Changing the filter must keep the items' checkouts.");
+    }
+
+    [TestMethod]
     public void VersionOneCatalogsLoadAndUpgradeOnSave()
     {
         using var directory = new TemporaryDirectory();
