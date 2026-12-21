@@ -156,6 +156,7 @@ public sealed partial class ReviewWindow : Window
         UpdateDocumentPane();
         LoadLayout(target?.Id);
         _activeWorkspace = target;
+        UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;
         UpdateSidebarVisibility();
@@ -223,8 +224,7 @@ public sealed partial class ReviewWindow : Window
 
     private async Task RefreshRepositoryItemsAsync()
     {
-        ForgetPinnedDetails(WorkspaceItemKind.PullRequest);
-        ForgetPinnedDetails(WorkspaceItemKind.Issue);
+        MarkPinnedDetailsForRefresh();
         RefreshOtherRepositories();
         if (_workspace is null)
         {
