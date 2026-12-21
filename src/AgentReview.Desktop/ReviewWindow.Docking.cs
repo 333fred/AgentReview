@@ -201,8 +201,13 @@ public sealed partial class ReviewWindow
             SelectItemTab(item);
         if (issue && _shownIssueStatus is { } status)
             Status.Text = status;
-        else if (DocumentShown && _shownReview is { } review)
-            UpdateDiffStatus(review);
+        else if (DocumentShown)
+        {
+            if (_shownReview is { Diff: not null } review)
+                UpdateDiffStatus(review);
+            else if (_reviewLoadStatus is { } reviewStatus)
+                Status.Text = reviewStatus;
+        }
     }
 
     private bool CommitLayout(DockLayout layout)

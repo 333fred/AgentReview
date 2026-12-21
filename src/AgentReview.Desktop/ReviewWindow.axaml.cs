@@ -362,6 +362,7 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record OpeningReview(PullRequest Request, ItemCheckout? Checkout);
     private OpeningReview? _openingReview;
+    private string? _reviewLoadStatus;
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true)
     {
@@ -369,6 +370,8 @@ public sealed partial class ReviewWindow : Window
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         var opening = _openingReview = new(request, checkout);
+        var loading = $"Loading pull request #{request.Number}...";
+        _reviewLoadStatus = WithCheckoutNotice(loading, checkout?.Notice);
         UpdateHeaderControls();
         SetDocumentTitle(title);
         DiffHint.Text = "Loading pull request...";
@@ -380,7 +383,7 @@ public sealed partial class ReviewWindow : Window
             SelectItemTab(request);
             Diff.Focus();
         }
-        await LoadAsync($"Loading pull request #{request.Number}...", async token =>
+        await LoadAsync(loading, async token =>
         {
             var source = checkout switch
             {
@@ -415,7 +418,7 @@ public sealed partial class ReviewWindow : Window
             }
         }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
             LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice,
-            showStatus: () => DocumentShown);
+            showStatus: () => DocumentShown, onErrorStatus: failure => _reviewLoadStatus = failure);
         if (ReferenceEquals(_openingReview, opening))
             _openingReview = null;
     }
@@ -625,6 +628,7 @@ public sealed partial class ReviewWindow : Window
     private void ClearPullRequest()
     {
         _openingReview = null;
+        _reviewLoadStatus = null;
         _viewerReviewLoad?.Cancel();
         CancelFileLoad();
         _shownReview?.AllFilesLoad?.Cancel();
