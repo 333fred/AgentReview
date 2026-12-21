@@ -65,6 +65,7 @@ public sealed partial class ReviewWindow
         var byNumber = listed.ToDictionary(number);
         var missing = new List<int>();
         var items = new List<T>(pinned.Length);
+        List<object>? reopened = null;
         foreach (var pinnedNumber in pinned)
         {
             var key = (repository, kind, pinnedNumber);
@@ -72,15 +73,18 @@ public sealed partial class ReviewWindow
             {
                 items.Add(pin(item));
                 // A newer open listing supersedes finished details, even if an earlier detail request is still in flight.
+                var replacesFinished = _pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item);
                 if (_pinnedLoading.TryGetValue(key, out var pending))
                 {
                     _pinnedLoading[key] = (pending.Batch, true);
                     _pinnedDetails[key] = (item, true);
                 }
-                else if (_pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item))
+                else if (replacesFinished)
                 {
                     _pinnedDetails[key] = (item, true);
                 }
+                if (replacesFinished)
+                    (reopened ??= []).Add(item);
             }
             else
             {
@@ -97,6 +101,9 @@ public sealed partial class ReviewWindow
         {
             _ = LoadPinnedAsync(workspace, repository, kind, missing, failed, load);
         }
+
+        if (reopened is not null)
+            CachePinnedDetails(workspace.Repository, reopened);
 
         return items;
     }
@@ -154,16 +161,16 @@ public sealed partial class ReviewWindow
         }
 
         if (saved.Count > 0)
-        {
-            var name = workspace.Repository;
-            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),
-                "Couldn't update the metadata cache");
-        }
+            CachePinnedDetails(workspace.Repository, saved);
 
         ShowPinned(repository);
 
         bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)).Batch == numbers;
     }
+
+    private void CachePinnedDetails(string repository, List<object> items) =>
+        QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, items.OfType<PullRequest>(), items.OfType<Issue>()),
+            "Couldn't update the metadata cache");
 
     private void ShowPinned(Guid repository)
     {

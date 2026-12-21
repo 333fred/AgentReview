@@ -3424,14 +3424,13 @@ public sealed partial class DocumentSurfaceTests
         {
             updatedDetail.TrySetCanceled();
             window.Close();
-            Volatile.Write(ref issueListing, 0);
         }
 
         window = CreateWindow();
         window.Show();
         try
         {
-            await WaitFor(() => Count().IsVisible && Count().Text == "2 hidden");
+            await WaitFor(() => Count().IsVisible && Count().Text == "1 hidden" && Titles().SequenceEqual(allTitles[1..]));
             Assert.IsTrue(Filter().IsChecked);
             Toggle();
             await WaitFor(() => Titles().SequenceEqual(allTitles));
