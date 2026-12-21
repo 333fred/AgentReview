@@ -430,7 +430,8 @@ public sealed partial class ReviewWindow : Window
         }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
             LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice,
             showStatus: () => DocumentShown, onErrorStatus: failure => _reviewLoadStatus = failure);
-        if (ReferenceEquals(_openingReview, opening))
+        // A failed open keeps its request, so choosing a working checkout for it tries again.
+        if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
     }
 

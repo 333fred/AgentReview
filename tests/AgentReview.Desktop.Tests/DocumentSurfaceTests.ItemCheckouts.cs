@@ -521,24 +521,30 @@ public sealed partial class DocumentSurfaceTests
 
     [TestMethod]
     [DataRow("unsaved")]
+    [DataRow("unsaved, cached listing during refresh")]
     [DataRow("missing checkout")]
     [DataRow("chosen issue branch")]
+    [DataRow("failed open, then another checkout")]
+    [DataRow("file search after an issue file")]
     public Task PullRequestsWithoutAChosenCheckoutFollowTheirRepository(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/docs";
+        var unsaved = scenario.StartsWith("unsaved", StringComparison.Ordinal);
+        var searchesFiles = scenario == "file search after an issue file";
         var root = Directory.CreateTempSubdirectory("item-checkouts-").FullName;
         var main = Directory.CreateDirectory(Path.Combine(root, "main")).FullName;
         var docs = Directory.CreateDirectory(Path.Combine(root, "docs")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "docs shared")).FullName;
+        File.WriteAllText(Path.Combine(shared, "SharedOnly.txt"), "shared checkout\n");
         var database = Path.Combine(root, "catalog.db");
         var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", main));
         (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", docs));
         (catalog, docsRepository) = catalog.AddRepository(docsRepository with { LocalPath = shared });
-        var pinned = WorkspaceItem.ForPullRequest(docsRepository.Id, 9);
+        var pinned = searchesFiles ? WorkspaceItem.ForIssue(docsRepository.Id, 7) : WorkspaceItem.ForPullRequest(docsRepository.Id, 9);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(mainRepository.Id),
-            WorkspaceItem.ForRepository(docsRepository.Id), .. scenario == "unsaved" ? [] : new[] { pinned }]);
+            WorkspaceItem.ForRepository(docsRepository.Id), .. unsaved ? [] : new[] { pinned }]);
         catalog = catalog.AddWorkspace(workspace);
-        if (scenario != "unsaved")
+        if (!unsaved)
             catalog = catalog.SetItemCheckout(workspace.Id, pinned.Id, shared);
         if (scenario == "missing checkout")
             catalog = catalog.RemoveCheckout(docsRepository.Id, shared);
@@ -546,6 +552,17 @@ public sealed partial class DocumentSurfaceTests
         {
             store.Load();
             store.Save(catalog);
+        }
+
+        var holdListing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (scenario == "unsaved, cached listing during refresh")
+        {
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            cache.Save(docs, new ReviewWorkspace(docs, "origin", slug, [], []), DateTimeOffset.UtcNow);
+        }
+        else
+        {
+            holdListing.SetResult("[]");
         }
 
         var commands = new ConcurrentQueue<(string Directory, string Command)>();
@@ -565,10 +582,15 @@ public sealed partial class DocumentSurfaceTests
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
-            ("git", ["remote", "get-url", "origin"]) =>
-                Task.FromResult(directory == main ? "https://github.com/org/main.git\n" : "https://github.com/org/docs.git\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult(directory == main ? "https://github.com/org/main.git\n"
+                : directory == shared && scenario == "failed open, then another checkout" ? "https://github.com/org/other.git\n"
+                : "https://github.com/org/docs.git\n"),
+            ("gh", ["pr", "list", ..]) when directory == docs => LogThen(directory, "list", holdListing.Task),
             ("gh", ["pr", "list", ..]) => Log(directory, "list", "[]"),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "view", "7", .., "--json", var fields]) when fields.StartsWith("id,", StringComparison.Ordinal) =>
+                Log(directory, "issue", """{"number":7,"title":"Docs bug","body":"Broken.","state":"OPEN","author":{"login":"tester"}}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Docs bug","state":"OPEN","author":{"login":"tester"}}"""),
             ("gh", ["pr", "view", "9", .., "--json", "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "9", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 Log(directory, "review", $$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","headRefName":"topic","state":"OPEN","body":""}"""),
@@ -578,11 +600,12 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["rev-parse", "-q", "--verify", var reference]) when reference.StartsWith("refs/agent-review/pull/9", StringComparison.Ordinal) =>
                 Task.FromResult(stacked),
             ("git", ["fetch", "--quiet", "--no-tags", "--", var remote, _]) => Log(directory, $"fetch from '{remote}'", ""),
-            ("git", ["cat-file", "-e", var commit]) when scenario == "unsaved" && commit.StartsWith(head, StringComparison.Ordinal) =>
+            ("git", ["cat-file", "-e", var commit]) when unsaved && commit.StartsWith(head, StringComparison.Ordinal) =>
                 Task.FromException<string>(new CommandException("Not fetched.")),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) => Log(directory, "diff", ""),
-            ("git", ["ls-tree", ..]) or ("git", ["ls-files", ..]) => Task.FromResult(""),
+            ("git", ["ls-files", ..]) => Task.FromResult(directory == shared ? "SharedOnly.txt\0" : directory == docs ? "Docs.txt\0" : "Main.txt\0"),
+            ("git", ["ls-tree", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
@@ -592,7 +615,46 @@ public sealed partial class DocumentSurfaceTests
         {
             await WaitFor(() => commands.Contains((docs, "list")));
             var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug };
+            if (searchesFiles)
+            {
+                // An issue's file from its own checkout, then a pull request without one: searching must not stay in the issue's.
+                var tabs = window.FindControl<ListBox>("ItemTabs")!;
+                await WaitFor(() => tabs.Items.OfType<Issue>().Any());
+                tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+                KeyInput.Send(tabs, "<CR>");
+                await WaitFor(() => commands.Contains((shared, "issue")));
+                var palette = window.FindControl<GoToPalette>("GoTo")!;
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                palette.Query.Text = "SharedOnly";
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "SharedOnly.txt");
+                KeyInput.Send(palette.Query, "<CR>");
+                var status = window.FindControl<TextBlock>("Status")!;
+                await WaitFor(() => status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true);
+
+                await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
+                await WaitFor(() => commands.Any(command => command.Command is "diff" or "remote diff"));
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                palette.Query.Text = "";
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Docs.txt")
+                    && palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Main.txt"));
+                Assert.IsFalse(palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"),
+                    "The issue's file is no longer shown, so its checkout isn't searched for the pull request.");
+                KeyInput.Send(palette.Query, "<Esc>");
+                return true;
+            }
+
             await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
+            if (scenario == "failed open, then another checkout")
+            {
+                var status = window.FindControl<TextBlock>("Status")!;
+                await WaitFor(() => status.Text?.Contains("github.com/org/other", StringComparison.Ordinal) == true);
+                window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
+                    .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
+                    .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), docs) && choice.Header is not "Find PR checkout automatically")
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                await WaitFor(() => commands.Contains((docs, "review")));
+                return true;
+            }
             if (scenario == "missing checkout")
             {
                 await WaitFor(() => commands.Contains((docs, "remote diff")));
@@ -626,10 +688,17 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            holdListing.TrySetResult("[]");
             window.Close();
         }
 
         return true;
+
+        async Task<string> LogThen(string directory, string command, Task<string> result)
+        {
+            commands.Enqueue((directory, command));
+            return await result;
+        }
 
         Task<string> Log(string directory, string command, string result)
         {

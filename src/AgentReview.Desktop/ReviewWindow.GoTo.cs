@@ -93,8 +93,10 @@ public sealed partial class ReviewWindow
     {
         var roots = new List<(string, string, string?)>();
         var seen = new HashSet<string>(WorkspaceStore.PathComparer);
+        // A checkout file stays recorded after the pane moves on, so it counts only while it's still shown.
+        var shownFile = _shownCheckoutFile is { } file && _shownCheckoutBlock is { } block && Diff.Blocks.Contains(block) ? file.Root : null;
         var itemDirectory = _showingIssue ? _shownIssueCheckout?.Directory : DocumentShown
-            ? _shownReview?.ItemCheckout?.Directory ?? _shownCheckoutFile?.Root : null;
+            ? _shownReview?.ItemCheckout?.Directory ?? shownFile : null;
         if (itemDirectory is { } selected && _catalog.FindRepositoryByPath(selected) is { } selectedRepository
             && ShownWorkspaceRecord?.Items.Any(item => item.RepositoryId == selectedRepository.Id) == true)
         {

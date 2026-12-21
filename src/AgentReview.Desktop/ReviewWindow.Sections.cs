@@ -78,6 +78,8 @@ public sealed partial class ReviewWindow
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
             _otherReviews[repository.Id] = cached.Workspace;
+            // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
+            _otherSources[repository.Id] = (repository, directory);
             DisplayItemTabs();
         }
 
