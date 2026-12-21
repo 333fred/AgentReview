@@ -221,6 +221,14 @@ public sealed partial class ReviewWindow
         if (document.VisitedHead == head)
             return;
 
+        // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
+        if (_latestHeads.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var latest)
+            && latest.Observation > document.Details.HeadObservation && latest.Head != head)
+        {
+            document.VisitedHead = head;
+            return;
+        }
+
         RecordVisitHead(document, repository);
         if (StateKey(document) is { } key)
         {

@@ -1729,6 +1729,10 @@ public sealed partial class DocumentSurfaceTests
             switch (program, args)
             {
                 case ("gh", ["pr", "view", "42", ..]):
+                    // A held request answers with the pull request as it was when the request started.
+                    var head = Head;
+                    var commits = History
+                        .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""").ToArray();
                     if (DetailsGate is { } detailsGate)
                     {
                         DetailsGate = null;
@@ -1736,9 +1740,6 @@ public sealed partial class DocumentSurfaceTests
                         await detailsGate.Task;
                     }
 
-                    var head = Head;
-                    var commits = History
-                        .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""");
                     var reviews = Reviewed is { } reviewed
                         ? $$$"""{"author":{"login":"viewer"},"state":"COMMENTED","submittedAt":"2026-12-15T01:00:00Z","commit":{"oid":"{{{Sha(reviewed)}}}"}}"""
                         : "";
@@ -2661,6 +2662,73 @@ public sealed partial class DocumentSurfaceTests
         {
             window.Close();
             checkout.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ShowingAnOlderReloadKeepsANewerSeenHead() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "older-reload");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var workspace = new ReviewWorkspace(checkout, "origin", "github.com/org/main", [], []);
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
+            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
+
+            // Posting reloads the pull request at 4, which finishes after the reviewer has left it.
+            pullRequest.Head = '4';
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pullRequest.DetailsGate = gate;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Pushed";
+            Click(await FindButton(overview, "Comment"));
+            await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins");
+            var loads = pullRequest.ThreadLoads;
+            gate.SetResult();
+            await WaitFor(() => pullRequest.ThreadLoads > loads);
+
+            // Then 5 is pushed and visited from the other workspace.
+            pullRequest.Head = '5';
+            pullRequest.ListedHead = '5';
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('5', 40));
+            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('5', 40));
+
+            // Returning shows the first document's reload at 4, which is older than the visit at 5.
+            var diffs = pullRequest.Diffs;
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main" && pullRequest.Diffs > diffs && requests.ContainerFromIndex(0) is not null
+                && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            Assert.AreEqual(new string('5', 40), state.Load("github.com/org/main", 42).SeenHead,
+                "Showing an older reload doesn't roll back the seen head.");
+            Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes);
+            return true;
+        }
+        finally
+        {
+            window.Close();
         }
     }, TestContext.CancellationToken);
 
