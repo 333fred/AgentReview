@@ -251,6 +251,104 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
     }
 
+    /// <summary>Keeps listings for cataloged checkouts and repositories, and details for items pinned in any workspace.</summary>
+    public void Prune(Func<WorkspaceCatalog> loadCatalog)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            {
+                return;
+            }
+
+            _database.Exec("BEGIN IMMEDIATE");
+            try
+            {
+                // Read the catalog after reserving the cache writer slot, so a newer cache write can't outrun it.
+                var catalog = loadCatalog();
+                var checkouts = catalog.Repositories
+                    .SelectMany(repository => repository.Checkouts.Select(path => (Key: Key(path, null), repository.Id)))
+                    .ToDictionary(checkout => checkout.Key, checkout => checkout.Id, WorkspaceStore.PathComparer);
+                var repositories = catalog.Repositories.Where(repository => repository.Slug is not null)
+                    .ToDictionary(repository => repository.Id, repository => repository.Slug!.ToLowerInvariant());
+                var listings = repositories.Values.Select(repository => Key(null, repository)).ToHashSet(StringComparer.Ordinal);
+                var checkoutRemotes = new Dictionary<Guid, HashSet<string>>();
+                var staleListings = new List<long>();
+                _database.Query("SELECT id, key, repository FROM sources", statement =>
+                {
+                    var key = _database.ReadText(statement, 1)!;
+                    if (checkouts.TryGetValue(key, out var id))
+                    {
+                        if (!checkoutRemotes.TryGetValue(id, out var remotes))
+                        {
+                            checkoutRemotes.Add(id, remotes = new(StringComparer.Ordinal));
+                        }
+                        remotes.Add(_database.ReadText(statement, 2)!.ToLowerInvariant());
+                    }
+                    else if (!listings.Contains(key))
+                    {
+                        staleListings.Add(raw.sqlite3_column_int64(statement, 0));
+                    }
+                });
+
+                var pinned = new HashSet<(string Repository, int Kind, long Number)>();
+                foreach (var item in catalog.Workspaces.SelectMany(workspace => workspace.Items))
+                {
+                    if (item.Kind is not (WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue) ||
+                        item.RepositoryId is not { } id || item.Number is not { } number)
+                    {
+                        continue;
+                    }
+
+                    if (repositories.TryGetValue(id, out var repository))
+                    {
+                        pinned.Add((repository, (int)item.Kind, number));
+                    }
+
+                    // Details are saved under the checkout's listed remote, which can differ from its catalog
+                    // identity or be its only one.
+                    if (checkoutRemotes.TryGetValue(id, out var remotes))
+                    {
+                        foreach (var remote in remotes)
+                        {
+                            pinned.Add((remote, (int)item.Kind, number));
+                        }
+                    }
+                }
+
+                foreach (var id in staleListings)
+                {
+                    _database.Run("DELETE FROM sources WHERE id = ?1", id);
+                }
+
+                var staleDetails = new List<(string Repository, int Kind, long Number)>();
+                _database.Query("SELECT repository, kind, number FROM details", statement =>
+                {
+                    var repository = _database.ReadText(statement, 0)!;
+                    var kind = raw.sqlite3_column_int(statement, 1);
+                    var number = raw.sqlite3_column_int64(statement, 2);
+                    if (!pinned.Contains((repository, kind, number)))
+                    {
+                        staleDetails.Add((repository, kind, number));
+                    }
+                });
+                foreach (var (repository, kind, number) in staleDetails)
+                {
+                    _database.Run("DELETE FROM details WHERE repository = ?1 AND kind = ?2 AND number = ?3",
+                        repository, kind, number);
+                }
+
+                _database.Exec("COMMIT");
+            }
+            catch
+            {
+                _database.Rollback();
+                throw;
+            }
+        }
+    }
+
     private Dictionary<int, T> LoadDetails<T>(string repository, WorkspaceItemKind kind, IEnumerable<int> numbers,
         Func<sqlite3_stmt, int, T> read)
     {

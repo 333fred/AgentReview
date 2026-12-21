@@ -13,6 +13,24 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _primaryRefresh;
     private int _primaryGeneration;
 
+    private async Task PruneCacheAsync()
+    {
+        try
+        {
+            // Separate connections let startup reads and shutdown proceed without waiting on maintenance.
+            await Task.Run(() =>
+            {
+                using var cache = new MetadataCacheStore(_metadataCache.FilePath);
+                using var catalog = new WorkspaceCatalogStore(_store.FilePath, _store.LegacyFilePath);
+                cache.Prune(catalog.Load);
+            });
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
+        {
+            Status.Text = $"Couldn't prune the metadata cache: {OneLine(error.Message)}";
+        }
+    }
+
     private async Task<CachedReview?> ReadCacheAsync(string? checkout, string? repository)
     {
         if (checkout is null && repository is null)
