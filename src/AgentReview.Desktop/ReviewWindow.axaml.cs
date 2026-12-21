@@ -218,8 +218,7 @@ public sealed partial class ReviewWindow : Window
 
     private async Task RefreshRepositoryItemsAsync()
     {
-        ForgetPinnedDetails(WorkspaceItemKind.PullRequest);
-        ForgetPinnedDetails(WorkspaceItemKind.Issue);
+        MarkPinnedDetailsForRefresh();
         RefreshOtherRepositories();
         if (_workspace is null)
         {

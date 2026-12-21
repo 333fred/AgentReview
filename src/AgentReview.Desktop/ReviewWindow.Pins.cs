@@ -12,7 +12,7 @@ namespace AgentReview.Desktop;
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object> _pinnedDetails = [];
+    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
     private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
     private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
@@ -70,14 +70,12 @@ public sealed partial class ReviewWindow
             {
                 items.Add(pin(item));
             }
-            else if (_pinnedDetails.TryGetValue((repository, kind, pinnedNumber), out var loaded))
-            {
-                items.Add(pin((T)loaded));
-            }
             else
             {
-                items.Add(loading(pinnedNumber));
-                if (_pinnedLoading.Add((repository, kind, pinnedNumber)))
+                var key = (repository, kind, pinnedNumber);
+                var hasDetails = _pinnedDetails.TryGetValue(key, out var loaded);
+                items.Add(hasDetails ? pin((T)loaded.Item) : loading(pinnedNumber));
+                if ((!hasDetails || loaded.NeedsRefresh) && _pinnedLoading.Add(key))
                 {
                     missing.Add(pinnedNumber);
                 }
@@ -93,8 +91,7 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>
-    /// Fetches pinned items that aren't listed. Their cached details show while they're fetched, and stay when the
-    /// fetch fails.
+    /// Fetches pinned items that aren't listed, keeping their last known details until newer ones arrive.
     /// </summary>
     private async Task LoadPinnedAsync<T>(ReviewWorkspace workspace, Guid repository, WorkspaceItemKind kind,
         List<int> numbers, Func<int, T> failed, Func<ReviewWorkspace, int, CancellationToken, Task<T>> load)
@@ -115,7 +112,7 @@ public sealed partial class ReviewWindow
         var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
         foreach (var (number, item) in cached)
         {
-            _pinnedDetails.TryAdd((repository, kind, number), item);
+            _pinnedDetails.TryAdd((repository, kind, number), (item, false));
         }
 
         if (cached.Count > 0)
@@ -130,12 +127,11 @@ public sealed partial class ReviewWindow
         var saved = new List<object>();
         foreach (var (number, item, fetched) in fetchedItems)
         {
-            _pinnedLoading.Remove((repository, kind, number));
+            var key = (repository, kind, number);
+            _pinnedLoading.Remove(key);
             object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
-            if (fetched || !cached.ContainsKey(number))
-            {
-                _pinnedDetails[(repository, kind, number)] = current;
-            }
+            _pinnedDetails[key] = (!fetched && _pinnedDetails.TryGetValue(key, out var previous)
+                ? previous.Item : current, false);
 
             if (fetched)
                 saved.Add(current);
@@ -159,12 +155,11 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>Forgets loaded pinned items of a kind so a refresh fetches their current state.</summary>
-    private void ForgetPinnedDetails(WorkspaceItemKind kind)
+    private void MarkPinnedDetailsForRefresh()
     {
-        foreach (var key in _pinnedDetails.Keys.Where(key => key.Kind == kind).ToArray())
+        foreach (var (key, details) in _pinnedDetails)
         {
-            _pinnedDetails.Remove(key);
+            _pinnedDetails[key] = (details.Item, true);
         }
     }
 

@@ -3328,13 +3328,16 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed.AddWorkspace(first).AddWorkspace(second));
         }
 
+        var refresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detailRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updatedDetail = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
-                [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}]
+                [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false}]
                 """),
             ("gh", ["issue", "list", ..]) => Task.FromResult("""
-                [{"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[],"state":"OPEN"}]
+                [{"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[]}]
                 """),
             ("gh", ["pr", "view", "1", ..]) => Task.FromResult("""
                 {"number":1,"title":"Polish the sidebar","author":{"login":"dev"},"isDraft":false,"state":"MERGED"}
@@ -3342,6 +3345,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "view", "4", ..]) => Task.FromResult("""
                 {"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[],"state":"CLOSED"}
                 """),
+            ("gh", ["pr", "view", "3", ..]) when refresh.Task.IsCompleted => WaitForUpdatedDetail(),
             ("gh", ["pr", "view", "3", ..]) => Task.FromResult("""
                 {"number":3,"title":"Update release defaults","author":{"login":"dev"},"isDraft":false,"state":"CLOSED"}
                 """),
@@ -3379,9 +3383,23 @@ public sealed partial class DocumentSurfaceTests
             rail.SelectedIndex = 0;
             await WaitFor(() => Count().Text == "3 hidden" && Titles().Length == 2);
             Assert.IsTrue(Filter().IsChecked);
+
+            refresh.SetResult();
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => detailRequested.Task.IsCompleted);
+            Assert.AreEqual("3 hidden", Count().Text);
+            CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states" }, Titles());
+
+            updatedDetail.SetResult("""
+                {"number":3,"title":"Update release defaults","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}
+                """);
+            await WaitFor(() => Count().Text == "2 hidden");
+            CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states", "Update release defaults" }, Titles());
         }
         finally
         {
+            updatedDetail.TrySetCanceled();
             window.Close();
         }
 
@@ -3389,7 +3407,7 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await WaitFor(() => Count().IsVisible && Count().Text == "3 hidden");
+            await WaitFor(() => Count().IsVisible && Count().Text == "2 hidden");
             Assert.IsTrue(Filter().IsChecked);
             Toggle();
             await WaitFor(() => Titles().SequenceEqual(allTitles));
@@ -3409,6 +3427,11 @@ public sealed partial class DocumentSurfaceTests
         return true;
 
         ReviewWindow CreateWindow() => new(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        Task<string> WaitForUpdatedDetail()
+        {
+            detailRequested.TrySetResult();
+            return updatedDetail.Task;
+        }
         CheckBox Filter() => window.FindControl<CheckBox>("HideFinishedItems")!;
         SelectableTextBlock Count() => window.FindControl<SelectableTextBlock>("HiddenItemCount")!;
         string[] Titles() => [.. window.FindControl<ListBox>("ItemTabs")!.Items.Select(item => item switch
