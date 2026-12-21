@@ -207,17 +207,18 @@ public sealed partial class ReviewWindow
     {
         var number = document.Request.Number;
         var head = document.Details.Head;
+        document.VisitedHead = head;
         _seenHeads[(repository.ToLowerInvariant(), number)] = head;
         if (ObserveHead(repository, number, head, document.Details.HeadObservation))
             QueueLatestHeads(repository, [(number, head)]);
         DisplayItemTabs();
     }
 
-    /// <summary>Records the head a shown pull request reloaded to as seen, since the reviewer is now shown it.</summary>
+    /// <summary>Records the head a shown pull request moved to as seen, since the reviewer is now shown it.</summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
-        if (_seenHeads.GetValueOrDefault((repository.ToLowerInvariant(), document.Request.Number)) == head)
+        if (document.VisitedHead == head)
             return;
 
         RecordVisitHead(document, repository);

@@ -1061,6 +1061,9 @@ public sealed partial class ReviewWindow : Window
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public bool StateLoaded { get; set; }
 
+        /// <summary>The head last recorded as visited from this document.</summary>
+        public string? VisitedHead { get; set; }
+
         /// <summary>Whether the head moved while another item was shown, so the files need reloading when it's back.</summary>
         public bool FilesStale { get; set; }
         public HashSet<int> NewIterations { get; set; } = [];
