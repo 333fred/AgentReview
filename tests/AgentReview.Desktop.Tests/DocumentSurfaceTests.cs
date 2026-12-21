@@ -2906,26 +2906,26 @@ public sealed partial class DocumentSurfaceTests
             }
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
-            palette.Query.Text = "org/main#11";
-            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
+            palette.Query.Text = "org/renamed#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main");
             KeyInput.Send(palette.Query, "<CR>");
             await WaitFor(() => status.Text == "Added issue org/renamed#11 to Main.");
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
-                Assert.HasCount(3, saved.Repositories, "A repository GitHub renamed stays the record the catalog knows it by.");
+                Assert.HasCount(3, saved.Repositories, "The new name of a repository GitHub renamed finds the record the catalog knows it by.");
                 Assert.AreEqual("github.com/org/renamed", saved.FindRepository(main.Id)!.Slug, "The record takes the new name.");
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
             }
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
-            palette.Query.Text = "org/renamed#11";
-            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main");
+            palette.Query.Text = "org/main#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
             KeyInput.Send(palette.Query, "<CR>");
             await WaitFor(() => status.Text == "Issue org/renamed#11 is already in Main.");
             using (var store = new WorkspaceCatalogStore(database))
-                Assert.HasCount(3, store.Load().Repositories, "The new name finds the renamed record.");
+                Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
 
             GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
 

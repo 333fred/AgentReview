@@ -31,11 +31,18 @@ public sealed partial class ReviewWindow
         }
 
         var parts = resolved.Repository.Split('/');
-        // After a rename, the catalog can still know the repository by the name the reference used. An item transferred
-        // to another repository belongs to that repository instead.
-        RepositoryRecord? Known() => _catalog.FindRepositoryBySlug(resolved.Repository)
-            ?? (resolved.IsRenamed ? _catalog.FindRepositoryBySlug(reference.Repository) : null);
-        var known = Known();
+        RepositoryRecord? known;
+        try
+        {
+            known = _catalog.FindRepositoryBySlug(resolved.Repository)
+                ?? await FindRenamedRepositoryAsync(resolved.Repository, cancellationToken);
+        }
+        catch (GitHubAuthException failure)
+        {
+            ShowAuthExpired(failure.Host);
+            return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
+        }
+
         // A remote-only record takes the new name, so either name finds it later. A checkout's name comes from its
         // remote, which other lookups compare it with, so it keeps that.
         if (known is { LocalPath: null } stale
@@ -52,7 +59,7 @@ public sealed partial class ReviewWindow
                     _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == _activeWorkspace?.Id);
                 }))
                 return (false, $"Couldn't record the new name of {stale.Slug}: {SettingsStatus.Text}");
-            known = Known();
+            known = _catalog.FindRepository(stale.Id);
         }
 
         var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
@@ -70,9 +77,36 @@ public sealed partial class ReviewWindow
         await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             known is null ? repository : null), include: true);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
-        var added = saved is not null && Known() is { } kept
+        var added = saved is not null
+            && (known is not null ? _catalog.FindRepository(known.Id) : _catalog.FindRepositoryBySlug(resolved.Repository)) is { } kept
             && Contains(saved, item with { RepositoryId = kept.Id });
         return (added, Status.Text ?? "");
+    }
+
+    /// <summary>The names GitHub knows cataloged repositories by now, by the names the catalog has.</summary>
+    private readonly Dictionary<string, string> _currentRepositoryNames = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The cataloged repository GitHub now knows by this name, which a checkout's remote or an earlier reference may
+    /// still call by its name before a rename. A repository an item was transferred from doesn't match.
+    /// </summary>
+    private async Task<RepositoryRecord?> FindRenamedRepositoryAsync(string repository, CancellationToken cancellationToken)
+    {
+        var host = repository[..repository.IndexOf('/')];
+        var candidates = _catalog.Repositories.Where(candidate => candidate.Slug is not null
+            && string.Equals(candidate.Host, host, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var names = await Task.WhenAll(candidates.Select(async candidate =>
+        {
+            var slug = candidate.Slug!;
+            if (_currentRepositoryNames.TryGetValue(slug, out var cached))
+                return cached;
+            var name = await Task.Run(() => _reviews.FindCurrentNameAsync(slug, cancellationToken), cancellationToken);
+            if (name is not null)
+                _currentRepositoryNames[slug] = name;
+            return name;
+        }));
+        var match = Array.FindIndex(names, name => string.Equals(name, repository, StringComparison.OrdinalIgnoreCase));
+        return match < 0 ? null : _catalog.FindRepository(candidates[match].Id);
     }
 
     /// <summary>A reference typed into the palette, with why it can't be added when it can't.</summary>

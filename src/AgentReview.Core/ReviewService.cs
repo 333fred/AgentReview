@@ -256,31 +256,27 @@ public sealed partial class ReviewService(RunCommand run)
             && ItemReference.TryParse(url.GetString(), out var canonical, out _)
             && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
-        var renamed = !string.Equals(repository, reference.Repository, StringComparison.OrdinalIgnoreCase)
-            && await IsRenamedAsync(reference.Repository, repository, cancellationToken).ConfigureAwait(false);
-        return new(repository, found, kind, title) { IsRenamed = renamed };
+        return new(repository, found, kind, title);
     }
 
     /// <summary>
-    /// Whether GitHub redirects one repository name to another, as it does after a rename. An item in a different
-    /// repository can also have been transferred there, which leaves the original repository in place.
+    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
+    /// doesn't know it.
     /// </summary>
-    private async Task<bool> IsRenamedAsync(string from, string to, CancellationToken cancellationToken)
+    public async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
     {
-        var parts = from.Split('/');
-        string name;
+        var parts = repository.Split('/');
         try
         {
-            name = (await RunGitHubAsync(Path.GetTempPath(), from,
+            var name = (await RunGitHubAsync(Path.GetTempPath(), repository,
                 ["api", "--hostname", parts[0], $"repos/{parts[1]}/{parts[2]}", "--jq", ".full_name"],
                 cancellationToken).ConfigureAwait(false)).Trim();
+            return name.Length == 0 ? null : $"{parts[0]}/{name}";
         }
         catch (CommandException error) when (error is not GitHubAuthException)
         {
-            return false;
+            return null;
         }
-
-        return string.Equals($"{parts[0]}/{name}", to, StringComparison.OrdinalIgnoreCase);
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
