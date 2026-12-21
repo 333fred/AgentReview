@@ -471,6 +471,8 @@ public sealed partial class ReviewWindow : Window
             return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
+        var refreshStatus = DiffPane.IsVisible && _shownReview == document
+            && (document.Diff is null ? Status.Text == _reviewLoadStatus : ShowsDiffStatus(document));
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
         if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
@@ -504,9 +506,9 @@ public sealed partial class ReviewWindow : Window
 
         _ = EnsureAllFilesAsync(document);
         UpdateHeaderControls();
-        if (DiffPane.IsVisible)
+        if (refreshStatus)
         {
-            UpdateDiffStatus(document);
+            UpdateDiffStatus(document, refinement: true);
         }
 
         await FinishFileSetAsync(document, whole, token);
@@ -942,21 +944,30 @@ public sealed partial class ReviewWindow : Window
         }
     }
 
-    private bool _refiningDiffStatus;
+    private bool _refiningItemStatus;
 
     private void UpdateDiffStatus(ReviewDocument document, bool refinement = false)
     {
         if (DiffStatusText(document) is { } text)
         {
-            _refiningDiffStatus = refinement;
-            try
-            {
+            if (refinement)
+                RefineItemStatus(text);
+            else
                 Status.Text = text;
-            }
-            finally
-            {
-                _refiningDiffStatus = false;
-            }
+        }
+    }
+
+    private void RefineItemStatus(string? text)
+    {
+        var refining = _refiningItemStatus;
+        _refiningItemStatus = true;
+        try
+        {
+            Status.Text = text;
+        }
+        finally
+        {
+            _refiningItemStatus = refining;
         }
     }
 

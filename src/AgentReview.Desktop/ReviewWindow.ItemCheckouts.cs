@@ -73,7 +73,7 @@ public sealed partial class ReviewWindow
         var navigation = _navigation;
         var statusChanged = false;
         void ObserveStatus(object? sender, AvaloniaPropertyChangedEventArgs args) =>
-            statusChanged |= args.Property == TextBlock.TextProperty && !_refiningDiffStatus;
+            statusChanged |= args.Property == TextBlock.TextProperty && !_refiningItemStatus;
         void Report(string message)
         {
             if (!statusChanged && navigation == _navigation && _activeWorkspace?.Id == workspaceId)

@@ -32,6 +32,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR while its checkout changes")]
     [DataRow("check out open PR when its diff finishes before fetch fails")]
     [DataRow("check out open PR when its diff and file list finish after fetch fails")]
+    [DataRow("check out open PR when its initial diff finishes before fetch fails")]
+    [DataRow("check out open PR when its initial diff finishes after fetch fails")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -47,6 +49,7 @@ public sealed partial class DocumentSurfaceTests
         var changedAssignment = scenario.EndsWith("checkout changes", StringComparison.Ordinal);
         var fetchFails = scenario.EndsWith("fetch fails", StringComparison.Ordinal);
         var diffFinishesFirst = scenario.EndsWith("before fetch fails", StringComparison.Ordinal);
+        var initialDiff = scenario.Contains("initial diff", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -94,6 +97,8 @@ public sealed partial class DocumentSurfaceTests
         var resumeExpansion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var listStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resumeList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var diffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeDiff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         const string fetchError = "Could not fetch the pull request head.";
         const string patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+new\n";
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
@@ -121,6 +126,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["show", var file]) when fetchFails && file == $"{head}:app.txt" => HoldExpansion(),
             ("git", ["ls-tree", "-r", "--name-only", "-z", _]) when fetchFails => HoldList(),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
+            ("git", ["diff", ..]) when initialDiff => HoldDiff(),
             ("git", ["diff", ..]) when fetchFails => Task.FromException<string>(new CommandException("Use the fixture's GitHub patch.")),
             ("git", ["diff", ..]) => CountDiff(directory),
             ("gh", ["pr", "list", ..]) when Volatile.Read(ref failListing) != 0 =>
@@ -165,13 +171,15 @@ public sealed partial class DocumentSurfaceTests
                     opening = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
                 else
                     KeyInput.Send(tabs, "<CR>");
-                var openStatus = fetchFails ? "GitHub patch" : item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
+                var openStatus = initialDiff ? "Loading pull request" : fetchFails ? "GitHub patch"
+                    : item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
                 await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
 
                 if (fetchFails)
                 {
-                    await expansionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
-                    if (!diffFinishesFirst)
+                    await (initialDiff ? diffStarted.Task : expansionStarted.Task)
+                        .WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    if (!diffFinishesFirst && !initialDiff)
                     {
                         var allFiles = window.FindControl<ToggleButton>("AllFilesToggle")!;
                         allFiles.IsChecked = true;
@@ -214,8 +222,10 @@ public sealed partial class DocumentSurfaceTests
                         }
                         else if (diffFinishesFirst)
                         {
+                            resumeDiff.TrySetResult();
                             resumeExpansion.TrySetResult();
-                            await WaitFor(() => status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
+                            var refinement = initialDiff ? "Local checkout" : "shows changed lines only";
+                            await WaitFor(() => status.Text?.Contains(refinement, StringComparison.Ordinal) == true);
                         }
                     }
                     finally
@@ -241,10 +251,11 @@ public sealed partial class DocumentSurfaceTests
                     await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     if (fetchFails)
                     {
+                        resumeDiff.TrySetResult();
                         resumeExpansion.TrySetResult();
                         resumeList.TrySetResult();
                         await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
-                        if (!diffFinishesFirst)
+                        if (!diffFinishesFirst && !initialDiff)
                             await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                                 .Any(file => file.Path == "readme.md"));
                     }
@@ -449,6 +460,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            resumeDiff.TrySetResult();
             resumeExpansion.TrySetResult();
             resumeList.TrySetResult();
             window.WorkspaceItemPicker?.Close();
@@ -483,6 +495,13 @@ public sealed partial class DocumentSurfaceTests
             listStarted.TrySetResult();
             await resumeList.Task.WaitAsync(TestContext.CancellationToken);
             return "app.txt\0readme.md\0";
+        }
+
+        async Task<string> HoldDiff()
+        {
+            diffStarted.TrySetResult();
+            await resumeDiff.Task.WaitAsync(TestContext.CancellationToken);
+            return "";
         }
 
         Task<string> CountDiff(string directory)
