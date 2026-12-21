@@ -20,6 +20,8 @@ public sealed partial class ReviewWindow
     private bool _settingsReady;
     private bool _changingSettings;
     private Task? _quietChange;
+    /// <summary>The settings change running now, quiet or not, for changes that wait for it.</summary>
+    private Task? _settingsChange;
     private bool _updatingLists;
 
     private async Task InitializeWorkspacesAsync(string? checkout)
@@ -388,13 +390,22 @@ public sealed partial class ReviewWindow
         }, quiet: true);
     }
 
-    private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false)
+    /// <param name="wait">
+    /// Waits for a change the user already started instead of being dropped, for changes that don't come from controls
+    /// the running change disables, such as adding a reference from the palette.
+    /// </param>
+    private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false, bool wait = false)
     {
         // A quiet change is a background save the user didn't ask for. It leaves the controls enabled, so a change the
         // user starts meanwhile waits for it instead of being dropped.
-        while (!quiet && _quietChange is { } running)
+        while (true)
         {
-            await running;
+            if (!quiet && _quietChange is { } running)
+                await running;
+            else if (wait && _changingSettings && _settingsChange is { } other)
+                await other;
+            else
+                break;
         }
 
         if (!_settingsReady || _changingSettings)
@@ -403,7 +414,9 @@ public sealed partial class ReviewWindow
         }
 
         _changingSettings = true;
-        var quietDone = quiet ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _settingsChange = done.Task;
+        var quietDone = quiet ? done : null;
         if (quietDone is not null)
         {
             _quietChange = quietDone.Task;
@@ -427,12 +440,13 @@ public sealed partial class ReviewWindow
         finally
         {
             _changingSettings = false;
+            _settingsChange = null;
             if (quietDone is not null)
             {
                 _quietChange = null;
-                quietDone.SetResult();
             }
 
+            done.SetResult();
             UpdateSettingsActions();
         }
     }

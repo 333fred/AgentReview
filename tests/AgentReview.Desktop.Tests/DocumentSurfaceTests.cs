@@ -4230,6 +4230,81 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task PaletteReferenceWaitsForAnAddStillSaving() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
+                """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
+                """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Links(),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
+                """{"number":2,"title":"Fix","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["issue", "view", "3", ..]) => Task.FromResult(
+                """{"number":3,"title":"Bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        Task<string> Links()
+        {
+            linksAsked.TrySetResult();
+            return links.Task;
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await WaitFor(() => window.FindControl<Control>("WorkspaceRail")!.IsEnabled);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await Add("org/main#2");
+            await linksAsked.Task;
+
+            // The first add is saving, so this one reaches the catalog while that change is still running.
+            await Add("org/main#3");
+            await Task.Delay(100);
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => status.Text == "Added issue org/main#3 to Main.");
+            using var store = new WorkspaceCatalogStore(database);
+            var items = store.Load().Workspaces.Single().Items;
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 }));
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }),
+                "An add that reaches the save during another change waits for it rather than being dropped.");
+
+            async Task Add(string text)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+                palette.Query.Text = text;
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == $"Add {text} to Main");
+                KeyInput.Send(palette.Query, "<CR>");
+                await WaitFor(() => !palette.IsVisible);
+            }
+        }
+        finally
+        {
+            links.TrySetResult("""{"closingIssuesReferences":[]}""");
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     private static async Task WaitFor(Func<bool> done)
     {
         for (var wait = 0; !done(); wait++)

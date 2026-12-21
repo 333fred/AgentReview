@@ -437,7 +437,7 @@ public sealed partial class ReviewWindow
     /// when the workspace doesn't have it, so the item can be opened from that repository.
     /// </summary>
     internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool wait = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var changed = false;
@@ -469,7 +469,7 @@ public sealed partial class ReviewWindow
                 // Whoever asked for the change may have given up while it waited for other work or loaded links.
                 cancellationToken.ThrowIfCancellationRequested();
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }))
+            }, wait: wait))
         {
             Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
             return;
