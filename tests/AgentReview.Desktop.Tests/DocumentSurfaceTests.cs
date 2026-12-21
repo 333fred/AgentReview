@@ -4276,9 +4276,12 @@ public sealed partial class DocumentSurfaceTests
             await Add("org/main#2");
             await linksAsked.Task;
 
-            // The first add is saving, so this one reaches the catalog while that change is still running.
+            // The first add is saving, so this one reaches the catalog while that change is still running. Only once it
+            // has does the first add finish.
+            var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.SettingsChangeBusy += () => busy.TrySetResult();
             await Add("org/main#3");
-            await Task.Delay(100);
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
             links.SetResult("""{"closingIssuesReferences":[]}""");
             await WaitFor(() => status.Text == "Added issue org/main#3 to Main.");
             using var store = new WorkspaceCatalogStore(database);

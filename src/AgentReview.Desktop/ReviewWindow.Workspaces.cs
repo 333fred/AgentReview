@@ -22,6 +22,8 @@ public sealed partial class ReviewWindow
     private Task? _quietChange;
     /// <summary>The settings change running now, quiet or not, for changes that wait for it.</summary>
     private Task? _settingsChange;
+    /// <summary>Raised when a settings change finds another one running, before it waits or gives up, for tests.</summary>
+    internal event Action? SettingsChangeBusy;
     private bool _updatingLists;
 
     private async Task InitializeWorkspacesAsync(string? checkout)
@@ -402,8 +404,13 @@ public sealed partial class ReviewWindow
         {
             if (!quiet && _quietChange is { } running)
                 await running;
-            else if (wait && _changingSettings && _settingsChange is { } other)
+            else if (_changingSettings && _settingsChange is { } other)
+            {
+                SettingsChangeBusy?.Invoke();
+                if (!wait)
+                    break;
                 await other;
+            }
             else
                 break;
         }
