@@ -14,6 +14,8 @@ public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
     private Dictionary<(string Repository, int Number), string> _seenHeads = [];
+    // When each head visited this session was observed, so an older reload shown later doesn't replace it.
+    private readonly Dictionary<(string Repository, int Number), long> _seenObservations = [];
     // The newest head seen this session for each pull request, from listings, pinned details, or visits, so no copy of an
     // item can show a head older than one already observed.
     private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
@@ -208,7 +210,9 @@ public sealed partial class ReviewWindow
         var number = document.Request.Number;
         var head = document.Details.Head;
         document.VisitedHead = head;
-        _seenHeads[(repository.ToLowerInvariant(), number)] = head;
+        var identity = (repository.ToLowerInvariant(), number);
+        _seenHeads[identity] = head;
+        _seenObservations[identity] = document.Details.HeadObservation;
         if (ObserveHead(repository, number, head, document.Details.HeadObservation))
             QueueLatestHeads(repository, [(number, head)]);
         DisplayItemTabs();
@@ -222,10 +226,8 @@ public sealed partial class ReviewWindow
             return;
 
         // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
-        var identity = (repository.ToLowerInvariant(), document.Request.Number);
-        if (_latestHeads.TryGetValue(identity, out var latest)
-            && latest.Observation > document.Details.HeadObservation && latest.Head != head
-            && _seenHeads.TryGetValue(identity, out var seen) && seen == latest.Head)
+        if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
+            && seen > document.Details.HeadObservation)
         {
             document.VisitedHead = head;
             return;
