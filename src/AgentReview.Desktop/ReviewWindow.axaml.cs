@@ -580,6 +580,7 @@ public sealed partial class ReviewWindow : Window
                 }
             }), token);
         token.ThrowIfCancellationRequested();
+        var refreshStatus = ShowsDiffStatus(document) && document.Current == set;
         foreach (var (block, lines) in expanded)
         {
             block.ShowWholeFile(lines);
@@ -615,7 +616,7 @@ public sealed partial class ReviewWindow : Window
             _ = AttachEditableFileAsync(document, document.ActivePage);
         }
 
-        if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
+        if (refreshStatus)
         {
             UpdateDiffStatus(document);
         }
@@ -925,6 +926,7 @@ public sealed partial class ReviewWindow : Window
             notice ??= highlight.Notice;
         }
 
+        var refreshStatus = ShowsDiffStatus(document) && document.Current == set;
         set.Highlighted = true;
         set.HighlightNotice = notice;
         if (_shownReview != document || document.Current != set)
@@ -934,7 +936,7 @@ public sealed partial class ReviewWindow : Window
 
         Diff.RefreshSyntaxHighlighting();
         HighlightSemantically(document);
-        if (DiffPane.IsVisible)
+        if (refreshStatus)
         {
             UpdateDiffStatus(document);
         }
@@ -947,6 +949,9 @@ public sealed partial class ReviewWindow : Window
             Status.Text = text;
         }
     }
+
+    private bool ShowsDiffStatus(ReviewDocument document) =>
+        _shownReview == document && DiffStatusText(document) is { } shown && Status.Text == shown;
 
     private string? DiffStatusText(ReviewDocument document)
     {

@@ -26,6 +26,9 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open issue with its shortcut")]
     [DataRow("check out open issue with an existing branch")]
     [DataRow("check out open PR at a taken path")]
+    [DataRow("check out open PR at a path taken during fetch")]
+    [DataRow("check out open PR without a repository listing")]
+    [DataRow("check out open PR while its checkout changes")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -36,12 +39,15 @@ public sealed partial class DocumentSurfaceTests
         var directCheckout = scenario.StartsWith("check out open ", StringComparison.Ordinal);
         var existingBranch = scenario.EndsWith("existing branch", StringComparison.Ordinal);
         var takenPath = scenario.EndsWith("taken path", StringComparison.Ordinal);
+        var lateCollision = scenario.EndsWith("taken during fetch", StringComparison.Ordinal);
+        var missingListing = scenario.EndsWith("without a repository listing", StringComparison.Ordinal);
+        var changedAssignment = scenario.EndsWith("checkout changes", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
-        if (addsOpenPr || changesCheckout)
+        if (addsOpenPr || changesCheckout || changedAssignment)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" || scenario.StartsWith("check out open issue", StringComparison.Ordinal)
             ? WorkspaceItem.ForIssue(repository.Id, 7)
@@ -75,13 +81,19 @@ public sealed partial class DocumentSurfaceTests
         var reopenedOnWorktree = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewLoads = 0;
         var diffLoads = 0;
-        var failListing = 0;
+        var failListing = missingListing ? 1 : 0;
         TaskCompletionSource? holdReviews = null;
+        var fetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["fetch", "--", "origin", "+refs/pull/42/head:refs/agent-review/pull/42"])
+                when lateCollision || changedAssignment => HoldFetch(),
+            ("git", ["fetch", "--", not "origin", "+refs/pull/42/head:refs/agent-review/pull/42"]) =>
+                Task.FromException<string>(new CommandException("Missing the repository's fetch remote.")),
             ("git", ["fetch", ..]) => Task.FromResult(""),
             ("git", ["worktree", "add", "--detach", "--", var destination, "refs/agent-review/pull/42"])
                 when destination == created && item.Kind == WorkspaceItemKind.PullRequest =>
@@ -123,7 +135,8 @@ public sealed partial class DocumentSurfaceTests
         {
             var status = window.FindControl<TextBlock>("Status")!;
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => status.Text?.Contains("1 open pull requests", StringComparison.Ordinal) == true);
+            await WaitFor(() => status.Text?.Contains(missingListing ? "GitHub is unavailable" : "1 open pull requests",
+                StringComparison.Ordinal) == true);
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
@@ -153,7 +166,38 @@ public sealed partial class DocumentSurfaceTests
                 else
                     checkout.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
 
-                if (existingBranch || takenPath)
+                if (lateCollision || changedAssignment)
+                {
+                    try
+                    {
+                        await fetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        if (lateCollision)
+                            Directory.CreateDirectory(created);
+                        else
+                        {
+                            ChooseCheckout(remembered);
+                            await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+                            ChooseCheckout(null);
+                            await WaitFor(() => status.Text == "Item checkout assignment cleared.");
+                        }
+                    }
+                    finally
+                    {
+                        resumeFetch.TrySetResult();
+                    }
+                }
+
+                if (changedAssignment)
+                {
+                    await WaitFor(() =>
+                    {
+                        // A second attempt can report a path collision only once the old attempt has finished
+                        // and the item is still unassigned.
+                        KeyInput.Send(tabs, ",c");
+                        return status.Text?.Contains("The worktree destination already exists", StringComparison.Ordinal) == true;
+                    });
+                }
+                else if (existingBranch || takenPath || lateCollision)
                 {
                     var reason = existingBranch ? "a branch named 'issue-7' already exists" : "The worktree destination already exists";
                     await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
@@ -171,8 +215,16 @@ public sealed partial class DocumentSurfaceTests
                 using var reader = new WorkspaceCatalogStore(path);
                 var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
                 Assert.AreEqual(item.Id, saved.Id);
-                Assert.AreEqual(existingBranch || takenPath ? null : created, saved.Checkout);
+                Assert.AreEqual(existingBranch || takenPath || lateCollision || changedAssignment ? null : created, saved.Checkout);
                 return true;
+
+                void ChooseCheckout(string? directory)
+                {
+                    var choices = window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
+                        .Single(entry => Equals(entry.Header, "Item checkout")).Items.OfType<MenuItem>();
+                    choices.Single(choice => directory is null ? Equals(choice.Header, "Find PR checkout automatically")
+                        : Equals(ToolTip.GetTip(choice), directory)).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                }
             }
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
             if (scenario != "legacy PR" && !addsOpenPr && !changesCheckout)
@@ -359,6 +411,13 @@ public sealed partial class DocumentSurfaceTests
         {
             signal.TrySetResult(directory);
             return Task.FromResult(result);
+        }
+
+        async Task<string> HoldFetch()
+        {
+            fetchStarted.TrySetResult();
+            await resumeFetch.Task.WaitAsync(TestContext.CancellationToken);
+            return "";
         }
 
         Task<string> CountDiff(string directory)

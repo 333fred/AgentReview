@@ -112,30 +112,29 @@ public sealed partial class ReviewWindow
     }
 
     private async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
-        string path, CancellationToken token, Guid? unassignedItemId = null)
+        string path, CancellationToken token, WorkspaceItem? unassignedItem = null)
     {
         if (target.Item is not { Number: { } number, RepositoryId: { } id,
             Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue })
             throw new ArgumentException("Only a pull request or issue can start a worktree.", nameof(target));
-        if (Path.Exists(path))
-            throw new IOException($"The worktree destination already exists: {path}");
-
         WorkspaceRecord CurrentWorkspace() => _catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
             ?? throw new InvalidOperationException("The workspace was removed.");
 
         WorkspaceItem? CurrentItem(WorkspaceRecord workspace)
         {
             var item = workspace.Items.FirstOrDefault(entry => WorkspaceCatalog.SameTarget(entry, target.Item));
-            if (unassignedItemId is { } expected && (item?.Id != expected || item.Checkout is not null))
+            // Assignment replaces the catalog item even if it is later cleared back to the same value.
+            if (unassignedItem is not null && !ReferenceEquals(item, unassignedItem))
                 throw new InvalidOperationException("The item was removed or its checkout changed.");
             return item;
         }
 
-        if (unassignedItemId is not null)
+        if (unassignedItem is not null)
             CurrentItem(CurrentWorkspace());
         var isPr = target.Item.Kind == WorkspaceItemKind.PullRequest;
         await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
         string? linkWarning = null;
+        string? failure = null;
         if (!await RunSettingsChangeAsync(async () =>
         {
             var existing = CurrentItem(CurrentWorkspace());
@@ -154,8 +153,9 @@ public sealed partial class ReviewWindow
 
             await Task.Run(() => _store.Save(catalog));
             SetWorkspaceLists(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        }, wait: unassignedItemId is not null, cancellationToken: token))
-            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {SettingsStatus.Text}");
+        }, wait: unassignedItem is not null, cancellationToken: token,
+            reportError: unassignedItem is null ? null : error => failure = error.Message))
+            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {failure ?? SettingsStatus.Text}");
 
         if (isPr)
             QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));

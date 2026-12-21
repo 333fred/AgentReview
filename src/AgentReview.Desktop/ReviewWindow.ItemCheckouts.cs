@@ -59,15 +59,15 @@ public sealed partial class ReviewWindow
             ShownWorkspaceRecord is not { } workspace || UnassignedWorktreeItem(target) is not { } item)
             return false;
 
-        _ = CheckoutWorkspaceItemAsync(workspace.Id, item.Id, target);
+        _ = CheckoutWorkspaceItemAsync(workspace.Id, item, target);
         return true;
     }
 
     private bool _creatingItemWorktree;
 
-    private async Task CheckoutWorkspaceItemAsync(Guid workspaceId, Guid itemId, ItemTarget target)
+    private async Task CheckoutWorkspaceItemAsync(Guid workspaceId, WorkspaceItem item, ItemTarget target)
     {
-        if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || UnassignedWorktreeItem(target)?.Id != itemId)
+        if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || !ReferenceEquals(UnassignedWorktreeItem(target), item))
             return;
 
         var navigation = _navigation;
@@ -88,7 +88,7 @@ public sealed partial class ReviewWindow
         try
         {
             var repository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
-            if (repository?.Slug is not { } slug || ReviewFor(slug) is not { HasCheckout: true, Remote.Length: > 0 } source)
+            if (repository?.Slug is not { } slug || ReviewFor(slug) is not { HasCheckout: true } source)
             {
                 Report("Couldn't check out item: Register an existing Git checkout for this repository first.");
                 return;
@@ -96,7 +96,7 @@ public sealed partial class ReviewWindow
 
             var path = await PickWorkspaceItemWorktreePathAsync(this, target);
             if (path is not null)
-                Report(await CreateWorkspaceItemWorktreeAsync(workspaceId, target, source, path, lifetime.Token, itemId));
+                Report(await CreateWorkspaceItemWorktreeAsync(workspaceId, target, source, path, lifetime.Token, item));
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -231,7 +231,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>Whether the pane in front settled and still shows its own status, so nothing newer has replaced it.</summary>
     private bool FrontPaneShowsItsOwnStatus() => DocumentShown
-        ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
+        ? _shownReview is { } document && ShowsDiffStatus(document)
         : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
 
     private Task ReloadChangedItemCheckoutAsync() => ReloadChangedItemCheckouts().Reload;

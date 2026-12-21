@@ -379,7 +379,7 @@ public sealed partial class ReviewWindow
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
         if (ShownWorkspaceRecord is { } workspace && UnassignedWorktreeItem(target) is { } unassigned)
-            menu.Add(Action("Check out", () => CheckoutWorkspaceItemAsync(workspace.Id, unassigned.Id, target)));
+            menu.Add(Action("Check out", () => CheckoutWorkspaceItemAsync(workspace.Id, unassigned, target)));
         if (ItemCheckoutChoices(target) is { Length: > 0 } choices)
         {
             var checkout = new MenuItem { Header = "Item checkout" };
