@@ -354,9 +354,6 @@ public sealed partial class ReviewWindow : Window
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request)
     {
-        var repositoryId = RepositoryIdFor(workspace.Repository);
-        var pinKey = (repositoryId.GetValueOrDefault(), WorkspaceItemKind.PullRequest, request.Number);
-        var pinned = repositoryId.HasValue ? _pinnedDetails.GetValueOrDefault(pinKey) as PullRequest : null;
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         UpdateHeaderControls();
@@ -374,7 +371,7 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
-            RecordVisitHead(document, workspace, repositoryId, pinned);
+            RecordVisitHead(document, workspace.Repository);
             _ = LoadReviewStateAsync(document);
             if (DocumentShown)
             {

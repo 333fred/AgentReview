@@ -2051,9 +2051,10 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task CachedPullRequestsMarkNewPushesUntilVisited(bool refreshCompletesAfterVisit) => s_session.Dispatch<bool>(async () =>
+    [DataRow("offline")]
+    [DataRow("late refresh")]
+    [DataRow("late visit")]
+    public Task CachedPullRequestsMarkNewPushesUntilVisited(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/docs";
         var oldHead = new string('a', 40);
@@ -2078,13 +2079,16 @@ public sealed partial class DocumentSurfaceTests
 
         var refreshWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var issues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var visitWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var visit = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
-            ("gh", ["pr", "list", ..]) when refreshCompletesAfterVisit =>
+            ("gh", ["pr", "list", ..]) when scenario != "offline" =>
                 Task.FromResult($$"""[{"number":42,"title":"Refreshed title","headRefOid":"{{newHead}}"}]"""),
-            ("gh", ["issue", "list", ..]) when refreshCompletesAfterVisit => HoldIssues(token),
+            ("gh", ["issue", "list", ..]) when scenario != "offline" => Hold(refreshWaiting, issues, token),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
-                Task.FromResult($$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}"""),
+                scenario == "late visit" ? Hold(visitWaiting, visit, token) : Task.FromResult(details),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException("offline")),
         });
@@ -2121,21 +2125,26 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(Listing(44).Detail.StartsWith("New pushes", StringComparison.Ordinal), "An unvisited PR has no visit to compare.");
             KeyInput.Send(palette.Query, "<Esc>");
 
-            if (refreshCompletesAfterVisit)
+            if (scenario != "offline")
                 await refreshWaiting.Task.WaitAsync(TestContext.CancellationToken);
 
             sidebar.SelectedIndex = 0;
             KeyInput.Send(sidebar, "<CR>");
+            if (scenario == "late visit")
+            {
+                await visitWaiting.Task.WaitAsync(TestContext.CancellationToken);
+                await ReleaseRefreshAsync();
+                visit.SetResult(details);
+            }
+
             await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
                 && sidebar.ContainerFromIndex(0) is not null);
             Assert.IsFalse(VisibleMark(), "Visiting clears the mark even when the cached listing is behind the visit.");
 
-            if (refreshCompletesAfterVisit)
+            if (scenario == "late refresh")
             {
                 // The PR list has already returned, but the issues list holds the combined refresh open.
-                issues.SetResult("[]");
-                await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
-                    && sidebar.ContainerFromIndex(0) is not null);
+                await ReleaseRefreshAsync();
                 Assert.IsFalse(VisibleMark(), "A late refresh must not restore the superseded mark.");
             }
 
@@ -2152,10 +2161,17 @@ public sealed partial class DocumentSurfaceTests
             "Restarting offline must not restore the superseded mark.");
         return true;
 
-        Task<string> HoldIssues(CancellationToken token)
+        async Task ReleaseRefreshAsync()
         {
-            refreshWaiting.SetResult();
-            return issues.Task.WaitAsync(token);
+            issues.SetResult("[]");
+            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
+                && sidebar.ContainerFromIndex(0) is not null);
+        }
+
+        static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
+        {
+            waiting.SetResult();
+            return response.Task.WaitAsync(token);
         }
 
         bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()

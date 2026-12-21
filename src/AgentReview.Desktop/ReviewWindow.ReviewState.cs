@@ -166,49 +166,49 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void RecordVisitHead(ReviewDocument document, ReviewWorkspace listing, Guid? repository, PullRequest? pinned)
+    private void RecordVisitHead(ReviewDocument document, string repository)
     {
-        var identity = (listing.Repository.ToLowerInvariant(), document.Request.Number);
+        var identity = (repository.ToLowerInvariant(), document.Request.Number);
         _seenHeads[identity] = document.Details.Head;
         _visitObservations[identity] = document.Details.HeadObservation;
-        ReconcileVisitedHead(listing, repository, pinned, identity.Number);
+        ReconcileVisitedHead(repository, identity.Number);
         DisplayItemTabs();
     }
 
-    private void ReconcileVisitedHead(ReviewWorkspace listing, Guid? repository, PullRequest? pinned, int number)
+    private void ReconcileVisitedHead(string repository, int number)
     {
-        // A refresh may have finished while the review loaded. Only replace the listing that was open at the start.
-        var listed = FindRequest(listing);
-        if (listed?.HeadCommit is { Length: > 0 } previous
-            && WithVisitedHead(listed) is { } updated && updated.HeadCommit != previous)
+        var repositoryId = RepositoryIdFor(repository);
+        if (_workspace is { } primary && string.Equals(primary.Repository, repository, StringComparison.OrdinalIgnoreCase))
         {
-            if (_workspace is { } primary && ReferenceEquals(FindRequest(primary), listed))
-            {
-                _workspace = UpdateListing(primary, _activeWorkspace?.Directory, previous, updated);
-            }
-            else if (repository is { } id && _otherReviews.TryGetValue(id, out var other)
-                && ReferenceEquals(FindRequest(other), listed))
-            {
-                _otherReviews[id] = UpdateListing(other, _catalog.FindRepository(id)?.LocalPath, previous, updated);
-            }
+            _workspace = UpdateListing(primary, _activeWorkspace?.Directory);
         }
-        else if (listed is null && repository is { } id && pinned?.HeadCommit is { Length: > 0 } pinnedHead
-            && WithVisitedHead(pinned) is { } updatedPin && updatedPin.HeadCommit != pinnedHead)
+        else if (repositoryId is { } id && _otherReviews.TryGetValue(id, out var other))
         {
-            var pinKey = (id, WorkspaceItemKind.PullRequest, number);
-            if (ReferenceEquals(pinned, _pinnedDetails.GetValueOrDefault(pinKey)))
+            _otherReviews[id] = UpdateListing(other, _catalog.FindRepository(id)?.LocalPath);
+        }
+
+        if (repositoryId is { } pinnedRepository)
+        {
+            var pinKey = (pinnedRepository, WorkspaceItemKind.PullRequest, number);
+            if (_pinnedDetails.GetValueOrDefault(pinKey) is PullRequest { HeadCommit.Length: > 0 } pinned
+                && WithVisitedHead(pinned) is { } updated && updated.HeadCommit != pinned.HeadCommit)
             {
-                _pinnedDetails[pinKey] = updatedPin;
-                QueueBackgroundWrite(() => _metadataCache.SaveDetails(listing.Repository, [updatedPin], []),
+                _pinnedDetails[pinKey] = updated;
+                QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, [updated], []),
                     "Couldn't update the metadata cache");
             }
         }
 
-        PullRequest? FindRequest(ReviewWorkspace source) => source.PullRequests.FirstOrDefault(pr => pr.Number == number);
-
-        ReviewWorkspace UpdateListing(ReviewWorkspace source, string? checkout, string priorHead, PullRequest current)
+        ReviewWorkspace UpdateListing(ReviewWorkspace source, string? checkout)
         {
-            QueueBackgroundWrite(() => _metadataCache.UpdateListedHead(checkout, source.Repository, number, priorHead, current.HeadCommit!),
+            if (source.PullRequests.FirstOrDefault(pr => pr.Number == number) is not { HeadCommit: { Length: > 0 } prior } listed)
+                return source;
+
+            var current = WithVisitedHead(listed);
+            if (current.HeadCommit is not { } head || head == prior)
+                return source;
+
+            QueueBackgroundWrite(() => _metadataCache.UpdateListedHead(checkout, source.Repository, number, prior, head),
                 "Couldn't update the metadata cache");
             return source with { PullRequests = source.PullRequests.Select(pr => pr.Number == number ? current : pr).ToArray() };
         }

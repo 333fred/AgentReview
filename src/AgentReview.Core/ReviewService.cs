@@ -177,7 +177,7 @@ public sealed partial class ReviewService(RunCommand run)
         var observation = Interlocked.Increment(ref s_headObservation);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => pr.ToPullRequest(repository) with { HeadObservation = observation }).ToArray();
+        return requests.Select(pr => pr.ToPullRequest(repository, observation)).ToArray();
     }
 
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
@@ -203,7 +203,7 @@ public sealed partial class ReviewService(RunCommand run)
         var observation = Interlocked.Increment(ref s_headObservation);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return pr.ToPullRequest(repository) with { HeadObservation = observation };
+        return pr.ToPullRequest(repository, observation);
     }
 
     /// <summary>The Markdown description of a pull request or issue, for previews that don't need the conversation.</summary>
@@ -727,12 +727,13 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null,
     [property: JsonPropertyName("headRefOid")] string? HeadRefOid = null)
 {
-    public PullRequest ToPullRequest(string repository) =>
+    public PullRequest ToPullRequest(string repository, long observation) =>
         new(Number, Title, Author?.Login ?? "[deleted]", IsDraft, State)
         {
             Repository = repository,
             HeadBranch = HeadRefName,
             HeadCommit = HeadRefOid,
+            HeadObservation = string.IsNullOrEmpty(HeadRefOid) ? 0 : observation,
             HeadOwner = IsCrossRepository ? HeadRepositoryOwner?.Login ?? "" : null,
         };
 }
