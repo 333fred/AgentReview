@@ -533,6 +533,7 @@ public sealed partial class ReviewWindow
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
         var reload = reloadCheckouts ? ReloadChangedItemCheckoutAsync() : Task.CompletedTask;
         var navigation = _navigation;
+        var statusAtReload = Status.Text;
         if (reloadCheckouts)
         {
             InvalidateCheckoutSearch();
@@ -544,7 +545,7 @@ public sealed partial class ReviewWindow
         }
         else
         {
-            ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, message, version, workspaceId, switching);
+            ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, statusAtReload, message, version, workspaceId, switching);
         }
 
         return message;
@@ -570,13 +571,16 @@ public sealed partial class ReviewWindow
     /// reload's progress doesn't replace it. A failed reload, another item opened since, or anything else the status
     /// bar shows instead of the reloaded pane's own settled status is newer news and stays.
     /// </summary>
-    private async Task ShowAfterReloadAsync(Task reload, int navigation, string message, int version, Guid workspaceId,
-        Task? switching)
+    private async Task ShowAfterReloadAsync(Task reload, int navigation, string? statusAtReload, string message, int version,
+        Guid workspaceId, Task? switching)
     {
         await reload;
+        // A pane the reload didn't bring to the front keeps its status, so only a change to it since is newer news.
         var settled = DocumentShown
             ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
-            : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
+            : _showingIssue
+                ? _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue
+                : Status.Text == statusAtReload;
         if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && settled)
         {
             ShowItemChange(message, version, workspaceId, switching);

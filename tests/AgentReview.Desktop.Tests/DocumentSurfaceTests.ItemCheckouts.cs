@@ -14,6 +14,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("legacy PR")]
     [DataRow("add open PR")]
     [DataRow("add open PR, reload fails")]
+    [DataRow("add open PR behind a chat")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
@@ -33,6 +34,14 @@ public sealed partial class DocumentSurfaceTests
         var created = Path.Combine(root, item.Kind == WorkspaceItemKind.PullRequest ? "pr-42" : "issue-7");
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" || addsOpenPr ? [] : new[] { item }]);
+        var sessionState = Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName;
+        if (scenario == "add open PR behind a chat")
+        {
+            Directory.CreateDirectory(Path.Combine(sessionState, "chat"));
+            File.WriteAllText(Path.Combine(sessionState, "chat", "workspace.yaml"),
+                $"id: chat\ncwd: {primary}\nbranch: main\nrepository: org/main\nname: Side chat\n");
+            workspace = workspace with { Items = [.. workspace.Items, WorkspaceItem.ForSession("chat", repository.Id)] };
+        }
         using (var seed = new WorkspaceCatalogStore(path))
         {
             seed.Load();
@@ -79,7 +88,8 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path))
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path),
+            sessions: new SessionCatalog(sessionState, _ => false))
         {
             PickWorkspaceItemFolder = (_, _) => Task.FromResult<string?>(root),
         };
@@ -148,6 +158,13 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (addsOpenPr)
             {
+                if (scenario == "add open PR behind a chat")
+                {
+                    tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
+                    KeyInput.Send(tabs, "<CR>");
+                    await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
+                }
+
                 var loads = Volatile.Read(ref reviewLoads);
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref holdReviews, hold);
@@ -164,6 +181,8 @@ public sealed partial class DocumentSurfaceTests
 
                 hold.SetResult();
                 await window.ItemChangeMessage;
+                if (scenario == "add open PR behind a chat")
+                    StringAssert.StartsWith(status.Text, "Added", "A reload behind the chat leaves its status to the change's message.");
                 using var reader = new WorkspaceCatalogStore(path);
                 Assert.AreEqual(remembered, reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
             }
