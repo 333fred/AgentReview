@@ -22,6 +22,9 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     // Orders head responses by when their requests started, so a slow response can't supersede a later visit.
     internal long HeadObservation { get; init; }
 
+    // A cached head's observation is when the cache was read, after the writes queued before it.
+    internal bool HeadIsCached { get; init; }
+
     public bool HasNewPushes { get; init; }
 
     public string? PushNotice => HasNewPushes ? "New pushes" : null;
@@ -106,6 +109,8 @@ public sealed partial class ReviewService(RunCommand run)
 {
     private static long s_headObservation;
 
+    internal static long NextHeadObservation() => Interlocked.Increment(ref s_headObservation);
+
     /// <summary>The runner the service's commands go through, for helpers that should share it.</summary>
     internal RunCommand Run => run;
 
@@ -171,7 +176,7 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
-        var observation = Interlocked.Increment(ref s_headObservation);
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
@@ -196,7 +201,7 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<PullRequest> LoadPullRequestAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
-        var observation = Interlocked.Increment(ref s_headObservation);
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
                 "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
@@ -387,7 +392,7 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<PullRequestDetails> LoadPullRequestDetailsAsync(
         ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
-        var observation = Interlocked.Increment(ref s_headObservation);
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
                 "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],

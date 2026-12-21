@@ -232,6 +232,38 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
     }
 
+    /// <summary>Records a visited pull request's head in every cached listing and detail of its repository.</summary>
+    public void SetVisitedHead(string repository, int number, string head)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!(_database.IsOpen || File.Exists(FilePath)) || !EnsureSchema(create: false))
+                return;
+
+            _database.Exec("BEGIN IMMEDIATE");
+            try
+            {
+                _database.Run("""
+                    UPDATE items SET head_commit = ?1
+                    WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
+                      AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                    """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
+                _database.Run("""
+                    UPDATE details SET head_commit = ?1
+                    WHERE repository = ?2 AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                    """, head, repository.ToLowerInvariant(), (int)WorkspaceItemKind.PullRequest, number);
+                _database.Exec("COMMIT");
+            }
+            catch
+            {
+                _hasSchema = false;
+                _database.Rollback();
+                throw;
+            }
+        }
+    }
+
     /// <summary>Replaces the cached details of individual pull requests and issues of a repository.</summary>
     public void SaveDetails(string repository, IEnumerable<PullRequest> requests, IEnumerable<Issue> issues)
     {

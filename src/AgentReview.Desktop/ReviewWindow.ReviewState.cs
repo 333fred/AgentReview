@@ -14,7 +14,7 @@ public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
     private Dictionary<(string Repository, int Number), string> _seenHeads = [];
-    private readonly Dictionary<(string Repository, int Number), long> _visitObservations = [];
+    private readonly Dictionary<(string Repository, int Number), (long Requested, long Recorded)> _visitObservations = [];
     private Task _backgroundWrites = Task.CompletedTask;
 
     private async Task LoadSeenHeadsAsync()
@@ -46,8 +46,10 @@ public sealed partial class ReviewWindow
         if (request.Repository is { } repository)
         {
             var identity = (repository.ToLowerInvariant(), request.Number);
-            if (_visitObservations.TryGetValue(identity, out var observation) && observation > request.HeadObservation)
-                return request with { HeadCommit = _seenHeads[identity], HeadObservation = observation };
+            // A cached head is older than the visit only if the cache was read before the visit's head was queued for it.
+            if (_visitObservations.TryGetValue(identity, out var visit)
+                && (request.HeadIsCached ? visit.Recorded : visit.Requested) > request.HeadObservation)
+                return request with { HeadCommit = _seenHeads[identity], HeadObservation = visit.Requested, HeadIsCached = false };
         }
 
         return request;
@@ -172,13 +174,20 @@ public sealed partial class ReviewWindow
     private void RecordVisitHead(ReviewDocument document, string repository)
     {
         var identity = (repository.ToLowerInvariant(), document.Request.Number);
-        _seenHeads[identity] = document.Details.Head;
-        _visitObservations[identity] = document.Details.HeadObservation;
-        ReconcileVisitedHead(repository, identity.Number);
+        var head = document.Details.Head;
+        _seenHeads[identity] = head;
+        _visitObservations[identity] = (document.Details.HeadObservation, ReviewService.NextHeadObservation());
+        QueueBackgroundWrite(() => _metadataCache.SetVisitedHead(repository, identity.Number, head),
+            "Couldn't update the metadata cache");
+        ReconcileVisitedHead(repository, identity.Number, head);
         DisplayItemTabs();
     }
 
-    private void ReconcileVisitedHead(string repository, int number)
+    /// <summary>
+    /// Applies the visit to loaded items, and writes back any loaded head newer than the visit, since the visit's own
+    /// cache write replaced it.
+    /// </summary>
+    private void ReconcileVisitedHead(string repository, int number, string visited)
     {
         var repositoryId = RepositoryIdFor(repository);
         if (_workspace is { } primary && string.Equals(primary.Repository, repository, StringComparison.OrdinalIgnoreCase))
@@ -193,27 +202,27 @@ public sealed partial class ReviewWindow
         if (repositoryId is { } pinnedRepository)
         {
             var pinKey = (pinnedRepository, WorkspaceItemKind.PullRequest, number);
-            if (_pinnedDetails.GetValueOrDefault(pinKey) is PullRequest { HeadCommit.Length: > 0 } pinned
-                && WithVisitedHead(pinned) is { } updated && updated.HeadCommit != pinned.HeadCommit)
+            if (_pinnedDetails.GetValueOrDefault(pinKey) is PullRequest { HeadCommit.Length: > 0 } pinned)
             {
+                var updated = WithVisitedHead(pinned);
                 _pinnedDetails[pinKey] = updated;
-                QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, [updated], []),
-                    "Couldn't update the metadata cache");
+                if (updated.HeadCommit != visited)
+                    QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, [updated], []),
+                        "Couldn't update the metadata cache");
             }
         }
 
         ReviewWorkspace UpdateListing(ReviewWorkspace source, string? checkout)
         {
-            if (source.PullRequests.FirstOrDefault(pr => pr.Number == number) is not { HeadCommit: { Length: > 0 } prior } listed)
+            if (source.PullRequests.FirstOrDefault(pr => pr.Number == number) is not { HeadCommit.Length: > 0 } listed)
                 return source;
 
             var current = WithVisitedHead(listed);
-            if (current.HeadCommit is not { } head || head == prior)
-                return source;
-
-            QueueBackgroundWrite(() => _metadataCache.UpdateListedHead(checkout, source.Repository, number, prior, head),
-                "Couldn't update the metadata cache");
-            return source with { PullRequests = source.PullRequests.Select(pr => pr.Number == number ? current : pr).ToArray() };
+            if (current.HeadCommit is { } head && head != visited)
+                QueueBackgroundWrite(() => _metadataCache.UpdateListedHead(checkout, source.Repository, number, visited, head),
+                    "Couldn't update the metadata cache");
+            return ReferenceEquals(current, listed) ? source
+                : source with { PullRequests = source.PullRequests.Select(pr => pr.Number == number ? current : pr).ToArray() };
         }
     }
 

@@ -2202,6 +2202,102 @@ public sealed partial class DocumentSurfaceTests
             .OfType<Palette.GoToItem>().Single(item => item.Target is PullRequest pr && pr.Number == number);
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task CachedListingsKeepNewerPushesAfterAVisit() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/docs";
+        var oldHead = new string('a', 40);
+        var visitHead = new string('c', 40);
+        var newHead = new string('d', 40);
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var statePath = Path.ChangeExtension(database, ".review-state.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+                [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        using (var state = new ReviewStateStore(statePath))
+            state.SetSeenHead(repository, 42, oldHead);
+
+        var listHead = oldHead;
+        var listsOnline = true;
+        var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) when listsOnline =>
+                Task.FromResult($$"""[{"number":42,"title":"Revise the guide","headRefOid":"{{listHead}}"}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromResult(details),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException("offline")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var sidebar = window.FindControl<ListBox>("ItemTabs")!;
+        var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+        window.Show();
+        try
+        {
+            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == oldHead
+                && sidebar.ContainerFromIndex(0) is not null);
+            Assert.IsFalse(VisibleMark());
+
+            sidebar.SelectedIndex = 0;
+            KeyInput.Send(sidebar, "<CR>");
+            using (var persisted = new ReviewStateStore(statePath))
+                await WaitFor(() => persisted.Load(repository, 42).SeenHead == visitHead);
+
+            listHead = newHead;
+            await RefreshAsync(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == newHead);
+            Assert.IsTrue(VisibleMark(), "A push after the visit is marked.");
+
+            listsOnline = false;
+            rail.SelectedIndex = 1;
+            await WaitFor(() => !sidebar.Items.OfType<PullRequest>().Any());
+            rail.SelectedIndex = 0;
+            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is not null && sidebar.ContainerFromIndex(0) is not null);
+            Assert.AreEqual(newHead, sidebar.Items.OfType<PullRequest>().Single().HeadCommit);
+            Assert.IsTrue(VisibleMark(), "Reloading the cached listing keeps the push made after the visit.");
+
+            // Only the issues refresh succeeds, so the cached pull requests are saved again.
+            DateTimeOffset Fetched()
+            {
+                using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+                return cache.Load(null, repository)!.FetchedAt;
+            }
+
+            var before = Fetched();
+            await Task.Delay(5);
+            await RefreshAsync(() => Fetched() > before);
+            Assert.IsTrue(VisibleMark());
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+        Assert.AreEqual(newHead, cache.Load(null, repository)!.Workspace.PullRequests.Single().HeadCommit,
+            "A later refresh must not save the visit's older head over the newer one.");
+        return true;
+
+        async Task RefreshAsync(Func<bool> done)
+        {
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => done() && sidebar.ContainerFromIndex(0) is not null);
+        }
+
+        bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()
+            .Any(text => text.IsVisible && text.Text == "New pushes") == true;
+    }, TestContext.CancellationToken);
+
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
     {
         button.IsChecked = button.IsChecked != true;
