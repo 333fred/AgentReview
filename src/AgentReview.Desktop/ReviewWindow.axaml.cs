@@ -113,6 +113,7 @@ public sealed partial class ReviewWindow : Window
             // The workspace's other repositories may have changed.
             RefreshShownItems();
             await ReloadChangedItemCheckoutAsync();
+            InvalidateCheckoutSearch();
             return;
         }
 
@@ -342,30 +343,40 @@ public sealed partial class ReviewWindow : Window
 
     private void UpdateReviewStatus()
     {
+        var notices = RepositoryCheckoutNotices();
         if (_workspace is { } workspace)
         {
             var reviews = _otherReviews.Values.Prepend(workspace).ToArray();
             Status.Text = WithCheckoutNotice($"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
                 + $"{reviews.Sum(review => review.Issues.Count)} open issues"
-                + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : ""), RepositoryCheckoutNotice(_activeWorkspace?.Repository));
+                + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : ""), notices);
         }
+        else if (notices is not null)
+            Status.Text = notices;
     }
 
     private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
-    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request)
+    private sealed record OpeningReview(PullRequest Request, ItemCheckout? Checkout);
+    private OpeningReview? _openingReview;
+
+    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true)
     {
         var checkout = ResolveItemCheckout(request);
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
+        var opening = _openingReview = new(request, checkout);
         UpdateHeaderControls();
         SetDocumentTitle(title);
         DiffHint.Text = "Loading pull request...";
         DiffHint.IsVisible = true;
         Diff.SetBlocks([]);
-        ShowDocument(chat: false);
-        SelectItemTab(request);
-        Diff.Focus();
+        if (activate)
+        {
+            ShowDocument(chat: false);
+            SelectItemTab(request);
+            Diff.Focus();
+        }
         await LoadAsync($"Loading pull request #{request.Number}...", async token =>
         {
             var source = checkout switch
@@ -384,7 +395,7 @@ public sealed partial class ReviewWindow : Window
             DisplayPullRequest(document);
             RecordVisitHead(document, document.Workspace!.Repository);
             _ = LoadReviewStateAsync(document);
-            if (DocumentShown)
+            if (activate && DocumentShown)
             {
                 FocusList(ReviewFiles);
             }
@@ -401,6 +412,8 @@ public sealed partial class ReviewWindow : Window
             }
         }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
             LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice);
+        if (ReferenceEquals(_openingReview, opening))
+            _openingReview = null;
     }
 
     private async Task LoadReviewFilesAsync(
@@ -607,6 +620,7 @@ public sealed partial class ReviewWindow : Window
 
     private void ClearPullRequest()
     {
+        _openingReview = null;
         _viewerReviewLoad?.Cancel();
         CancelFileLoad();
         _shownReview?.AllFilesLoad?.Cancel();
@@ -636,6 +650,7 @@ public sealed partial class ReviewWindow : Window
         DisplayReviewPage(document);
         UpdateItemMenuButton();
         ReconcileMonitors();
+        InvalidateCheckoutSearch();
     }
 
     private void ReviewFileSearchChanged(object? sender, TextChangedEventArgs args) => UpdateReviewFiles();

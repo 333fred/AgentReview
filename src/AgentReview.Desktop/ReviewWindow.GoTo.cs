@@ -84,11 +84,21 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    /// <summary>Checkouts whose files and symbols the palette searches: the workspace's repositories with a local path.</summary>
+    /// <summary>Searches the current item's checkout as well as the workspace's repository checkouts.</summary>
     private List<(string Root, string Label, string? Repository)> GoToRoots()
     {
         var roots = new List<(string, string, string?)>();
         var seen = new HashSet<string>(WorkspaceStore.PathComparer);
+        var itemDirectory = _showingIssue ? _shownIssueCheckout?.Directory : DocumentShown
+            ? _shownReview?.ItemCheckout?.Directory ?? _shownCheckoutFile?.Root : null;
+        if (itemDirectory is { } selected && _catalog.FindRepositoryByPath(selected) is { } selectedRepository)
+        {
+            var label = selectedRepository.Name ?? Path.GetFileName(selected);
+            var repositoryDirectory = OtherRepositoryDirectory(selectedRepository);
+            if (!WorkspaceStore.PathComparer.Equals(selected, repositoryDirectory) && seen.Add(selected))
+                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.Slug));
+        }
+
         foreach (var repository in (RepositoryRecord?[])[_activeWorkspace?.Repository, .. OtherRepositories()])
         {
             if (repository is not null && OtherRepositoryDirectory(repository) is { } root && seen.Add(root))

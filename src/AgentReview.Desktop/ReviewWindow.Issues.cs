@@ -21,7 +21,7 @@ public sealed partial class ReviewWindow
 
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh)
+    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true)
     {
         if (issue.Repository is not { } repository)
             return;
@@ -32,16 +32,21 @@ public sealed partial class ReviewWindow
         {
             // Opening an issue supersedes slower opens started before it, without cancelling the pull request's load.
             _navigation++;
-            _showingChat = false;
-            _showingIssue = true;
+            if (activate)
+            {
+                _showingChat = false;
+                _showingIssue = true;
+            }
             _shownIssue = issue;
             _shownIssueCheckout = checkout;
             IssueTitle.Text = $"#{issue.Number} {issue.Title}";
             IssueContent.Children.Clear();
             IssueContent.Children.Add(IssueText("Loading issue..."));
             IssuePane.Offset = default;
-            UpdateDocumentPane();
-            SelectItemTab(issue);
+            UpdateDocumentPane(activate);
+            if (activate)
+                SelectItemTab(issue);
+            InvalidateCheckoutSearch();
         }
 
         List<MarkdownCodeFence> fences = [];

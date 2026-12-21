@@ -28,6 +28,15 @@ public sealed partial class ReviewWindow
     private static string WithCheckoutNotice(string message, string? notice) =>
         notice is null ? message : $"{notice} · {message}";
 
+    private string? RepositoryCheckoutNotices()
+    {
+        var notices = OtherRepositories().Prepend(_activeWorkspace?.Repository).OfType<RepositoryRecord>()
+            .Select(repository => RepositoryCheckoutNotice(repository) is { } notice
+                ? $"{RepositoryTitle(repository)}: {notice}" : null)
+            .OfType<string>().ToArray();
+        return notices.Length == 0 ? null : string.Join(" · ", notices);
+    }
+
     private ItemCheckout? ResolveItemCheckout(object row)
     {
         if (DescribeItem(row) is not { Repository: { } id } target || SavedItem(target.Item) is not { } item
@@ -103,19 +112,40 @@ public sealed partial class ReviewWindow
 
         var navigation = _navigation;
         await SwitchWorkspaceAsync(workspace);
-        _goTo?.Invalidate(GoToSources.Files);
-        _goTo?.Invalidate(GoToSources.Symbols);
         var message = directory is null ? "Item now follows the primary checkout." : $"Item checkout: {OneLine(directory)}";
         SettingsStatus.Text = message;
         if (_activeWorkspace?.Id == workspaceId && (navigation == _navigation || ShownItem is null))
             Status.Text = message;
     }
 
-    private Task ReloadChangedItemCheckoutAsync() => ShownItem switch
+    private async Task ReloadChangedItemCheckoutAsync()
     {
-        PullRequest request when _shownReview is { } review && review.ItemCheckout != ResolveItemCheckout(request) =>
-            OpenItemTabAsync(request),
-        Issue issue when _shownIssueCheckout != ResolveItemCheckout(issue) => OpenIssueAsync(issue),
-        _ => Task.CompletedTask,
-    };
+        var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
+        var reloadReview = review is not null && review.Checkout != ResolveItemCheckout(review.Request);
+        var issue = _shownIssue;
+        var reloadIssue = issue is not null && _shownIssueCheckout != ResolveItemCheckout(issue);
+        var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
+        if (reloadReview && reviewSource is null)
+        {
+            CancelLoad();
+            ClearPullRequest();
+            SetDocumentTitle("Diff");
+            Diff.SetBlocks([]);
+            DiffHint.Text = "Open a workspace item from the sidebar.";
+            DiffHint.IsVisible = true;
+            UpdateHeaderControls();
+            UpdateItemMenuButton();
+            SetLoading(_primaryRefresh is not null || _issueLoad is not null);
+        }
+
+        await Task.WhenAll(
+            reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown) : Task.CompletedTask,
+            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue) : Task.CompletedTask);
+    }
+
+    private void InvalidateCheckoutSearch()
+    {
+        _goTo?.Invalidate(GoToSources.Files);
+        _goTo?.Invalidate(GoToSources.Symbols);
+    }
 }

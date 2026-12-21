@@ -135,7 +135,7 @@ public sealed partial class ReviewWindow
         if (!ShowingDocumentStatus)
         {
             Status.Text = WithCheckoutNotice(age is null ? "Loading pull requests and issues..."
-                : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotice(_activeWorkspace?.Repository));
+                : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotices());
         }
         SetLoading(true);
         try
@@ -161,7 +161,7 @@ public sealed partial class ReviewWindow
                         ? error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message)
                         : "Couldn't refresh pull requests and issues: "
                             + $"{(error is GitHubAuthException ? "GitHub sign-in expired" : OneLine(error.Message))}. "
-                            + $"Showing the lists from {age}.", RepositoryCheckoutNotice(_activeWorkspace?.Repository));
+                            + $"Showing the lists from {age}.", RepositoryCheckoutNotices());
                 }
 
                 if (age is null)

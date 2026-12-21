@@ -126,7 +126,8 @@ public sealed partial class ReviewWindow
         if (!ShowingDocumentStatus)
         {
             if (failure is not null)
-                Status.Text = $"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}";
+                Status.Text = WithCheckoutNotice($"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}",
+                    RepositoryCheckoutNotices());
             else
                 UpdateReviewStatus();
         }
