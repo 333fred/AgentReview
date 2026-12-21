@@ -3307,6 +3307,184 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task HideFinishedItemsFiltersTabsWithoutUnpinningAndPersistsPerWorkspace() => s_session.Dispatch<bool>(async () =>
+    {
+        string[] allTitles = ["Polish the sidebar", "Fix stale workspace titles", "Add keyboard shortcuts",
+            "Improve empty states", "Update release defaults"];
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "finished-pins"));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Feature work", [
+            WorkspaceItem.ForRepository(repository.Id),
+            WorkspaceItem.ForPullRequest(repository.Id, 1),
+            WorkspaceItem.ForIssue(repository.Id, 4),
+            WorkspaceItem.ForPullRequest(repository.Id, 2),
+            WorkspaceItem.ForIssue(repository.Id, 5),
+            WorkspaceItem.ForPullRequest(repository.Id, 3)]);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Release work", [
+            WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 3),
+            WorkspaceItem.ForSession("fixture-chat")]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var refresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var detailRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updatedDetail = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueRefetchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueListing = 0;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false}]
+                """),
+            ("gh", ["issue", "list", ..]) when Volatile.Read(ref issueListing) == 1 => Task.FromResult("""
+                [{"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[]},
+                 {"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[]}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""
+                [{"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[]}]
+                """),
+            ("gh", ["pr", "view", "1", ..]) => Task.FromResult("""
+                {"number":1,"title":"Polish the sidebar","author":{"login":"dev"},"isDraft":false,"state":"MERGED"}
+                """),
+            ("gh", ["issue", "view", "4", ..]) when Volatile.Read(ref issueListing) == 2 => FailIssueRefetch(),
+            ("gh", ["issue", "view", "4", ..]) when Volatile.Read(ref issueListing) == 1 =>
+                Task.FromException<string>(new CommandException("Only the listing is available.")),
+            ("gh", ["issue", "view", "4", ..]) => Task.FromResult("""
+                {"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[],"state":"CLOSED"}
+                """),
+            ("gh", ["pr", "view", "3", ..]) when refresh.Task.IsCompleted => WaitForUpdatedDetail(),
+            ("gh", ["pr", "view", "3", ..]) => Task.FromResult("""
+                {"number":3,"title":"Update release defaults","author":{"login":"dev"},"isDraft":false,"state":"CLOSED"}
+                """),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult("""
+                {"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false,"state":"OPEN","closingIssuesReferences":[]}
+                """),
+            ("gh", ["issue", "view", "5", ..]) => Task.FromResult("""
+                {"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[],"state":"OPEN"}
+                """),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+
+        var window = CreateWindow();
+        window.Show();
+        try
+        {
+            await WaitFor(() => Titles().SequenceEqual(allTitles));
+            Toggle();
+            await WaitFor(() => Count().IsVisible && Count().Text == "3 hidden");
+            CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states" }, Titles());
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedIndex = 1;
+            Assert.IsFalse(Filter().IsChecked);
+            Assert.IsFalse(Count().IsVisible);
+            await WaitFor(() => Titles().SequenceEqual(new[] { "Update release defaults" }));
+
+            Toggle();
+            await WaitFor(() => Count().IsVisible && Count().Text == "1 hidden"
+                && window.FindControl<TextBlock>("ItemTabsHint")!.Text == "No visible items.");
+            Assert.AreEqual(0, Titles().Length);
+
+            Toggle();
+            await WaitFor(() => !Count().IsVisible && Titles().SequenceEqual(new[] { "Update release defaults" }));
+            rail.SelectedIndex = 0;
+            await WaitFor(() => Count().Text == "3 hidden" && Titles().Length == 2);
+            Assert.IsTrue(Filter().IsChecked);
+
+            var countsDuringRefresh = new List<string?>();
+            Count().PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty)
+                    countsDuringRefresh.Add(Count().Text);
+            };
+            refresh.SetResult();
+            Refresh();
+            await WaitFor(() => detailRequested.Task.IsCompleted);
+            Assert.AreEqual("3 hidden", Count().Text);
+            Assert.IsEmpty(countsDuringRefresh, "The hidden count should not drop while a refresh is pending.");
+            CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states" }, Titles());
+
+            updatedDetail.SetResult("""
+                {"number":3,"title":"Update release defaults","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}
+                """);
+            await WaitFor(() => Count().Text == "2 hidden");
+            CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states", "Update release defaults" }, Titles());
+
+            Volatile.Write(ref issueListing, 1);
+            Refresh();
+            await WaitFor(() => Count().Text == "1 hidden");
+            Volatile.Write(ref issueListing, 2);
+            Refresh();
+            await WaitFor(() => issueRefetchRequested.Task.IsCompleted);
+            Assert.AreEqual("1 hidden", Count().Text);
+            CollectionAssert.AreEqual(allTitles[1..], Titles());
+        }
+        finally
+        {
+            updatedDetail.TrySetCanceled();
+            window.Close();
+        }
+
+        window = CreateWindow();
+        window.Show();
+        try
+        {
+            await WaitFor(() => Count().IsVisible && Count().Text == "1 hidden" && Titles().SequenceEqual(allTitles[1..]));
+            Assert.IsTrue(Filter().IsChecked);
+            Toggle();
+            await WaitFor(() => Titles().SequenceEqual(allTitles));
+            Assert.IsFalse(Count().IsVisible);
+
+            using var store = new WorkspaceCatalogStore(database);
+            var workspaces = store.Load().Workspaces;
+            Assert.IsFalse(workspaces[0].HideFinishedItems);
+            CollectionAssert.AreEqual(first.Items, workspaces[0].Items);
+            CollectionAssert.AreEqual(second.Items, workspaces[1].Items);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        ReviewWindow CreateWindow() => new(null, service, new WorkspaceCatalogStore(database),
+            sessions: new SessionCatalog(database + ".sessions")) { Width = 1200, Height = 800 };
+        Task<string> FailIssueRefetch()
+        {
+            issueRefetchRequested.TrySetResult();
+            return Task.FromException<string>(new CommandException("Could not refresh the reopened issue."));
+        }
+        Task<string> WaitForUpdatedDetail()
+        {
+            detailRequested.TrySetResult();
+            return updatedDetail.Task;
+        }
+        CheckBox Filter() => window.FindControl<CheckBox>("HideFinishedItems")!;
+        SelectableTextBlock Count() => window.FindControl<SelectableTextBlock>("HiddenItemCount")!;
+        string[] Titles() => [.. window.FindControl<ListBox>("ItemTabs")!.Items.Select(item => item switch
+        {
+            PullRequest request => request.Title,
+            Issue issue => issue.Title,
+            _ => throw new AssertFailedException($"Unexpected tab: {item}"),
+        })];
+        void Toggle()
+        {
+            var filter = Filter();
+            var point = filter.TranslatePoint(new(12, filter.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left);
+            window.MouseUp(point, MouseButton.Left);
+        }
+        void Refresh() => window.GetVisualDescendants().OfType<Button>()
+            .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+            .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task OnlyWorkspaceItemsAppearAsTabsInWorkspaceOrder() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");

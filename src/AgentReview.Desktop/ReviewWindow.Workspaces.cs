@@ -59,6 +59,7 @@ public sealed partial class ReviewWindow
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false)
     {
         _catalog = catalog;
+        PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
         _updatingLists = true;
@@ -455,6 +456,7 @@ public sealed partial class ReviewWindow
         var canChange = _settingsReady && !_changingSettings;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
+        HideFinishedItems.IsEnabled = canChange;
         CreateWorkspaceButton.IsEnabled = AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;
         WorkspaceName.IsEnabled = RemoveWorkspaceButton.IsEnabled;
