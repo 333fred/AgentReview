@@ -178,7 +178,14 @@ public sealed partial class ReviewWindow
             if ((_otherReviews.GetValueOrDefault(repository.Id) ?? ItemSource(repository)) is { } source)
                 AddRemoteItems(repository.Id, source);
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
-        var tabs = (ShownWorkspaceRecord?.Items ?? []).Select(Resolve).OfType<object>().ToArray();
+        var workspace = ShownWorkspaceRecord;
+        var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
+        var hideFinished = workspace?.HideFinishedItems == true;
+        var hidden = hideFinished ? tabs.RemoveAll(item => item is PullRequest { State: "MERGED" or "CLOSED" }
+            or Issue { State: "CLOSED" }) : 0;
+        HideFinishedItems.IsChecked = hideFinished;
+        HiddenItemCount.Text = $"{hidden} hidden";
+        HiddenItemCount.IsVisible = hideFinished;
         if (!ItemTabs.Items.Cast<object>().SequenceEqual(tabs))
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
@@ -188,9 +195,9 @@ public sealed partial class ReviewWindow
                 RestoreFocus(ItemTabs);
         }
 
-        ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null && tabs.Length == 0
-            ? "Loading chats..." : "Use Add items to build this workspace.");
-        ItemTabsHint.IsVisible = tabs.Length == 0 || _sessionFailure is not null;
+        ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null ? "Loading chats..."
+            : hidden > 0 ? "No visible items." : "Use Add items to build this workspace.");
+        ItemTabsHint.IsVisible = tabs.Count == 0 || _sessionFailure is not null;
         _goTo?.Invalidate(GoToSources.PullRequests);
         _goTo?.Invalidate(GoToSources.Issues);
         _goTo?.Invalidate(GoToSources.Tabs);
@@ -211,6 +218,24 @@ public sealed partial class ReviewWindow
             return item.RepositoryId is { } repository && item.Number is { } number
                 ? remoteItems.GetValueOrDefault((repository, item.Kind, number)) : null;
         }
+    }
+
+    private async void HideFinishedItemsClicked(object? sender, RoutedEventArgs args)
+    {
+        if (ShownWorkspaceRecord is not { } shown)
+            return;
+
+        var hide = HideFinishedItems.IsChecked == true;
+        if (!await RunSettingsChangeAsync(async () =>
+        {
+            var catalog = _catalog.UpdateWorkspace(shown.Id, workspace => workspace with { HideFinishedItems = hide });
+            await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        }))
+        {
+            Status.Text = $"Couldn't update the finished-item filter for {shown.Name}: {SettingsStatus.Text}";
+        }
+
+        DisplayItemTabs();
     }
 
     private bool MatchesTab(object? row, WorkspaceItem? item) => (row, item) switch
