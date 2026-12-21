@@ -40,7 +40,8 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
             return false;
         }
 
-        if (!HasWebScheme(text) && !text.Contains('#') && text.Split('/') is [var bare, ..] && bare.Contains('.'))
+        // A host followed by more than owner/repo is a URL without its scheme, even when it links to a comment.
+        if (!HasWebScheme(text) && text.Split('/') is [var bare, _, _, _, ..] && bare.Contains('.'))
             text = "https://" + text;
 
         var parsed = HasWebScheme(text) ? ParseUrl(text, out error) : ParseShort(text, out error);

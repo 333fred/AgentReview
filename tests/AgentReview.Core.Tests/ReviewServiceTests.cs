@@ -142,6 +142,7 @@ public sealed class ReviewServiceTests
     [DataRow("https://github.com/org/repo/pull/12/files?w=1#r9", "github.com/org/repo", 12, WorkspaceItemKind.PullRequest)]
     [DataRow("http://GitHub.com/org/repo/issues/7#issuecomment-1", "github.com/org/repo", 7, WorkspaceItemKind.Issue)]
     [DataRow("github.com/org/repo/pull/5", "github.com/org/repo", 5, WorkspaceItemKind.PullRequest)]
+    [DataRow("github.com/org/repo/pull/5#discussion_r1", "github.com/org/repo", 5, WorkspaceItemKind.PullRequest)]
     public void ReferencesParseFromUrlsAndShortForms(string text, string repository, int number, WorkspaceItemKind? kind)
     {
         Assert.IsTrue(ItemReference.LooksLikeReference(text));
