@@ -15,6 +15,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("add open PR")]
     [DataRow("add open PR, reload fails")]
     [DataRow("add open PR behind a chat")]
+    [DataRow("add open PR behind a chat, refresh error recurs")]
+    [DataRow("add open PR, reopened during reload")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
@@ -22,6 +24,7 @@ public sealed partial class DocumentSurfaceTests
     {
         const string slug = "github.com/org/main";
         var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
+        var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -35,7 +38,7 @@ public sealed partial class DocumentSurfaceTests
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" || addsOpenPr ? [] : new[] { item }]);
         var sessionState = Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName;
-        if (scenario == "add open PR behind a chat")
+        if (behindChat)
         {
             Directory.CreateDirectory(Path.Combine(sessionState, "chat"));
             File.WriteAllText(Path.Combine(sessionState, "chat", "workspace.yaml"),
@@ -56,6 +59,8 @@ public sealed partial class DocumentSurfaceTests
         var diffDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewLoads = 0;
+        var diffLoads = 0;
+        var failListing = 0;
         TaskCompletionSource? holdReviews = null;
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
@@ -74,7 +79,9 @@ public sealed partial class DocumentSurfaceTests
                 + (Directory.Exists(created) ? $"worktree {created}\0HEAD {head}\0\0" : "")),
             ("git", ["merge-base", ..]) => Task.FromResult(@base),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
-            ("git", ["diff", ..]) => Record(diffDirectory, directory, ""),
+            ("git", ["diff", ..]) => CountDiff(directory),
+            ("gh", ["pr", "list", ..]) when Volatile.Read(ref failListing) != 0 =>
+                Task.FromException<string>(new CommandException("GitHub is unavailable.")),
             ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":42,"title":"Fix rendering"}]"""),
             ("gh", ["issue", "list", ..]) => Task.FromResult("""[{"number":7,"title":"Rendering bug"}]"""),
             ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
@@ -158,30 +165,70 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (addsOpenPr)
             {
-                if (scenario == "add open PR behind a chat")
+                var refresh = window.GetVisualDescendants().OfType<Button>()
+                    .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
+                const string refreshError = "Couldn't refresh pull requests: GitHub is unavailable.";
+                async Task FailRefreshAsync()
+                {
+                    Volatile.Write(ref failListing, 1);
+                    status.Text = "";
+                    refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await WaitFor(() => status.Text?.Contains(refreshError, StringComparison.Ordinal) == true);
+                    Volatile.Write(ref failListing, 0);
+                }
+
+                if (behindChat)
                 {
                     tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
                     KeyInput.Send(tabs, "<CR>");
                     await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
                 }
 
+                if (scenario == "add open PR behind a chat, refresh error recurs")
+                    await FailRefreshAsync();
+
                 var loads = Volatile.Read(ref reviewLoads);
+                var diffs = Volatile.Read(ref diffLoads);
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref holdReviews, hold);
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
                 await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
-                Assert.IsFalse(window.ItemChangeMessage!.IsCompleted, "The add must not wait for the open PR to reload.");
+                if (behindChat)
+                {
+                    StringAssert.StartsWith(status.Text, "Added", "Behind a chat the change's message shows without waiting for the reload.");
+                }
+                else
+                {
+                    Assert.IsFalse(window.ItemChangeMessage!.IsCompleted, "The add must not wait for the open PR to reload.");
+                }
+
                 if (scenario == "add open PR, reload fails")
                 {
                     hold.SetException(new CommandException("GitHub is unavailable."));
-                    await window.ItemChangeMessage;
+                    await window.ItemChangeMessage!;
                     StringAssert.Contains(status.Text, "GitHub is unavailable.", "A failed reload's error is newer than the change's message.");
                     return true;
                 }
 
+                if (scenario == "add open PR behind a chat, refresh error recurs")
+                    await FailRefreshAsync();
+
+                if (scenario == "add open PR, reopened during reload")
+                {
+                    Volatile.Write(ref holdReviews, null);
+                    await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                }
+
                 hold.SetResult();
-                await window.ItemChangeMessage;
-                if (scenario == "add open PR behind a chat")
+                await WaitFor(() => Volatile.Read(ref diffLoads) > diffs);
+                if (window.ItemChangeMessage is { } pending)
+                    await pending;
+                if (scenario == "add open PR behind a chat, refresh error recurs")
+                    StringAssert.Contains(status.Text, refreshError, "A refresh error written since the change is newer news.");
+                else if (scenario == "add open PR, reopened during reload")
+                    Assert.IsFalse(status.Text?.StartsWith("Added", StringComparison.Ordinal) == true,
+                        $"The reopened PR's status is newer than the change's message: {status.Text}");
+                else if (behindChat)
                     StringAssert.StartsWith(status.Text, "Added", "A reload behind the chat leaves its status to the change's message.");
                 using var reader = new WorkspaceCatalogStore(path);
                 Assert.AreEqual(remembered, reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
@@ -220,6 +267,12 @@ public sealed partial class DocumentSurfaceTests
         {
             signal.TrySetResult(directory);
             return Task.FromResult(result);
+        }
+
+        Task<string> CountDiff(string directory)
+        {
+            Interlocked.Increment(ref diffLoads);
+            return Record(diffDirectory, directory, "");
         }
 
         Task<string> CountReviewLoad(string result)
