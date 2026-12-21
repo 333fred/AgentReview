@@ -327,8 +327,12 @@ public sealed partial class ReviewWindow
     /// <param name="NewRepository">
     /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
     /// </param>
+    /// <param name="CurrentName">
+    /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
+    /// so linked items GitHub lists under that name join the same record.
+    /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null);
+        RepositoryRecord? NewRepository = null, string? CurrentName = null);
 
     internal ItemTarget? DescribeItem(object item)
     {

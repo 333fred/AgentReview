@@ -3873,6 +3873,11 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/15"]) => Task.FromResult("""
                 {"number":15,"title":"Taken","html_url":"https://github.com/org/renamed/issues/15"}
                 """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/13"]) => Task.FromResult("""
+                {"number":13,"title":"Linked","html_url":"https://github.com/org/renamed/pull/13","pull_request":{}}
+                """),
+            ("gh", ["pr", "view", "13", .., "closingIssuesReferences"]) => Task.FromResult(
+                """{"closingIssuesReferences":[{"url":"https://github.com/org/renamed/issues/14"}]}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/12"]) => Task.FromResult("""
                 {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
                 """),
@@ -3984,6 +3989,25 @@ public sealed partial class DocumentSurfaceTests
             await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#13";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#13 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().Workspaces.Single().Items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 14 });
+            });
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(3, saved.Repositories, "A linked issue under the repository's new name joins the record it's known by.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.PullRequest, Number: 13 } && item.RepositoryId == main.Id));
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 14 } && item.RepositoryId == main.Id));
+            }
 
             // Renamed again, with another repository taking the name it had: that name now means the other repository.
             mainName = "org/third";

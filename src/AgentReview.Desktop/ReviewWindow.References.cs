@@ -59,7 +59,8 @@ public sealed partial class ReviewWindow
             return (false, $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
 
         await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
-            known is null ? repository : null), include: true, cancellationToken: cancellationToken, wait: true);
+            known is null ? repository : null, resolved.Repository), include: true, cancellationToken: cancellationToken,
+            wait: true);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         var added = saved is not null
             && (known is not null ? _catalog.FindRepository(known.Id) : _catalog.FindRepositoryBySlug(resolved.Repository)) is { } kept

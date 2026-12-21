@@ -64,11 +64,19 @@ public sealed partial class ReviewWindow
                 if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
                     continue;
 
-                var parts = slug.Split('/');
-                var (updated, issueRepository) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-                    parts[0], parts[1], parts[2]));
-                catalog = updated.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository.Id))
-                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository.Id, issue));
+                Guid issueRepository;
+                if (string.Equals(slug, target.CurrentName, StringComparison.OrdinalIgnoreCase))
+                {
+                    issueRepository = id;
+                }
+                else
+                {
+                    var parts = slug.Split('/');
+                    (catalog, var record) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]));
+                    issueRepository = record.Id;
+                }
+                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository))
+                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, issue));
             }
             return (catalog, null);
         }
