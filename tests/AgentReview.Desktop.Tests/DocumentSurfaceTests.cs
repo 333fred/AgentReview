@@ -2050,6 +2050,91 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task CachedPullRequestsMarkNewPushesUntilVisited() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/docs";
+        var oldHead = new string('a', 40);
+        var newHead = new string('b', 40);
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var statePath = Path.ChangeExtension(database, ".review-state.db");
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
+            [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        using (var state = new ReviewStateStore(statePath))
+        {
+            state.SetSeenHead(repository, 42, oldHead);
+            state.SetSeenHead(repository, 43, oldHead);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromResult($$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{newHead}}","state":"OPEN","body":""}"""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException("offline")),
+        });
+        var listingService = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", .., "--json", var fields]) when fields.Split(',').Contains("headRefOid") =>
+                Task.FromResult($$"""
+                    [{"number":42,"title":"Revise the guide","headRefOid":"{{newHead}}"},
+                     {"number":43,"title":"Unpinned follow-up","headRefOid":"{{newHead}}"},
+                     {"number":44,"title":"First-time review","headRefOid":"{{newHead}}"}]
+                    """),
+            _ => Task.FromException<string>(new CommandException("unexpected listing request")),
+        });
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            var requests = await listingService.ListPullRequestsAsync(Path.GetTempPath(), repository, TestContext.CancellationToken);
+            cache.Save(null, new(Path.GetTempPath(), "", repository, requests, [], HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var sidebar = window.FindControl<ListBox>("ItemTabs")!;
+        window.Show();
+        try
+        {
+            await WaitFor(() => sidebar.ContainerFromIndex(0) is not null);
+            Assert.IsTrue(VisibleMark(), "The pinned PR marks the cached head before any successful refresh.");
+
+            var palette = window.FindControl<Palette.GoToPalette>("GoTo")!;
+            var row = sidebar.ContainerFromIndex(0)!;
+            row.Focus();
+            KeyInput.Send(row, "\\po");
+            await WaitFor(() => palette.Results.Items.OfType<Palette.GoToItem>().Count() == 3);
+            Assert.IsTrue(Listing(43).Detail.EndsWith("New pushes", StringComparison.Ordinal));
+            Assert.IsFalse(Listing(44).Detail.EndsWith("New pushes", StringComparison.Ordinal), "An unvisited PR has no visit to compare.");
+            KeyInput.Send(palette.Query, "<Esc>");
+
+            sidebar.SelectedIndex = 0;
+            KeyInput.Send(sidebar, "<CR>");
+            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
+                && sidebar.ContainerFromIndex(0) is not null);
+            Assert.IsFalse(VisibleMark(), "Visiting the listed head clears the sidebar mark.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using var persisted = new ReviewStateStore(statePath);
+        Assert.AreEqual(newHead, persisted.Load(repository, 42).SeenHead);
+        return true;
+
+        bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()
+            .Any(text => text.IsVisible && text.Text == "New pushes") == true;
+
+        Palette.GoToItem Listing(int number) => window.FindControl<Palette.GoToPalette>("GoTo")!.Results.Items
+            .OfType<Palette.GoToItem>().Single(item => item.Target is PullRequest pr && pr.Number == number);
+    }, TestContext.CancellationToken);
+
     private static async Task Click(Avalonia.Controls.Primitives.ToggleButton button, Func<bool> done)
     {
         button.IsChecked = button.IsChecked != true;

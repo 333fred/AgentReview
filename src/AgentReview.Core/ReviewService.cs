@@ -17,6 +17,12 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>The branch the pull request merges from.</summary>
     public string? HeadBranch { get; init; }
 
+    public string? HeadCommit { get; init; }
+
+    public bool HasNewPushes { get; init; }
+
+    public string? PushNotice => HasNewPushes ? "New pushes" : null;
+
     /// <summary>The owner of the fork the head branch lives in, or null when it's in the same repository.</summary>
     public string? HeadOwner { get; init; }
 
@@ -161,7 +167,7 @@ public sealed partial class ReviewService(RunCommand run)
         string directory, string repository, CancellationToken cancellationToken)
     {
         var json = await RunGitHubAsync(directory, repository,
-            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner"],
+            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
@@ -186,7 +192,7 @@ public sealed partial class ReviewService(RunCommand run)
     {
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner"],
+                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
@@ -708,13 +714,15 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("state")] string? State = null,
     [property: JsonPropertyName("headRefName")] string? HeadRefName = null,
     [property: JsonPropertyName("isCrossRepository")] bool IsCrossRepository = false,
-    [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null)
+    [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null,
+    [property: JsonPropertyName("headRefOid")] string? HeadRefOid = null)
 {
     public PullRequest ToPullRequest(string repository) =>
         new(Number, Title, Author?.Login ?? "[deleted]", IsDraft, State)
         {
             Repository = repository,
             HeadBranch = HeadRefName,
+            HeadCommit = HeadRefOid,
             HeadOwner = IsCrossRepository ? HeadRepositoryOwner?.Login ?? "" : null,
         };
 }

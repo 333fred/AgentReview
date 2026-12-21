@@ -34,7 +34,7 @@ public sealed partial class ReviewWindow
 
     private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
         WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
-            request => request with { IsPinned = true },
+            request => WithPushNotice(request with { IsPinned = true }),
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
                 { IsPinned = true, Repository = workspace.Repository },
             number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)

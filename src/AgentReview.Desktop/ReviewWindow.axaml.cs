@@ -94,7 +94,12 @@ public sealed partial class ReviewWindow : Window
             _ = Task.Run(_metadataCache.Dispose);
             _ = Task.Run(_layouts.Dispose);
         };
-        Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
+        Opened += async (_, _) =>
+        {
+            await LoadSeenHeadsAsync();
+            if (!_closed)
+                await InitializeWorkspacesAsync(checkout);
+        };
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)

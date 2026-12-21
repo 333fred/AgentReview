@@ -214,7 +214,8 @@ public sealed partial class ReviewWindow
                         : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
-                        ? [.. listing.PullRequests.Select(pr => new PickerRow(pr.Summary,
+                        ? [.. listing.PullRequests.Select(pr => new PickerRow(
+                            WithPushNotice(pr).PushNotice is { } notice ? $"{pr.Summary} · {notice}" : pr.Summary,
                             new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), pr, listing))]
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
                             new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];

@@ -1,3 +1,5 @@
+using SQLitePCL;
+
 namespace AgentReview.Core;
 
 /// <summary>What the user has seen of a pull request: the head of their last visit and the files they marked viewed.</summary>
@@ -82,6 +84,24 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
                 }
             }, key, number);
             return new(head, viewed) { Checkout = checkout };
+        }
+    }
+
+    /// <summary>Reads the visit heads without loading any per-file review state.</summary>
+    public Dictionary<(string Repository, int Number), string> LoadSeenHeads()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var heads = new Dictionary<(string Repository, int Number), string>();
+            if ((_database.IsOpen || File.Exists(FilePath)) && EnsureSchema(create: false))
+            {
+                _database.Query("SELECT repository, number, seen_head FROM pull_requests WHERE seen_head IS NOT NULL",
+                    statement => heads.Add((_database.ReadText(statement, 0)!, raw.sqlite3_column_int(statement, 1)),
+                        _database.ReadText(statement, 2)!));
+            }
+
+            return heads;
         }
     }
 

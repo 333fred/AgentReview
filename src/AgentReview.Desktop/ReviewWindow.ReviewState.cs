@@ -13,7 +13,31 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
+    private Dictionary<(string Repository, int Number), string> _seenHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
+
+    private async Task LoadSeenHeadsAsync()
+    {
+        try
+        {
+            _seenHeads = await Task.Run(_reviewState.LoadSeenHeads);
+        }
+        catch (ObjectDisposedException) when (_closed)
+        {
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+        }
+    }
+
+    private PullRequest WithPushNotice(PullRequest request)
+    {
+        var changed = request.Repository is { } repository && request.HeadCommit is { Length: > 0 } head
+            && _seenHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var seen)
+            && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
+        return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
+    }
 
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
@@ -115,6 +139,16 @@ public sealed partial class ReviewWindow
         if (head != state.SeenHead)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
+        }
+
+        if (!_closed)
+        {
+            var identity = (key.ToLowerInvariant(), document.Request.Number);
+            if (_seenHeads.GetValueOrDefault(identity) != head)
+            {
+                _seenHeads[identity] = head;
+                DisplayItemTabs();
+            }
         }
 
         if (_shownReview == document)
