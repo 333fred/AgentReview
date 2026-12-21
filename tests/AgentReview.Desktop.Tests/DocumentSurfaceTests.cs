@@ -4143,7 +4143,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing() => s_session.Dispatch<bool>(async () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing(bool listingFails) => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         using (var store = new WorkspaceCatalogStore(database))
@@ -4194,15 +4196,18 @@ public sealed partial class DocumentSurfaceTests
             reference.Text = "org/main#4";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => hint.Text == "Added issue org/main#4 to Main." && reference.Text == "");
-            var shown = new List<string?>();
-            status.PropertyChanged += (_, change) =>
+            if (listingFails)
             {
-                if (change.Property == TextBlock.TextProperty)
-                    shown.Add(status.Text);
-            };
-            listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
-            await WaitFor(() => shown.Contains("0 open pull requests · 1 open issues"));
-            await WaitFor(() => status.Text == "Added issue org/main#4 to Main.");
+                listing.SetException(new CommandException("gh: listing failed"));
+                await window.ItemChangeMessage!;
+                Assert.Contains("listing failed", status.Text ?? "", "The listing's failure is newer than the add and stays.");
+            }
+            else
+            {
+                listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
+                await window.ItemChangeMessage!;
+                Assert.AreEqual("Added issue org/main#4 to Main.", status.Text, "The add's message replaces the listing's summary again.");
+            }
         }
         finally
         {

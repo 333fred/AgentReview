@@ -519,10 +519,11 @@ public sealed partial class ReviewWindow
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
         Status.Text = SettingsStatus.Text = message;
+        _reviewSummary = null;
         var version = ++_itemChangeVersion;
         if (switching is not null)
         {
-            _ = ShowAfterSwitchAsync(switching, message, version, workspaceId);
+            ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
         }
     }
 
@@ -532,14 +533,19 @@ public sealed partial class ReviewWindow
     /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>
     private (Guid Workspace, Task Switching)? _itemSwitch;
 
+    /// <summary>Shows the latest item change's message again once the listing it waits for is shown.</summary>
+    internal Task? ItemChangeMessage { get; private set; }
+
     /// <summary>
-    /// Shows an item change's message again once the repository listing it started has replaced it, unless another
-    /// change or another workspace has taken over since.
+    /// Shows an item change's message again once the repository listing it started has replaced it with its summary.
+    /// Anything else shown since, such as a document's progress or the listing's failure, is newer news and stays,
+    /// as does a later change's message or another workspace.
     /// </summary>
     private async Task ShowAfterSwitchAsync(Task switching, string message, int version, Guid workspaceId)
     {
         await switching;
-        if (version == _itemChangeVersion && _activeWorkspace?.Id == workspaceId)
+        if (version == _itemChangeVersion && _activeWorkspace?.Id == workspaceId
+            && _reviewSummary is not null && Status.Text == _reviewSummary)
         {
             Status.Text = message;
         }

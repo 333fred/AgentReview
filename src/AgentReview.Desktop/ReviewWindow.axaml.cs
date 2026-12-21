@@ -344,11 +344,14 @@ public sealed partial class ReviewWindow : Window
         if (_workspace is { } workspace)
         {
             var reviews = _otherReviews.Values.Prepend(workspace).ToArray();
-            Status.Text = $"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
+            Status.Text = _reviewSummary = $"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
                 + $"{reviews.Sum(review => review.Issues.Count)} open issues"
                 + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : "");
         }
     }
+
+    /// <summary>The last listing summary shown, which an item change's message may replace again.</summary>
+    private string? _reviewSummary;
 
     private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
