@@ -2874,11 +2874,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/main#x";
             await WaitFor(() => FirstRow() is { Text: "Can't add org/main#x", Detail: "'x' isn't a pull request or issue number." });
+            var status = window.FindControl<TextBlock>("Status")!;
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "'x' isn't a pull request or issue number.");
+            await AssertFocusReturned();
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "https://github.com/org/main/pull/2";
             await WaitFor(() => FirstRow()?.Text == "Add org/main#2 to Main");
             KeyInput.Send(palette.Query, "<CR>");
-            var status = window.FindControl<TextBlock>("Status")!;
             await WaitFor(() => status.Text == "Added pull request org/main#2 to Main.");
+            await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
@@ -2926,10 +2931,19 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
             KeyInput.Send(palette.Query, "<CR>");
             await WaitFor(() => status.Text == "Issue org/main#11 is already in Main.");
+            await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
 
             GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
+
+            // Adding opens nothing, so focus has to land back on something visible rather than the closed palette.
+            async Task AssertFocusReturned()
+            {
+                await WaitFor(() => !palette.IsVisible);
+                Assert.IsTrue(window.FocusManager?.GetFocusedElement() is Control { IsEffectivelyVisible: true } focused
+                    && TopLevel.GetTopLevel(focused) == window, "Focus returns to the window after a reference is chosen.");
+            }
 
             async Task AddReference(string text, string message)
             {

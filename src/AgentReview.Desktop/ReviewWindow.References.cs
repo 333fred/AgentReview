@@ -116,6 +116,8 @@ public sealed partial class ReviewWindow
 
     private async Task OpenGoToReferenceAsync(GoToReference reference)
     {
+        // Adding opens nothing, so focus goes back where it was, whether or not the add works.
+        _goToRestoreFocus?.Invoke();
         if (reference.Error is not null || _activeWorkspace is not { } workspace)
         {
             Status.Text = reference.Error ?? "Open a workspace to add items to it.";

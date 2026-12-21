@@ -76,13 +76,17 @@ public sealed partial class ReviewWindow
 
         _goTo = new GoToProvider(this);
         var focused = FocusManager?.GetFocusedElement() as Control;
-        GoTo.Open(_goTo, sources, () =>
+        _goToRestoreFocus = () =>
         {
             if (focused is not { IsEffectivelyVisible: true } || !focused.Focus(NavigationMethod.Directional))
                 FocusPane(Panes.Document);
-        });
+        };
+        GoTo.Open(_goTo, sources, _goToRestoreFocus);
         return true;
     }
+
+    /// <summary>Puts focus back where it was before the palette opened, for choices that don't open anything.</summary>
+    private Action? _goToRestoreFocus;
 
     /// <summary>Checkouts whose files and symbols the palette searches: the workspace's repositories with a local path.</summary>
     private List<(string Root, string Label, string? Repository)> GoToRoots()
