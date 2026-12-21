@@ -16,6 +16,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("add open PR, reload fails")]
     [DataRow("add open PR behind a chat")]
     [DataRow("add open PR behind a chat, refresh error recurs")]
+    [DataRow("add open PR behind an issue, after a refresh error")]
     [DataRow("add open PR, reopened during reload")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
@@ -25,6 +26,7 @@ public sealed partial class DocumentSurfaceTests
         const string slug = "github.com/org/main";
         var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
         var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
+        var behindIssue = scenario.Contains("behind an issue", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -38,6 +40,8 @@ public sealed partial class DocumentSurfaceTests
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" || addsOpenPr ? [] : new[] { item }]);
         var sessionState = Directory.CreateDirectory(Path.Combine(root, "sessions")).FullName;
+        if (behindIssue)
+            workspace = workspace with { Items = [.. workspace.Items, WorkspaceItem.ForIssue(repository.Id, 7)] };
         if (behindChat)
         {
             Directory.CreateDirectory(Path.Combine(sessionState, "chat"));
@@ -184,7 +188,14 @@ public sealed partial class DocumentSurfaceTests
                     await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
                 }
 
-                if (scenario == "add open PR behind a chat, refresh error recurs")
+                if (behindIssue)
+                {
+                    tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+                    KeyInput.Send(tabs, "<CR>");
+                    await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
+                }
+
+                if (scenario.Contains("refresh error", StringComparison.Ordinal))
                     await FailRefreshAsync();
 
                 var loads = Volatile.Read(ref reviewLoads);
@@ -193,9 +204,9 @@ public sealed partial class DocumentSurfaceTests
                 Volatile.Write(ref holdReviews, hold);
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
                 await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
-                if (behindChat)
+                if (behindChat || behindIssue)
                 {
-                    StringAssert.StartsWith(status.Text, "Added", "Behind a chat the change's message shows without waiting for the reload.");
+                    StringAssert.StartsWith(status.Text, "Added", "Behind another pane the change's message shows without waiting for the reload.");
                 }
                 else
                 {
@@ -228,8 +239,8 @@ public sealed partial class DocumentSurfaceTests
                 else if (scenario == "add open PR, reopened during reload")
                     Assert.IsFalse(status.Text?.StartsWith("Added", StringComparison.Ordinal) == true,
                         $"The reopened PR's status is newer than the change's message: {status.Text}");
-                else if (behindChat)
-                    StringAssert.StartsWith(status.Text, "Added", "A reload behind the chat leaves its status to the change's message.");
+                else if (behindChat || behindIssue)
+                    StringAssert.StartsWith(status.Text, "Added", "A reload behind another pane leaves its status to the change's message.");
                 using var reader = new WorkspaceCatalogStore(path);
                 Assert.AreEqual(remembered, reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
             }

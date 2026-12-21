@@ -531,15 +531,16 @@ public sealed partial class ReviewWindow
         }) + linkWarning;
         var version = ++_itemChangeVersion;
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
-        var reload = reloadCheckouts ? ReloadChangedItemCheckoutAsync() : Task.CompletedTask;
+        var (reload, frontReloads) = reloadCheckouts ? ReloadChangedItemCheckouts() : (Task.CompletedTask, false);
         var navigation = _navigation;
         if (reloadCheckouts)
         {
             InvalidateCheckoutSearch();
         }
 
-        // Behind a chat the reload doesn't report progress, so the message shows now and anything written later wins.
-        if (reload.IsCompleted || (!DocumentShown && !_showingIssue))
+        // A reload of a pane that isn't in front doesn't report progress, so the message shows now and anything written
+        // later wins.
+        if (reload.IsCompleted || !frontReloads)
         {
             ShowItemChange(message, version, workspaceId, switching);
         }

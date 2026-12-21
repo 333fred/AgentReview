@@ -137,12 +137,19 @@ public sealed partial class ReviewWindow
             Status.Text = message;
     }
 
-    private async Task ReloadChangedItemCheckoutAsync()
+    private Task ReloadChangedItemCheckoutAsync() => ReloadChangedItemCheckouts().Reload;
+
+    /// <summary>
+    /// Reloads the open review and issue whose checkouts changed. Only a reload of the pane in front reports progress in
+    /// the status bar, so callers learn whether that pane is one of them.
+    /// </summary>
+    private (Task Reload, bool FrontReloads) ReloadChangedItemCheckouts()
     {
         var review = _openingReview ?? (_shownReview is { } document ? new(document.Request, document.ItemCheckout) : null);
         var reloadReview = review is not null && !UsesSameCheckout(review.Request, review.Checkout);
         var issue = _shownIssue;
         var reloadIssue = issue is not null && !UsesSameCheckout(issue, _shownIssueCheckout);
+        var frontReloads = (DocumentShown && reloadReview) || (_showingIssue && reloadIssue);
         var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
         if (reloadReview && reviewSource is null)
         {
@@ -157,9 +164,9 @@ public sealed partial class ReviewWindow
             SetLoading(_primaryRefresh is not null || _issueLoad is not null);
         }
 
-        await Task.WhenAll(
+        return (Task.WhenAll(
             reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown) : Task.CompletedTask,
-            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue) : Task.CompletedTask);
+            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue) : Task.CompletedTask), frontReloads);
     }
 
     private void InvalidateCheckoutSearch()
