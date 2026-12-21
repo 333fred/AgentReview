@@ -2054,6 +2054,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("offline")]
     [DataRow("late refresh")]
     [DataRow("late visit")]
+    [DataRow("stale list")]
     public Task CachedPullRequestsMarkNewPushesUntilVisited(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/docs";
@@ -2082,11 +2083,14 @@ public sealed partial class DocumentSurfaceTests
         var issues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var visitWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var visit = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var list = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshedList = $$"""[{"number":42,"title":"Refreshed title","headRefOid":"{{newHead}}"}]""";
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
-            ("gh", ["pr", "list", ..]) when scenario != "offline" =>
-                Task.FromResult($$"""[{"number":42,"title":"Refreshed title","headRefOid":"{{newHead}}"}]"""),
+            ("gh", ["pr", "list", ..]) when scenario == "stale list" => Hold(refreshWaiting, list, token),
+            ("gh", ["pr", "list", ..]) when scenario != "offline" => Task.FromResult(refreshedList),
+            ("gh", ["issue", "list", ..]) when scenario == "stale list" => Task.FromResult("[]"),
             ("gh", ["issue", "list", ..]) when scenario != "offline" => Hold(refreshWaiting, issues, token),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 scenario == "late visit" ? Hold(visitWaiting, visit, token) : Task.FromResult(details),
@@ -2142,6 +2146,15 @@ public sealed partial class DocumentSurfaceTests
                 && sidebar.ContainerFromIndex(0) is not null);
             Assert.IsFalse(VisibleMark(), "Visiting clears the mark even when the cached listing is behind the visit.");
 
+            if (scenario == "stale list")
+            {
+                // The PR list request started before the visit, so its older head must not restore the mark.
+                list.SetResult(refreshedList);
+                await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
+                    && sidebar.ContainerFromIndex(0) is not null);
+                Assert.IsFalse(VisibleMark(), "A list response that started before the visit must not restore the mark.");
+            }
+
             if (scenario == "late refresh")
             {
                 // The PR list has already returned, but the issues list holds the combined refresh open.
@@ -2178,7 +2191,7 @@ public sealed partial class DocumentSurfaceTests
 
         static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
         {
-            waiting.SetResult();
+            waiting.TrySetResult();
             return response.Task.WaitAsync(token);
         }
 
