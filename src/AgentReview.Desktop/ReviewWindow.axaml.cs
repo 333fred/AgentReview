@@ -112,6 +112,7 @@ public sealed partial class ReviewWindow : Window
 
             // The workspace's other repositories may have changed.
             RefreshShownItems();
+            await ReloadChangedItemCheckoutAsync();
             return;
         }
 
@@ -184,7 +185,7 @@ public sealed partial class ReviewWindow : Window
             DisplayReview(cached.Workspace);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
-            if (cached.Document is { } document)
+            if (cached.Document is { } document && document.ItemCheckout == ResolveItemCheckout(document.Request))
             {
                 DisplayPullRequest(document);
                 SelectItemTab(document.Request);
@@ -344,9 +345,9 @@ public sealed partial class ReviewWindow : Window
         if (_workspace is { } workspace)
         {
             var reviews = _otherReviews.Values.Prepend(workspace).ToArray();
-            Status.Text = $"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
+            Status.Text = WithCheckoutNotice($"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
                 + $"{reviews.Sum(review => review.Issues.Count)} open issues"
-                + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : "");
+                + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : ""), RepositoryCheckoutNotice(_activeWorkspace?.Repository));
         }
     }
 
@@ -354,6 +355,7 @@ public sealed partial class ReviewWindow : Window
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request)
     {
+        var checkout = ResolveItemCheckout(request);
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         UpdateHeaderControls();
@@ -366,12 +368,21 @@ public sealed partial class ReviewWindow : Window
         Diff.Focus();
         await LoadAsync($"Loading pull request #{request.Number}...", async token =>
         {
-            var details = await _reviews.LoadPullRequestDetailsAsync(workspace, request.Number, token);
-            return new ReviewDocument(title, request, details) { Workspace = workspace };
+            var source = checkout switch
+            {
+                null => workspace,
+                { Directory: null } => workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false },
+                { Directory: var directory } when !workspace.HasCheckout || workspace.Remote.Length == 0
+                    || !WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(workspace.Directory), directory) =>
+                    await _reviews.UseCheckoutAsync(workspace, directory, token),
+                _ => workspace,
+            };
+            var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
+            return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout };
         }, document =>
         {
             DisplayPullRequest(document);
-            RecordVisitHead(document, workspace.Repository);
+            RecordVisitHead(document, document.Workspace!.Repository);
             _ = LoadReviewStateAsync(document);
             if (DocumentShown)
             {
@@ -388,8 +399,8 @@ public sealed partial class ReviewWindow : Window
                 _shownReview.FileSets[""].Failed = true;
                 UpdateReviewFiles();
             }
-        }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(workspace, request.Number, document, token),
-            LoadViewerReviewAsync(workspace, document)));
+        }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
+            LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice);
     }
 
     private async Task LoadReviewFilesAsync(
@@ -401,7 +412,8 @@ public sealed partial class ReviewWindow : Window
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
             var remembered = RememberedCheckout(key, number);
-            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered);
+            var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered,
+                onlyWorkspaceCheckout: document.ItemCheckout is not null);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
@@ -888,7 +900,7 @@ public sealed partial class ReviewWindow : Window
             : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
-        Status.Text = string.Join(" · ", new[] { origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
+        Status.Text = string.Join(" · ", new[] { document.ItemCheckout?.Notice, origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
 
@@ -897,7 +909,8 @@ public sealed partial class ReviewWindow : Window
     /// own slot, since their pane can sit beside the pull request's, so neither cancels the other.
     /// </summary>
     private async Task LoadAsync<T>(string message, Func<CancellationToken, Task<T>> work, Action<T> display,
-        Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null, bool issueSlot = false)
+        Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null, bool issueSlot = false,
+        string? checkoutNotice = null)
     {
         if (issueSlot)
             CancelIssueLoad();
@@ -909,7 +922,7 @@ public sealed partial class ReviewWindow : Window
         else
             _load = load;
         bool Current() => (issueSlot ? _issueLoad : _load) == load;
-        Status.Text = message;
+        Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
         try
         {
@@ -930,7 +943,8 @@ public sealed partial class ReviewWindow : Window
         {
             if (Current())
             {
-                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
+                Status.Text = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
+                    checkoutNotice);
                 onFailure?.Invoke();
                 if (error is GitHubAuthException auth)
                 {
@@ -1028,6 +1042,7 @@ public sealed partial class ReviewWindow : Window
         public ReviewBrowserItem ActivePage { get; set; } = ReviewBrowserItem.Overview;
         public HashSet<string> Collapsed { get; } = new(StringComparer.Ordinal);
         public ReviewWorkspace? Workspace { get; set; }
+        public ItemCheckout? ItemCheckout { get; init; }
         public IReadOnlyList<PullRequestIteration> Iterations => _iterations ??= PullRequestIterations.FromDetails(Details);
         private IReadOnlyList<PullRequestIteration>? _iterations;
 

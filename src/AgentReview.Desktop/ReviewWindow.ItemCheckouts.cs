@@ -1,0 +1,121 @@
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using AgentReview.Core;
+using AgentReview.Desktop.Palette;
+
+namespace AgentReview.Desktop;
+
+public sealed partial class ReviewWindow
+{
+    private WorkspaceItem? SavedItem(WorkspaceItem target) => ShownWorkspaceRecord?.Items
+        .FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target));
+
+    private WorkspaceItem? RepositoryItem(RepositoryRecord repository) =>
+        SavedItem(new WorkspaceItem(Guid.Empty, WorkspaceItemKind.Repository, repository.Id));
+
+    private string? OtherRepositoryDirectory(RepositoryRecord repository) =>
+        RepositoryItem(repository)?.ResolveCheckout(repository) ?? repository.LocalPath;
+
+    private string? RepositoryCheckoutNotice(RepositoryRecord? repository) =>
+        repository is null ? null : ItemCheckoutNotice(RepositoryItem(repository), repository);
+
+    private static string? ItemCheckoutNotice(WorkspaceItem? item, RepositoryRecord repository) =>
+        item?.CheckoutMissingFrom(repository) != true ? null
+        : repository.LocalPath is { } primary
+            ? $"Saved checkout is no longer registered; using primary checkout {OneLine(primary)}."
+            : "Saved checkout is no longer registered; no primary checkout is available.";
+
+    private static string WithCheckoutNotice(string message, string? notice) =>
+        notice is null ? message : $"{notice} · {message}";
+
+    private ItemCheckout? ResolveItemCheckout(object row)
+    {
+        if (DescribeItem(row) is not { Repository: { } id } target || SavedItem(target.Item) is not { } item
+            || _catalog.FindRepository(id) is not { } repository)
+            return null;
+
+        return new(item.Id, item.ResolveCheckout(repository), ItemCheckoutNotice(item, repository));
+    }
+
+    private sealed record ItemCheckout(Guid ItemId, string? Directory, string? Notice);
+
+    private MenuItem[] ItemCheckoutChoices(ItemTarget target)
+    {
+        if (target.Item.Kind == WorkspaceItemKind.Session || ShownWorkspaceRecord is not { } workspace
+            || SavedItem(target.Item) is not { RepositoryId: { } id } item
+            || _catalog.FindRepository(id) is not { LocalPath: { } primary } repository)
+            return [];
+
+        var checkouts = repository.Checkouts.Select(path => (Path: path, Label: CheckoutLabel(path))).ToArray();
+        return [Choice("Follow primary checkout", null, primary),
+            .. checkouts.Select(entry => Choice(checkouts.Count(other => other.Label == entry.Label) > 1
+                ? $"{entry.Label} · {OneLine(Path.GetDirectoryName(entry.Path) ?? entry.Path)}" : entry.Label, entry.Path, entry.Path))];
+
+        static string CheckoutLabel(string path) => Path.GetFileName(path) is { Length: > 0 } folder ? OneLine(folder) : OneLine(path);
+
+        MenuItem Choice(string title, string? path, string tooltip)
+        {
+            var choice = MenuAction(title, () => ChangeItemCheckoutAsync(workspace.Id, item.Id, path));
+            choice.ToggleType = MenuItemToggleType.Radio;
+            choice.IsChecked = WorkspaceStore.PathComparer.Equals(item.Checkout, path);
+            ToolTip.SetTip(choice, tooltip);
+            return choice;
+        }
+    }
+
+    private bool ChooseItemCheckoutFromKey(ListBox list)
+    {
+        if (list.SelectedItem is not { } row || DescribeItem(row) is not { } target ||
+            ItemCheckoutChoices(target) is not { Length: > 0 } choices)
+            return false;
+
+        var anchor = list.ContainerFromIndex(list.SelectedIndex) ?? (Control)list;
+        var menu = new ContextMenu { Placement = PlacementMode.Bottom };
+        foreach (var choice in choices)
+            menu.Items.Add(choice);
+        menu.Open(anchor);
+        return true;
+    }
+
+    private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
+    {
+        if (!await RunSettingsChangeAsync(async () =>
+        {
+            WorkspaceCatalog updated;
+            try
+            {
+                updated = _catalog.SetItemCheckout(workspaceId, itemId, directory);
+            }
+            catch (ArgumentException error)
+            {
+                throw new InvalidOperationException(error.Message, error);
+            }
+            await Task.Run(() => _store.Save(updated));
+            SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        }))
+        {
+            Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
+            return;
+        }
+
+        if (_activeWorkspace?.Id != workspaceId || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
+            return;
+
+        var navigation = _navigation;
+        await SwitchWorkspaceAsync(workspace);
+        _goTo?.Invalidate(GoToSources.Files);
+        _goTo?.Invalidate(GoToSources.Symbols);
+        var message = directory is null ? "Item now follows the primary checkout." : $"Item checkout: {OneLine(directory)}";
+        SettingsStatus.Text = message;
+        if (_activeWorkspace?.Id == workspaceId && (navigation == _navigation || ShownItem is null))
+            Status.Text = message;
+    }
+
+    private Task ReloadChangedItemCheckoutAsync() => ShownItem switch
+    {
+        PullRequest request when _shownReview is { } review && review.ItemCheckout != ResolveItemCheckout(request) =>
+            OpenItemTabAsync(request),
+        Issue issue when _shownIssueCheckout != ResolveItemCheckout(issue) => OpenIssueAsync(issue),
+        _ => Task.CompletedTask,
+    };
+}

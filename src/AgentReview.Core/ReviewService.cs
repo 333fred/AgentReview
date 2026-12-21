@@ -159,6 +159,14 @@ public sealed partial class ReviewService(RunCommand run)
         return new(Guid.NewGuid(), parts[0], parts[1], parts[2], Path.GetFullPath(root));
     }
 
+    internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
+    {
+        var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
+        if (!string.Equals(repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+            throw new CommandException($"{directory} reviews {repository}, not {workspace.Repository}.");
+        return workspace with { Directory = root, Remote = remote, HasCheckout = true };
+    }
+
     private async Task<(string Root, string Remote, string Repository)> ResolveRemoteAsync(
         string directory, CancellationToken cancellationToken)
     {
@@ -409,7 +417,7 @@ public sealed partial class ReviewService(RunCommand run)
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
     internal async Task<PullRequestDiff> LoadPullRequestDiffAsync(
         ReviewWorkspace workspace, int number, PullRequestDetails details, CancellationToken cancellationToken,
-        string? remembered = null)
+        string? remembered = null, bool onlyWorkspaceCheckout = false)
     {
         string? notice = null;
         if (!workspace.HasCheckout)
@@ -421,7 +429,7 @@ public sealed partial class ReviewService(RunCommand run)
         PullRequestCheckout? checkout = null;
         try
         {
-            checkout = await FindPullRequestCheckoutAsync(workspace, number, details, remembered, cancellationToken)
+            checkout = await FindPullRequestCheckoutAsync(workspace, number, details, remembered, cancellationToken, onlyWorkspaceCheckout)
                 .ConfigureAwait(false);
             if (checkout is { IsLocal: true, Path: var worktree })
             {

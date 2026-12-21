@@ -37,7 +37,18 @@ public sealed partial class ReviewWindow
     {
         if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repositoryId)
             catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repositoryId));
-        catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
+        var item = target.Item with { Id = Guid.NewGuid() };
+        if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
+            && catalog.FindRepository(prRepository) is { } knownRepository)
+        {
+            var slug = knownRepository.Slug ?? (_activeWorkspace?.Repository?.Id == prRepository ? _workspace?.Repository : null);
+            await _backgroundWrites;
+            var remembered = await Task.Run(() => RememberedCheckout(slug, prNumber));
+            if (remembered is not null && Path.IsPathFullyQualified(remembered))
+                item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
+        }
+
+        catalog = catalog.AddItem(workspaceId, item);
 
         if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id, Number: { } number }
             || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
@@ -49,7 +60,8 @@ public sealed partial class ReviewWindow
                 && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
                 && review.Details.LinkedIssues is { } known
                 ? known
-                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(catalog.FindRepository(id)?.LocalPath ?? Path.GetTempPath(),
+                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
+                    catalog.FindRepository(id) is { } source ? item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, CancellationToken.None));
             foreach (var reference in linked)
             {

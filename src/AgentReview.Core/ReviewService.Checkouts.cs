@@ -43,10 +43,13 @@ public sealed partial class ReviewService
     /// worktree that has moved somewhere unrelated is reported only when nothing better is found.
     /// </summary>
     internal async Task<PullRequestCheckout?> FindPullRequestCheckoutAsync(ReviewWorkspace workspace, int number,
-        PullRequestDetails details, string? remembered, CancellationToken token)
+        PullRequestDetails details, string? remembered, CancellationToken token, bool onlyWorkspaceCheckout = false)
     {
         var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], token).ConfigureAwait(false);
-        var worktrees = ParseWorktrees(listing).Where(worktree => !worktree.Prunable && worktree.Head is not null).ToArray();
+        var directory = onlyWorkspaceCheckout ? RepositoryRecord.NormalizePath(workspace.Directory) : null;
+        var worktrees = ParseWorktrees(listing).Where(worktree => !worktree.Prunable && worktree.Head is not null
+            && (directory is null || WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(worktree.Path), directory))).ToArray();
+
         var rememberedWorktree = remembered is null ? null
             : worktrees.FirstOrDefault(worktree => WorkspaceStore.PathComparer.Equals(
                 Path.TrimEndingDirectorySeparator(worktree.Path), Path.TrimEndingDirectorySeparator(Path.GetFullPath(remembered))));

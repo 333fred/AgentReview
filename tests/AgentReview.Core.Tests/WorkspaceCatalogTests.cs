@@ -432,7 +432,7 @@ public sealed class WorkspaceCatalogTests
     [TestMethod]
     [DataRow("UPDATE repositories SET local_path = 'relative'")]
     [DataRow("UPDATE workspaces SET id = randomblob(15)")]
-    [DataRow("PRAGMA user_version = 3")]
+    [DataRow("PRAGMA user_version = 4")]
     [DataRow("INSERT INTO workspace_items VALUES (randomblob(16), 0, randomblob(16), 3, NULL, NULL, 's')")]
     [DataRow("UPDATE workspace_items SET number = 5000000000")]
     [DataRow("CREATE TABLE stray (x); PRAGMA user_version = 0")]

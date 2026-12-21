@@ -91,7 +91,7 @@ public sealed partial class ReviewWindow
         var seen = new HashSet<string>(WorkspaceStore.PathComparer);
         foreach (var repository in (RepositoryRecord?[])[_activeWorkspace?.Repository, .. OtherRepositories()])
         {
-            if (repository?.LocalPath is { } root && seen.Add(root))
+            if (repository is not null && OtherRepositoryDirectory(repository) is { } root && seen.Add(root))
                 roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.Slug));
         }
 
@@ -609,9 +609,9 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        Status.Text = notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
+        Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
             ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
-            : Path.Combine(file.Root!, file.Path));
+            : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
         FocusPane(Panes.Document);
