@@ -243,7 +243,11 @@ public sealed partial class ReviewWindow
     };
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
-    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName);
+    /// <param name="NewRepository">
+    /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
+    /// </param>
+    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
+        RepositoryRecord? NewRepository = null);
 
     internal ItemTarget? DescribeItem(object item)
     {

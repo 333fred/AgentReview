@@ -221,6 +221,44 @@ public sealed partial class ReviewService(RunCommand run)
             issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State) { Repository = repository };
     }
 
+    /// <summary>
+    /// Looks up a referenced pull request or issue. GitHub numbers both together, and its issues API answers for
+    /// either, with the repository's current name if it was renamed or transferred.
+    /// </summary>
+    public async Task<ResolvedItem> ResolveReferenceAsync(ItemReference reference, CancellationToken cancellationToken)
+    {
+        var parts = reference.Repository.Split('/');
+        string json;
+        try
+        {
+            json = await RunGitHubAsync(Path.GetTempPath(), reference.Repository,
+                ["api", "--hostname", parts[0],
+                    $"repos/{parts[1]}/{parts[2]}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (error is not GitHubAuthException
+            && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
+        {
+            throw new CommandException(
+                $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
+        }
+
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("number", out var number)
+            || !number.TryGetInt32(out var found))
+            throw new JsonException("GitHub CLI returned no pull request or issue.");
+
+        var kind = root.TryGetProperty("pull_request", out var pull) && pull.ValueKind == JsonValueKind.Object
+            ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue;
+        var title = root.TryGetProperty("title", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
+        var repository = root.TryGetProperty("html_url", out var url) && url.ValueKind == JsonValueKind.String
+            && ItemReference.TryParse(url.GetString(), out var canonical, out _)
+            && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
+                ? canonical.Repository : reference.Repository;
+        return new(repository, found, kind, title);
+    }
+
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {

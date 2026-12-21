@@ -51,6 +51,12 @@ internal interface IGoToProvider
     {
     }
 
+    /// <summary>
+    /// Rows that act on the query as a whole, such as a pasted reference, shown above the ranked matches. Their source
+    /// is <see cref="GoToSources.None"/>, since they aren't matched against the query.
+    /// </summary>
+    IReadOnlyList<GoToItem> QueryItems(string query, GoToSources sources) => [];
+
     Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken);
 
     Task OpenAsync(GoToItem item, GoToPlacement placement);

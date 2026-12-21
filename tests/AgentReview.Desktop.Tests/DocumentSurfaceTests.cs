@@ -11,6 +11,7 @@ using Avalonia.VisualTree;
 using AgentReview.Core;
 using AgentReview.Core.Text;
 using AgentReview.Desktop.Editor;
+using AgentReview.Desktop.Palette;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 [assembly: DoNotParallelize]
@@ -2732,6 +2733,111 @@ public sealed partial class DocumentSurfaceTests
 
             static T FindPickerControl<T>(Window openPicker, string name) where T : Control =>
                 openPicker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PickerAndPaletteAddItemsByReference() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult("""
+                {"number":7,"title":"Rendering bug","html_url":"https://github.com/org/docs/issues/7"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult("""
+                {"number":2,"title":"Fix rendering","html_url":"https://github.com/Org/Main/pull/2","pull_request":{}}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/404"]) =>
+                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
+                """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
+                """{"number":7,"title":"Rendering bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            Assert.IsFalse(add.IsEnabled, "There's nothing to add until a reference is typed.");
+
+            await AddReference("org/main#abc", "'abc' isn't a pull request or issue number.");
+            Assert.AreEqual("org/main#abc", reference.Text, "A bad reference stays so it can be corrected.");
+            await AddReference("org/main#404", "Couldn't add org/main#404: org/main#404 doesn't exist on github.com");
+            await AddReference("https://github.com/org/docs/issues/7", "Added issue org/docs#7 to Main.");
+            Assert.AreEqual("", reference.Text);
+            await AddReference("org/docs#7", "Issue org/docs#7 is already in Main.");
+
+            await WaitFor(() => Find<Button>("PickerDone").IsEnabled);
+            picker.Close();
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var docs = saved.FindRepositoryBySlug("github.com/org/docs");
+                Assert.IsNotNull(docs, "An unknown repository joins the catalog.");
+                Assert.IsNull(docs.LocalPath, "It's added as remote-only.");
+                CollectionAssert.AreEqual(new[] { (main.Id, (int?)null), (docs.Id, null), (docs.Id, 7) },
+                    saved.Workspaces.Single().Items.Select(item => (item.RepositoryId!.Value, item.Number)).ToArray());
+            }
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#x";
+            await WaitFor(() => FirstRow() is { Text: "Can't add org/main#x", Detail: "'x' isn't a pull request or issue number." });
+            palette.Query.Text = "https://github.com/org/main/pull/2";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#2 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text == "Added pull request org/main#2 to Main.");
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(2, saved.Repositories, "A known repository isn't added again, whatever its case.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 } && item.RepositoryId == main.Id));
+            }
+
+            GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
+
+            async Task AddReference(string text, string message)
+            {
+                reference.Text = text;
+                add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                // The add is done once the button reflects the field again rather than the work in progress.
+                await WaitFor(() => hint.Text?.StartsWith(message, StringComparison.Ordinal) == true
+                    && add.IsEnabled == !string.IsNullOrEmpty(reference.Text));
+            }
+
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
         }
         finally
         {
