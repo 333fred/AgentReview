@@ -21,11 +21,11 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
-        var created = Path.Combine(root, "new worktree");
         var path = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
         var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
             : WorkspaceItem.ForPullRequest(repository.Id, 42);
+        var created = Path.Combine(root, item.Kind == WorkspaceItemKind.PullRequest ? "pr-42" : "issue-7");
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" ? [] : new[] { item }]);
         using (var seed = new WorkspaceCatalogStore(path))
@@ -72,7 +72,10 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path))
+        {
+            PickWorkspaceItemFolder = (_, _) => Task.FromResult<string?>(root),
+        };
         window.Show();
         try
         {
@@ -82,14 +85,29 @@ public sealed partial class DocumentSurfaceTests
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
-            var target = window.DescribeItem(row)!;
-            if (scenario == "new PR")
-                await window.SetWorkspaceItemAsync(workspace.Id, target, include: true);
-            else if (scenario.StartsWith("check out", StringComparison.Ordinal) || item.Kind == WorkspaceItemKind.Issue)
-                await window.CreateWorkspaceItemWorktreeAsync(workspace.Id, target, new(primary, "origin", slug, [], []),
-                    created, TestContext.CancellationToken);
-
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
+            if (scenario != "legacy PR")
+            {
+                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                var picker = window.WorkspaceItemPicker!;
+                picker.FindControl<ListBox>("PickerKind")!.SelectedItem = item.Kind == WorkspaceItemKind.PullRequest
+                    ? "Pull requests" : "Issues";
+                var pickItems = picker.FindControl<ListBox>("PickerItems")!;
+                await WaitFor(() => pickItems.ItemCount == 1);
+                var add = picker.FindControl<Button>("PickerAdd")!;
+                var worktree = picker.FindControl<Button>("PickerWorktree")!;
+                var action = usesCreated ? worktree : add;
+                Assert.AreEqual(!usesCreated, add.IsEnabled);
+                Assert.IsTrue(action.IsEnabled);
+                action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
+                if (usesCreated)
+                    StringAssert.Contains(picker.FindControl<TextBlock>("PickerHint")!.Text, $"Worktree created at {created}.");
+                picker.Close();
+                await WaitFor(() => window.WorkspaceItemPicker is null);
+            }
+
             using (var reader = new WorkspaceCatalogStore(path))
             {
                 var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
@@ -110,6 +128,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            window.WorkspaceItemPicker?.Close();
             window.Close();
         }
         return true;
@@ -147,6 +166,7 @@ public sealed partial class DocumentSurfaceTests
         var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pauseSharedReview = 0;
+        var refreshed = 0;
         var head = new string('b', 40);
         var @base = new string('a', 40);
         var service = new ReviewService((directory, program, args, token) =>
@@ -156,7 +176,11 @@ public sealed partial class DocumentSurfaceTests
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
-                ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":42,"title":"Fix rendering","author":{"login":"dev"}}]"""),
+                ("gh", ["pr", "list", ..]) => Task.FromResult(Volatile.Read(ref refreshed) == 1
+                    ? """[{"number":42,"title":"Fix rendering after refresh","author":{"login":"dev"}}]"""
+                    : """[{"number":42,"title":"Fix rendering","author":{"login":"dev"}}]"""),
+                ("gh", ["issue", "list", ..]) when Volatile.Read(ref refreshed) == 1 =>
+                    Task.FromResult("""[{"number":7,"title":"Rendering bug after refresh","author":{"login":"tester"}}]"""),
                 ("gh", ["issue", "list", ..]) => Log(directory, "list issues",
                     """[{"number":7,"title":"Rendering bug","author":{"login":"tester"}}]"""),
                 ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
@@ -248,6 +272,13 @@ public sealed partial class DocumentSurfaceTests
             await OpenAsync(window, row => row is PullRequest, "diff", primary);
             await WaitFor(() => StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal)
                 && StatusOf(window).Contains("Local checkout", StringComparison.Ordinal));
+            Volatile.Write(ref refreshed, 1);
+            window.GetVisualDescendants().OfType<Button>().Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering after refresh"
+                && tabs.Items.OfType<Issue>().SingleOrDefault()?.Title == "Rendering bug after refresh");
+            StringAssert.Contains(StatusOf(window), $"using primary checkout {primary}");
         }
         finally
         {

@@ -279,7 +279,8 @@ public sealed partial class ReviewWindow : Window
                 _workspace = Observe(update(current, items));
                 DisplayItemTabs();
                 CacheListing(_activeWorkspace?.Directory, _workspace);
-                UpdateReviewStatus();
+                if (!ShowingDocumentStatus)
+                    UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
             }
         }

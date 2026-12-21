@@ -14,6 +14,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     internal Window? WorkspaceItemPicker { get; private set; }
+    internal Func<Window, string, Task<string?>> PickWorkspaceItemFolder { get; init; } = PickFolderAsync;
 
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
@@ -86,7 +87,7 @@ public sealed partial class ReviewWindow
 
     private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
 
-    internal async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
+    private async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
         string path, CancellationToken token)
     {
         if (target.Item is not { Number: { } number, RepositoryId: { } id,
@@ -338,7 +339,7 @@ public sealed partial class ReviewWindow
         });
         checkout.Click += async (_, _) => await ApplyAsync(async () =>
         {
-            var folder = await PickFolderAsync(dialog, "Choose an existing local Git folder");
+            var folder = await PickWorkspaceItemFolder(dialog, "Choose an existing local Git folder");
             if (folder is null)
                 return;
             if (!await RunSettingsChangeAsync(() => AddRepositoryAsync(folder)))
@@ -358,7 +359,7 @@ public sealed partial class ReviewWindow
                 return;
             var isPr = row.Target.Item.Kind == WorkspaceItemKind.PullRequest;
             var name = $"{(isPr ? "pr" : "issue")}-{number}";
-            var parent = await PickFolderAsync(dialog, $"Choose the parent folder for {name}");
+            var parent = await PickWorkspaceItemFolder(dialog, $"Choose the parent folder for {name}");
             if (parent is null)
                 return;
             var path = Path.Combine(parent, name);
