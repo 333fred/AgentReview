@@ -494,6 +494,7 @@ public sealed partial class ReviewWindow
             // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
             _activeWorkspace = previouslyShown;
             switching = SwitchWorkspaceAsync(updated);
+            _itemSwitch = (workspaceId, switching);
         }
         else
         {
@@ -501,6 +502,12 @@ public sealed partial class ReviewWindow
             if (updated?.Id == workspaceId)
             {
                 RefreshShownItems();
+            }
+
+            // A listing an earlier change started would still replace this change's message.
+            if (_itemSwitch is { } earlier && earlier.Workspace == workspaceId && !earlier.Switching.IsCompleted)
+            {
+                switching = earlier.Switching;
             }
         }
 
@@ -521,6 +528,9 @@ public sealed partial class ReviewWindow
 
     /// <summary>Counts item changes, so an earlier change's message doesn't replace a later one's.</summary>
     private int _itemChangeVersion;
+
+    /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>
+    private (Guid Workspace, Task Switching)? _itemSwitch;
 
     /// <summary>
     /// Shows an item change's message again once the repository listing it started has replaced it, unless another

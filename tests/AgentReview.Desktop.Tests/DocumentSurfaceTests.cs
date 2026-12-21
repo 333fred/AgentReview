@@ -4155,9 +4155,12 @@ public sealed partial class DocumentSurfaceTests
         var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
-            ("gh", ["pr" or "issue", "list", ..]) => listing.Task,
+            ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
+            ("gh", ["issue", "list", ..]) => listing.Task,
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
                 """{"number":3,"title":"First","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
+                """{"number":4,"title":"Second","html_url":"https://github.com/org/main/issues/4"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
@@ -4186,8 +4189,20 @@ public sealed partial class DocumentSurfaceTests
 
             var status = window.FindControl<TextBlock>("Status")!;
             await WaitFor(() => status.Text == "Loading pull requests and issues...");
-            listing.SetResult("[]");
-            await WaitFor(() => status.Text == "Added issue org/main#3 to Main.");
+            // A second add while that listing still runs doesn't start one of its own, but the listing would still
+            // replace its message.
+            reference.Text = "org/main#4";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main." && reference.Text == "");
+            var shown = new List<string?>();
+            status.PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty)
+                    shown.Add(status.Text);
+            };
+            listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
+            await WaitFor(() => shown.Contains("0 open pull requests · 1 open issues"));
+            await WaitFor(() => status.Text == "Added issue org/main#4 to Main.");
         }
         finally
         {
