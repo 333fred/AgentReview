@@ -18,6 +18,13 @@ public sealed partial class ReviewWindow
         if (!ItemReference.TryParse(text, out var reference, out var error))
             return (false, error);
 
+        // gh hands an inherited enterprise token to whatever host a command names, so a pasted address alone mustn't
+        // choose one.
+        var host = reference.Repository[..reference.Repository.IndexOf('/')];
+        if (!IsChosenHost(host))
+            return (false, $"Couldn't add {reference.Display}: {host} isn't a GitHub host you work with yet. "
+                + $"Register a local checkout from {host} first, then add items from it by reference.");
+
         ResolvedItem resolved;
         try
         {
@@ -67,6 +74,15 @@ public sealed partial class ReviewWindow
             && Contains(saved, item with { RepositoryId = kept.Id });
         return (added, Status.Text ?? "");
     }
+
+    /// <summary>
+    /// Whether the user has already chosen to work with this host: GitHub.com, the host gh is set up for, or one a
+    /// cataloged repository comes from.
+    /// </summary>
+    private bool IsChosenHost(string host) =>
+        string.Equals(host, ItemReference.DefaultHost, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(host, Environment.GetEnvironmentVariable("GH_HOST"), StringComparison.OrdinalIgnoreCase)
+        || _catalog.Repositories.Any(repository => string.Equals(repository.Host, host, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Cataloged repositories by the name GitHub knows them by now, for those found under a name from before a rename.

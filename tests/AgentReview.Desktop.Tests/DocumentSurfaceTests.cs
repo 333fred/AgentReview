@@ -3853,7 +3853,8 @@ public sealed partial class DocumentSurfaceTests
         }
 
         var mainName = "org/main";
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var asked = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var service = new ReviewService((_, program, args, _) => { asked.Enqueue(string.Join(' ', args)); return (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult("""
@@ -3889,7 +3890,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
                 """{"number":7,"title":"Rendering bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
-        });
+        }; });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
         window.Show();
         try
@@ -3908,6 +3909,9 @@ public sealed partial class DocumentSurfaceTests
             await AddReference("org/main#abc", "'abc' isn't a pull request or issue number.");
             Assert.AreEqual("org/main#abc", reference.Text, "A bad reference stays so it can be corrected.");
             await AddReference("org/main#404", "Couldn't add org/main#404: org/main#404 doesn't exist on github.com");
+            await AddReference("https://attacker.example/org/x/issues/1",
+                "Couldn't add attacker.example/org/x#1: attacker.example isn't a GitHub host you work with yet.");
+            Assert.IsFalse(asked.Any(args => args.Contains("attacker.example")), "An unknown host isn't contacted.");
             await AddReference("https://github.com/org/docs/issues/7", "Added issue org/docs#7 to Main.");
             Assert.AreEqual("", reference.Text);
             await AddReference("org/docs#7", "Issue org/docs#7 is already in Main.");
