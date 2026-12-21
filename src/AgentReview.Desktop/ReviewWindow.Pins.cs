@@ -34,7 +34,7 @@ public sealed partial class ReviewWindow
 
     private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
         WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
-            request => request with { IsPinned = true },
+            request => WithPushNotice(request with { IsPinned = true }),
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
                 { IsPinned = true, Repository = workspace.Repository },
             number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)
@@ -123,18 +123,25 @@ public sealed partial class ReviewWindow
             ShowPinned(repository);
         }
 
-        var results = await Task.WhenAll(fetches);
-        foreach (var (number, item, fetched) in results)
+        var fetchedItems = await Task.WhenAll(fetches);
+        var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
+                .Select(result => result.Item).OfType<PullRequest>())
+            .ToDictionary(request => request.Number);
+        var saved = new List<object>();
+        foreach (var (number, item, fetched) in fetchedItems)
         {
             _pinnedLoading.Remove((repository, kind, number));
+            object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
             if (fetched || !cached.ContainsKey(number))
             {
-                _pinnedDetails[(repository, kind, number)] = item;
+                _pinnedDetails[(repository, kind, number)] = current;
             }
+
+            if (fetched)
+                saved.Add(current);
         }
 
-        var saved = results.Where(result => result.Fetched).Select(result => result.Item).ToArray();
-        if (saved.Length > 0)
+        if (saved.Count > 0)
         {
             var name = workspace.Repository;
             QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),

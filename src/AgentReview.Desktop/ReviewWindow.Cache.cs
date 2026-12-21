@@ -40,7 +40,10 @@ public sealed partial class ReviewWindow
 
         try
         {
-            return await Task.Run(() => _metadataCache.Load(checkout, repository));
+            return await Task.Run(() => _metadataCache.Load(checkout, repository)) is { } cached
+                ? cached with { Workspace = cached.Workspace with { PullRequests = cached.Workspace.PullRequests
+                    .Select(Cached).ToArray() } }
+                : null;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -48,13 +51,16 @@ public sealed partial class ReviewWindow
         }
     }
 
+    private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
+
     private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
         IReadOnlyList<int> numbers)
     {
         try
         {
             return await Task.Run(() => kind == WorkspaceItemKind.PullRequest
-                ? _metadataCache.LoadPullRequestDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value)
+                ? _metadataCache.LoadPullRequestDetails(repository, numbers)
+                    .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
                 : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -137,6 +143,7 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
+                fresh = Observe(fresh);
                 DisplayReview(fresh);
                 CacheListing(directory, fresh);
             }

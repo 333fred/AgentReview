@@ -13,8 +13,85 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
+    private Dictionary<(string Repository, int Number), string> _seenHeads = [];
+    // When each head visited this session was observed, so an older reload shown later doesn't replace it.
+    private readonly Dictionary<(string Repository, int Number), long> _seenObservations = [];
+    // The newest head seen this session for each pull request, from listings, pinned details, or visits, so no copy of an
+    // item can show a head older than one already observed.
+    private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
 
+    private async Task LoadSeenHeadsAsync()
+    {
+        try
+        {
+            _seenHeads = await Task.Run(_reviewState.LoadSeenHeads);
+        }
+        catch (ObjectDisposedException) when (_closed)
+        {
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+        }
+    }
+
+    private PullRequest WithPushNotice(PullRequest request)
+    {
+        request = WithLatestHead(request);
+        var changed = request.Repository is { } repository && request.HeadCommit is { Length: > 0 } head
+            && _seenHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var seen)
+            && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
+        return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
+    }
+
+    /// <summary>The request with the newest head observed for it; cached heads are never newer than an observed one.</summary>
+    private PullRequest WithLatestHead(PullRequest request)
+    {
+        if (request.Repository is { } repository
+            && _latestHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var latest)
+            && (request.HeadIsCached || latest.Observation > request.HeadObservation))
+            return request with { HeadCommit = latest.Head, HeadObservation = latest.Observation, HeadIsCached = false };
+
+        return request;
+    }
+
+    /// <summary>
+    /// Records fetched pull requests' heads, returning them with the newest head observed for each, and updates every
+    /// cached copy of the heads that changed.
+    /// </summary>
+    private PullRequest[] Observe(string repository, IEnumerable<PullRequest> requests)
+    {
+        var changed = new List<(int Number, string Head)>();
+        var observed = requests.Select(request =>
+        {
+            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, Repository: { } name }
+                && ObserveHead(name, request.Number, head, request.HeadObservation))
+                changed.Add((request.Number, head));
+            return WithLatestHead(request);
+        }).ToArray();
+        QueueLatestHeads(repository, changed);
+        return observed;
+    }
+
+    private ReviewWorkspace Observe(ReviewWorkspace fresh) =>
+        fresh with { PullRequests = Observe(fresh.Repository, fresh.PullRequests) };
+
+    private bool ObserveHead(string repository, int number, string head, long observation)
+    {
+        var identity = (repository.ToLowerInvariant(), number);
+        if (_latestHeads.TryGetValue(identity, out var latest) && latest.Observation >= observation)
+            return false;
+
+        _latestHeads[identity] = (head, observation);
+        return latest.Head != head;
+    }
+
+    private void QueueLatestHeads(string repository, List<(int Number, string Head)> heads)
+    {
+        if (heads.Count > 0)
+            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, heads), "Couldn't update the metadata cache");
+    }
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
     /// base branch keeps a file viewed while any change to its diff clears it.
@@ -128,6 +205,41 @@ public sealed partial class ReviewWindow
         }
     }
 
+    private void RecordVisitHead(ReviewDocument document, string repository)
+    {
+        var number = document.Request.Number;
+        var head = document.Details.Head;
+        document.VisitedHead = head;
+        var identity = (repository.ToLowerInvariant(), number);
+        _seenHeads[identity] = head;
+        _seenObservations[identity] = document.Details.HeadObservation;
+        if (ObserveHead(repository, number, head, document.Details.HeadObservation))
+            QueueLatestHeads(repository, [(number, head)]);
+        DisplayItemTabs();
+    }
+
+    /// <summary>Records the head a shown pull request moved to as seen, since the reviewer is now shown it.</summary>
+    private void RecordMovedHead(ReviewDocument document, string repository)
+    {
+        var head = document.Details.Head;
+        if (document.VisitedHead == head)
+            return;
+
+        // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
+        if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
+            && seen > document.Details.HeadObservation)
+        {
+            document.VisitedHead = head;
+            return;
+        }
+
+        RecordVisitHead(document, repository);
+        if (StateKey(document) is { } key)
+        {
+            var number = document.Request.Number;
+            QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
+        }
+    }
     private static bool IsViewed(ReviewDocument document, string path) =>
         document.Fingerprints.TryGetValue(path, out var current)
         && document.Viewed.TryGetValue(path, out var viewed) && current == viewed;
