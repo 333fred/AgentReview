@@ -1674,6 +1674,12 @@ public sealed partial class DocumentSurfaceTests
         public TaskCompletionSource? Gate { get; set; }
         public int Diffs => Volatile.Read(ref _diffs);
 
+        /// <summary>When set, the next details request signals <see cref="DetailsWaiting"/> and waits for it.</summary>
+        public TaskCompletionSource? DetailsGate { get; set; }
+        public TaskCompletionSource DetailsWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _threadLoads;
+        public int ThreadLoads => Volatile.Read(ref _threadLoads);
+
         public ReviewService Service() => new((_, program, args, _) => Run(program, args));
 
         private async Task<string> Run(string program, IReadOnlyList<string> args)
@@ -1686,7 +1692,10 @@ public sealed partial class DocumentSurfaceTests
                 if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
                     return """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""";
                 if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref _threadLoads);
                     return """{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""";
+                }
                 if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
                     return """{"data":{"nodes":[]}}""";
                 _comments.Enqueue(call.Body!);
@@ -1720,6 +1729,13 @@ public sealed partial class DocumentSurfaceTests
             switch (program, args)
             {
                 case ("gh", ["pr", "view", "42", ..]):
+                    if (DetailsGate is { } detailsGate)
+                    {
+                        DetailsGate = null;
+                        DetailsWaiting.TrySetResult();
+                        await detailsGate.Task;
+                    }
+
                     var head = Head;
                     var commits = History
                         .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""");
@@ -2520,6 +2536,69 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes,
                 "The push the open pull request moved to has been seen.");
             return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReloadingAfterLeavingThePullRequestKeepsItsPushUnseen() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "left-reload");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+            await WaitFor(() => pullRequest.ThreadLoads > 0);
+
+            // Posting reloads the pull request, which has moved, but the reviewer leaves before the reload finishes.
+            pullRequest.Head = '4';
+            pullRequest.ListedHead = '4';
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pullRequest.DetailsGate = gate;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Pushed";
+            Click(await FindButton(overview, "Comment"));
+            await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins" && Marked());
+            var loads = pullRequest.ThreadLoads;
+            gate.SetResult();
+            await WaitFor(() => pullRequest.ThreadLoads > loads);
+            await Task.Delay(200);
+            Assert.AreEqual(new string('3', 40), state.Load("github.com/org/main", 42).SeenHead,
+                "A reload that finishes after leaving doesn't show the new head.");
+            Assert.IsTrue(Marked());
+
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main" && state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+            return true;
+
+            bool Marked() => requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } request
+                && requests.ContainerFromIndex(requests.Items.IndexOf(request))?
+                    .GetVisualDescendants().OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "New pushes") == true;
         }
         finally
         {

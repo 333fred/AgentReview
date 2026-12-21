@@ -213,13 +213,17 @@ public sealed partial class ReviewWindow
         DisplayItemTabs();
     }
 
-    /// <summary>Records the head an open pull request reloaded to as seen, since the reviewer is now shown it.</summary>
+    /// <summary>Records the head a shown pull request reloaded to as seen, since the reviewer is now shown it.</summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
+        var head = document.Details.Head;
+        if (_seenHeads.GetValueOrDefault((repository.ToLowerInvariant(), document.Request.Number)) == head)
+            return;
+
         RecordVisitHead(document, repository);
         if (StateKey(document) is { } key)
         {
-            var (number, head) = (document.Request.Number, document.Details.Head);
+            var number = document.Request.Number;
             QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
         }
     }
