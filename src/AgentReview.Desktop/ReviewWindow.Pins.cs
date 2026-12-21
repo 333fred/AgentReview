@@ -485,6 +485,7 @@ public sealed partial class ReviewWindow
         }
 
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
+        Task? switching = null;
         if (updated is not null && updated.Id == workspaceId
             && (previouslyShown!.Repository?.Id != updated.Repository?.Id
                 || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
@@ -492,7 +493,7 @@ public sealed partial class ReviewWindow
             // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
             // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
             _activeWorkspace = previouslyShown;
-            _ = SwitchWorkspaceAsync(updated);
+            switching = SwitchWorkspaceAsync(updated);
         }
         else
         {
@@ -503,13 +504,35 @@ public sealed partial class ReviewWindow
             }
         }
 
-        Status.Text = SettingsStatus.Text = ((include, pin) switch
+        var message = ((include, pin) switch
         {
             (true, true) => $"Pinned {target.Label} to {name}.",
             (false, true) => $"Unpinned {target.Label} from {name}.",
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
+        Status.Text = SettingsStatus.Text = message;
+        var version = ++_itemChangeVersion;
+        if (switching is not null)
+        {
+            _ = ShowAfterSwitchAsync(switching, message, version, workspaceId);
+        }
+    }
+
+    /// <summary>Counts item changes, so an earlier change's message doesn't replace a later one's.</summary>
+    private int _itemChangeVersion;
+
+    /// <summary>
+    /// Shows an item change's message again once the repository listing it started has replaced it, unless another
+    /// change or another workspace has taken over since.
+    /// </summary>
+    private async Task ShowAfterSwitchAsync(Task switching, string message, int version, Guid workspaceId)
+    {
+        await switching;
+        if (version == _itemChangeVersion && _activeWorkspace?.Id == workspaceId)
+        {
+            Status.Text = message;
+        }
     }
 
     private void RefreshShownItems()

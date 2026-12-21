@@ -4183,6 +4183,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(listing.Task.IsCompleted);
             Assert.IsTrue(window.FindControl<TextBlock>("RepositoryLabel")!.Text?.Contains("org/main", StringComparison.Ordinal) == true,
                 "The workspace switches to its new repository while that repository's listing loads.");
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text == "Loading pull requests and issues...");
+            listing.SetResult("[]");
+            await WaitFor(() => status.Text == "Added issue org/main#3 to Main.");
         }
         finally
         {
