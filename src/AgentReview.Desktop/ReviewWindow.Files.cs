@@ -23,7 +23,7 @@ public sealed partial class ReviewWindow
         await EnsureAllFilesAsync(document);
     }
 
-    private async Task<bool> ShowWorkingTreeFileAsync(ReviewDocument document, ReviewBrowserItem page, string worktree)
+    private async Task<bool> ShowWorkingTreeFileAsync(ReviewDocument document, ReviewBrowserItem page, string worktree, string? progress)
     {
         using var load = new CancellationTokenSource();
         _fileLoad = load;
@@ -50,12 +50,17 @@ public sealed partial class ReviewWindow
 
         if (_shownReview == document && document.ActivePage == page)
         {
+            var refreshStatus = OwnsFileStatus(document, progress);
             Diff.SetBlocks([block]);
             UpdateFileTitle();
             ApplyPendingReveal(page.Path, block);
-            UpdateDiffStatus(document);
-            if (notice is not null)
-                Status.Text = notice;
+            if (refreshStatus)
+            {
+                if (notice is not null)
+                    RefineItemStatus(notice);
+                else
+                    UpdateDiffStatus(document, refinement: true);
+            }
         }
 
         return true;
@@ -173,10 +178,13 @@ public sealed partial class ReviewWindow
     /// Shows a file the pull request doesn't change, read at the pull request head. When the head is the working tree,
     /// that's the file itself, which opens as its editable buffer.
     /// </summary>
-    private async Task ShowUnchangedFileAsync(ReviewDocument document, ReviewBrowserItem page)
+    private async Task ShowUnchangedFileAsync(ReviewDocument document, ReviewBrowserItem page, bool showStatus)
     {
+        var progress = showStatus ? $"Loading {page.Path}..." : null;
+        if (progress is not null)
+            Status.Text = progress;
         if (document is { Diff: { IsWorkingTree: true, Worktree: { } worktree }, Current.Label.Length: 0 }
-            && await ShowWorkingTreeFileAsync(document, page, worktree))
+            && await ShowWorkingTreeFileAsync(document, page, worktree, progress))
             return;
 
         if (document.FileContents.TryGetValue(page.Path, out var cached))
@@ -194,7 +202,6 @@ public sealed partial class ReviewWindow
 
         using var load = new CancellationTokenSource();
         _fileLoad = load;
-        Status.Text = $"Loading {page.Path}...";
         try
         {
             var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(workspace, diff, page.Path, load.Token),
@@ -205,9 +212,11 @@ public sealed partial class ReviewWindow
             document.FileContents[page.Path] = block;
             if (_shownReview == document && document.ActivePage == page)
             {
+                var refreshStatus = OwnsFileStatus(document, progress);
                 Diff.SetBlocks([block]);
                 ApplyPendingReveal(page.Path, block);
-                UpdateDiffStatus(document);
+                if (refreshStatus)
+                    UpdateDiffStatus(document, refinement: true);
             }
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
@@ -217,8 +226,9 @@ public sealed partial class ReviewWindow
         {
             if (_shownReview == document && document.ActivePage == page)
             {
-                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
-                    : $"Couldn't load {page.Path}: {OneLine(error.Message)}";
+                if (OwnsFileStatus(document, progress))
+                    Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
+                        : $"Couldn't load {page.Path}: {OneLine(error.Message)}";
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);
@@ -233,6 +243,9 @@ public sealed partial class ReviewWindow
             }
         }
     }
+
+    private bool OwnsFileStatus(ReviewDocument document, string? progress) =>
+        progress is not null && (Status.Text == progress || ShowsDiffStatus(document));
 
     /// <summary>Stops loading an unchanged file's source when the reviewer navigates elsewhere.</summary>
     private void CancelFileLoad()

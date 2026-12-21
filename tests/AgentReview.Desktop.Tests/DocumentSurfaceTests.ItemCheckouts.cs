@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using AgentReview.Core;
+using AgentReview.Desktop.Editor;
 using AgentReview.Desktop.Palette;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -35,6 +36,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR when its initial diff finishes before fetch fails")]
     [DataRow("check out open PR when its initial diff finishes after fetch fails")]
     [DataRow("check out open PR during refresh at a taken path")]
+    [DataRow("check out open PR when an unchanged file finishes after fetch fails")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -52,6 +54,7 @@ public sealed partial class DocumentSurfaceTests
         var diffFinishesFirst = scenario.EndsWith("before fetch fails", StringComparison.Ordinal);
         var initialDiff = scenario.Contains("initial diff", StringComparison.Ordinal);
         var refreshDiff = scenario.Contains("during refresh", StringComparison.Ordinal);
+        var loadingUnchangedFile = scenario.Contains("unchanged file", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -101,6 +104,8 @@ public sealed partial class DocumentSurfaceTests
         var resumeList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var diffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resumeDiff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fileStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeFile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var worktreeUpdated = 0;
         const string fetchError = "Could not fetch the pull request head.";
         const string patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+new\n";
@@ -130,6 +135,7 @@ public sealed partial class DocumentSurfaceTests
                 + (Directory.Exists(created) ? $"worktree {created}\0HEAD {head}\0\0" : "")),
             ("git", ["merge-base", ..]) => Task.FromResult(@base),
             ("git", ["show", var file]) when fetchFails && file == $"{head}:app.txt" => HoldExpansion(),
+            ("git", ["show", var file]) when loadingUnchangedFile && file == $"{head}:readme.md" => HoldFile(),
             ("git", ["ls-tree", "-r", "--name-only", "-z", _]) when fetchFails => HoldList(),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) when initialDiff || refreshDiff => HoldDiff(),
@@ -191,6 +197,17 @@ public sealed partial class DocumentSurfaceTests
                         allFiles.IsChecked = true;
                         allFiles.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        if (loadingUnchangedFile)
+                        {
+                            resumeExpansion.TrySetResult();
+                            resumeList.TrySetResult();
+                            await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                            var files = window.FindControl<ListBox>("ReviewFiles")!;
+                            await WaitFor(() => files.Items.OfType<ReviewBrowserItem>().Any(file => file.Path == "readme.md"));
+                            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(file => file.Path == "readme.md");
+                            KeyInput.Send(files, "<CR>");
+                            await fileStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        }
                     }
                 }
 
@@ -271,6 +288,11 @@ public sealed partial class DocumentSurfaceTests
                         if (!diffFinishesFirst && !initialDiff)
                             await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                                 .Any(file => file.Path == "readme.md"));
+                        if (loadingUnchangedFile)
+                        {
+                            resumeFile.TrySetResult();
+                            await WaitFor(() => window.FindControl<DocumentSurface>("Diff")!.Blocks.OfType<CodeBlock>().Any());
+                        }
                     }
                     else if (refreshDiff)
                     {
@@ -482,6 +504,7 @@ public sealed partial class DocumentSurfaceTests
             resumeDiff.TrySetResult();
             resumeExpansion.TrySetResult();
             resumeList.TrySetResult();
+            resumeFile.TrySetResult();
             window.WorkspaceItemPicker?.Close();
             window.Close();
         }
@@ -521,6 +544,13 @@ public sealed partial class DocumentSurfaceTests
             diffStarted.TrySetResult();
             await resumeDiff.Task.WaitAsync(TestContext.CancellationToken);
             return refreshDiff ? patch : "";
+        }
+
+        async Task<string> HoldFile()
+        {
+            fileStarted.TrySetResult();
+            await resumeFile.Task.WaitAsync(TestContext.CancellationToken);
+            return "An unchanged file.\n";
         }
 
         Task<string> UpdateFixtureCheckout()

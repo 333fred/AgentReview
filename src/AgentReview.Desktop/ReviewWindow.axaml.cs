@@ -849,7 +849,7 @@ public sealed partial class ReviewWindow : Window
         }
         else if (!document.ActivePage.IsOverview)
         {
-            _ = ShowUnchangedFileAsync(document, document.ActivePage);
+            _ = ShowUnchangedFileAsync(document, document.ActivePage, showStatus);
         }
 
         UpdatePullRequestView();
