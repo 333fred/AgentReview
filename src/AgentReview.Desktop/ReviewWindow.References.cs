@@ -59,7 +59,7 @@ public sealed partial class ReviewWindow
             return (false, $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
 
         await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
-            known is null ? repository : null), include: true);
+            known is null ? repository : null), include: true, cancellationToken: cancellationToken);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         var added = saved is not null
             && (known is not null ? _catalog.FindRepository(known.Id) : _catalog.FindRepositoryBySlug(resolved.Repository)) is { } kept
@@ -79,8 +79,18 @@ public sealed partial class ReviewWindow
     /// </summary>
     private async Task<RepositoryRecord?> FindRenamedRepositoryAsync(string repository, CancellationToken cancellationToken)
     {
-        if (_renamedRepositories.TryGetValue(repository, out var id) && _catalog.FindRepository(id) is { } cached)
-            return cached;
+        // A remembered match is checked again, since the repository may have been renamed once more and its former name
+        // taken by another; checking one repository is still cheaper than checking them all.
+        if (_renamedRepositories.TryGetValue(repository, out var id))
+        {
+            _renamedRepositories.Remove(repository);
+            if (_catalog.FindRepository(id) is { Slug: { } slug }
+                && await Task.Run(() => _reviews.FindRenamedFromAsync([slug], repository, cancellationToken), cancellationToken) is not null)
+            {
+                _renamedRepositories[repository] = id;
+                return _catalog.FindRepository(id);
+            }
+        }
 
         // Only matches are remembered, since a repository can be renamed to this name at any time.
         var host = repository[..repository.IndexOf('/')];

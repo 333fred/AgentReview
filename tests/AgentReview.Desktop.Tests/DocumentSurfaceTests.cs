@@ -3692,6 +3692,9 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/11"]) => Task.FromResult("""
                 {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
                 """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/15"]) => Task.FromResult("""
+                {"number":15,"title":"Taken","html_url":"https://github.com/org/renamed/issues/15"}
+                """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/12"]) => Task.FromResult("""
                 {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
                 """),
@@ -3803,6 +3806,28 @@ public sealed partial class DocumentSurfaceTests
             await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
+
+            // Renamed again, with another repository taking the name it had: that name now means the other repository.
+            mainName = "org/third";
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#15";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#15 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().Workspaces.Single().Items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 15 });
+            });
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                var taken = saved.FindRepositoryBySlug("github.com/org/renamed");
+                Assert.IsNotNull(taken, "The repository that took the name joins the catalog.");
+                Assert.AreNotEqual(main.Id, taken.Id);
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 15 } && item.RepositoryId == taken.Id),
+                    "A remembered rename is checked again rather than sending the item to the renamed repository.");
+            }
 
             GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
 
@@ -3929,6 +3954,9 @@ public sealed partial class DocumentSurfaceTests
 
         var limited = true;
         var held = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Answers only when the test says so, as gh might if it finished just as the dialog closed.
+        var linksAsked = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
@@ -3937,6 +3965,9 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) when limited =>
                 Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Hold(token),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
+                """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
+            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => HoldLinks(token),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
@@ -3946,6 +3977,12 @@ public sealed partial class DocumentSurfaceTests
             token.Register(() => answer.TrySetCanceled(token));
             held.TrySetResult(token);
             return answer.Task;
+        }
+
+        Task<string> HoldLinks(CancellationToken token)
+        {
+            linksAsked.TrySetResult(token);
+            return links.Task;
         }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
@@ -3979,9 +4016,27 @@ public sealed partial class DocumentSurfaceTests
             done.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => window.WorkspaceItemPicker is null);
             Assert.IsTrue((await held.Task).IsCancellationRequested, "Closing the dialog cancels the lookup.");
+
+            // A pull request's linked issues load after the lookup; closing then cancels that too, and saves nothing.
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            picker = window.WorkspaceItemPicker!;
+            reference = Find<TextBox>("PickerReference");
+            reference.Text = "org/main#2";
+            Find<Button>("PickerReferenceAdd").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => linksAsked.Task.IsCompleted);
+            Find<Button>("PickerDone").RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            Assert.IsTrue((await linksAsked.Task).IsCancellationRequested, "Closing the dialog cancels loading linked issues.");
+            var rail = window.FindControl<Control>("WorkspaceRail")!;
+            Assert.IsFalse(rail.IsEnabled, "The add is still waiting for its linked issues.");
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => rail.IsEnabled);
+            AssertNotAdded("An add abandoned while loading linked issues isn't saved when they arrive.");
         }
         finally
         {
+            links.TrySetResult("""{"closingIssuesReferences":[]}""");
             window.WorkspaceItemPicker?.Close();
             window.Close();
         }

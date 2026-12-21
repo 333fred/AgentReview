@@ -362,7 +362,8 @@ public sealed partial class ReviewWindow
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
     /// when the workspace doesn't have it, so the item can be opened from that repository.
     /// </summary>
-    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false)
+    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
+        CancellationToken cancellationToken = default)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var changed = false;
@@ -378,7 +379,7 @@ public sealed partial class ReviewWindow
                 var catalog = _catalog;
                 if (include && existing is null)
                 {
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target);
+                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
                 }
                 else if (!include && existing is not null)
                 {
@@ -391,6 +392,8 @@ public sealed partial class ReviewWindow
 
                 changed = true;
                 previouslyShown = _activeWorkspace;
+                // Whoever asked for the change may have given up while it waited for other work or loaded links.
+                cancellationToken.ThrowIfCancellationRequested();
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }))
         {

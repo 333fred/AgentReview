@@ -33,7 +33,7 @@ public sealed partial class ReviewWindow
     }
 
     private async Task<(WorkspaceCatalog Catalog, string? Warning)> AddItemWithLinksAsync(
-        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target)
+        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target, CancellationToken cancellationToken = default)
     {
         if (target.NewRepository is { } added)
         {
@@ -58,7 +58,7 @@ public sealed partial class ReviewWindow
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(catalog.FindRepository(id)?.LocalPath ?? Path.GetTempPath(),
-                    repository, number, CancellationToken.None));
+                    repository, number, cancellationToken), cancellationToken);
             foreach (var reference in linked)
             {
                 if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
