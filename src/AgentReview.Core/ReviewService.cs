@@ -259,11 +259,32 @@ public sealed partial class ReviewService(RunCommand run)
         return new(repository, found, kind, title);
     }
 
+    /// <summary>How many repositories <see cref="FindRenamedFromAsync"/> asks GitHub about at once.</summary>
+    internal const int RenameLookupLimit = 4;
+
     /// <summary>
-    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
-    /// doesn't know it.
+    /// Which of these repositories GitHub now knows by <paramref name="repository"/>'s name, as it does after a rename,
+    /// or null if none. A repository an item was transferred from keeps its own name, so it doesn't match.
     /// </summary>
-    public async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
+    /// <exception cref="CommandException">GitHub couldn't say what one of them is called now.</exception>
+    public async Task<string?> FindRenamedFromAsync(IReadOnlyList<string> repositories, string repository,
+        CancellationToken cancellationToken)
+    {
+        var matches = new bool[repositories.Count];
+        await Parallel.ForEachAsync(Enumerable.Range(0, repositories.Count),
+            new ParallelOptions { MaxDegreeOfParallelism = RenameLookupLimit, CancellationToken = cancellationToken },
+            async (index, token) => matches[index] = string.Equals(
+                await FindCurrentNameAsync(repositories[index], token).ConfigureAwait(false), repository,
+                StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
+        var match = Array.IndexOf(matches, true);
+        return match < 0 ? null : repositories[match];
+    }
+
+    /// <summary>
+    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if it no
+    /// longer exists.
+    /// </summary>
+    private async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
     {
         var parts = repository.Split('/');
         try
@@ -273,9 +294,16 @@ public sealed partial class ReviewService(RunCommand run)
                 cancellationToken).ConfigureAwait(false)).Trim();
             return name.Length == 0 ? null : $"{parts[0]}/{name}";
         }
-        catch (CommandException error) when (error is not GitHubAuthException)
+        catch (CommandException error) when (error is not GitHubAuthException
+            && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
         {
             return null;
+        }
+        catch (CommandException error) when (error is not GitHubAuthException)
+        {
+            throw new CommandException(
+                $"Couldn't check whether {ItemReference.ShortRepository(repository)} is a renamed repository: {error.Message}",
+                error);
         }
     }
 

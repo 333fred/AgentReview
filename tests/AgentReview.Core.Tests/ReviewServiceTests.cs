@@ -208,14 +208,46 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
             await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
             "A transferred issue resolves to where it is now.");
-        Assert.AreEqual("github.com/org/New", await service.FindCurrentNameAsync("github.com/org/old", token));
-        Assert.IsNull(await service.FindCurrentNameAsync("github.com/org/gone", token), "A missing repository has no name.");
+        Assert.AreEqual("github.com/org/old",
+            await service.FindRenamedFromAsync(["github.com/org/gone", "github.com/org/old"], "github.com/org/new", token),
+            "A repository GitHub now knows by the name is the one renamed; a missing one isn't.");
+        Assert.IsNull(await service.FindRenamedFromAsync(["github.com/org/old"], "github.com/org/other", token));
         Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
             await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
             "GitHub's answer decides the kind, whatever the URL said.");
         var missing = await Assert.ThrowsExactlyAsync<CommandException>(
             () => service.ResolveReferenceAsync(new("github.com/org/new", 99, null), token));
         Assert.AreEqual("org/new#99 doesn't exist on github.com, or you don't have access to it.", missing.Message);
+    }
+
+    [TestMethod]
+    public async Task RenameLookupsRunAFewAtATimeAndSayWhenTheyFail()
+    {
+        var active = 0;
+        var most = 0;
+        var gate = new Lock();
+        var service = new ReviewService(async (_, _, args, cancellationToken) =>
+        {
+            var repository = args[3];
+            if (repository == "repos/org/limited")
+                throw new CommandException("gh: API rate limit exceeded (HTTP 403)");
+            lock (gate)
+                most = Math.Max(most, ++active);
+            await Task.Delay(20, cancellationToken);
+            lock (gate)
+                active--;
+            return repository["repos/".Length..];
+        });
+        var token = TestContext.CancellationToken;
+        string[] repositories = [.. Enumerable.Range(0, 3 * ReviewService.RenameLookupLimit).Select(i => $"github.com/org/r{i}")];
+
+        Assert.IsNull(await service.FindRenamedFromAsync(repositories, "github.com/org/new", token));
+        Assert.AreEqual(ReviewService.RenameLookupLimit, most, "Lookups wait for a free slot rather than all starting at once.");
+
+        var failure = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
+        Assert.AreEqual("Couldn't check whether org/limited is a renamed repository: gh: API rate limit exceeded (HTTP 403)",
+            failure.Message, "A failed lookup isn't taken to mean the repository wasn't renamed.");
     }
 
     [TestMethod]

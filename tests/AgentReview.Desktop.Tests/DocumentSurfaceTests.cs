@@ -2828,6 +2828,7 @@ public sealed partial class DocumentSurfaceTests
                 {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
                 """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Task.FromResult(mainName + "\n"),
+            ("gh", ["api", "--hostname", "github.com", var other, "--jq", ".full_name"]) => Task.FromResult(other["repos/".Length..] + "\n"),
             ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
                 """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
@@ -2990,6 +2991,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => lookup.Task,
             ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
                 """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
+            ("gh", ["api", "--hostname", "github.com", var slug, "--jq", ".full_name"]) => Task.FromResult(slug["repos/".Length..] + "\n"),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
@@ -3043,6 +3045,88 @@ public sealed partial class DocumentSurfaceTests
         }
 
         return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PickerReferenceSaysWhyRenameCheckFailedAndCanBeAbandoned() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var limited = true;
+        var held = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
+                """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) when limited =>
+                Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Hold(token),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        Task<string> Hold(CancellationToken token)
+        {
+            var answer = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            token.Register(() => answer.TrySetCanceled(token));
+            held.TrySetResult(token);
+            return answer.Task;
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var done = Find<Button>("PickerDone");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            await WaitFor(() => hint.Text == "No items found.");
+
+            reference.Text = "org/docs#7";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Couldn't add org/docs#7: Couldn't check whether org/main is a renamed repository: "
+                + "gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled);
+            AssertNotAdded("A failed rename check doesn't guess that the repository is new.");
+
+            limited = false;
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => held.Task.IsCompleted && !add.IsEnabled);
+            Assert.IsTrue(done.IsEnabled, "A slow lookup can be abandoned.");
+            done.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is null);
+            Assert.IsTrue((await held.Task).IsCancellationRequested, "Closing the dialog cancels the lookup.");
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+
+        void AssertNotAdded(string message)
+        {
+            using var store = new WorkspaceCatalogStore(database);
+            var saved = store.Load();
+            Assert.IsNull(saved.FindRepositoryBySlug("github.com/org/docs"), message);
+            Assert.HasCount(1, saved.Workspaces.Single().Items, message);
+        }
     }, TestContext.CancellationToken);
 
     private static async Task WaitFor(Func<bool> done)

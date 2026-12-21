@@ -37,12 +37,15 @@ public sealed partial class ReviewWindow
             known = _catalog.FindRepositoryBySlug(resolved.Repository)
                 ?? await FindRenamedRepositoryAsync(resolved.Repository, cancellationToken);
         }
-        catch (GitHubAuthException failure)
+        catch (Exception failure) when (failure is CommandException or IOException)
         {
-            ShowAuthExpired(failure.Host);
+            if (failure is GitHubAuthException auth)
+                ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
+        // Closing the dialog cancels a slow lookup, which mustn't then add the item anyway.
+        cancellationToken.ThrowIfCancellationRequested();
         var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
@@ -83,13 +86,12 @@ public sealed partial class ReviewWindow
         var host = repository[..repository.IndexOf('/')];
         var candidates = _catalog.Repositories.Where(candidate => candidate.Slug is not null
             && string.Equals(candidate.Host, host, StringComparison.OrdinalIgnoreCase)).ToArray();
-        var names = await Task.WhenAll(candidates.Select(candidate =>
-            Task.Run(() => _reviews.FindCurrentNameAsync(candidate.Slug!, cancellationToken), cancellationToken)));
-        var match = Array.FindIndex(names, name => string.Equals(name, repository, StringComparison.OrdinalIgnoreCase));
-        if (match < 0)
+        var renamed = await Task.Run(() => _reviews.FindRenamedFromAsync(
+            [.. candidates.Select(candidate => candidate.Slug!)], repository, cancellationToken), cancellationToken);
+        if (Array.Find(candidates, candidate => candidate.Slug == renamed) is not { } match)
             return null;
-        _renamedRepositories[repository] = candidates[match].Id;
-        return _catalog.FindRepository(candidates[match].Id);
+        _renamedRepositories[repository] = match.Id;
+        return _catalog.FindRepository(match.Id);
     }
 
     /// <summary>A reference typed into the palette, with why it can't be added when it can't.</summary>

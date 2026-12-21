@@ -10,8 +10,12 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
     public const string DefaultHost = "github.com";
 
     /// <summary><c>owner/repo#123</c>, with the host only when it isn't github.com.</summary>
-    public string Display => (Repository.StartsWith(DefaultHost + "/", StringComparison.OrdinalIgnoreCase)
-        ? Repository[(DefaultHost.Length + 1)..] : Repository) + "#" + Number.ToString(CultureInfo.InvariantCulture);
+    public string Display => ShortRepository(Repository) + "#" + Number.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>A <c>host/owner/name</c> repository as people write it, without the host when it's GitHub.com.</summary>
+    public static string ShortRepository(string repository) =>
+        repository.StartsWith(DefaultHost + "/", StringComparison.OrdinalIgnoreCase)
+            ? repository[(DefaultHost.Length + 1)..] : repository;
 
     /// <summary>
     /// Whether the text is written as a reference rather than as a search, so a mistake in it can be explained

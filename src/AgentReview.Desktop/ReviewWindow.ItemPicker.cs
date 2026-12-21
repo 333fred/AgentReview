@@ -133,6 +133,7 @@ public sealed partial class ReviewWindow
         var hintVersion = 0;
         PickerRow[] candidates = [];
         var working = false;
+        CancellationTokenSource? referenceAdd = null;
         string? chatDirectory = null;
         RepositoryRecord? SelectedRepository() => repository.SelectedIndex is var index && index >= 0 && index < repositories.Length
             ? repositories[index].Repository : null;
@@ -173,7 +174,7 @@ public sealed partial class ReviewWindow
                 ? "Filter by title or number" : category == WorkspaceItemKind.Session ? "Filter chats" : "Filter repositories";
             kind.IsEnabled = checkout.IsEnabled = !working;
             addReference.IsEnabled = !working && !string.IsNullOrWhiteSpace(reference.Text);
-            done.IsEnabled = !working;
+            done.IsEnabled = !working || referenceAdd is not null;
         }
 
         void Filter()
@@ -284,7 +285,23 @@ public sealed partial class ReviewWindow
         {
             if (reference.Text is not { } submitted || string.IsNullOrWhiteSpace(submitted))
                 return;
-            var (added, message) = await AddReferenceAsync(workspaceId, submitted, lifetime.Token);
+            using var adding = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            referenceAdd = adding;
+            Buttons();
+            bool added;
+            string message;
+            try
+            {
+                (added, message) = await AddReferenceAsync(workspaceId, submitted, adding.Token);
+            }
+            catch (OperationCanceledException) when (adding.IsCancellationRequested)
+            {
+                return;
+            }
+            finally
+            {
+                referenceAdd = null;
+            }
             // The field stays editable during the lookup, so keep anything pasted since.
             if (added && reference.Text == submitted)
                 reference.Text = "";
@@ -318,7 +335,14 @@ public sealed partial class ReviewWindow
         };
         addReference.Click += async (_, _) => await AddReferenceFromFieldAsync();
         done.Click += (_, _) => dialog.Close();
-        dialog.Closing += (_, e) => e.Cancel = working;
+        dialog.Closing += (_, e) =>
+        {
+            // Looking a reference up can take as long as GitHub does, so closing gives up on it rather than waiting.
+            if (referenceAdd is { } running)
+                running.Cancel();
+            else
+                e.Cancel = working;
+        };
         add.Click += async (_, _) => await ApplyAsync(async () =>
         {
             if (rows.SelectedItem is PickerRow row && !Contains(Current(), row.Target.Item))
