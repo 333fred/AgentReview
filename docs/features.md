@@ -8,7 +8,7 @@ Use **+** above Settings in the workspace rail to create a workspace. **Add item
 
 PRs marked **New pushes** have a different head than when you last opened them. Opening the PR clears the mark, and cached listings can show it before GitHub refreshes.
 
-Repository, PR, and issue items use their repository's primary checkout unless assigned another one. A newly added PR starts with its last reviewed checkout if one was remembered. Use **Item checkout** in the item's actions (or `,C` on the item in the sidebar or its repository in Settings) to choose a registered checkout or follow the primary. Items can share a checkout. If a checkout is forgotten, the item falls back to the primary and the status bar explains why.
+Use **Item checkout** in the item's actions (or `,C` on the item in the sidebar or its repository in Settings) to choose a registered checkout. Items can share a checkout. Without an assignment, repository and issue items use the primary checkout, and PR reviews can discover local Git worktrees. A newly added PR starts with its last reviewed checkout if it's registered. If an assigned checkout is forgotten, the item falls back to the primary and the status bar explains why.
 
 ## Keys
 

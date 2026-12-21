@@ -8,7 +8,8 @@ namespace AgentReview.Core;
 /// </summary>
 public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePath = null) : IDisposable
 {
-    private const int SchemaVersion = 3;
+    private const int ItemCheckoutSchemaVersion = 3;
+    private const int SchemaVersion = ItemCheckoutSchemaVersion;
 
     // Ids are 16-byte big-endian GUID blobs. Items are clustered by (workspace_id, position) so a load reads them in
     // order without sorting. Foreign keys are deferred so a save can replace rows in any order within its transaction.
@@ -63,9 +64,9 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         PRAGMA user_version = 2;
         """;
 
-    private const string ItemCheckout = """
+    private static readonly string s_itemCheckout = $"""
         ALTER TABLE workspace_items ADD COLUMN checkout TEXT;
-        PRAGMA user_version = 3;
+        PRAGMA user_version = {ItemCheckoutSchemaVersion};
         """;
 
     private readonly Lock _gate = new();
@@ -165,15 +166,16 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 }
 
                 var version = _database.Scalar("PRAGMA user_version");
-                var hasItemCheckout = version >= 3 || catalog.Workspaces.Any(w => w.Items.Any(item => item.Checkout is not null));
+                var hasItemCheckout = version >= ItemCheckoutSchemaVersion
+                    || catalog.Workspaces.Any(w => w.Items.Any(item => item.Checkout is not null));
                 if (version == 1 && (hasItemCheckout || catalog.Repositories.Any(r => r.OtherCheckouts.Length > 0)))
                 {
                     _database.Exec(Checkouts);
                 }
 
-                if (version < 3 && hasItemCheckout)
+                if (version < ItemCheckoutSchemaVersion && hasItemCheckout)
                 {
-                    _database.Exec(ItemCheckout);
+                    _database.Exec(s_itemCheckout);
                 }
 
                 var before = _database.TotalChanges;
@@ -301,7 +303,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
 
         var items = new Dictionary<Guid, List<WorkspaceItem>>();
         db.Query($"""
-            SELECT workspace_id, id, kind, repository_id, number, session_id, {(version >= 3 ? "checkout" : "NULL")}
+            SELECT workspace_id, id, kind, repository_id, number, session_id, {(version >= ItemCheckoutSchemaVersion ? "checkout" : "NULL")}
             FROM workspace_items
             ORDER BY workspace_id, position
             """, statement =>

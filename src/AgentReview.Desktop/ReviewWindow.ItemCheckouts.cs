@@ -43,10 +43,10 @@ public sealed partial class ReviewWindow
             || _catalog.FindRepository(id) is not { } repository)
             return null;
 
-        return new(item.Id, item.ResolveCheckout(repository), ItemCheckoutNotice(item, repository));
+        return new(item.Id, item.ResolveCheckout(repository), ItemCheckoutNotice(item, repository), item.Checkout is not null);
     }
 
-    private sealed record ItemCheckout(Guid ItemId, string? Directory, string? Notice);
+    private sealed record ItemCheckout(Guid ItemId, string? Directory, string? Notice, bool IsAssigned);
 
     private MenuItem[] ItemCheckoutChoices(ItemTarget target)
     {
@@ -56,7 +56,8 @@ public sealed partial class ReviewWindow
             return [];
 
         var checkouts = repository.Checkouts.Select(path => (Path: path, Label: CheckoutLabel(path))).ToArray();
-        return [Choice("Follow primary checkout", null, primary),
+        var automatic = item.Kind == WorkspaceItemKind.PullRequest ? "Find PR checkout automatically" : "Follow primary checkout";
+        return [Choice(automatic, null, primary),
             .. checkouts.Select(entry => Choice(checkouts.Count(other => other.Label == entry.Label) > 1
                 ? $"{entry.Label} · {OneLine(Path.GetDirectoryName(entry.Path) ?? entry.Path)}" : entry.Label, entry.Path, entry.Path))];
 
@@ -112,7 +113,7 @@ public sealed partial class ReviewWindow
 
         var navigation = _navigation;
         await SwitchWorkspaceAsync(workspace);
-        var message = directory is null ? "Item now follows the primary checkout." : $"Item checkout: {OneLine(directory)}";
+        var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
         SettingsStatus.Text = message;
         if (_activeWorkspace?.Id == workspaceId && (navigation == _navigation || ShownItem is null))
             Status.Text = message;

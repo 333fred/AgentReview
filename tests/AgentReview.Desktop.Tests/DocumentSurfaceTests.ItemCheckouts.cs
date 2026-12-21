@@ -11,6 +11,117 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow("legacy PR")]
+    [DataRow("new PR")]
+    [DataRow("check out existing PR")]
+    [DataRow("start existing issue branch")]
+    public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
+        var created = Path.Combine(root, "new worktree");
+        var path = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
+            : WorkspaceItem.ForPullRequest(repository.Id, 42);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
+            [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" ? [] : new[] { item }]);
+        using (var seed = new WorkspaceCatalogStore(path))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(workspace));
+        }
+
+        using (var state = new ReviewStateStore(Path.ChangeExtension(path, ".review-state.db")))
+            state.SetCheckout(slug, 42, remembered);
+
+        var @base = new string('a', 40);
+        var head = new string('b', 40);
+        var diffDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["fetch", ..]) => Task.FromResult(""),
+            ("git", ["worktree", "add", "--detach", "--", var destination, "refs/agent-review/pull/42"])
+                when destination == created && item.Kind == WorkspaceItemKind.PullRequest =>
+                Task.FromResult(Directory.CreateDirectory(destination).FullName),
+            ("git", ["worktree", "add", "-b", "issue-7", "--", var destination, "HEAD"])
+                when destination == created && item.Kind == WorkspaceItemKind.Issue =>
+                Task.FromResult(Directory.CreateDirectory(destination).FullName),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(
+                $"worktree {primary}\0HEAD {@base}\0\0worktree {remembered}\0HEAD {head}\0\0"
+                + (Directory.Exists(created) ? $"worktree {created}\0HEAD {head}\0\0" : "")),
+            ("git", ["merge-base", ..]) => Task.FromResult(@base),
+            ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
+            ("git", ["diff", ..]) => Record(diffDirectory, directory, ""),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":42,"title":"Fix rendering"}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""[{"number":7,"title":"Rendering bug"}]"""),
+            ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
+                Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromResult($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix rendering"}"""),
+            ("gh", ["issue", "view", "7", .., "--json", var fields]) when fields.StartsWith("id,", StringComparison.Ordinal) =>
+                Record(issueDirectory, directory, """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug"}"""),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path));
+        window.Show();
+        try
+        {
+            var status = window.FindControl<TextBlock>("Status")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => status.Text?.Contains("1 open pull requests", StringComparison.Ordinal) == true);
+            object row = item.Kind == WorkspaceItemKind.PullRequest
+                ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
+                : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
+            var target = window.DescribeItem(row)!;
+            if (scenario == "new PR")
+                await window.SetWorkspaceItemAsync(workspace.Id, target, include: true);
+            else if (scenario.StartsWith("check out", StringComparison.Ordinal) || item.Kind == WorkspaceItemKind.Issue)
+                await window.CreateWorkspaceItemWorktreeAsync(workspace.Id, target, new(primary, "origin", slug, [], []),
+                    created, TestContext.CancellationToken);
+
+            var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
+            using (var reader = new WorkspaceCatalogStore(path))
+            {
+                var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
+                Assert.AreEqual(usesCreated ? created : null, saved.Checkout, "A remembered path must be registered before it is assigned.");
+                if (scenario != "new PR")
+                    Assert.AreEqual(item.Id, saved.Id, "Checking out an existing item must retain its identity.");
+            }
+
+            await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
+            tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
+            KeyInput.Send(tabs, "<CR>");
+            var opened = item.Kind == WorkspaceItemKind.PullRequest ? diffDirectory : issueDirectory;
+            Assert.AreEqual(usesCreated ? created : remembered,
+                await opened.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+            await WaitFor(() => status.Text?.Contains(
+                item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
+            Assert.IsFalse(status.Text?.Contains("no longer registered", StringComparison.Ordinal) == true);
+        }
+        finally
+        {
+            window.Close();
+        }
+        return true;
+
+        static Task<string> Record(TaskCompletionSource<string> signal, string directory, string result)
+        {
+            signal.TrySetResult(directory);
+            return Task.FromResult(result);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task WorkspaceItemsOpenInTheirSharedCheckoutAfterReload() => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";

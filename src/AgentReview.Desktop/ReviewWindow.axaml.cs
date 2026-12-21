@@ -433,7 +433,7 @@ public sealed partial class ReviewWindow : Window
         {
             var remembered = RememberedCheckout(key, number);
             var diff = await _reviews.LoadPullRequestDiffAsync(workspace, number, details, token, remembered,
-                onlyWorkspaceCheckout: document.ItemCheckout is not null);
+                onlyWorkspaceCheckout: document.ItemCheckout?.IsAssigned == true);
             var files = DocumentComposition.Review(diff.Rows, token)
                 .Select(block => ReviewBrowserItem.ForChange(block, OneLine(ReviewDiffPaths.DisplayPath(block))))
                 .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
