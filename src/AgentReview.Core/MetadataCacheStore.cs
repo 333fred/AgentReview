@@ -252,7 +252,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
     }
 
     /// <summary>Keeps listings for cataloged checkouts and repositories, and details for items pinned in any workspace.</summary>
-    public void Prune(WorkspaceCatalog catalog)
+    public void Prune(Func<WorkspaceCatalog> loadCatalog)
     {
         lock (_gate)
         {
@@ -262,34 +262,66 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 return;
             }
 
-            var checkouts = catalog.Repositories.SelectMany(repository => repository.Checkouts)
-                .Select(path => Key(path, null)).ToHashSet(WorkspaceStore.PathComparer);
-            var repositories = catalog.Repositories.Where(repository => repository.Slug is not null)
-                .ToDictionary(repository => repository.Id, repository => repository.Slug!.ToLowerInvariant());
-            var listings = repositories.Values.Select(repository => Key(null, repository)).ToHashSet(StringComparer.Ordinal);
-            var pinned = new HashSet<(string Repository, int Kind, long Number)>();
-            foreach (var item in catalog.Workspaces.SelectMany(workspace => workspace.Items))
-            {
-                if (item.Kind is WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue &&
-                    item.RepositoryId is { } id && item.Number is { } number &&
-                    repositories.TryGetValue(id, out var repository))
-                {
-                    pinned.Add((repository, (int)item.Kind, number));
-                }
-            }
-
             _database.Exec("BEGIN IMMEDIATE");
             try
             {
+                // Read the catalog after reserving the cache writer slot, so a newer cache write can't outrun it.
+                var catalog = loadCatalog();
+                var checkouts = catalog.Repositories
+                    .SelectMany(repository => repository.Checkouts.Select(path => (Key: Key(path, null), repository.Id)))
+                    .ToDictionary(checkout => checkout.Key, checkout => checkout.Id, WorkspaceStore.PathComparer);
+                var repositories = catalog.Repositories.Where(repository => repository.Slug is not null)
+                    .ToDictionary(repository => repository.Id, repository => repository.Slug!.ToLowerInvariant());
+                var listings = repositories.Values.Select(repository => Key(null, repository)).ToHashSet(StringComparer.Ordinal);
+                var checkoutRemotes = new Dictionary<Guid, HashSet<string>>();
                 var staleListings = new List<long>();
-                _database.Query("SELECT id, key FROM sources", statement =>
+                _database.Query("SELECT id, key, repository FROM sources", statement =>
                 {
                     var key = _database.ReadText(statement, 1)!;
-                    if (!checkouts.Contains(key) && !listings.Contains(key))
+                    if (checkouts.TryGetValue(key, out var id))
+                    {
+                        if (!checkoutRemotes.TryGetValue(id, out var remotes))
+                        {
+                            checkoutRemotes.Add(id, remotes = new(StringComparer.Ordinal));
+                        }
+                        remotes.Add(_database.ReadText(statement, 2)!.ToLowerInvariant());
+                    }
+                    else if (!listings.Contains(key))
                     {
                         staleListings.Add(raw.sqlite3_column_int64(statement, 0));
                     }
                 });
+
+                var pinned = new HashSet<(string Repository, int Kind, long Number)>();
+                var unresolved = new HashSet<(int Kind, long Number)>();
+                foreach (var item in catalog.Workspaces.SelectMany(workspace => workspace.Items))
+                {
+                    if (item.Kind is not (WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue) ||
+                        item.RepositoryId is not { } id || item.Number is not { } number)
+                    {
+                        continue;
+                    }
+
+                    if (repositories.TryGetValue(id, out var repository))
+                    {
+                        pinned.Add((repository, (int)item.Kind, number));
+                    }
+                    else
+                    {
+                        // A checkout-only pin may have cached details under a remote the catalog doesn't know.
+                        unresolved.Add(((int)item.Kind, number));
+                    }
+
+                    // Detail fetches use the checkout's listed remote, which can differ from its catalog identity.
+                    if (checkoutRemotes.TryGetValue(id, out var remotes))
+                    {
+                        foreach (var remote in remotes)
+                        {
+                            pinned.Add((remote, (int)item.Kind, number));
+                        }
+                    }
+                }
+
                 foreach (var id in staleListings)
                 {
                     _database.Run("DELETE FROM sources WHERE id = ?1", id);
@@ -298,11 +330,12 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 var staleDetails = new List<(string Repository, int Kind, long Number)>();
                 _database.Query("SELECT repository, kind, number FROM details", statement =>
                 {
-                    var key = (_database.ReadText(statement, 0)!, raw.sqlite3_column_int(statement, 1),
-                        raw.sqlite3_column_int64(statement, 2));
-                    if (!pinned.Contains(key))
+                    var repository = _database.ReadText(statement, 0)!;
+                    var kind = raw.sqlite3_column_int(statement, 1);
+                    var number = raw.sqlite3_column_int64(statement, 2);
+                    if (!pinned.Contains((repository, kind, number)) && !unresolved.Contains((kind, number)))
                     {
-                        staleDetails.Add(key);
+                        staleDetails.Add((repository, kind, number));
                     }
                 });
                 foreach (var (repository, kind, number) in staleDetails)

@@ -28,8 +28,7 @@ public sealed partial class ReviewWindow
         try
         {
             var catalog = await Task.Run(_store.Load);
-            // Queue before workspace refreshes so this startup snapshot cannot prune newly cached data.
-            QueueBackgroundWrite(() => _metadataCache.Prune(catalog), "Couldn't prune the metadata cache");
+            _ = PruneCacheAsync();
             _settingsReady = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
             SetWorkspaceLists(catalog, first, first);

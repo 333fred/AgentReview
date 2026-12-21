@@ -102,6 +102,7 @@ public sealed class MetadataCacheStoreTests
         };
         var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs");
         const string parserSlug = "github.com/example/parser";
+        const string upstreamSlug = "github.com/upstream/parser";
         const string removedSlug = "github.com/example/removed";
         var catalog = new WorkspaceCatalog([parser, docs],
             [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(parser.Id, 1)]),
@@ -112,7 +113,8 @@ public sealed class MetadataCacheStoreTests
         {
             foreach (var local in new[] { cachedCheckout, worktree, removedCheckout })
             {
-                seed.Save(local, listing with { Directory = local }, DateTimeOffset.UnixEpoch);
+                var repository = local == cachedCheckout ? upstreamSlug : local == worktree ? parserSlug : removedSlug;
+                seed.Save(local, listing with { Directory = local, Repository = repository }, DateTimeOffset.UnixEpoch);
             }
 
             foreach (var repository in new[] { docs.Slug!, removedSlug })
@@ -120,7 +122,7 @@ public sealed class MetadataCacheStoreTests
                 seed.Save(null, listing with { Repository = repository, HasCheckout = false }, DateTimeOffset.UnixEpoch);
             }
 
-            foreach (var repository in new[] { parserSlug, docs.Slug!, removedSlug })
+            foreach (var repository in new[] { parserSlug, upstreamSlug, docs.Slug!, removedSlug })
             {
                 seed.SaveDetails(repository, [new(1, "Closed PR", "octocat", false), new(2, "Unpinned PR", "octocat", false)],
                     [new(1, "Closed issue", "octocat", [])]);
@@ -129,7 +131,7 @@ public sealed class MetadataCacheStoreTests
 
         using (var prune = new MetadataCacheStore(path))
         {
-            prune.Prune(catalog);
+            prune.Prune(() => catalog);
         }
 
         using var cache = new MetadataCacheStore(path);
@@ -140,10 +142,30 @@ public sealed class MetadataCacheStoreTests
         Assert.IsNull(cache.Load(null, removedSlug));
         CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(parserSlug, [1, 2]).Keys.ToArray());
         Assert.IsEmpty(cache.LoadIssueDetails(parserSlug, [1]));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(upstreamSlug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(upstreamSlug, [1]));
         Assert.IsEmpty(cache.LoadPullRequestDetails(docs.Slug!, [1, 2]));
         CollectionAssert.AreEqual(new[] { 1 }, cache.LoadIssueDetails(docs.Slug!, [1]).Keys.ToArray());
         Assert.IsEmpty(cache.LoadPullRequestDetails(removedSlug, [1, 2]));
         Assert.IsEmpty(cache.LoadIssueDetails(removedSlug, [1]));
+    }
+
+    [TestMethod]
+    public void PrunePreservesMatchingDetailsForPinsWithoutAKnownRemote()
+    {
+        using var directory = new TemporaryDirectory();
+        using var cache = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
+        var checkout = new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.Combine(directory.Root, "checkout"));
+        var catalog = new WorkspaceCatalog([checkout],
+            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(checkout.Id, 1)])]);
+        const string slug = "github.com/example/parser";
+        cache.SaveDetails(slug, [new(1, "Pinned", "octocat", false), new(2, "Unpinned", "octocat", false)],
+            [new(1, "Unpinned", "octocat", [])]);
+
+        cache.Prune(() => catalog);
+
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(slug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(slug, [1]));
     }
 
     [TestMethod]
