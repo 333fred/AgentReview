@@ -59,6 +59,7 @@ public sealed partial class ReviewWindow
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false)
     {
         _catalog = catalog;
+        PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
         _updatingLists = true;

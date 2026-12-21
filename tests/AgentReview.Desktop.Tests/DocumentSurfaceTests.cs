@@ -3321,7 +3321,8 @@ public sealed partial class DocumentSurfaceTests
             WorkspaceItem.ForIssue(repository.Id, 5),
             WorkspaceItem.ForPullRequest(repository.Id, 3)]);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Release work", [
-            WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 3)]);
+            WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 3),
+            WorkspaceItem.ForSession("fixture-chat")]);
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -3331,10 +3332,16 @@ public sealed partial class DocumentSurfaceTests
         var refresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var detailRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var updatedDetail = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueRefetchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueListing = 0;
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
                 [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false}]
+                """),
+            ("gh", ["issue", "list", ..]) when Volatile.Read(ref issueListing) == 1 => Task.FromResult("""
+                [{"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[]},
+                 {"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[]}]
                 """),
             ("gh", ["issue", "list", ..]) => Task.FromResult("""
                 [{"number":5,"title":"Improve empty states","author":{"login":"dev"},"labels":[]}]
@@ -3342,6 +3349,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "view", "1", ..]) => Task.FromResult("""
                 {"number":1,"title":"Polish the sidebar","author":{"login":"dev"},"isDraft":false,"state":"MERGED"}
                 """),
+            ("gh", ["issue", "view", "4", ..]) when Volatile.Read(ref issueListing) == 2 => FailIssueRefetch(),
             ("gh", ["issue", "view", "4", ..]) => Task.FromResult("""
                 {"number":4,"title":"Fix stale workspace titles","author":{"login":"dev"},"labels":[],"state":"CLOSED"}
                 """),
@@ -3369,14 +3377,14 @@ public sealed partial class DocumentSurfaceTests
 
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             rail.SelectedIndex = 1;
-            await WaitFor(() => Titles().SequenceEqual(new[] { "Update release defaults" }));
             Assert.IsFalse(Filter().IsChecked);
             Assert.IsFalse(Count().IsVisible);
+            await WaitFor(() => Titles().SequenceEqual(new[] { "Update release defaults" }));
 
             Toggle();
-            await WaitFor(() => Count().IsVisible && Count().Text == "1 hidden");
+            await WaitFor(() => Count().IsVisible && Count().Text == "1 hidden"
+                && window.FindControl<TextBlock>("ItemTabsHint")!.Text == "No visible items.");
             Assert.AreEqual(0, Titles().Length);
-            Assert.AreEqual("No visible items.", window.FindControl<TextBlock>("ItemTabsHint")!.Text);
 
             Toggle();
             await WaitFor(() => !Count().IsVisible && Titles().SequenceEqual(new[] { "Update release defaults" }));
@@ -3391,8 +3399,7 @@ public sealed partial class DocumentSurfaceTests
                     countsDuringRefresh.Add(Count().Text);
             };
             refresh.SetResult();
-            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
-                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Refresh();
             await WaitFor(() => detailRequested.Task.IsCompleted);
             Assert.AreEqual("3 hidden", Count().Text);
             Assert.IsEmpty(countsDuringRefresh, "The hidden count should not drop while a refresh is pending.");
@@ -3403,11 +3410,21 @@ public sealed partial class DocumentSurfaceTests
                 """);
             await WaitFor(() => Count().Text == "2 hidden");
             CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states", "Update release defaults" }, Titles());
+
+            Volatile.Write(ref issueListing, 1);
+            Refresh();
+            await WaitFor(() => Count().Text == "1 hidden");
+            Volatile.Write(ref issueListing, 2);
+            Refresh();
+            await WaitFor(() => issueRefetchRequested.Task.IsCompleted);
+            Assert.AreEqual("1 hidden", Count().Text);
+            CollectionAssert.AreEqual(allTitles[1..], Titles());
         }
         finally
         {
             updatedDetail.TrySetCanceled();
             window.Close();
+            Volatile.Write(ref issueListing, 0);
         }
 
         window = CreateWindow();
@@ -3433,7 +3450,13 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
 
-        ReviewWindow CreateWindow() => new(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        ReviewWindow CreateWindow() => new(null, service, new WorkspaceCatalogStore(database),
+            sessions: new SessionCatalog(database + ".sessions")) { Width = 1200, Height = 800 };
+        Task<string> FailIssueRefetch()
+        {
+            issueRefetchRequested.TrySetResult();
+            return Task.FromException<string>(new CommandException("Could not refresh the reopened issue."));
+        }
         Task<string> WaitForUpdatedDetail()
         {
             detailRequested.TrySetResult();
@@ -3454,6 +3477,9 @@ public sealed partial class DocumentSurfaceTests
             window.MouseDown(point, MouseButton.Left);
             window.MouseUp(point, MouseButton.Left);
         }
+        void Refresh() => window.GetVisualDescendants().OfType<Button>()
+            .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+            .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
     }, TestContext.CancellationToken);
 
     [TestMethod]

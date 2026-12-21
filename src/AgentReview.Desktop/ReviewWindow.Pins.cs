@@ -13,7 +13,8 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
-    private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
+    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number),
+        (List<int> Batch, bool SawOpenListing)> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
     private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
     private string? _sessionFailure;
@@ -70,15 +71,22 @@ public sealed partial class ReviewWindow
             if (byNumber.TryGetValue(pinnedNumber, out var item))
             {
                 items.Add(pin(item));
-                // An open listing supersedes older details. Fetch again if the pin leaves the listing.
-                if (_pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item))
+                // A newer open listing supersedes finished details, even if an earlier detail request is still in flight.
+                if (_pinnedLoading.TryGetValue(key, out var pending))
+                {
+                    _pinnedLoading[key] = (pending.Batch, true);
                     _pinnedDetails[key] = (item, true);
+                }
+                else if (_pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item))
+                {
+                    _pinnedDetails[key] = (item, true);
+                }
             }
             else
             {
                 var hasDetails = _pinnedDetails.TryGetValue(key, out var loaded);
                 items.Add(hasDetails ? pin((T)loaded.Item) : loading(pinnedNumber));
-                if ((!hasDetails || loaded.NeedsRefresh) && _pinnedLoading.Add(key))
+                if ((!hasDetails || loaded.NeedsRefresh) && _pinnedLoading.TryAdd(key, (missing, false)))
                 {
                     missing.Add(pinnedNumber);
                 }
@@ -115,7 +123,9 @@ public sealed partial class ReviewWindow
         var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
         foreach (var (number, item) in cached)
         {
-            _pinnedDetails.TryAdd((repository, kind, number), (item, false));
+            var key = (repository, kind, number);
+            if (IsCurrent(number))
+                _pinnedDetails.TryAdd(key, (item, false));
         }
 
         if (cached.Count > 0)
@@ -123,7 +133,7 @@ public sealed partial class ReviewWindow
             ShowPinned(repository);
         }
 
-        var fetchedItems = await Task.WhenAll(fetches);
+        var fetchedItems = (await Task.WhenAll(fetches)).Where(result => IsCurrent(result.number)).ToArray();
         var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
                 .Select(result => result.Item).OfType<PullRequest>())
             .ToDictionary(request => request.Number);
@@ -131,7 +141,10 @@ public sealed partial class ReviewWindow
         foreach (var (number, item, fetched) in fetchedItems)
         {
             var key = (repository, kind, number);
-            _pinnedLoading.Remove(key);
+            _pinnedLoading.Remove(key, out var pending);
+            if (pending.SawOpenListing && IsFinished(item))
+                continue;
+
             object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
             _pinnedDetails[key] = (!fetched && _pinnedDetails.TryGetValue(key, out var previous)
                 ? previous.Item : current, false);
@@ -148,6 +161,8 @@ public sealed partial class ReviewWindow
         }
 
         ShowPinned(repository);
+
+        bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)).Batch == numbers;
     }
 
     private void ShowPinned(Guid repository)
@@ -163,6 +178,21 @@ public sealed partial class ReviewWindow
         foreach (var (key, details) in _pinnedDetails)
         {
             _pinnedDetails[key] = (details.Item, true);
+        }
+    }
+
+    private void PrunePinnedDetails()
+    {
+        if (_pinnedDetails.Count == 0 && _pinnedLoading.Count == 0)
+            return;
+
+        var pins = _catalog.Workspaces.SelectMany(workspace => workspace.Items)
+            .Where(item => item.RepositoryId is not null && item.Number is not null)
+            .Select(item => (item.RepositoryId!.Value, item.Kind, item.Number!.Value)).ToHashSet();
+        foreach (var key in _pinnedDetails.Keys.Concat(_pinnedLoading.Keys).Where(key => !pins.Contains(key)).ToArray())
+        {
+            _pinnedDetails.Remove(key);
+            _pinnedLoading.Remove(key);
         }
     }
 
@@ -190,16 +220,6 @@ public sealed partial class ReviewWindow
                 RestoreFocus(ItemTabs);
         }
 
-        private static bool IsFinished(object item) =>
-            item is PullRequest { State: "MERGED" or "CLOSED" } or Issue { State: "CLOSED" };
-
-        private void UpdateFinishedItemFilter(bool hideFinished, int? hidden = null)
-        {
-            HideFinishedItems.IsChecked = hideFinished;
-            HiddenItemCount.Text = hidden is { } count ? $"{count} hidden" : null;
-            HiddenItemCount.IsVisible = hideFinished && hidden is not null;
-        }
-
         ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null ? "Loading chats..."
             : hidden > 0 ? "No visible items." : "Use Add items to build this workspace.");
         ItemTabsHint.IsVisible = tabs.Count == 0 || _sessionFailure is not null;
@@ -223,6 +243,16 @@ public sealed partial class ReviewWindow
             return item.RepositoryId is { } repository && item.Number is { } number
                 ? remoteItems.GetValueOrDefault((repository, item.Kind, number)) : null;
         }
+    }
+
+    private static bool IsFinished(object item) =>
+        item is PullRequest { State: "MERGED" or "CLOSED" } or Issue { State: "CLOSED" };
+
+    private void UpdateFinishedItemFilter(bool hideFinished, int? hidden = null)
+    {
+        HideFinishedItems.IsChecked = hideFinished;
+        HiddenItemCount.Text = hidden is { } count ? $"{count} hidden" : null;
+        HiddenItemCount.IsVisible = hideFinished && hidden is not null;
     }
 
     private async void HideFinishedItemsClicked(object? sender, RoutedEventArgs args)
