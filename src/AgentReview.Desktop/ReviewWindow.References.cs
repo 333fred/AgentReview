@@ -31,7 +31,10 @@ public sealed partial class ReviewWindow
         }
 
         var parts = resolved.Repository.Split('/');
-        var known = _catalog.FindRepositoryBySlug(resolved.Repository);
+        // A catalog record can still have the name the reference used after GitHub renamed or moved the repository.
+        RepositoryRecord? Known() => _catalog.FindRepositoryBySlug(resolved.Repository)
+            ?? _catalog.FindRepositoryBySlug(reference.Repository);
+        var known = Known();
         var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
@@ -47,7 +50,7 @@ public sealed partial class ReviewWindow
         await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             known is null ? repository : null), include: true);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
-        var added = saved is not null && _catalog.FindRepositoryBySlug(resolved.Repository) is { } kept
+        var added = saved is not null && Known() is { } kept
             && Contains(saved, item with { RepositoryId = kept.Id });
         return (added, Status.Text ?? "");
     }

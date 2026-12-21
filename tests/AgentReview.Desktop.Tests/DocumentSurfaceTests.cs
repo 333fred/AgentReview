@@ -2766,6 +2766,9 @@ public sealed partial class DocumentSurfaceTests
                 """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/404"]) =>
                 Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/11"]) => Task.FromResult("""
+                {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
+                """),
             ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
                 """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
@@ -2823,6 +2826,19 @@ public sealed partial class DocumentSurfaceTests
                 Assert.HasCount(2, saved.Repositories, "A known repository isn't added again, whatever its case.");
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 } && item.RepositoryId == main.Id));
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Added issue org/main#11 to Main.");
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(2, saved.Repositories, "A repository GitHub renamed stays the record the catalog knows it by.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
             }
 
             GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
