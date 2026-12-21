@@ -251,6 +251,76 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
     }
 
+    /// <summary>Keeps listings for cataloged checkouts and repositories, and details for items pinned in any workspace.</summary>
+    public void Prune(WorkspaceCatalog catalog)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            {
+                return;
+            }
+
+            var checkouts = catalog.Repositories.SelectMany(repository => repository.Checkouts)
+                .Select(path => Key(path, null)).ToHashSet(WorkspaceStore.PathComparer);
+            var repositories = catalog.Repositories.Where(repository => repository.Slug is not null)
+                .ToDictionary(repository => repository.Id, repository => repository.Slug!.ToLowerInvariant());
+            var listings = repositories.Values.Select(repository => Key(null, repository)).ToHashSet(StringComparer.Ordinal);
+            var pinned = new HashSet<(string Repository, int Kind, long Number)>();
+            foreach (var item in catalog.Workspaces.SelectMany(workspace => workspace.Items))
+            {
+                if (item.Kind is WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue &&
+                    item.RepositoryId is { } id && item.Number is { } number &&
+                    repositories.TryGetValue(id, out var repository))
+                {
+                    pinned.Add((repository, (int)item.Kind, number));
+                }
+            }
+
+            _database.Exec("BEGIN IMMEDIATE");
+            try
+            {
+                var staleListings = new List<long>();
+                _database.Query("SELECT id, key FROM sources", statement =>
+                {
+                    var key = _database.ReadText(statement, 1)!;
+                    if (!checkouts.Contains(key) && !listings.Contains(key))
+                    {
+                        staleListings.Add(raw.sqlite3_column_int64(statement, 0));
+                    }
+                });
+                foreach (var id in staleListings)
+                {
+                    _database.Run("DELETE FROM sources WHERE id = ?1", id);
+                }
+
+                var staleDetails = new List<(string Repository, int Kind, long Number)>();
+                _database.Query("SELECT repository, kind, number FROM details", statement =>
+                {
+                    var key = (_database.ReadText(statement, 0)!, raw.sqlite3_column_int(statement, 1),
+                        raw.sqlite3_column_int64(statement, 2));
+                    if (!pinned.Contains(key))
+                    {
+                        staleDetails.Add(key);
+                    }
+                });
+                foreach (var (repository, kind, number) in staleDetails)
+                {
+                    _database.Run("DELETE FROM details WHERE repository = ?1 AND kind = ?2 AND number = ?3",
+                        repository, kind, number);
+                }
+
+                _database.Exec("COMMIT");
+            }
+            catch
+            {
+                _database.Rollback();
+                throw;
+            }
+        }
+    }
+
     private Dictionary<int, T> LoadDetails<T>(string repository, WorkspaceItemKind kind, IEnumerable<int> numbers,
         Func<sqlite3_stmt, int, T> read)
     {

@@ -89,6 +89,64 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
+    public void PruneKeepsCatalogListingsAndOnlyDetailsPinnedInAnyWorkspace()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "cache.db");
+        var checkout = Path.Combine(directory.Root, "Parser");
+        var worktree = Path.Combine(directory.Root, "worktree");
+        var removedCheckout = Path.Combine(directory.Root, "removed");
+        var parser = new RepositoryRecord(Guid.NewGuid(), "GitHub.com", "Example", "Parser", checkout)
+        {
+            OtherCheckouts = [worktree],
+        };
+        var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs");
+        const string parserSlug = "github.com/example/parser";
+        const string removedSlug = "github.com/example/removed";
+        var catalog = new WorkspaceCatalog([parser, docs],
+            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(parser.Id, 1)]),
+                new(Guid.NewGuid(), "Triage", [WorkspaceItem.ForIssue(docs.Id, 1)])]);
+        var listing = new ReviewWorkspace(checkout, "origin", parserSlug, [new(10, "Open", "octocat", false)], []);
+        var cachedCheckout = OperatingSystem.IsWindows() ? checkout.ToLowerInvariant() : checkout;
+        using (var seed = new MetadataCacheStore(path))
+        {
+            foreach (var local in new[] { cachedCheckout, worktree, removedCheckout })
+            {
+                seed.Save(local, listing with { Directory = local }, DateTimeOffset.UnixEpoch);
+            }
+
+            foreach (var repository in new[] { docs.Slug!, removedSlug })
+            {
+                seed.Save(null, listing with { Repository = repository, HasCheckout = false }, DateTimeOffset.UnixEpoch);
+            }
+
+            foreach (var repository in new[] { parserSlug, docs.Slug!, removedSlug })
+            {
+                seed.SaveDetails(repository, [new(1, "Closed PR", "octocat", false), new(2, "Unpinned PR", "octocat", false)],
+                    [new(1, "Closed issue", "octocat", [])]);
+            }
+        }
+
+        using (var prune = new MetadataCacheStore(path))
+        {
+            prune.Prune(catalog);
+        }
+
+        using var cache = new MetadataCacheStore(path);
+        Assert.AreEqual(10, cache.Load(cachedCheckout, null)!.Workspace.PullRequests.Single().Number);
+        Assert.AreEqual(10, cache.Load(worktree, null)!.Workspace.PullRequests.Single().Number);
+        Assert.AreEqual(10, cache.Load(null, docs.Slug)!.Workspace.PullRequests.Single().Number);
+        Assert.IsNull(cache.Load(removedCheckout, null));
+        Assert.IsNull(cache.Load(null, removedSlug));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(parserSlug, [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(parserSlug, [1]));
+        Assert.IsEmpty(cache.LoadPullRequestDetails(docs.Slug!, [1, 2]));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadIssueDetails(docs.Slug!, [1]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadPullRequestDetails(removedSlug, [1, 2]));
+        Assert.IsEmpty(cache.LoadIssueDetails(removedSlug, [1]));
+    }
+
+    [TestMethod]
     public void AnotherSchemaVersionIsAMissAndIsReplacedOnSave()
     {
         using var directory = new TemporaryDirectory();
