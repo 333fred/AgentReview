@@ -431,6 +431,11 @@ public sealed partial class ReviewWindow
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
+        if (updated?.Id == workspaceId)
+        {
+            await ReloadChangedItemCheckoutAsync();
+            InvalidateCheckoutSearch();
+        }
     }
 
     private void RefreshShownItems()

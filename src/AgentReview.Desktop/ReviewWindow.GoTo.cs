@@ -91,7 +91,8 @@ public sealed partial class ReviewWindow
         var seen = new HashSet<string>(WorkspaceStore.PathComparer);
         var itemDirectory = _showingIssue ? _shownIssueCheckout?.Directory : DocumentShown
             ? _shownReview?.ItemCheckout?.Directory ?? _shownCheckoutFile?.Root : null;
-        if (itemDirectory is { } selected && _catalog.FindRepositoryByPath(selected) is { } selectedRepository)
+        if (itemDirectory is { } selected && _catalog.FindRepositoryByPath(selected) is { } selectedRepository
+            && ShownWorkspaceRecord?.Items.Any(item => item.RepositoryId == selectedRepository.Id) == true)
         {
             var label = selectedRepository.Name ?? Path.GetFileName(selected);
             var repositoryDirectory = OtherRepositoryDirectory(selectedRepository);

@@ -112,9 +112,9 @@ public sealed partial class DocumentSurfaceTests
             Volatile.Write(ref pauseSharedReview, 1);
             tabs.SelectedItem = request;
             KeyInput.Send(tabs, "<CR>");
-            await reviewStarted.Task.WaitAsync(TestContext.CancellationToken);
+            await reviewStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
             ChooseCheckout(window, request, primary);
-            await reviewCanceled.Task.WaitAsync(TestContext.CancellationToken);
+            await reviewCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
             await WaitFor(() => commands.Contains((primary, "diff")));
         }
         finally

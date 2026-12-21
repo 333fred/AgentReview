@@ -143,7 +143,10 @@ public sealed partial class ReviewWindow : Window
         _showingChat = false;
         _showingIssue = false;
         _shownIssue = null;
+        _shownIssueStatus = null;
         _shownSession = null;
+        _shownCheckoutFile = null;
+        _shownCheckoutBlock = null;
         _activeItemTab = null;
         _sessionLoad?.Cancel();
         _sessionLoad = null;
@@ -411,7 +414,8 @@ public sealed partial class ReviewWindow : Window
                 UpdateReviewFiles();
             }
         }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
-            LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice);
+            LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice,
+            showStatus: () => DocumentShown);
         if (ReferenceEquals(_openingReview, opening))
             _openingReview = null;
     }
@@ -905,7 +909,7 @@ public sealed partial class ReviewWindow : Window
 
     private void UpdateDiffStatus(ReviewDocument document)
     {
-        if (document.Diff is not { } diff)
+        if (!DocumentShown || document.Diff is not { } diff)
         {
             return;
         }
@@ -925,7 +929,7 @@ public sealed partial class ReviewWindow : Window
     /// </summary>
     private async Task LoadAsync<T>(string message, Func<CancellationToken, Task<T>> work, Action<T> display,
         Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null, bool issueSlot = false,
-        string? checkoutNotice = null)
+        string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null)
     {
         if (issueSlot)
             CancelIssueLoad();
@@ -937,7 +941,8 @@ public sealed partial class ReviewWindow : Window
         else
             _load = load;
         bool Current() => (issueSlot ? _issueLoad : _load) == load;
-        Status.Text = WithCheckoutNotice(message, checkoutNotice);
+        if (showStatus?.Invoke() != false)
+            Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
         try
         {
@@ -958,8 +963,11 @@ public sealed partial class ReviewWindow : Window
         {
             if (Current())
             {
-                Status.Text = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
+                var failure = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
                     checkoutNotice);
+                if (showStatus?.Invoke() != false)
+                    Status.Text = failure;
+                onErrorStatus?.Invoke(failure);
                 onFailure?.Invoke();
                 if (error is GitHubAuthException auth)
                 {

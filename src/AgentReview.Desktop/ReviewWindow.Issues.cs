@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
 {
     private Issue? _shownIssue;
     private ItemCheckout? _shownIssueCheckout;
+    private string? _shownIssueStatus;
     private string? _issueNotice;
     private readonly CommentDrafts _drafts = new();
 
@@ -27,6 +28,8 @@ public sealed partial class ReviewWindow
             return;
 
         var checkout = ResolveItemCheckout(issue);
+        var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
+        SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
         var offset = IssuePane.Offset;
         if (!refresh)
         {
@@ -52,7 +55,7 @@ public sealed partial class ReviewWindow
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
             : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
-        await LoadAsync(refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...", async token =>
+        await LoadAsync(loading, async token =>
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
             return new IssueView(details, await TryLoadReactionsAsync(directory, repository,
@@ -131,7 +134,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                Status.Text = WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice);
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
                     Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
@@ -140,13 +143,20 @@ public sealed partial class ReviewWindow
                 if (refresh || _shownIssue?.Number != issue.Number)
                     return;
                 IssueContent.Children.Clear();
-                IssueContent.Children.Add(IssueText(Status.Text ?? "Couldn't load the issue."));
+                IssueContent.Children.Add(IssueText(_shownIssueStatus ?? "Couldn't load the issue."));
             }, async (_, token) =>
             {
                 var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
                 if (!token.IsCancellationRequested && notice is not null)
-                    Status.Text = WithCheckoutNotice(notice, checkout?.Notice);
-            }, issueSlot: true, checkoutNotice: checkout?.Notice);
+                    SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
+            }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: SetIssueStatus);
+    }
+
+    private void SetIssueStatus(string? message)
+    {
+        _shownIssueStatus = message;
+        if (_showingIssue)
+            Status.Text = message;
     }
 
     private Border IssueComposer(CommentSurface surface, string directory, string repository, string subject, bool open)
