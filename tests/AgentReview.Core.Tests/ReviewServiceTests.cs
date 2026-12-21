@@ -231,6 +231,8 @@ public sealed class ReviewServiceTests
             var repository = args[3];
             if (repository == "repos/org/limited")
                 throw new CommandException("gh: API rate limit exceeded (HTTP 403)");
+            if (repository == "repos/sso/private")
+                throw new CommandException("gh: Resource protected by organization SAML enforcement. (HTTP 403)");
             lock (gate)
                 most = Math.Max(most, ++active);
             await Task.Delay(20, cancellationToken);
@@ -248,6 +250,9 @@ public sealed class ReviewServiceTests
             service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
         Assert.AreEqual("Couldn't check whether org/limited is a renamed repository: gh: API rate limit exceeded (HTTP 403)",
             failure.Message, "A failed lookup isn't taken to mean the repository wasn't renamed.");
+        Assert.AreEqual("github.com/org/new",
+            await service.FindRenamedFromAsync(["github.com/sso/private", "github.com/org/new"], "github.com/org/new", token),
+            "A repository GitHub won't show can't be the one it resolved, so it doesn't stop the lookup.");
     }
 
     [TestMethod]

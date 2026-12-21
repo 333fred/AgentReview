@@ -281,8 +281,8 @@ public sealed partial class ReviewService(RunCommand run)
     }
 
     /// <summary>
-    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if it no
-    /// longer exists.
+    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
+    /// won't show it.
     /// </summary>
     private async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
     {
@@ -294,8 +294,9 @@ public sealed partial class ReviewService(RunCommand run)
                 cancellationToken).ConfigureAwait(false)).Trim();
             return name.Length == 0 ? null : $"{parts[0]}/{name}";
         }
-        catch (CommandException error) when (error is not GitHubAuthException
-            && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
+        // A repository GitHub won't show can't be the one it just resolved the reference to, so only failures that
+        // might hide the answer, such as rate limits, stop the add.
+        catch (CommandException error) when (error is not GitHubAuthException && IsUnreadable(error.Message))
         {
             return null;
         }
@@ -305,6 +306,12 @@ public sealed partial class ReviewService(RunCommand run)
                 $"Couldn't check whether {ItemReference.ShortRepository(repository)} is a renamed repository: {error.Message}",
                 error);
         }
+
+        static bool IsUnreadable(string message) => message.Contains("(HTTP 404)", StringComparison.Ordinal)
+            || message.Contains("(HTTP 410)", StringComparison.Ordinal)
+            || message.Contains("(HTTP 451)", StringComparison.Ordinal)
+            || (message.Contains("(HTTP 403)", StringComparison.Ordinal)
+                && !message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
