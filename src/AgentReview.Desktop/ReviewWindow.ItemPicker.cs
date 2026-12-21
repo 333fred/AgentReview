@@ -130,6 +130,7 @@ public sealed partial class ReviewWindow
         using var lifetime = new CancellationTokenSource();
         dialog.Closed += (_, _) => lifetime.Cancel();
         CancellationTokenSource? discovery = null;
+        var hintVersion = 0;
         PickerRow[] candidates = [];
         var working = false;
         string? chatDirectory = null;
@@ -193,11 +194,18 @@ public sealed partial class ReviewWindow
             discovery?.Cancel();
             using var load = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             discovery = load;
+            // A reference added while this loads reports its result in the hint, which this mustn't overwrite.
+            var version = ++hintVersion;
+            void Hint(string text)
+            {
+                if (version == hintVersion)
+                    hint.Text = text;
+            }
             var selectedKind = Category();
             var selected = SelectedRepository();
             candidates = [];
             Filter();
-            hint.Text = "Loading…";
+            Hint("Loading…");
             try
             {
                 if (selectedKind == WorkspaceItemKind.Session)
@@ -230,20 +238,20 @@ public sealed partial class ReviewWindow
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
                             new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];
                 }
-                hint.Text = candidates.Length != 0 ? "" : selectedKind switch
+                Hint(candidates.Length != 0 ? "" : selectedKind switch
                 {
                     WorkspaceItemKind.Repository => "No repositories yet. Register an existing Git folder, then select its repository to add it to this workspace.",
                     WorkspaceItemKind.Session => "No existing chats. Start a new chat in your terminal.",
                     _ when selected is null => "Choose a repository to browse its GitHub items.",
                     _ => "No items found.",
-                };
+                });
                 Filter();
             }
             catch (OperationCanceledException) when (load.IsCancellationRequested) { }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or JsonException or FormatException)
             {
                 if (!load.IsCancellationRequested)
-                    hint.Text = $"Couldn't find items: {OneLine(error.Message)}";
+                    Hint($"Couldn't find items: {OneLine(error.Message)}");
             }
             finally
             {
@@ -274,12 +282,14 @@ public sealed partial class ReviewWindow
 
         Task AddReferenceFromFieldAsync() => ApplyAsync(async () =>
         {
-            if (string.IsNullOrWhiteSpace(reference.Text))
+            if (reference.Text is not { } submitted || string.IsNullOrWhiteSpace(submitted))
                 return;
-            var (added, message) = await AddReferenceAsync(workspaceId, reference.Text, lifetime.Token);
+            var (added, message) = await AddReferenceAsync(workspaceId, submitted, lifetime.Token);
             if (added)
             {
-                reference.Text = "";
+                // The field stays editable during the lookup, so keep anything pasted since.
+                if (reference.Text == submitted)
+                    reference.Text = "";
                 // The reference may have brought a new repository, and the listed item, if shown, is now added.
                 if (RepositoryEntry.From(_catalog).Length != repositories.Length)
                 {
@@ -288,6 +298,7 @@ public sealed partial class ReviewWindow
                 }
             }
             hint.Text = message;
+            hintVersion++;
         });
 
         repository.SelectionChanged += async (_, _) =>

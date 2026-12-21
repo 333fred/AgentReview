@@ -2848,6 +2848,76 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task PickerReferenceKeepsNewPasteAndResultDuringSlowWork() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lookup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        static string Issue(int number) =>
+            $$"""{"number":{{number}},"title":"Issue {{number}}","html_url":"https://github.com/org/main/issues/{{number}}"}""";
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => listing.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(Issue(3)),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => lookup.Task,
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+            await WaitFor(() => addItems.IsEnabled);
+            addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            T Find<T>(string name) where T : Control =>
+                picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+            var reference = Find<TextBox>("PickerReference");
+            var add = Find<Button>("PickerReferenceAdd");
+            var hint = Find<SelectableTextBlock>("PickerHint");
+            await WaitFor(() => hint.Text == "Loading…");
+
+            reference.Text = "org/main#3";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && add.IsEnabled == false && reference.Text == "");
+            listing.SetResult("[]");
+            for (var i = 0; i < 20; i++)
+            {
+                await Task.Delay(10);
+                Dispatcher.UIThread.RunJobs();
+            }
+            Assert.AreEqual("Added issue org/main#3 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
+
+            reference.Text = "org/main#4";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !add.IsEnabled);
+            reference.Text = "org/main#5";
+            lookup.SetResult(Issue(4));
+            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main.");
+            Assert.AreEqual("org/main#5", reference.Text, "A reference pasted during the lookup isn't cleared.");
+        }
+        finally
+        {
+            listing.TrySetResult("[]");
+            lookup.TrySetResult(Issue(4));
+            window.WorkspaceItemPicker?.Close();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     private static async Task WaitFor(Func<bool> done)
     {
         for (var wait = 0; !done(); wait++)
