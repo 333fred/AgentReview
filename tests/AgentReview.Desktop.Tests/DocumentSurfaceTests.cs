@@ -2820,6 +2820,13 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/11"]) => Task.FromResult("""
                 {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
                 """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed/issues/11"]) => Task.FromResult("""
+                {"number":11,"title":"Renamed","html_url":"https://github.com/org/renamed/issues/11"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/12"]) => Task.FromResult("""
+                {"number":34,"title":"Moved","html_url":"https://github.com/org/dest/issues/34"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Task.FromResult("org/renamed\n"),
             ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
                 """{"number":2,"title":"Fix rendering","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
@@ -2880,17 +2887,45 @@ public sealed partial class DocumentSurfaceTests
             }
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
-            palette.Query.Text = "org/main#11";
-            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
+            palette.Query.Text = "org/main#12";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#12 to Main");
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Added issue org/main#11 to Main.");
+            // Loading the new repository's listing replaces the status line with its summary, so wait for the save.
+            await WaitFor(() =>
+            {
+                using var store = new WorkspaceCatalogStore(database);
+                return store.Load().FindRepositoryBySlug("github.com/org/dest") is not null;
+            });
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
-                Assert.HasCount(2, saved.Repositories, "A repository GitHub renamed stays the record the catalog knows it by.");
+                var dest = saved.FindRepositoryBySlug("github.com/org/dest");
+                Assert.IsNotNull(dest, "An issue transferred out of a known repository joins its new repository.");
+                Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                    item is { Kind: WorkspaceItemKind.Issue, Number: 34 } && item.RepositoryId == dest.Id));
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Added issue org/renamed#11 to Main.");
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                var saved = store.Load();
+                Assert.HasCount(3, saved.Repositories, "A repository GitHub renamed stays the record the catalog knows it by.");
+                Assert.AreEqual("github.com/org/renamed", saved.FindRepository(main.Id)!.Slug, "The record takes the new name.");
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
             }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/renamed#11";
+            await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main");
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitFor(() => status.Text == "Issue org/renamed#11 is already in Main.");
+            using (var store = new WorkspaceCatalogStore(database))
+                Assert.HasCount(3, store.Load().Repositories, "The new name finds the renamed record.");
 
             GoToItem? FirstRow() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault();
 
@@ -2937,6 +2972,8 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => listing.Task,
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(Issue(3)),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => lookup.Task,
+            ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
+                """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
@@ -2959,11 +2996,19 @@ public sealed partial class DocumentSurfaceTests
             reference.Text = "org/main#3";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => hint.Text == "Added issue org/main#3 to Main." && add.IsEnabled == false && reference.Text == "");
+
+            // A new repository refreshes the listing, which is still held, but the dialog doesn't wait for it.
+            var done = Find<Button>("PickerDone");
+            reference.Text = "org/docs#7";
+            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => hint.Text == "Added issue org/docs#7 to Main." && done.IsEnabled);
+            Assert.IsFalse(listing.Task.IsCompleted);
+
             listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
             // Discovery lists its rows right after it tries to write its hint, so the row shows that attempt was made.
             var rows = Find<ListBox>("PickerItems");
             await WaitFor(() => rows.ItemCount == 1);
-            Assert.AreEqual("Added issue org/main#3 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
+            Assert.AreEqual("Added issue org/docs#7 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
 
             reference.Text = "org/main#4";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));

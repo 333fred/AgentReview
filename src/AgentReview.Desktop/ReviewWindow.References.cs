@@ -31,10 +31,30 @@ public sealed partial class ReviewWindow
         }
 
         var parts = resolved.Repository.Split('/');
-        // A catalog record can still have the name the reference used after GitHub renamed or moved the repository.
+        // After a rename, the catalog can still know the repository by the name the reference used. An item transferred
+        // to another repository belongs to that repository instead.
         RepositoryRecord? Known() => _catalog.FindRepositoryBySlug(resolved.Repository)
-            ?? _catalog.FindRepositoryBySlug(reference.Repository);
+            ?? (resolved.IsRenamed ? _catalog.FindRepositoryBySlug(reference.Repository) : null);
         var known = Known();
+        // A remote-only record takes the new name, so either name finds it later. A checkout's name comes from its
+        // remote, which other lookups compare it with, so it keeps that.
+        if (known is { LocalPath: null } stale
+            && !string.Equals(stale.Slug, resolved.Repository, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!await RunSettingsChangeAsync(async () =>
+                {
+                    var current = _catalog.FindRepository(stale.Id) ?? throw new InvalidOperationException(
+                        $"{reference.Display} refers to a repository that was removed.");
+                    await SaveCatalogAsync(_catalog.ReplaceRepository(current with
+                    {
+                        Host = parts[0], Owner = parts[1], Name = parts[2],
+                    }), _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+                    _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == _activeWorkspace?.Id);
+                }))
+                return (false, $"Couldn't record the new name of {stale.Slug}: {SettingsStatus.Text}");
+            known = Known();
+        }
+
         var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)

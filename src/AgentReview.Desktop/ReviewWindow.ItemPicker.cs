@@ -285,17 +285,16 @@ public sealed partial class ReviewWindow
             if (reference.Text is not { } submitted || string.IsNullOrWhiteSpace(submitted))
                 return;
             var (added, message) = await AddReferenceAsync(workspaceId, submitted, lifetime.Token);
-            if (added)
+            // The field stays editable during the lookup, so keep anything pasted since.
+            if (added && reference.Text == submitted)
+                reference.Text = "";
+            // The reference may have added or renamed a repository, even when its item was already in the workspace.
+            // The change is already saved, so the dialog doesn't wait for the refreshed list; the hint keeps the result.
+            if (!RepositoryEntry.From(_catalog).Select(entry => entry.Repository)
+                    .SequenceEqual(repositories.Select(entry => entry.Repository)))
             {
-                // The field stays editable during the lookup, so keep anything pasted since.
-                if (reference.Text == submitted)
-                    reference.Text = "";
-                // The reference may have brought a new repository, and the listed item, if shown, is now added.
-                if (RepositoryEntry.From(_catalog).Length != repositories.Length)
-                {
-                    SetRepositories(SelectedRepository()?.Id);
-                    await DiscoverAsync();
-                }
+                SetRepositories(SelectedRepository()?.Id);
+                _ = DiscoverAsync();
             }
             hint.Text = message;
             hintVersion++;

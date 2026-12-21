@@ -192,13 +192,21 @@ public sealed class ReviewServiceTests
                 """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/new/issues/99"]) =>
                 Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".full_name"]) => Task.FromResult("org/New\n"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/source/issues/12"]) => Task.FromResult("""
+                {"number":34,"title":"Moved","html_url":"https://github.com/org/destination/issues/34"}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/source", "--jq", ".full_name"]) => Task.FromResult("org/source\n"),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
         });
         var token = TestContext.CancellationToken;
 
-        Assert.AreEqual(new ResolvedItem("github.com/org/new", 12, WorkspaceItemKind.PullRequest, "Fix parser"),
+        Assert.AreEqual(new ResolvedItem("github.com/org/new", 12, WorkspaceItemKind.PullRequest, "Fix parser") { IsRenamed = true },
             await service.ResolveReferenceAsync(new("github.com/org/old", 12, null), token),
             "A renamed repository resolves to its current name.");
+        Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
+            await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
+            "A transferred issue isn't a rename of the repository it left.");
         Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
             await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
             "GitHub's answer decides the kind, whatever the URL said.");

@@ -256,7 +256,31 @@ public sealed partial class ReviewService(RunCommand run)
             && ItemReference.TryParse(url.GetString(), out var canonical, out _)
             && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
-        return new(repository, found, kind, title);
+        var renamed = !string.Equals(repository, reference.Repository, StringComparison.OrdinalIgnoreCase)
+            && await IsRenamedAsync(reference.Repository, repository, cancellationToken).ConfigureAwait(false);
+        return new(repository, found, kind, title) { IsRenamed = renamed };
+    }
+
+    /// <summary>
+    /// Whether GitHub redirects one repository name to another, as it does after a rename. An item in a different
+    /// repository can also have been transferred there, which leaves the original repository in place.
+    /// </summary>
+    private async Task<bool> IsRenamedAsync(string from, string to, CancellationToken cancellationToken)
+    {
+        var parts = from.Split('/');
+        string name;
+        try
+        {
+            name = (await RunGitHubAsync(Path.GetTempPath(), from,
+                ["api", "--hostname", parts[0], $"repos/{parts[1]}/{parts[2]}", "--jq", ".full_name"],
+                cancellationToken).ConfigureAwait(false)).Trim();
+        }
+        catch (CommandException error) when (error is not GitHubAuthException)
+        {
+            return false;
+        }
+
+        return string.Equals($"{parts[0]}/{name}", to, StringComparison.OrdinalIgnoreCase);
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
