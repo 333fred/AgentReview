@@ -45,6 +45,7 @@ public sealed partial class DocumentSurfaceTests
         var diffDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewLoads = 0;
+        TaskCompletionSource? holdReviews = null;
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
@@ -138,8 +139,13 @@ public sealed partial class DocumentSurfaceTests
             else if (scenario == "add open PR")
             {
                 var loads = Volatile.Read(ref reviewLoads);
+                var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref holdReviews, hold);
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
-                Assert.IsTrue(Volatile.Read(ref reviewLoads) > loads, "Adopting the remembered checkout reloads the open PR there.");
+                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
+                Assert.IsFalse(window.ItemChangeMessage!.IsCompleted, "The add must not wait for the open PR to reload.");
+                hold.SetResult();
+                await window.ItemChangeMessage;
                 using var reader = new WorkspaceCatalogStore(path);
                 Assert.AreEqual(remembered, reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
             }
@@ -182,7 +188,8 @@ public sealed partial class DocumentSurfaceTests
         Task<string> CountReviewLoad(string result)
         {
             Interlocked.Increment(ref reviewLoads);
-            return Task.FromResult(result);
+            return Volatile.Read(ref holdReviews) is { } hold ? hold.Task.ContinueWith(_ => result, TaskScheduler.Default)
+                : Task.FromResult(result);
         }
     }, TestContext.CancellationToken);
 

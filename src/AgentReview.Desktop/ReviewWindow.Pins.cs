@@ -530,16 +530,30 @@ public sealed partial class ReviewWindow
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
         var version = ++_itemChangeVersion;
+        // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
+        var reload = reloadCheckouts ? ReloadChangedItemCheckoutAsync() : Task.CompletedTask;
         if (reloadCheckouts)
         {
-            // Reloading an open item reports its own progress, which this change's message follows once it's done.
-            await ReloadChangedItemCheckoutAsync();
             InvalidateCheckoutSearch();
         }
 
+        if (reload.IsCompleted)
+        {
+            ShowItemChange(message, version, workspaceId, switching);
+        }
+        else
+        {
+            ItemChangeMessage = ShowAfterReloadAsync(reload, message, version, workspaceId, switching);
+        }
+
+        return message;
+    }
+
+    private void ShowItemChange(string message, int version, Guid workspaceId, Task? switching)
+    {
         if (version != _itemChangeVersion)
         {
-            return message;
+            return;
         }
 
         Status.Text = SettingsStatus.Text = message;
@@ -548,8 +562,19 @@ public sealed partial class ReviewWindow
         {
             ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
         }
+    }
 
-        return message;
+    /// <summary>
+    /// Shows an item change's message once the open item it moved to another checkout has reloaded there, so the
+    /// reload's progress doesn't replace it.
+    /// </summary>
+    private async Task ShowAfterReloadAsync(Task reload, string message, int version, Guid workspaceId, Task? switching)
+    {
+        await reload;
+        if (_activeWorkspace?.Id == workspaceId)
+        {
+            ShowItemChange(message, version, workspaceId, switching);
+        }
     }
 
     /// <summary>Counts item changes, so an earlier change's message doesn't replace a later one's.</summary>
