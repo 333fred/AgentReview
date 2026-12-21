@@ -24,6 +24,8 @@ public sealed partial class ReviewWindow
     private Task? _settingsChange;
     /// <summary>Raised when a settings change finds another one running, before it waits or gives up, for tests.</summary>
     internal event Action? SettingsChangeBusy;
+    /// <summary>Raised when a settings change takes the settings lock, for tests.</summary>
+    internal event Action? SettingsChangeStarted;
     private bool _updatingLists;
 
     private async Task InitializeWorkspacesAsync(string? checkout)
@@ -396,31 +398,35 @@ public sealed partial class ReviewWindow
     /// Waits for a change the user already started instead of being dropped, for changes that don't come from controls
     /// the running change disables, such as adding a reference from the palette.
     /// </param>
-    private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false, bool wait = false)
+    /// <param name="cancellationToken">Gives up on waiting, and on starting the change, once whoever asked for it has.</param>
+    private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false, bool wait = false,
+        CancellationToken cancellationToken = default)
     {
         // A quiet change is a background save the user didn't ask for. It leaves the controls enabled, so a change the
         // user starts meanwhile waits for it instead of being dropped.
         while (true)
         {
             if (!quiet && _quietChange is { } running)
-                await running;
+                await running.WaitAsync(cancellationToken);
             else if (_changingSettings && _settingsChange is { } other)
             {
                 SettingsChangeBusy?.Invoke();
                 if (!wait)
                     break;
-                await other;
+                await other.WaitAsync(cancellationToken);
             }
             else
                 break;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (!_settingsReady || _changingSettings)
         {
             return false;
         }
 
         _changingSettings = true;
+        SettingsChangeStarted?.Invoke();
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _settingsChange = done.Task;
         var quietDone = quiet ? done : null;

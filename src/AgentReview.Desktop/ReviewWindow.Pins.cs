@@ -469,7 +469,7 @@ public sealed partial class ReviewWindow
                 // Whoever asked for the change may have given up while it waited for other work or loaded links.
                 cancellationToken.ThrowIfCancellationRequested();
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }, wait: wait))
+            }, wait: wait, cancellationToken: cancellationToken))
         {
             Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
             return;

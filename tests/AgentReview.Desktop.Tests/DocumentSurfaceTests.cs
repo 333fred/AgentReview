@@ -4251,9 +4251,15 @@ public sealed partial class DocumentSurfaceTests
                 """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
                 """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
-            ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => Links(),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
+                """{"number":4,"title":"Later","html_url":"https://github.com/org/main/issues/4"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/5"]) => Task.FromResult(
+                """{"number":5,"title":"Second","html_url":"https://github.com/org/main/pull/5","pull_request":{}}"""),
+            ("gh", ["pr", "view", "2" or "5", .., "closingIssuesReferences"]) => Links(),
             ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
                 """{"number":2,"title":"Fix","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
+                """{"number":5,"title":"Second","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
             ("gh", ["issue", "view", "3", ..]) => Task.FromResult(
                 """{"number":3,"title":"Bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
@@ -4289,6 +4295,30 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 }));
             Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }),
                 "An add that reaches the save during another change waits for it rather than being dropped.");
+
+            // An add given up while it waits, as closing the Add items dialog gives up on one, stops waiting at once and
+            // never starts its own change.
+            links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await Add("org/main#5");
+            await linksAsked.Task;
+            busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var started = 0;
+            window.SettingsChangeStarted += () => started++;
+            using var abandon = new CancellationTokenSource();
+            var workspaceId = store.Load().Workspaces.Single().Id;
+            var abandoned = window.AddReferenceAsync(workspaceId, "org/main#4", abandon.Token);
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            abandon.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(
+                () => abandoned.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+            Assert.IsFalse(links.Task.IsCompleted, "The abandoned add ends while the change it waited for still runs.");
+            var rail = window.FindControl<Control>("WorkspaceRail")!;
+            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => rail.IsEnabled);
+            await Task.Yield();
+            Assert.AreEqual(0, started, "The abandoned add never takes the settings lock.");
+            Assert.IsFalse(store.Load().Workspaces.Single().Items.Any(item => item.Number == 4), "Nothing is saved for it.");
 
             async Task Add(string text)
             {
