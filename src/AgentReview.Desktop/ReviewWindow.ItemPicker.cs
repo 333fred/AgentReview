@@ -14,6 +14,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     internal Window? WorkspaceItemPicker { get; private set; }
+    internal Func<Window, string, Task<string?>> PickWorkspaceItemFolder { get; init; } = PickFolderAsync;
 
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
@@ -45,7 +46,18 @@ public sealed partial class ReviewWindow
 
         if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repositoryId)
             catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repositoryId));
-        catalog = catalog.AddItem(workspaceId, target.Item with { Id = Guid.NewGuid() });
+        var item = target.Item with { Id = Guid.NewGuid() };
+        if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
+            && catalog.FindRepository(prRepository) is { } knownRepository)
+        {
+            var slug = knownRepository.Slug ?? (_activeWorkspace?.Repository?.Id == prRepository ? _workspace?.Repository : null);
+            await _backgroundWrites;
+            var remembered = await Task.Run(() => RememberedCheckout(slug, prNumber));
+            if (remembered is not null && Path.IsPathFullyQualified(remembered) && knownRepository.HasCheckout(remembered))
+                item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
+        }
+
+        catalog = catalog.AddItem(workspaceId, item);
 
         if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id, Number: { } number }
             || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
@@ -57,7 +69,8 @@ public sealed partial class ReviewWindow
                 && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
                 && review.Details.LinkedIssues is { } known
                 ? known
-                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(catalog.FindRepository(id)?.LocalPath ?? Path.GetTempPath(),
+                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
+                    catalog.FindRepository(id) is { } source ? item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, cancellationToken), cancellationToken);
             foreach (var reference in linked)
             {
@@ -89,6 +102,47 @@ public sealed partial class ReviewWindow
     }
 
     private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
+
+    private async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
+        string path, CancellationToken token)
+    {
+        if (target.Item is not { Number: { } number, RepositoryId: { } id,
+            Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue })
+            throw new ArgumentException("Only a pull request or issue can start a worktree.", nameof(target));
+        if (Path.Exists(path))
+            throw new IOException($"The worktree destination already exists: {path}");
+
+        var isPr = target.Item.Kind == WorkspaceItemKind.PullRequest;
+        await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
+        string? linkWarning = null;
+        if (!await RunSettingsChangeAsync(async () =>
+        {
+            var workspace = _catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
+                ?? throw new InvalidOperationException("The workspace was removed.");
+            var repository = _catalog.FindRepository(id)
+                ?? throw new InvalidOperationException("The repository was removed.");
+            var fullPath = RepositoryRecord.NormalizePath(path);
+            var catalog = repository.HasCheckout(fullPath) ? _catalog : _catalog.ReplaceRepository(repository with
+            {
+                OtherCheckouts = [.. repository.OtherCheckouts, fullPath],
+            });
+            if (workspace.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target.Item)) is { } existing)
+                catalog = catalog.SetItemCheckout(workspaceId, existing.Id, fullPath);
+            else
+                (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId,
+                    target with { Item = target.Item with { Checkout = fullPath } });
+
+            await Task.Run(() => _store.Save(catalog));
+            SetWorkspaceLists(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        }))
+            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {SettingsStatus.Text}");
+
+        if (isPr)
+            QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
+        if (_activeWorkspace?.Id == workspaceId)
+            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+        return $"Worktree created at {path}." + linkWarning;
+    }
 
     private async Task ShowItemPickerAsync(Guid workspaceId)
     {
@@ -357,15 +411,15 @@ public sealed partial class ReviewWindow
         {
             if (rows.SelectedItem is PickerRow row && !Contains(Current(), row.Target.Item))
             {
-                await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
+                var message = await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
                 if (row.Target.Item.Kind == WorkspaceItemKind.Repository)
                     repository.SelectedIndex = Array.FindIndex(repositories, entry => entry.Id == row.Target.Repository);
-                hint.Text = Status.Text;
+                hint.Text = message ?? Status.Text;
             }
         });
         checkout.Click += async (_, _) => await ApplyAsync(async () =>
         {
-            var folder = await PickFolderAsync(dialog, "Choose an existing local Git folder");
+            var folder = await PickWorkspaceItemFolder(dialog, "Choose an existing local Git folder");
             if (folder is null)
                 return;
             if (!await RunSettingsChangeAsync(() => AddRepositoryAsync(folder)))
@@ -381,33 +435,16 @@ public sealed partial class ReviewWindow
         worktree.Click += async (_, _) => await ApplyAsync(async () =>
         {
             if (rows.SelectedItem is not PickerRow { Source: { } source } row
-                || row.Target.Item is not { Number: { } number, RepositoryId: { } id })
+                || row.Target.Item.Number is not { } number)
                 return;
             var isPr = row.Target.Item.Kind == WorkspaceItemKind.PullRequest;
             var name = $"{(isPr ? "pr" : "issue")}-{number}";
-            var parent = await PickFolderAsync(dialog, $"Choose the parent folder for {name}");
+            var parent = await PickWorkspaceItemFolder(dialog, $"Choose the parent folder for {name}");
             if (parent is null)
                 return;
             var path = Path.Combine(parent, name);
-            if (Path.Exists(path))
-                throw new IOException($"The worktree destination already exists: {path}");
-            await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, lifetime.Token));
+            hint.Text = await CreateWorkspaceItemWorktreeAsync(workspaceId, row.Target, source, path, lifetime.Token);
             chatDirectory = path;
-            if (isPr)
-                QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
-            if (!await RunSettingsChangeAsync(async () =>
-            {
-                var entry = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
-                var catalog = _catalog.ReplaceRepository(entry with
-                {
-                    OtherCheckouts = [.. entry.OtherCheckouts, RepositoryRecord.NormalizePath(path)],
-                });
-                await SaveCatalogAsync(catalog, workspaceId, workspaceId);
-            }))
-                throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {SettingsStatus.Text}");
-            await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-            hint.Text = $"Worktree created at {path}. {Status.Text}";
         });
         chat.Click += async (_, _) => await ApplyAsync(async () =>
         {

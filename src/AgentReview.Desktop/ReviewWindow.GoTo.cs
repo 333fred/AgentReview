@@ -88,14 +88,27 @@ public sealed partial class ReviewWindow
     /// <summary>Puts focus back where it was before the palette opened, for choices that don't open anything.</summary>
     private Action? _goToRestoreFocus;
 
-    /// <summary>Checkouts whose files and symbols the palette searches: the workspace's repositories with a local path.</summary>
+    /// <summary>Searches the current item's checkout as well as the workspace's repository checkouts.</summary>
     private List<(string Root, string Label, string? Repository)> GoToRoots()
     {
         var roots = new List<(string, string, string?)>();
         var seen = new HashSet<string>(WorkspaceStore.PathComparer);
+        // A checkout file stays recorded after the pane moves on, so it counts only while it's still shown.
+        var shownFile = _shownCheckoutFile is { } file && _shownCheckoutBlock is { } block && Diff.Blocks.Contains(block) ? file.Root : null;
+        var itemDirectory = _showingIssue ? _shownIssueCheckout?.Directory : DocumentShown
+            ? _shownReview?.ItemCheckout?.Directory ?? shownFile : null;
+        if (itemDirectory is { } selected && _catalog.FindRepositoryByPath(selected) is { } selectedRepository
+            && ShownWorkspaceRecord?.Items.Any(item => item.RepositoryId == selectedRepository.Id) == true)
+        {
+            var label = selectedRepository.Name ?? Path.GetFileName(selected);
+            var repositoryDirectory = OtherRepositoryDirectory(selectedRepository);
+            if (!WorkspaceStore.PathComparer.Equals(selected, repositoryDirectory) && seen.Add(selected))
+                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.Slug));
+        }
+
         foreach (var repository in (RepositoryRecord?[])[_activeWorkspace?.Repository, .. OtherRepositories()])
         {
-            if (repository?.LocalPath is { } root && seen.Add(root))
+            if (repository is not null && OtherRepositoryDirectory(repository) is { } root && seen.Add(root))
                 roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.Slug));
         }
 
@@ -618,9 +631,9 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        Status.Text = notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
+        Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
             ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
-            : Path.Combine(file.Root!, file.Path));
+            : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
         FocusPane(Panes.Document);

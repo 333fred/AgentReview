@@ -731,6 +731,13 @@ public sealed class ReviewServiceTests
             Assert.IsNull(behind.Worktree, "A checkout that's behind isn't the reviewed side, so nothing edits it.");
             StringAssert.Contains(behind.Notice!, "behind");
 
+            await Git(worktree, "checkout", "-q", "-b", "other");
+            Assert.AreEqual(CheckoutState.Elsewhere, (await service.LoadPullRequestDiffAsync(workspace with { Directory = worktree }, 1,
+                details, token, chosenCheckout: true)).Checkout?.State,
+                "Updating an assigned checkout on another branch would fast-forward that branch to the pull request.");
+            await Git(worktree, "checkout", "-q", "--detach");
+            await Git(worktree, "branch", "-q", "-D", "other");
+
             var fork = details with { HeadBranch = "main", IsCrossRepository = true };
             Assert.IsNull((await service.LoadPullRequestDiffAsync(workspace, 1, fork, token)).Checkout,
                 "A fork's branch named main isn't the user's main.");
@@ -757,6 +764,13 @@ public sealed class ReviewServiceTests
             CollectionAssert.AreEqual(new[] { "+two", "+three", "+mine" }, ahead.Rows.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
             CollectionAssert.AreEqual(new[] { "+two", "+three" }, ahead.HeadRows!.Where(row => row.IsAdded).Select(row => row.Text).ToArray());
             Assert.IsTrue(await service.IsCheckedOutAsync(worktree, ahead.LocalHead!, token));
+
+            await Git(worktree, "checkout", "-q", "-b", "issue-7");
+            var assigned = await service.LoadPullRequestDiffAsync(workspace with { Directory = worktree }, 1, details, token,
+                chosenCheckout: true);
+            Assert.AreEqual(CheckoutState.Ahead, assigned.Checkout?.State,
+                "An assigned checkout on another branch is compared with the head even though nothing remembers it.");
+            Assert.AreEqual("+mine", assigned.Rows.Where(row => row.IsAdded).Select(row => row.Text).Last());
 
             await Git(worktree, "checkout", "-q", "--detach", baseTip);
             var elsewhere = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);

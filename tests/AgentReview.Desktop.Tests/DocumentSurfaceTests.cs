@@ -3094,11 +3094,17 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.EndsWith(entry.Checkout, "· 1 more checkout");
 
             var menu = window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry).OfType<MenuItem>().ToArray();
-            CollectionAssert.AreEqual(new[] { "Review from", "Forget checkout", "Add to workspace" },
+            CollectionAssert.AreEqual(new[] { "Review from", "Forget checkout", "Item checkout", "Add to workspace" },
                 menu.Select(item => (string)item.Header!).ToArray());
             CollectionAssert.AreEqual(new[] { "catalog-second" }, menu[0].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
             CollectionAssert.AreEqual(new[] { "catalog-first", "catalog-second" },
                 menu[1].Items.OfType<MenuItem>().Select(item => item.Header).ToArray());
+            menu[2].Items.OfType<MenuItem>().Single(item => Equals(ToolTip.GetTip(item), Path.GetFullPath(second)))
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => ((WorkspaceEntry)rail.SelectedItem!).Directory == Path.GetFullPath(second)
+                && window.FindControl<TextBlock>("Status")!.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+            Assert.AreEqual(Path.GetFullPath(first), repositories.Items.OfType<RepositoryEntry>().First().Repository.LocalPath,
+                "Changing the repository item must not change its repository's primary checkout.");
             await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(second), primary: true);
             Assert.AreEqual(Path.GetFullPath(second), ((WorkspaceEntry)rail.SelectedItem!).Directory);
             await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(first), primary: false);
@@ -3552,7 +3558,7 @@ public sealed partial class DocumentSurfaceTests
             var row = requests.ContainerFromIndex(1)!.GetVisualDescendants().OfType<Control>()
                 .First(control => control.ContextMenu is not null);
             row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
-            CollectionAssert.AreEqual(new[] { "Unpin from workspace", "Add to workspace" },
+            CollectionAssert.AreEqual(new[] { "Item checkout", "Unpin from workspace", "Add to workspace" },
                 row.ContextMenu!.Items.OfType<MenuItem>().Select(item => item.Header).ToArray(),
                 "Right-clicking a row builds its menu from the row's item.");
             row.ContextMenu.Close();
@@ -3687,7 +3693,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Open pull request #1", ((MenuItem)sessionMenu[0]).Header);
             var requestMenu = window.BuildItemMenu(window.DescribeItem(topic)!, pinnable: true, topic);
             Assert.AreEqual("Open session: Session topic", ((MenuItem)requestMenu[0]).Header);
-            Assert.IsInstanceOfType<Separator>(requestMenu[1]);
+            Assert.AreEqual("Item checkout", ((MenuItem)requestMenu[1]).Header);
+            Assert.IsInstanceOfType<Separator>(requestMenu[2]);
 
             ((MenuItem)requestMenu[0]).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
             await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic");

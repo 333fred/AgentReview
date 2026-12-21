@@ -49,6 +49,14 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
 public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? RepositoryId = null,
     int? Number = null, string? SessionId = null)
 {
+    public string? Checkout { get; init; }
+
+    internal bool CheckoutMissingFrom(RepositoryRecord repository) =>
+        Checkout is { } path && !repository.HasCheckout(path);
+
+    internal string? ResolveCheckout(RepositoryRecord repository) =>
+        CheckoutMissingFrom(repository) ? repository.LocalPath : Checkout ?? repository.LocalPath;
+
     public static WorkspaceItem ForRepository(Guid repository) =>
         new(Guid.NewGuid(), WorkspaceItemKind.Repository, repository);
 
@@ -202,6 +210,29 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog RemoveItem(Guid workspace, Guid item) => UpdateWorkspace(workspace, record =>
         record with { Items = [.. record.Items.Where(existing => existing.Id != item)] });
 
+    /// <summary>Assigns a registered checkout to one item. Null follows the repository's primary checkout.</summary>
+    public WorkspaceCatalog SetItemCheckout(Guid workspace, Guid item, string? checkout)
+    {
+        var record = Workspaces.FirstOrDefault(existing => existing.Id == workspace)
+            ?? throw new ArgumentException("The workspace isn't in the catalog.", nameof(workspace));
+        var target = record.Items.FirstOrDefault(existing => existing.Id == item)
+            ?? throw new ArgumentException("The item isn't in the workspace.", nameof(item));
+        if (target.Kind == WorkspaceItemKind.Session || target.RepositoryId is not { } id || FindRepository(id) is not { } repository)
+            throw new InvalidOperationException("This item doesn't have a repository checkout.");
+
+        if (checkout is not null)
+        {
+            var path = RepositoryRecord.NormalizePath(checkout);
+            checkout = repository.Checkouts.FirstOrDefault(candidate => WorkspaceStore.PathComparer.Equals(candidate, path))
+                ?? throw new ArgumentException("The path isn't a checkout of the item's repository.", nameof(checkout));
+        }
+
+        return UpdateWorkspace(workspace, current => current with
+        {
+            Items = [.. current.Items.Select(existing => existing.Id == item ? target with { Checkout = checkout } : existing)],
+        });
+    }
+
     /// <summary>Moves an item to just before or after another item of the same workspace.</summary>
     public WorkspaceCatalog MoveItem(Guid workspace, Guid item, Guid target, bool after) => UpdateWorkspace(workspace, record =>
     {
@@ -303,7 +334,10 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
                     _ => false,
                 };
                 // Item ids are unique across the catalog, so copying an item to another workspace needs a new id.
-                if (!valid || item.Id == Guid.Empty || !itemIds.Add(item.Id))
+                // A forgotten checkout remains on the item so opening it can explain the fallback.
+                if (!valid || item.Id == Guid.Empty || !itemIds.Add(item.Id) ||
+                    item.Checkout is { } checkout && (item.Kind == WorkspaceItemKind.Session || HasNul(checkout)
+                        || !Path.IsPathFullyQualified(checkout) || checkout != RepositoryRecord.NormalizePath(checkout)))
                 {
                     throw Invalid($"invalid {item.Kind} item in {workspace.Name}");
                 }

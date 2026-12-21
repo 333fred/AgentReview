@@ -13,6 +13,12 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private Issue? _shownIssue;
+    private ItemCheckout? _shownIssueCheckout;
+    private string? _shownIssueDirectory;
+    private string? _shownIssueStatus;
+
+    /// <summary>Whether the shown issue's latest load failed, so its status is an error rather than the issue's own.</summary>
+    private bool _shownIssueFailed;
     private string? _issueNotice;
     private readonly CommentDrafts _drafts = new();
 
@@ -20,30 +26,43 @@ public sealed partial class ReviewWindow
 
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh)
+    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true)
     {
         if (issue.Repository is not { } repository)
             return;
 
+        var checkout = ResolveItemCheckout(issue);
+        var checkoutDirectory = CheckoutDirectory(issue, checkout);
+        var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
+        _shownIssueFailed = false;
+        SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
         var offset = IssuePane.Offset;
         if (!refresh)
         {
             // Opening an issue supersedes slower opens started before it, without cancelling the pull request's load.
             _navigation++;
-            _showingChat = false;
-            _showingIssue = true;
+            if (activate)
+            {
+                _showingChat = false;
+                _showingIssue = true;
+            }
             _shownIssue = issue;
+            _shownIssueCheckout = checkout;
+            _shownIssueDirectory = checkoutDirectory;
             IssueTitle.Text = $"#{issue.Number} {issue.Title}";
             IssueContent.Children.Clear();
             IssueContent.Children.Add(IssueText("Loading issue..."));
             IssuePane.Offset = default;
-            UpdateDocumentPane();
-            SelectItemTab(issue);
+            UpdateDocumentPane(activate);
+            if (activate)
+                SelectItemTab(issue);
+            InvalidateCheckoutSearch();
         }
 
         List<MarkdownCodeFence> fences = [];
-        var directory = ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
-        await LoadAsync(refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...", async token =>
+        var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
+            : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
+        await LoadAsync(loading, async token =>
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
             return new IssueView(details, await TryLoadReactionsAsync(directory, repository,
@@ -102,7 +121,8 @@ public sealed partial class ReviewWindow
                 var refreshIssue = () =>
                 {
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
-                    if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository)
+                    if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository
+                        && UsesSameCheckout(issue, checkout, checkoutDirectory))
                         return ShowIssueAsync(issue, refresh: true);
                     _issueNotice = null;
                     return Task.CompletedTask;
@@ -121,7 +141,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                Status.Text = _issueNotice ?? $"Issue #{issue.Number} · {repository}";
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
                     Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
@@ -130,13 +150,24 @@ public sealed partial class ReviewWindow
                 if (refresh || _shownIssue?.Number != issue.Number)
                     return;
                 IssueContent.Children.Clear();
-                IssueContent.Children.Add(IssueText(Status.Text ?? "Couldn't load the issue."));
+                IssueContent.Children.Add(IssueText(_shownIssueStatus ?? "Couldn't load the issue."));
             }, async (_, token) =>
             {
                 var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
                 if (!token.IsCancellationRequested && notice is not null)
-                    Status.Text = notice;
-            }, issueSlot: true);
+                    SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
+            }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
+            {
+                _shownIssueFailed = true;
+                SetIssueStatus(failure);
+            });
+    }
+
+    private void SetIssueStatus(string? message)
+    {
+        _shownIssueStatus = message;
+        if (_showingIssue)
+            Status.Text = message;
     }
 
     private Border IssueComposer(CommentSurface surface, string directory, string repository, string subject, bool open)

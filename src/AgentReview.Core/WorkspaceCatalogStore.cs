@@ -8,7 +8,8 @@ namespace AgentReview.Core;
 /// </summary>
 public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePath = null) : IDisposable
 {
-    private const int SchemaVersion = 2;
+    private const int ItemCheckoutSchemaVersion = 3;
+    private const int SchemaVersion = ItemCheckoutSchemaVersion;
 
     // Ids are 16-byte big-endian GUID blobs. Items are clustered by (workspace_id, position) so a load reads them in
     // order without sorting. Foreign keys are deferred so a save can replace rows in any order within its transaction.
@@ -63,7 +64,13 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         PRAGMA user_version = 2;
         """;
 
-    // This optional table leaves both older schemas readable, including by builds that don't know the preference.
+    private static readonly string s_itemCheckout = $"""
+        ALTER TABLE workspace_items ADD COLUMN checkout TEXT;
+        PRAGMA user_version = {ItemCheckoutSchemaVersion};
+        """;
+
+    // This optional table doesn't change the schema version, so builds that don't know the preference can still read
+    // the catalog.
     private const string HiddenFinishedItems = """
         CREATE TABLE IF NOT EXISTS hide_finished_items (
             workspace_id BLOB PRIMARY KEY NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE
@@ -166,14 +173,21 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                     throw Unsynchronized();
                 }
 
-                // Version 1 stays readable by older builds until a repository needs extra checkouts.
-                if (_database.Scalar("PRAGMA user_version") == 1 && catalog.Repositories.Any(r => r.OtherCheckouts.Length > 0))
+                var version = _database.Scalar("PRAGMA user_version");
+                var hasItemCheckout = version >= ItemCheckoutSchemaVersion
+                    || catalog.Workspaces.Any(w => w.Items.Any(item => item.Checkout is not null));
+                if (version == 1 && (hasItemCheckout || catalog.Repositories.Any(r => r.OtherCheckouts.Length > 0)))
                 {
                     _database.Exec(Checkouts);
                 }
 
+                if (version < ItemCheckoutSchemaVersion && hasItemCheckout)
+                {
+                    _database.Exec(s_itemCheckout);
+                }
+
                 var before = _database.TotalChanges;
-                Write(_saved, catalog);
+                Write(_saved, catalog, hasItemCheckout);
                 changes = _database.TotalChanges - before;
                 _database.Exec("COMMIT");
             }
@@ -240,13 +254,12 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
     }
 
     /// <summary>
-    /// Whether the database holds this build's schema. An empty database has none yet. Version 1, which predates extra
-    /// checkouts, is read as having none and upgraded by the first save that has some.
+    /// Whether the database holds a supported schema. Older schemas are upgraded only when a save needs new fields.
     /// </summary>
     private bool HasSchema()
     {
         var version = _database.Scalar("PRAGMA user_version");
-        if (version is SchemaVersion or 1)
+        if (version is >= 1 and <= SchemaVersion)
         {
             return true;
         }
@@ -279,7 +292,8 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         var db = _database;
         var repositories = new List<RepositoryRecord>();
         var checkouts = new Dictionary<Guid, List<string>>();
-        if (db.Scalar("PRAGMA user_version") == SchemaVersion)
+        var version = db.Scalar("PRAGMA user_version");
+        if (version >= 2)
         {
             db.Query("SELECT repository_id, path FROM checkouts ORDER BY repository_id, position", statement =>
             {
@@ -308,8 +322,9 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         }
 
         var items = new Dictionary<Guid, List<WorkspaceItem>>();
-        db.Query("""
-            SELECT workspace_id, id, kind, repository_id, number, session_id FROM workspace_items
+        db.Query($"""
+            SELECT workspace_id, id, kind, repository_id, number, session_id, {(version >= ItemCheckoutSchemaVersion ? "checkout" : "NULL")}
+            FROM workspace_items
             ORDER BY workspace_id, position
             """, statement =>
         {
@@ -324,7 +339,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 db.IsNull(statement, 3) ? null : db.ReadId(statement, 3),
                 number is null ? null : number is > 0 and <= int.MaxValue ? (int)number
                     : throw new InvalidDataException("Invalid workspace catalog: item number out of range."),
-                db.ReadText(statement, 5)));
+                db.ReadText(statement, 5)) { Checkout = db.ReadText(statement, 6) });
         });
 
         var hidden = ReadHiddenFinishedItems();
@@ -355,7 +370,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
     /// Writes the difference between two catalogs. Changed repositories and item lists are deleted before anything is
     /// inserted, so moving a path or identity between records can't trip a uniqueness constraint mid-transaction.
     /// </summary>
-    private void Write(WorkspaceCatalog before, WorkspaceCatalog after)
+    private void Write(WorkspaceCatalog before, WorkspaceCatalog after, bool hasItemCheckout)
     {
         var oldRepositories = before.Repositories.Select((repository, position) => (repository, position))
             .ToDictionary(entry => entry.repository.Id);
@@ -436,10 +451,16 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 for (var index = 0; index < workspace.Items.Length; index++)
                 {
                     var item = workspace.Items[index];
-                    _database.Run("""
-                        INSERT INTO workspace_items (workspace_id, position, id, kind, repository_id, number, session_id)
-                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                        """, id, index, item.Id, (int)item.Kind, item.RepositoryId, item.Number, item.SessionId);
+                    if (hasItemCheckout)
+                        _database.Run("""
+                            INSERT INTO workspace_items (workspace_id, position, id, kind, repository_id, number, session_id, checkout)
+                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                            """, id, index, item.Id, (int)item.Kind, item.RepositoryId, item.Number, item.SessionId, item.Checkout);
+                    else
+                        _database.Run("""
+                            INSERT INTO workspace_items (workspace_id, position, id, kind, repository_id, number, session_id)
+                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                            """, id, index, item.Id, (int)item.Kind, item.RepositoryId, item.Number, item.SessionId);
                 }
             }
         }

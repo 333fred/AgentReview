@@ -378,6 +378,13 @@ public sealed partial class ReviewWindow
     internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
+        if (ItemCheckoutChoices(target) is { Length: > 0 } choices)
+        {
+            var checkout = new MenuItem { Header = "Item checkout" };
+            foreach (var choice in choices)
+                checkout.Items.Add(choice);
+            menu.Add(checkout);
+        }
         if (menu.Count > 0)
         {
             menu.Add(new Separator());
@@ -438,9 +445,11 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
-    /// when the workspace doesn't have it, so the item can be opened from that repository.
+    /// when the workspace doesn't have it, so the item can be opened from that repository. Returns the outcome it
+    /// reports, which the status bar may have replaced with newer news by the time the caller reads it, or null when
+    /// there was nothing to change.
     /// </summary>
-    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
+    internal async Task<string?> SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
         CancellationToken cancellationToken = default, bool wait = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
@@ -475,17 +484,18 @@ public sealed partial class ReviewWindow
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, wait: wait, cancellationToken: cancellationToken))
         {
-            Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
-            return;
+            return Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
         }
 
         if (!changed)
         {
-            return;
+            return null;
         }
 
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
         Task? switching = null;
+        // A switch this change starts reloads the workspace, including any item whose checkout changed.
+        var reloadCheckouts = false;
         if (updated is not null && updated.Id == workspaceId
             && (previouslyShown!.Repository?.Id != updated.Repository?.Id
                 || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
@@ -502,6 +512,7 @@ public sealed partial class ReviewWindow
             if (updated?.Id == workspaceId)
             {
                 RefreshShownItems();
+                reloadCheckouts = true;
             }
 
             // A listing an earlier change started would still replace this change's message.
@@ -518,12 +529,56 @@ public sealed partial class ReviewWindow
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
+        var version = ++_itemChangeVersion;
+        // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
+        var (reload, frontReloads) = reloadCheckouts ? ReloadChangedItemCheckouts() : (Task.CompletedTask, false);
+        var navigation = _navigation;
+        if (reloadCheckouts)
+        {
+            InvalidateCheckoutSearch();
+        }
+
+        // A reload of a pane that isn't in front doesn't report progress, so the message shows now and anything written
+        // later wins.
+        if (reload.IsCompleted || !frontReloads)
+        {
+            ShowItemChange(message, version, workspaceId, switching);
+        }
+        else
+        {
+            ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, message, version, workspaceId, switching);
+        }
+
+        return message;
+    }
+
+    private void ShowItemChange(string message, int version, Guid workspaceId, Task? switching)
+    {
+        if (version != _itemChangeVersion)
+        {
+            return;
+        }
+
         Status.Text = SettingsStatus.Text = message;
         _reviewSummary = null;
-        var version = ++_itemChangeVersion;
         if (switching is not null)
         {
             ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
+        }
+    }
+
+    /// <summary>
+    /// Shows an item change's message once the open item it moved to another checkout has reloaded there, so the
+    /// reload's progress doesn't replace it. A failed reload, another item opened since, a chat brought to the front, or
+    /// anything else the status bar shows instead of the reloaded pane's own settled status is newer news and stays.
+    /// </summary>
+    private async Task ShowAfterReloadAsync(Task reload, int navigation, string message, int version, Guid workspaceId,
+        Task? switching)
+    {
+        await reload;
+        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && FrontPaneShowsItsOwnStatus())
+        {
+            ShowItemChange(message, version, workspaceId, switching);
         }
     }
 

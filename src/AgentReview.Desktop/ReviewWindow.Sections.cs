@@ -9,7 +9,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly Dictionary<Guid, ReviewWorkspace> _otherReviews = [];
-    private readonly Dictionary<Guid, RepositoryRecord> _otherSources = [];
+    private readonly Dictionary<Guid, (RepositoryRecord Repository, string? Directory)> _otherSources = [];
     private readonly HashSet<Guid> _otherLoading = [];
     private CancellationTokenSource? _otherLoad;
     private IReadOnlyList<string> _sessionRoots = [];
@@ -47,7 +47,8 @@ public sealed partial class ReviewWindow
         var current = OtherRepositories();
         foreach (var (id, source) in _otherSources.ToArray())
         {
-            if (!current.Contains(source))
+            if (!current.Contains(source.Repository)
+                || !WorkspaceStore.PathComparer.Equals(OtherRepositoryDirectory(source.Repository), source.Directory))
             {
                 _otherReviews.Remove(id);
                 _otherSources.Remove(id);
@@ -67,18 +68,24 @@ public sealed partial class ReviewWindow
 
     private async Task LoadOtherRepositoryAsync(RepositoryRecord repository, CancellationToken token)
     {
+        var directory = OtherRepositoryDirectory(repository);
+        bool IsCurrent() => OtherRepositories().Contains(repository)
+            && WorkspaceStore.PathComparer.Equals(directory, OtherRepositoryDirectory(repository));
+
         ReviewWorkspace? review = null;
         string? failure = null;
-        if (await ReadCacheAsync(repository.LocalPath, repository.Slug) is { } cached && !token.IsCancellationRequested
-            && OtherRepositories().Contains(repository) && !_otherReviews.ContainsKey(repository.Id))
+        if (await ReadCacheAsync(directory, repository.Slug) is { } cached && !token.IsCancellationRequested
+            && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
             _otherReviews[repository.Id] = cached.Workspace;
+            // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
+            _otherSources[repository.Id] = (repository, directory);
             DisplayItemTabs();
         }
 
         try
         {
-            review = await Task.Run(() => repository.LocalPath is { } local ? _reviews.OpenAsync(local, token)
+            review = await Task.Run(() => directory is { } local ? _reviews.OpenAsync(local, token)
                 : repository.Slug is { } slug ? _reviews.OpenRemoteAsync(slug, token)
                 : throw new CommandException("It has neither a checkout nor a GitHub remote."), token);
         }
@@ -101,7 +108,7 @@ public sealed partial class ReviewWindow
         }
 
         _otherLoading.Remove(repository.Id);
-        if (!OtherRepositories().Contains(repository))
+        if (!IsCurrent())
         {
             // The repository left the workspace or changed while it was listed.
             _otherReviews.Remove(repository.Id);
@@ -109,19 +116,20 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        _otherSources[repository.Id] = repository;
+        _otherSources[repository.Id] = (repository, directory);
         if (review is not null)
         {
             review = Observe(review);
             _otherReviews[repository.Id] = review;
             ClearAuthExpired(review.Repository);
-            CacheListing(repository.LocalPath, review);
+            CacheListing(directory, review);
         }
         DisplayItemTabs();
         if (!ShowingDocumentStatus)
         {
             if (failure is not null)
-                Status.Text = $"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}";
+                Status.Text = WithCheckoutNotice($"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}",
+                    RepositoryCheckoutNotices());
             else
                 UpdateReviewStatus();
         }
@@ -141,9 +149,12 @@ public sealed partial class ReviewWindow
             ?? ItemSource(repository is null ? _activeWorkspace?.Repository : _catalog.FindRepositoryBySlug(repository));
     }
 
-    private static ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
+    /// <summary>A repository's items before its listing loads, in the checkout its repository item uses.</summary>
+    private ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
         repository?.Slug is { } slug
-            ? new(repository.LocalPath ?? Path.GetTempPath(), "", slug, [], [], repository.LocalPath is not null)
+            ? OtherRepositoryDirectory(repository) is { } directory
+                ? new(directory, "", slug, [], [], true)
+                : new(Path.GetTempPath(), "", slug, [], [], false)
             : null;
 
     /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>
@@ -170,8 +181,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>The checkouts whose sessions the shown workspace lists.</summary>
     private string[] SessionRoots() =>
-        [.. (_activeWorkspace?.Directory is { } directory ? [directory] : Array.Empty<string>())
-            .Concat(_activeWorkspace?.Repository?.OtherCheckouts ?? [])
+        [.. (_activeWorkspace?.Repository?.Checkouts ?? [])
             .Concat(OtherRepositories().SelectMany(repository => repository.Checkouts))
             .Distinct(WorkspaceStore.PathComparer)];
 
