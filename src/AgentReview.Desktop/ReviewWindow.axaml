@@ -468,7 +468,7 @@
                       </Grid>
                     </DataTemplate>
                     <DataTemplate x:DataType="core:PullRequest">
-                      <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8" Background="Transparent" ToolTip.Tip="{Binding Repository}">
+                      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" Background="Transparent" ToolTip.Tip="{Binding Repository}">
                         <Grid.ContextMenu><ContextMenu><MenuItem Header="Unpin from workspace" /></ContextMenu></Grid.ContextMenu>
                         <Path Classes="itemIcon github pullRequest" Data="{StaticResource PullRequestIcon}"
                               Classes.draft="{Binding IsDraft}"
@@ -478,6 +478,8 @@
                         <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
                         <TextBlock Text="{Binding Summary, StringFormat='PR {0}'}" Classes="tabDetail" />
                         </StackPanel>
+                        <TextBlock Grid.Column="2" Text="{Binding PushNotice}" IsVisible="{Binding HasNewPushes}"
+                                   Foreground="{StaticResource Blue}" FontSize="11" VerticalAlignment="Center" />
                       </Grid>
                     </DataTemplate>
                     <DataTemplate x:DataType="core:CopilotSession">

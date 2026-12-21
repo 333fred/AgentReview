@@ -25,6 +25,9 @@ public sealed partial class ReviewWindow
     private async Task InitializeWorkspacesAsync(string? checkout)
     {
         UpdateSettingsActions();
+        await LoadSeenHeadsAsync();
+        if (_closed)
+            return;
         try
         {
             var catalog = await Task.Run(_store.Load);

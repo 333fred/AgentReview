@@ -297,20 +297,24 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static GoToItem PullRequestItem(PullRequest request, GoToSources source) => new(source,
-        $"#{request.Number} {request.Title}", ShortRepository(request.Repository), request,
-        new GoToIcon(request.IsDraft ? "GitHubDraft" : request.State switch
-        {
-            "MERGED" => "GitHubDone",
-            "CLOSED" => "GitHubClosed",
-            _ => "GitHubOpen",
-        }, Geometry: "PullRequestIcon"));
+    private GoToItem PullRequestItem(PullRequest request, GoToSources source)
+    {
+        var repository = ShortRepository(request.Repository);
+        var detail = WithPushNotice(request).PushNotice is { } notice ? $"{notice} · {repository}" : repository;
+        return new(source, $"#{request.Number} {request.Title}", detail, request,
+            new GoToIcon(request.IsDraft ? "GitHubDraft" : request.State switch
+            {
+                "MERGED" => "GitHubDone",
+                "CLOSED" => "GitHubClosed",
+                _ => "GitHubOpen",
+            }, Geometry: "PullRequestIcon"));
+    }
 
     private static GoToItem IssueItem(Issue issue, GoToSources source) => new(source,
         $"#{issue.Number} {issue.Title}", ShortRepository(issue.Repository), issue,
         new GoToIcon(issue.State == "CLOSED" ? "GitHubDone" : "GitHubOpen", Geometry: "IssueIcon"));
 
-    private static GoToItem? TabItem(object item) => item switch
+    private GoToItem? TabItem(object item) => item switch
     {
         PullRequest request => PullRequestItem(request, GoToSources.Tabs),
         Issue issue => IssueItem(issue, GoToSources.Tabs),

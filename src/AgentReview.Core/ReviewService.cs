@@ -17,6 +17,18 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>The branch the pull request merges from.</summary>
     public string? HeadBranch { get; init; }
 
+    public string? HeadCommit { get; init; }
+
+    // Orders head responses by when their requests started, so a slow response can't supersede a later visit.
+    internal long HeadObservation { get; init; }
+
+    // A cached head's observation is when the cache was read, after the writes queued before it.
+    internal bool HeadIsCached { get; init; }
+
+    public bool HasNewPushes { get; init; }
+
+    public string? PushNotice => HasNewPushes ? "New pushes" : null;
+
     /// <summary>The owner of the fork the head branch lives in, or null when it's in the same repository.</summary>
     public string? HeadOwner { get; init; }
 
@@ -95,6 +107,10 @@ public sealed record DiffRow(string Text, DiffKind Kind)
 
 public sealed partial class ReviewService(RunCommand run)
 {
+    private static long s_headObservation;
+
+    internal static long NextHeadObservation() => Interlocked.Increment(ref s_headObservation);
+
     /// <summary>The runner the service's commands go through, for helpers that should share it.</summary>
     internal RunCommand Run => run;
 
@@ -160,12 +176,13 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
-            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner"],
+            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
-        return requests.Select(pr => pr.ToPullRequest(repository)).ToArray();
+        return requests.Select(pr => pr.ToPullRequest(repository, observation)).ToArray();
     }
 
     public async Task<IReadOnlyList<Issue>> ListIssuesAsync(
@@ -184,13 +201,14 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<PullRequest> LoadPullRequestAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(directory, repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner"],
+                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
             cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
-        return pr.ToPullRequest(repository);
+        return pr.ToPullRequest(repository, observation);
     }
 
     /// <summary>The Markdown description of a pull request or issue, for previews that don't need the conversation.</summary>
@@ -374,6 +392,7 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<PullRequestDetails> LoadPullRequestDetailsAsync(
         ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
                 "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
@@ -384,7 +403,7 @@ public sealed partial class ReviewService(RunCommand run)
             throw new JsonException("GitHub did not return valid pull request revisions.");
         }
 
-        return details;
+        return details with { HeadObservation = observation };
     }
 
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
@@ -659,6 +678,8 @@ internal sealed record PullRequestDetails(
 
     [JsonPropertyName("url")]
     public string? Url { get; init; }
+
+    internal long HeadObservation { get; init; }
 }
 
 internal sealed record GitHubCommit(
@@ -708,13 +729,16 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("state")] string? State = null,
     [property: JsonPropertyName("headRefName")] string? HeadRefName = null,
     [property: JsonPropertyName("isCrossRepository")] bool IsCrossRepository = false,
-    [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null)
+    [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null,
+    [property: JsonPropertyName("headRefOid")] string? HeadRefOid = null)
 {
-    public PullRequest ToPullRequest(string repository) =>
+    public PullRequest ToPullRequest(string repository, long observation) =>
         new(Number, Title, Author?.Login ?? "[deleted]", IsDraft, State)
         {
             Repository = repository,
             HeadBranch = HeadRefName,
+            HeadCommit = HeadRefOid,
+            HeadObservation = string.IsNullOrEmpty(HeadRefOid) ? 0 : observation,
             HeadOwner = IsCrossRepository ? HeadRepositoryOwner?.Login ?? "" : null,
         };
 }

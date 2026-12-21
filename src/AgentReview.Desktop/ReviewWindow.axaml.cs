@@ -271,7 +271,7 @@ public sealed partial class ReviewWindow : Window
                 && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory)
                 && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             {
-                _workspace = update(current, items);
+                _workspace = Observe(update(current, items));
                 DisplayItemTabs();
                 CacheListing(_activeWorkspace?.Directory, _workspace);
                 UpdateReviewStatus();
@@ -371,6 +371,7 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
+            RecordVisitHead(document, workspace.Repository);
             _ = LoadReviewStateAsync(document);
             if (DocumentShown)
             {
@@ -1059,6 +1060,9 @@ public sealed partial class ReviewWindow : Window
         /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public bool StateLoaded { get; set; }
+
+        /// <summary>The head last recorded as visited from this document.</summary>
+        public string? VisitedHead { get; set; }
 
         /// <summary>Whether the head moved while another item was shown, so the files need reloading when it's back.</summary>
         public bool FilesStale { get; set; }

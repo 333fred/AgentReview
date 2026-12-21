@@ -42,6 +42,7 @@ public sealed partial class ReviewWindow
         if (document.Workspace is not { } workspace || _shownReview != document)
             return;
 
+        RecordMovedHead(document, workspace.Repository);
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
         // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
         document.FilesStale = true;

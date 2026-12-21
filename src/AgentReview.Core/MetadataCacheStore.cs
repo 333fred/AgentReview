@@ -14,7 +14,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// </summary>
 public sealed class MetadataCacheStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 3;
+    private const int SchemaVersion = 4;
 
     private const string Schema = """
         CREATE TABLE sources (
@@ -38,6 +38,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             labels TEXT,
             head_branch TEXT,
             head_owner TEXT,
+            head_commit TEXT,
             PRIMARY KEY (source, kind, position)
         ) WITHOUT ROWID;
 
@@ -52,9 +53,10 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             state TEXT,
             head_branch TEXT,
             head_owner TEXT,
+            head_commit TEXT,
             PRIMARY KEY (repository, kind, number)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 3;
+        PRAGMA user_version = 4;
         """;
 
     // Label names are free text; the unit separator can't be typed into one.
@@ -106,7 +108,8 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 var issues = new List<Issue>();
                 var repositoryName = workspace!.Repository;
                 db.Query("""
-                    SELECT kind, number, title, author, is_draft, labels, head_branch, head_owner FROM items WHERE source = ?1
+                    SELECT kind, number, title, author, is_draft, labels, head_branch, head_owner, head_commit
+                    FROM items WHERE source = ?1
                     ORDER BY kind, position
                     """, statement =>
                 {
@@ -120,6 +123,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                             Repository = repositoryName,
                             HeadBranch = db.ReadText(statement, 6),
                             HeadOwner = db.ReadText(statement, 7),
+                            HeadCommit = db.ReadText(statement, 8),
                         });
                     }
                     else
@@ -160,21 +164,21 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                     """, key, workspace.Directory, workspace.Remote, workspace.Repository, workspace.HasCheckout ? 1 : 0,
                     fetchedAt.ToUnixTimeMilliseconds());
                 const string insert = """
-                    INSERT INTO items (source, kind, position, number, title, author, is_draft, labels, head_branch, head_owner)
-                    VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    INSERT INTO items (source, kind, position, number, title, author, is_draft, labels, head_branch, head_owner, head_commit)
+                    VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     """;
                 for (var index = 0; index < workspace.PullRequests.Count; index++)
                 {
                     var request = workspace.PullRequests[index];
                     _database.Run(insert, key, (int)WorkspaceItemKind.PullRequest, index, request.Number, request.Title,
-                        request.Author, request.IsDraft ? 1 : 0, null, request.HeadBranch, request.HeadOwner);
+                        request.Author, request.IsDraft ? 1 : 0, null, request.HeadBranch, request.HeadOwner, request.HeadCommit);
                 }
 
                 for (var index = 0; index < workspace.Issues.Count; index++)
                 {
                     var issue = workspace.Issues[index];
                     _database.Run(insert, key, (int)WorkspaceItemKind.Issue, index, issue.Number, issue.Title, issue.Author,
-                        0, string.Join(LabelSeparator, issue.Labels), null, null);
+                        0, string.Join(LabelSeparator, issue.Labels), null, null, null);
                 }
 
                 _database.Exec("COMMIT");
@@ -198,6 +202,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 Repository = repository,
                 HeadBranch = _database.ReadText(statement, 5),
                 HeadOwner = _database.ReadText(statement, 6),
+                HeadCommit = _database.ReadText(statement, 7),
             });
 
     /// <summary>The cached details of a repository's issues among <paramref name="numbers"/>.</summary>
@@ -210,6 +215,41 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 Repository = repository,
             });
 
+    /// <summary>Records the newest known heads of a repository's pull requests in every cached listing and detail.</summary>
+    public void SetLatestHeads(string repository, IReadOnlyCollection<(int Number, string Head)> heads)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!(_database.IsOpen || File.Exists(FilePath)) || !EnsureSchema(create: false))
+                return;
+
+            _database.Exec("BEGIN IMMEDIATE");
+            try
+            {
+                foreach (var (number, head) in heads)
+                {
+                    _database.Run("""
+                        UPDATE items SET head_commit = ?1
+                        WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
+                          AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                        """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
+                    _database.Run("""
+                        UPDATE details SET head_commit = ?1
+                        WHERE repository = ?2 AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
+                        """, head, repository.ToLowerInvariant(), (int)WorkspaceItemKind.PullRequest, number);
+                }
+
+                _database.Exec("COMMIT");
+            }
+            catch
+            {
+                _hasSchema = false;
+                _database.Rollback();
+                throw;
+            }
+        }
+    }
     /// <summary>Replaces the cached details of individual pull requests and issues of a repository.</summary>
     public void SaveDetails(string repository, IEnumerable<PullRequest> requests, IEnumerable<Issue> issues)
     {
@@ -225,19 +265,19 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 EnsureSchema(create: true);
                 const string upsert = """
                     INSERT OR REPLACE INTO details (repository, kind, number, title, author, is_draft, labels, state,
-                        head_branch, head_owner)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        head_branch, head_owner, head_commit)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     """;
                 foreach (var request in requests)
                 {
                     _database.Run(upsert, key, (int)WorkspaceItemKind.PullRequest, request.Number, request.Title,
-                        request.Author, request.IsDraft ? 1 : 0, null, request.State, request.HeadBranch, request.HeadOwner);
+                        request.Author, request.IsDraft ? 1 : 0, null, request.State, request.HeadBranch, request.HeadOwner, request.HeadCommit);
                 }
 
                 foreach (var issue in issues)
                 {
                     _database.Run(upsert, key, (int)WorkspaceItemKind.Issue, issue.Number, issue.Title, issue.Author, 0,
-                        string.Join(LabelSeparator, issue.Labels), issue.State, null, null);
+                        string.Join(LabelSeparator, issue.Labels), issue.State, null, null, null);
                 }
 
                 _database.Exec("COMMIT");
@@ -368,7 +408,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 foreach (var number in numbers)
                 {
                     _database.Query("""
-                        SELECT title, author, is_draft, labels, state, head_branch, head_owner FROM details
+                        SELECT title, author, is_draft, labels, state, head_branch, head_owner, head_commit FROM details
                         WHERE repository = ?1 AND kind = ?2 AND number = ?3
                         """, statement => found[number] = read(statement, number), key, (int)kind, number);
                 }
