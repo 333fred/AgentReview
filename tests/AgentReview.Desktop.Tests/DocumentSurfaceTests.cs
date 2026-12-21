@@ -3384,11 +3384,18 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => Count().Text == "3 hidden" && Titles().Length == 2);
             Assert.IsTrue(Filter().IsChecked);
 
+            var countsDuringRefresh = new List<string?>();
+            Count().PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty)
+                    countsDuringRefresh.Add(Count().Text);
+            };
             refresh.SetResult();
             window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => detailRequested.Task.IsCompleted);
             Assert.AreEqual("3 hidden", Count().Text);
+            Assert.IsEmpty(countsDuringRefresh, "The hidden count should not drop while a refresh is pending.");
             CollectionAssert.AreEqual(new[] { "Add keyboard shortcuts", "Improve empty states" }, Titles());
 
             updatedDetail.SetResult("""

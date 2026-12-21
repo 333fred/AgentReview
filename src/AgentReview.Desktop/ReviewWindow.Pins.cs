@@ -66,13 +66,16 @@ public sealed partial class ReviewWindow
         var items = new List<T>(pinned.Length);
         foreach (var pinnedNumber in pinned)
         {
+            var key = (repository, kind, pinnedNumber);
             if (byNumber.TryGetValue(pinnedNumber, out var item))
             {
                 items.Add(pin(item));
+                // An open listing supersedes older details. Fetch again if the pin leaves the listing.
+                if (_pinnedDetails.TryGetValue(key, out var previous) && IsFinished(previous.Item))
+                    _pinnedDetails[key] = (item, true);
             }
             else
             {
-                var key = (repository, kind, pinnedNumber);
                 var hasDetails = _pinnedDetails.TryGetValue(key, out var loaded);
                 items.Add(hasDetails ? pin((T)loaded.Item) : loading(pinnedNumber));
                 if ((!hasDetails || loaded.NeedsRefresh) && _pinnedLoading.Add(key))
@@ -176,11 +179,8 @@ public sealed partial class ReviewWindow
         var workspace = ShownWorkspaceRecord;
         var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
         var hideFinished = workspace?.HideFinishedItems == true;
-        var hidden = hideFinished ? tabs.RemoveAll(item => item is PullRequest { State: "MERGED" or "CLOSED" }
-            or Issue { State: "CLOSED" }) : 0;
-        HideFinishedItems.IsChecked = hideFinished;
-        HiddenItemCount.Text = $"{hidden} hidden";
-        HiddenItemCount.IsVisible = hideFinished;
+        var hidden = hideFinished ? tabs.RemoveAll(IsFinished) : 0;
+        UpdateFinishedItemFilter(hideFinished, hidden);
         if (!ItemTabs.Items.Cast<object>().SequenceEqual(tabs))
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
@@ -188,6 +188,16 @@ public sealed partial class ReviewWindow
             ItemTabs.SelectedItem = tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
             if (focused)
                 RestoreFocus(ItemTabs);
+        }
+
+        private static bool IsFinished(object item) =>
+            item is PullRequest { State: "MERGED" or "CLOSED" } or Issue { State: "CLOSED" };
+
+        private void UpdateFinishedItemFilter(bool hideFinished, int? hidden = null)
+        {
+            HideFinishedItems.IsChecked = hideFinished;
+            HiddenItemCount.Text = hidden is { } count ? $"{count} hidden" : null;
+            HiddenItemCount.IsVisible = hideFinished && hidden is not null;
         }
 
         ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null ? "Loading chats..."

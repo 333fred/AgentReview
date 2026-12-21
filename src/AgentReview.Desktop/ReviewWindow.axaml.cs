@@ -151,6 +151,7 @@ public sealed partial class ReviewWindow : Window
         UpdateDocumentPane();
         LoadLayout(target?.Id);
         _activeWorkspace = target;
+        UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;
         UpdateSidebarVisibility();
