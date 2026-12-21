@@ -126,10 +126,12 @@ public sealed partial class ReviewWindow
         document.AllFilesFailed = false;
         using var load = new CancellationTokenSource();
         document.AllFilesLoad = load;
+        var refreshStatus = false;
         try
         {
             var (paths, truncated) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
                 load.Token);
+            refreshStatus = ShowsDiffStatus(document);
             document.AllPathsTruncated = truncated;
             document.AllPaths = paths;
         }
@@ -142,8 +144,9 @@ public sealed partial class ReviewWindow
             document.AllFilesFailed = true;
             if (_shownReview == document)
             {
-                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
-                    : $"Couldn't list repository files: {OneLine(error.Message)}";
+                if (ShowsDiffStatus(document))
+                    Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
+                        : $"Couldn't list repository files: {OneLine(error.Message)}";
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);
@@ -161,7 +164,8 @@ public sealed partial class ReviewWindow
         if (_shownReview == document)
         {
             UpdateReviewFiles();
-            UpdateDiffStatus(document);
+            if (refreshStatus)
+                UpdateDiffStatus(document, refinement: true);
         }
     }
 

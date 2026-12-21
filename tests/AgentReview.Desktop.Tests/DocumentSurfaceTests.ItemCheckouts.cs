@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using AgentReview.Core;
@@ -29,6 +30,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR at a path taken during fetch")]
     [DataRow("check out open PR without a repository listing")]
     [DataRow("check out open PR while its checkout changes")]
+    [DataRow("check out open PR when its diff finishes before fetch fails")]
+    [DataRow("check out open PR when its diff and file list finish after fetch fails")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -42,6 +45,8 @@ public sealed partial class DocumentSurfaceTests
         var lateCollision = scenario.EndsWith("taken during fetch", StringComparison.Ordinal);
         var missingListing = scenario.EndsWith("without a repository listing", StringComparison.Ordinal);
         var changedAssignment = scenario.EndsWith("checkout changes", StringComparison.Ordinal);
+        var fetchFails = scenario.EndsWith("fetch fails", StringComparison.Ordinal);
+        var diffFinishesFirst = scenario.EndsWith("before fetch fails", StringComparison.Ordinal);
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -85,13 +90,19 @@ public sealed partial class DocumentSurfaceTests
         TaskCompletionSource? holdReviews = null;
         var fetchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resumeFetch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expansionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeExpansion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeList = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string fetchError = "Could not fetch the pull request head.";
+        const string patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+new\n";
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
             ("git", ["fetch", "--", "origin", "+refs/pull/42/head:refs/agent-review/pull/42"])
-                when lateCollision || changedAssignment => HoldFetch(),
+                when lateCollision || changedAssignment || fetchFails => HoldFetch(),
             ("git", ["fetch", "--", not "origin", "+refs/pull/42/head:refs/agent-review/pull/42"]) =>
                 Task.FromException<string>(new CommandException("Missing the repository's fetch remote.")),
             ("git", ["fetch", ..]) => Task.FromResult(""),
@@ -107,7 +118,10 @@ public sealed partial class DocumentSurfaceTests
                 $"worktree {primary}\0HEAD {@base}\0\0worktree {remembered}\0HEAD {head}\0\0"
                 + (Directory.Exists(created) ? $"worktree {created}\0HEAD {head}\0\0" : "")),
             ("git", ["merge-base", ..]) => Task.FromResult(@base),
+            ("git", ["show", var file]) when fetchFails && file == $"{head}:app.txt" => HoldExpansion(),
+            ("git", ["ls-tree", "-r", "--name-only", "-z", _]) when fetchFails => HoldList(),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
+            ("git", ["diff", ..]) when fetchFails => Task.FromException<string>(new CommandException("Use the fixture's GitHub patch.")),
             ("git", ["diff", ..]) => CountDiff(directory),
             ("gh", ["pr", "list", ..]) when Volatile.Read(ref failListing) != 0 =>
                 Task.FromException<string>(new CommandException("GitHub is unavailable.")),
@@ -115,6 +129,8 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => Task.FromResult("""[{"number":7,"title":"Rendering bug"}]"""),
             ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
                 Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "42", .., "--json", "headRefOid"]) =>
+                Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 CountReviewLoad($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix rendering"}"""),
@@ -122,7 +138,7 @@ public sealed partial class DocumentSurfaceTests
                 Record(directCheckout && directory == created ? reopenedOnWorktree : issueDirectory, directory,
                     """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug"}"""),
-            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(fetchFails ? patch : ""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path),
@@ -144,9 +160,25 @@ public sealed partial class DocumentSurfaceTests
             {
                 await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
                 tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
-                KeyInput.Send(tabs, "<CR>");
-                var openStatus = item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
+                Task opening = Task.CompletedTask;
+                if (fetchFails)
+                    opening = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                else
+                    KeyInput.Send(tabs, "<CR>");
+                var openStatus = fetchFails ? "GitHub patch" : item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
                 await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
+
+                if (fetchFails)
+                {
+                    await expansionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    if (!diffFinishesFirst)
+                    {
+                        var allFiles = window.FindControl<ToggleButton>("AllFilesToggle")!;
+                        allFiles.IsChecked = true;
+                        allFiles.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    }
+                }
 
                 if (takenPath)
                     File.WriteAllText(created, "Not a worktree");
@@ -166,19 +198,24 @@ public sealed partial class DocumentSurfaceTests
                 else
                     checkout.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
 
-                if (lateCollision || changedAssignment)
+                if (lateCollision || changedAssignment || fetchFails)
                 {
                     try
                     {
                         await fetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
                         if (lateCollision)
                             Directory.CreateDirectory(created);
-                        else
+                        else if (changedAssignment)
                         {
                             ChooseCheckout(remembered);
                             await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
                             ChooseCheckout(null);
                             await WaitFor(() => status.Text == "Item checkout assignment cleared.");
+                        }
+                        else if (diffFinishesFirst)
+                        {
+                            resumeExpansion.TrySetResult();
+                            await WaitFor(() => status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
                         }
                     }
                     finally
@@ -197,10 +234,20 @@ public sealed partial class DocumentSurfaceTests
                         return status.Text?.Contains("The worktree destination already exists", StringComparison.Ordinal) == true;
                     });
                 }
-                else if (existingBranch || takenPath || lateCollision)
+                else if (existingBranch || takenPath || lateCollision || fetchFails)
                 {
-                    var reason = existingBranch ? "a branch named 'issue-7' already exists" : "The worktree destination already exists";
+                    var reason = existingBranch ? "a branch named 'issue-7' already exists"
+                        : fetchFails ? fetchError : "The worktree destination already exists";
                     await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    if (fetchFails)
+                    {
+                        resumeExpansion.TrySetResult();
+                        resumeList.TrySetResult();
+                        await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        if (!diffFinishesFirst)
+                            await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                                .Any(file => file.Path == "readme.md"));
+                    }
                     StringAssert.Contains(status.Text, reason);
                 }
                 else
@@ -215,7 +262,7 @@ public sealed partial class DocumentSurfaceTests
                 using var reader = new WorkspaceCatalogStore(path);
                 var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
                 Assert.AreEqual(item.Id, saved.Id);
-                Assert.AreEqual(existingBranch || takenPath || lateCollision || changedAssignment ? null : created, saved.Checkout);
+                Assert.AreEqual(existingBranch || takenPath || lateCollision || changedAssignment || fetchFails ? null : created, saved.Checkout);
                 return true;
 
                 void ChooseCheckout(string? directory)
@@ -402,6 +449,8 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            resumeExpansion.TrySetResult();
+            resumeList.TrySetResult();
             window.WorkspaceItemPicker?.Close();
             window.Close();
         }
@@ -417,7 +466,23 @@ public sealed partial class DocumentSurfaceTests
         {
             fetchStarted.TrySetResult();
             await resumeFetch.Task.WaitAsync(TestContext.CancellationToken);
+            if (fetchFails)
+                throw new CommandException(fetchError);
             return "";
+        }
+
+        async Task<string> HoldExpansion()
+        {
+            expansionStarted.TrySetResult();
+            await resumeExpansion.Task.WaitAsync(TestContext.CancellationToken);
+            throw new CommandException("Could not read the file.");
+        }
+
+        async Task<string> HoldList()
+        {
+            listStarted.TrySetResult();
+            await resumeList.Task.WaitAsync(TestContext.CancellationToken);
+            return "app.txt\0readme.md\0";
         }
 
         Task<string> CountDiff(string directory)
