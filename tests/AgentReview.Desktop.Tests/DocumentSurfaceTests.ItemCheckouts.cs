@@ -12,6 +12,7 @@ public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
     [DataRow("legacy PR")]
+    [DataRow("add open PR")]
     [DataRow("new PR")]
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
@@ -23,11 +24,13 @@ public sealed partial class DocumentSurfaceTests
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        if (scenario == "add open PR")
+            (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" ? WorkspaceItem.ForIssue(repository.Id, 7)
             : WorkspaceItem.ForPullRequest(repository.Id, 42);
         var created = Path.Combine(root, item.Kind == WorkspaceItemKind.PullRequest ? "pr-42" : "issue-7");
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
-            [WorkspaceItem.ForRepository(repository.Id), .. scenario == "new PR" ? [] : new[] { item }]);
+            [WorkspaceItem.ForRepository(repository.Id), .. scenario is "new PR" or "add open PR" ? [] : new[] { item }]);
         using (var seed = new WorkspaceCatalogStore(path))
         {
             seed.Load();
@@ -87,39 +90,35 @@ public sealed partial class DocumentSurfaceTests
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
             var usesCreated = scenario is "check out existing PR" or "start existing issue branch";
-            if (scenario != "legacy PR")
+            if (scenario is not ("legacy PR" or "add open PR"))
             {
-                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
-                var picker = window.WorkspaceItemPicker!;
-                picker.FindControl<ListBox>("PickerKind")!.SelectedItem = item.Kind == WorkspaceItemKind.PullRequest
-                    ? "Pull requests" : "Issues";
-                var pickItems = picker.FindControl<ListBox>("PickerItems")!;
-                await WaitFor(() => pickItems.ItemCount == 1);
-                var add = picker.FindControl<Button>("PickerAdd")!;
-                var worktree = picker.FindControl<Button>("PickerWorktree")!;
-                var action = usesCreated ? worktree : add;
-                Assert.AreEqual(!usesCreated, add.IsEnabled);
-                Assert.IsTrue(action.IsEnabled);
-                action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                await WaitFor(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
+                var hint = await PickAsync();
                 if (usesCreated)
-                    StringAssert.Contains(picker.FindControl<TextBlock>("PickerHint")!.Text, $"Worktree created at {created}.");
-                picker.Close();
-                await WaitFor(() => window.WorkspaceItemPicker is null);
+                    StringAssert.Contains(hint, $"Worktree created at {created}.");
             }
 
             using (var reader = new WorkspaceCatalogStore(path))
             {
-                var saved = reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind);
-                Assert.AreEqual(usesCreated ? created : null, saved.Checkout, "A remembered path must be registered before it is assigned.");
-                if (scenario != "new PR")
-                    Assert.AreEqual(item.Id, saved.Id, "Checking out an existing item must retain its identity.");
+                var saved = reader.Load().Workspaces.Single().Items.SingleOrDefault(entry => entry.Kind == item.Kind);
+                if (scenario == "add open PR")
+                    Assert.IsNull(saved);
+                else
+                    Assert.AreEqual(usesCreated ? created : null, saved!.Checkout, "A remembered path must be registered before it is assigned.");
+                if (scenario is not ("new PR" or "add open PR"))
+                    Assert.AreEqual(item.Id, saved!.Id, "Checking out an existing item must retain its identity.");
             }
 
-            await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
-            tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
-            KeyInput.Send(tabs, "<CR>");
+            if (scenario == "add open PR")
+            {
+                await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+            }
+            else
+            {
+                await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
+                tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
+                KeyInput.Send(tabs, "<CR>");
+            }
+
             var opened = item.Kind == WorkspaceItemKind.PullRequest ? diffDirectory : issueDirectory;
             Assert.AreEqual(usesCreated ? created : remembered,
                 await opened.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
@@ -135,6 +134,36 @@ public sealed partial class DocumentSurfaceTests
                 await window.SetWorkspaceItemAsync(workspace.Id, target, include: true, pin: true);
                 StringAssert.StartsWith(status.Text, "Pinned");
                 Assert.AreEqual(loads, Volatile.Read(ref reviewLoads), "Pinning an unassigned PR doesn't change its checkout.");
+            }
+            else if (scenario == "add open PR")
+            {
+                var loads = Volatile.Read(ref reviewLoads);
+                StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
+                Assert.IsTrue(Volatile.Read(ref reviewLoads) > loads, "Adopting the remembered checkout reloads the open PR there.");
+                using var reader = new WorkspaceCatalogStore(path);
+                Assert.AreEqual(remembered, reader.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
+            }
+
+            async Task<string?> PickAsync()
+            {
+                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                var picker = window.WorkspaceItemPicker!;
+                picker.FindControl<ListBox>("PickerKind")!.SelectedItem = item.Kind == WorkspaceItemKind.PullRequest
+                    ? "Pull requests" : "Issues";
+                var pickItems = picker.FindControl<ListBox>("PickerItems")!;
+                await WaitFor(() => pickItems.ItemCount == 1);
+                var add = picker.FindControl<Button>("PickerAdd")!;
+                var worktree = picker.FindControl<Button>("PickerWorktree")!;
+                var action = usesCreated ? worktree : add;
+                Assert.AreEqual(!usesCreated, add.IsEnabled);
+                Assert.IsTrue(action.IsEnabled);
+                action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
+                var hint = picker.FindControl<TextBlock>("PickerHint")!.Text;
+                picker.Close();
+                await WaitFor(() => window.WorkspaceItemPicker is null);
+                return hint;
             }
         }
         finally

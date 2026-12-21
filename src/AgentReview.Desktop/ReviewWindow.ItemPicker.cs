@@ -411,10 +411,10 @@ public sealed partial class ReviewWindow
         {
             if (rows.SelectedItem is PickerRow row && !Contains(Current(), row.Target.Item))
             {
-                await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
+                var message = await SetWorkspaceItemAsync(workspaceId, row.Target, include: true);
                 if (row.Target.Item.Kind == WorkspaceItemKind.Repository)
                     repository.SelectedIndex = Array.FindIndex(repositories, entry => entry.Id == row.Target.Repository);
-                hint.Text = Status.Text;
+                hint.Text = message ?? Status.Text;
             }
         });
         checkout.Click += async (_, _) => await ApplyAsync(async () =>

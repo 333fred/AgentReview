@@ -445,9 +445,11 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
-    /// when the workspace doesn't have it, so the item can be opened from that repository.
+    /// when the workspace doesn't have it, so the item can be opened from that repository. Returns the outcome it
+    /// reports, which the status bar may have replaced with newer news by the time the caller reads it, or null when
+    /// there was nothing to change.
     /// </summary>
-    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
+    internal async Task<string?> SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
         CancellationToken cancellationToken = default, bool wait = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
@@ -482,13 +484,12 @@ public sealed partial class ReviewWindow
                 await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, wait: wait, cancellationToken: cancellationToken))
         {
-            Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
-            return;
+            return Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
         }
 
         if (!changed)
         {
-            return;
+            return null;
         }
 
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
@@ -528,19 +529,27 @@ public sealed partial class ReviewWindow
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
+        var version = ++_itemChangeVersion;
+        if (reloadCheckouts)
+        {
+            // Reloading an open item reports its own progress, which this change's message follows once it's done.
+            await ReloadChangedItemCheckoutAsync();
+            InvalidateCheckoutSearch();
+        }
+
+        if (version != _itemChangeVersion)
+        {
+            return message;
+        }
+
         Status.Text = SettingsStatus.Text = message;
         _reviewSummary = null;
-        var version = ++_itemChangeVersion;
         if (switching is not null)
         {
             ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
         }
 
-        if (reloadCheckouts)
-        {
-            await ReloadChangedItemCheckoutAsync();
-            InvalidateCheckoutSearch();
-        }
+        return message;
     }
 
     /// <summary>Counts item changes, so an earlier change's message doesn't replace a later one's.</summary>
