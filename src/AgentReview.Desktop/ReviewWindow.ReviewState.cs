@@ -212,6 +212,17 @@ public sealed partial class ReviewWindow
             QueueLatestHeads(repository, [(number, head)]);
         DisplayItemTabs();
     }
+
+    /// <summary>Records the head an open pull request reloaded to as seen, since the reviewer is now shown it.</summary>
+    private void RecordMovedHead(ReviewDocument document, string repository)
+    {
+        RecordVisitHead(document, repository);
+        if (StateKey(document) is { } key)
+        {
+            var (number, head) = (document.Request.Number, document.Details.Head);
+            QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
+        }
+    }
     private static bool IsViewed(ReviewDocument document, string path) =>
         document.Fingerprints.TryGetValue(path, out var current)
         && document.Viewed.TryGetValue(path, out var viewed) && current == viewed;

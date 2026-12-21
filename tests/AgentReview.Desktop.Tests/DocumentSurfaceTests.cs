@@ -2483,6 +2483,51 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task MovingTheOpenPullRequestRecordsTheVisit() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "moved-visit");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any() && requests.ContainerFromIndex(0) is not null);
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+
+            // Posting reloads the open pull request, which moves it to the new push.
+            pullRequest.Head = '4';
+            pullRequest.ListedHead = '4';
+            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40)
+                && requests.ContainerFromIndex(requests.Items.IndexOf(requests.Items.OfType<PullRequest>().Single())) is not null);
+            Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes,
+                "The push the open pull request moved to has been seen.");
+            return true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RestoredWorkspacesKeepNewerPushes() => s_session.Dispatch(async Task<bool> () =>
     {
         var checkout = Path.Combine(Path.GetTempPath(), "restored-pushes");

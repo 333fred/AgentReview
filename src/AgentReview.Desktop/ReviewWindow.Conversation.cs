@@ -151,8 +151,11 @@ public sealed partial class ReviewWindow
                 return;
 
             var moved = details.Head != document.Details.Head || details.Base != document.Details.Base;
+            var newHead = details.Head != document.Details.Head;
             document.Details = details;
             document.Conversation = conversation;
+            if (newHead)
+                RecordMovedHead(document, workspace.Repository);
             // Threads anchor to the new head, so the diff they're placed on has to be the new head's too.
             if (moved)
             {
