@@ -108,7 +108,8 @@ public sealed partial class ReviewWindow
             Grid.SetColumn(content, 1);
             line.Children.Add(content);
             ToolTip.SetTip(line, row.Target.WorkspaceName + (row.Detail.Length > 0 ? $"\n{row.Detail}" : ""));
-            Avalonia.Automation.AutomationProperties.SetName(line, row.Target.WorkspaceName);
+            Avalonia.Automation.AutomationProperties.SetName(line,
+                row.Item is PullRequest { PushNotice: { } notice } ? $"{row.Target.WorkspaceName} · {notice}" : row.Target.WorkspaceName);
             return line;
         });
         var hint = dialog.PickerHint;
@@ -214,8 +215,8 @@ public sealed partial class ReviewWindow
                         : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
-                        ? [.. listing.PullRequests.Select(pr => new PickerRow(
-                            WithPushNotice(pr).PushNotice is { } notice ? $"{pr.Summary} · {notice}" : pr.Summary,
+                        ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(
+                            pr.PushNotice is { } notice ? $"{notice} · {pr.Summary}" : pr.Summary,
                             new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), pr, listing))]
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
                             new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];

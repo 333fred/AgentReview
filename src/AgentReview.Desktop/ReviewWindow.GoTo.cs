@@ -300,7 +300,7 @@ public sealed partial class ReviewWindow
     private GoToItem PullRequestItem(PullRequest request, GoToSources source)
     {
         var repository = ShortRepository(request.Repository);
-        var detail = WithPushNotice(request).PushNotice is { } notice ? $"{repository} · {notice}" : repository;
+        var detail = WithPushNotice(request).PushNotice is { } notice ? $"{notice} · {repository}" : repository;
         return new(source, $"#{request.Number} {request.Title}", detail, request,
             new GoToIcon(request.IsDraft ? "GitHubDraft" : request.State switch
             {

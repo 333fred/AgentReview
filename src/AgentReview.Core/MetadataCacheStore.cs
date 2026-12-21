@@ -215,6 +215,23 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 Repository = repository,
             });
 
+    /// <summary>Updates a cached listing's head after a visit without making the rest of the listing look newer.</summary>
+    public void UpdateListedHead(string? checkout, string repository, int number, string previous, string head)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if ((_database.IsOpen || File.Exists(FilePath)) && EnsureSchema(create: false))
+            {
+                _database.Run("""
+                    UPDATE items SET head_commit = ?1
+                    WHERE source = (SELECT id FROM sources WHERE key = ?2 AND repository = ?3 COLLATE NOCASE)
+                      AND kind = ?4 AND number = ?5 AND head_commit = ?6
+                    """, head, Key(checkout, repository), repository, (int)WorkspaceItemKind.PullRequest, number, previous);
+            }
+        }
+    }
+
     /// <summary>Replaces the cached details of individual pull requests and issues of a repository.</summary>
     public void SaveDetails(string repository, IEnumerable<PullRequest> requests, IEnumerable<Issue> issues)
     {

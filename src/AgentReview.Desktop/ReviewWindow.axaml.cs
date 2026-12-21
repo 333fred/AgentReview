@@ -94,12 +94,7 @@ public sealed partial class ReviewWindow : Window
             _ = Task.Run(_metadataCache.Dispose);
             _ = Task.Run(_layouts.Dispose);
         };
-        Opened += async (_, _) =>
-        {
-            await LoadSeenHeadsAsync();
-            if (!_closed)
-                await InitializeWorkspacesAsync(checkout);
-        };
+        Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)
@@ -359,6 +354,9 @@ public sealed partial class ReviewWindow : Window
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request)
     {
+        var repositoryId = RepositoryIdFor(workspace.Repository);
+        var pinKey = (repositoryId.GetValueOrDefault(), WorkspaceItemKind.PullRequest, request.Number);
+        var pinned = repositoryId.HasValue ? _pinnedDetails.GetValueOrDefault(pinKey) as PullRequest : null;
         var title = $"#{request.Number} {request.Title}";
         ClearPullRequest();
         UpdateHeaderControls();
@@ -376,7 +374,7 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
-            _ = LoadReviewStateAsync(document);
+            _ = LoadReviewStateAsync(document, workspace, repositoryId, pinned);
             if (DocumentShown)
             {
                 FocusList(ReviewFiles);

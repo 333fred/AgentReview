@@ -101,7 +101,7 @@ public sealed partial class ReviewWindow
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
-    private async Task LoadReviewStateAsync(ReviewDocument document)
+    private async Task LoadReviewStateAsync(ReviewDocument document, ReviewWorkspace listing, Guid? repository, PullRequest? pinned)
     {
         if (document.StateLoaded || StateKey(document) is not { } key)
         {
@@ -143,12 +143,11 @@ public sealed partial class ReviewWindow
 
         if (!_closed)
         {
-            var identity = (key.ToLowerInvariant(), document.Request.Number);
-            if (_seenHeads.GetValueOrDefault(identity) != head)
-            {
-                _seenHeads[identity] = head;
+            var number = document.Request.Number;
+            var identity = (key.ToLowerInvariant(), number);
+            _seenHeads[identity] = head;
+            if (ReconcileVisitedHead(listing, repository, pinned, number, head) || state.SeenHead != head)
                 DisplayItemTabs();
-            }
         }
 
         if (_shownReview == document)
@@ -159,6 +158,52 @@ public sealed partial class ReviewWindow
             {
                 UpdateDiffStatus(document);
             }
+        }
+    }
+
+    private bool ReconcileVisitedHead(ReviewWorkspace listing, Guid? repository, PullRequest? pinned, int number, string head)
+    {
+        // A refresh may have finished while the review loaded. Only replace the listing that was open at the start.
+        var listed = FindRequest(listing);
+        if (listed?.HeadCommit is { Length: > 0 } previous
+            && !string.Equals(previous, head, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_workspace is { } primary && ReferenceEquals(FindRequest(primary), listed))
+            {
+                _workspace = UpdateListing(primary, _activeWorkspace?.Directory, previous);
+                return true;
+            }
+
+            if (repository is { } id && _otherReviews.TryGetValue(id, out var other)
+                && ReferenceEquals(FindRequest(other), listed))
+            {
+                _otherReviews[id] = UpdateListing(other, _catalog.FindRepository(id)?.LocalPath, previous);
+                return true;
+            }
+        }
+        else if (listed is null && repository is { } id && pinned?.HeadCommit is { Length: > 0 } pinnedHead
+            && !string.Equals(pinnedHead, head, StringComparison.OrdinalIgnoreCase))
+        {
+            var pinKey = (id, WorkspaceItemKind.PullRequest, number);
+            if (ReferenceEquals(pinned, _pinnedDetails.GetValueOrDefault(pinKey)))
+            {
+                var updated = pinned with { HeadCommit = head };
+                _pinnedDetails[pinKey] = updated;
+                QueueBackgroundWrite(() => _metadataCache.SaveDetails(listing.Repository, [updated], []),
+                    "Couldn't update the metadata cache");
+                return true;
+            }
+        }
+
+        return false;
+
+        PullRequest? FindRequest(ReviewWorkspace source) => source.PullRequests.FirstOrDefault(pr => pr.Number == number);
+
+        ReviewWorkspace UpdateListing(ReviewWorkspace source, string? checkout, string priorHead)
+        {
+            QueueBackgroundWrite(() => _metadataCache.UpdateListedHead(checkout, source.Repository, number, priorHead, head),
+                "Couldn't update the metadata cache");
+            return source with { PullRequests = source.PullRequests.Select(pr => pr.Number == number ? pr with { HeadCommit = head } : pr).ToArray() };
         }
     }
 

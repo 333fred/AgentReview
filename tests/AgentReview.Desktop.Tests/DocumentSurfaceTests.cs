@@ -2056,6 +2056,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/docs";
         var oldHead = new string('a', 40);
         var newHead = new string('b', 40);
+        var visitHead = new string('c', 40);
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
         var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
@@ -2076,7 +2077,7 @@ public sealed partial class DocumentSurfaceTests
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
-                Task.FromResult($$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{newHead}}","state":"OPEN","body":""}"""),
+                Task.FromResult($$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException("offline")),
         });
@@ -2109,15 +2110,15 @@ public sealed partial class DocumentSurfaceTests
             row.Focus();
             KeyInput.Send(row, "\\po");
             await WaitFor(() => palette.Results.Items.OfType<Palette.GoToItem>().Count() == 3);
-            Assert.IsTrue(Listing(43).Detail.EndsWith("New pushes", StringComparison.Ordinal));
-            Assert.IsFalse(Listing(44).Detail.EndsWith("New pushes", StringComparison.Ordinal), "An unvisited PR has no visit to compare.");
+            Assert.IsTrue(Listing(43).Detail.StartsWith("New pushes", StringComparison.Ordinal));
+            Assert.IsFalse(Listing(44).Detail.StartsWith("New pushes", StringComparison.Ordinal), "An unvisited PR has no visit to compare.");
             KeyInput.Send(palette.Query, "<Esc>");
 
             sidebar.SelectedIndex = 0;
             KeyInput.Send(sidebar, "<CR>");
             await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
                 && sidebar.ContainerFromIndex(0) is not null);
-            Assert.IsFalse(VisibleMark(), "Visiting the listed head clears the sidebar mark.");
+            Assert.IsFalse(VisibleMark(), "Visiting clears the mark even when the cached listing is behind the visit.");
         }
         finally
         {
@@ -2125,7 +2126,10 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var persisted = new ReviewStateStore(statePath);
-        Assert.AreEqual(newHead, persisted.Load(repository, 42).SeenHead);
+        Assert.AreEqual(visitHead, persisted.Load(repository, 42).SeenHead);
+        using var refreshed = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+        Assert.AreEqual(visitHead, refreshed.Load(null, repository)!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
+            "Restarting offline must not restore the superseded mark.");
         return true;
 
         bool VisibleMark() => sidebar.ContainerFromIndex(0)?.GetVisualDescendants().OfType<TextBlock>()
