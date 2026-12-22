@@ -25,6 +25,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out existing PR")]
     [DataRow("start existing issue branch")]
     [DataRow("check out open PR from its menu")]
+    [DataRow("check out open PR in a renamed repository")]
     [DataRow("check out open issue with its shortcut")]
     [DataRow("check out open issue with an existing branch")]
     [DataRow("check out open PR at a taken path")]
@@ -45,7 +46,10 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("resume PR after its expansion was interrupted")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
-        const string slug = "github.com/org/main";
+        const string catalogName = "main";
+        var renamedRepository = scenario == "check out open PR in a renamed repository";
+        var remoteName = renamedRepository ? "renamed" : catalogName;
+        var slug = $"github.com/org/{remoteName}";
         var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
         var changesCheckout = scenario.StartsWith("change open PR", StringComparison.Ordinal);
         var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
@@ -71,7 +75,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", catalogName, primary));
         if (addsOpenPr || changesCheckout || changedAssignment)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" || scenario.StartsWith("check out open issue", StringComparison.Ordinal)
@@ -130,7 +134,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["symbolic-ref", "-q", "--short", "HEAD"]) when refreshDiff => Task.FromResult(""),
             ("git", ["checkout", "--detach", "--quiet", var revision]) when refreshDiff && revision == head => UpdateFixtureCheckout(),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
-            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"https://{slug}.git\n"),
             ("git", ["fetch", "--", "origin", "+refs/pull/42/head:refs/agent-review/pull/42"])
                 when lateCollision || changedAssignment || fetchFails => HoldFetch(),
             ("git", ["fetch", "--", not "origin", "+refs/pull/42/head:refs/agent-review/pull/42"]) =>
@@ -355,6 +359,13 @@ public sealed partial class DocumentSurfaceTests
                 }
                 else
                     checkout.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+                if (renamedRepository)
+                {
+                    await WaitFor(() => status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true
+                        || status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    StringAssert.StartsWith(status.Text, "Worktree created at");
+                }
 
                 if (lateCollision || changedAssignment || fetchFails)
                 {
