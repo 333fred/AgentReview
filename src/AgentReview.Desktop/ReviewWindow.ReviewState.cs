@@ -238,13 +238,18 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Records the head a shown pull request moved to as seen, since the reviewer is now shown it. Behind another item
-    /// it waits until the pull request is current again.
+    /// it only observes the head, and the visit waits until the pull request is current again.
     /// </summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
-        if (document.VisitedHead == head || !DocumentShown || _shownReview != document)
+        if (document.VisitedHead == head)
             return;
+        if (!DocumentShown || _shownReview != document)
+        {
+            ObserveDocumentHead(document, repository);
+            return;
+        }
 
         // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
         if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
