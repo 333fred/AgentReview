@@ -196,6 +196,7 @@ public sealed partial class ReviewWindow : Window
                 DisplayPullRequest(document);
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
+                RecordCurrentVisit();
                 if (document.FilesStale)
                 {
                     await RefreshReviewFilesAsync(document);
@@ -411,7 +412,11 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
-            RecordVisitHead(document, document.Workspace!.Repository);
+            // A pull request loaded behind another item isn't visited until it's shown.
+            if (DocumentShown)
+                RecordVisitHead(document, document.Workspace!.Repository);
+            else
+                ObserveDocumentHead(document, document.Workspace!.Repository);
             _ = LoadReviewStateAsync(document);
             if (activate && DocumentShown)
             {
@@ -1143,6 +1148,9 @@ public sealed partial class ReviewWindow : Window
         /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public bool StateLoaded { get; set; }
+
+        /// <summary>Whether the saved state has been read, so a visit's head can be saved without hiding the last one's.</summary>
+        public bool StateRead { get; set; }
 
         /// <summary>The head last recorded as visited from this document.</summary>
         public string? VisitedHead { get; set; }
