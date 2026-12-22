@@ -353,6 +353,7 @@ public sealed class ReviewServiceTests
     [TestMethod]
     [DataRow("worktree")]
     [DataRow("update")]
+    [DataRow("diff")]
     public async Task ARemoteRepointedSinceItWasCheckedIsNotFetchedThrough(string scenario)
     {
         var commands = new List<string>();
@@ -367,6 +368,11 @@ public sealed class ReviewServiceTests
                 ("gh", ["api", "--hostname", "github.com", "repos/org/other", "--jq", ".id,.full_name"]) => Task.FromResult("2\norg/other\n"),
                 ("gh", ["api", "--hostname", "github.com", "repositories/1", "--jq", ".id,.full_name"]) => Task.FromResult("1\norg/main\n"),
                 ("git", ["cat-file", ..]) => Task.FromException<string>(new CommandException("missing")),
+                // A checkout on the pull request's branch that hasn't fetched its head.
+                ("git", ["worktree", "list", "--porcelain", "-z"]) =>
+                    Task.FromResult($"worktree checkout\0HEAD {new string('c', 40)}\0branch refs/heads/topic\0\0"),
+                ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+                ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""{"headRefOid":"{{new string('b', 40)}}"}"""),
                 _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
             };
         });
@@ -374,12 +380,23 @@ public sealed class ReviewServiceTests
         var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], [])
             { RepositoryKey = new("github.com", 1) };
 
-        var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(() => scenario == "worktree"
-            ? service.CreateWorktreeAsync(workspace, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")), 42, true, token)
-            : service.UpdatePullRequestCheckoutAsync(workspace, 42,
-                new PullRequestDetails(new string('a', 40), new string('b', 40), "main", "topic", "OPEN", "", null, null, null, null, null, null),
-                new PullRequestCheckout("checkout", new string('c', 40), "topic", CheckoutState.Behind), token));
-        StringAssert.Contains(mismatch.Message, "names org/other, which isn't org/main");
+        var details = new PullRequestDetails(new string('a', 40), new string('b', 40), "main", "topic", "OPEN", "", null, null, null, null,
+            null, null);
+        if (scenario == "diff")
+        {
+            // The local diff can't be shown, and the patch says why.
+            var diff = await service.LoadPullRequestDiffAsync(workspace with { HasCheckout = true }, 42, details, token);
+            StringAssert.Contains(diff.Notice, "names org/other, which isn't org/main");
+        }
+        else
+        {
+            var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(() => scenario == "worktree"
+                ? service.CreateWorktreeAsync(workspace, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")), 42, true, token)
+                : service.UpdatePullRequestCheckoutAsync(workspace, 42, details,
+                    new PullRequestCheckout("checkout", new string('c', 40), "topic", CheckoutState.Behind), token));
+            StringAssert.Contains(mismatch.Message, "names org/other, which isn't org/main");
+        }
+
         Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
     }
 

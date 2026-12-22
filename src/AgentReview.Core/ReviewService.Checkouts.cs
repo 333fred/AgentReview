@@ -123,7 +123,8 @@ public sealed partial class ReviewService
             {
                 await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
             }
-            catch (CommandException) when (!token.IsCancellationRequested)
+            // A remote that names another repository is reported, rather than treated as a fetch that found nothing.
+            catch (CommandException error) when (error is not RemoteMismatchException && !token.IsCancellationRequested)
             {
             }
 
