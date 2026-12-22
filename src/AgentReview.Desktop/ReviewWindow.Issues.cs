@@ -61,7 +61,7 @@ public sealed partial class ReviewWindow
             // A listing shown before its repository's name was checked may have a name another repository has taken
             // since, so the issue is loaded under the name its record has once that's checked.
             var navigation = _navigation;
-            var record = RepositoryIdFor(repository) is { } id ? _catalog.FindRepository(id) : null;
+            var record = IssueRecord(issue);
             if (record is not null)
             {
                 await CheckRepositoryNamesAsync(record);

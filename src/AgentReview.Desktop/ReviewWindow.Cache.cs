@@ -124,7 +124,7 @@ public sealed partial class ReviewWindow
         string? age = null;
         if (cached is not null)
         {
-            DisplayReview(cached.Workspace with { RepositoryKey = CurrentRecord(target.Repository)?.GitHubKey });
+            DisplayReview(WithCurrentName(cached.Workspace, CurrentRecord(target.Repository)));
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 

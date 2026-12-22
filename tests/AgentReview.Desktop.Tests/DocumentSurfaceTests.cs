@@ -2226,6 +2226,175 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
     }, TestContext.CancellationToken);
+    [TestMethod]
+    [DataRow("switched away")]
+    [DataRow("cached offline")]
+    public Task RefreshingNeverListsANameTheRepositoryHadBefore(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var (id, other) = (RepositoryKey("github.com/org/main").Id, RepositoryKey("github.com/org/side").Id);
+        var switchedAway = scenario == "switched away";
+        var names = new System.Collections.Concurrent.ConcurrentDictionary<long, string>
+        {
+            [id] = switchedAway ? "org/main" : "org/renamed", [other] = "org/side",
+        };
+        if (!switchedAway)
+            names[id + 1] = "org/main";
+        var listsOnline = switchedAway;
+        var checkout = Directory.CreateTempSubdirectory("renamed-checkout-").FullName;
+        var sideCheckout = Directory.CreateTempSubdirectory("side-checkout-").FullName;
+        var service = new ReviewService((directory, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            var isSide = WorkspaceStore.PathComparer.Equals(directory, sideCheckout);
+            return (program, args) switch
+            {
+                ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) =>
+                    FindRepository(path, new Dictionary<long, string>(names)),
+                ("gh", ["pr" or "issue", "list", ..]) when listsOnline => Task.FromResult("[]"),
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult((isSide ? sideCheckout : checkout) + "\n"),
+                ("git", ["remote"]) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"git@github.com:org/{(isSide ? "side" : "main")}.git\n"),
+                ("git", _) => Task.FromResult(""),
+                _ => Task.FromException<string>(new CommandException($"offline: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        // The catalog may already have the repository's new name, from a run whose listing under it didn't finish.
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org",
+            switchedAway ? "main" : "renamed", switchedAway ? checkout : null) { GitHubId = id });
+        (seed, var side) = seed.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "side", sideCheckout)));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Side", [WorkspaceItem.ForRepository(side.Id), WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        if (!switchedAway)
+        {
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            cache.Save(null, new GitHubRepositoryKey("github.com", id), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main", [], [],
+                HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+        var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+        window.Show();
+        try
+        {
+            if (switchedAway)
+            {
+                await WaitFor(() => title.Text == "Main" && Listed("org/main") && rail.IsEnabled);
+
+                // Main's listing is kept while another workspace is shown, where the repository's rename is found.
+                rail.SelectedIndex = 1;
+                await WaitFor(() => title.Text == "Side" && Listed("org/side") && rail.IsEnabled);
+                names[id] = "org/renamed";
+                names[id + 1] = "org/main";
+                Refresh();
+                await WaitFor(() => Listed("org/renamed"));
+                rail.SelectedIndex = 0;
+                await WaitFor(() => title.Text == "Main" && rail.IsEnabled);
+                await Task.Delay(200);
+            }
+            else
+            {
+                await WaitFor(() => commands.Any(command => command.StartsWith("gh issue list", StringComparison.Ordinal)));
+                await Task.Delay(200);
+                listsOnline = true;
+            }
+
+            commands.Clear();
+            Refresh();
+            await WaitFor(() => Listed("org/renamed"));
+            await Task.Delay(200);
+            Assert.IsFalse(Listed("org/main"), "The name another repository has taken isn't listed.");
+        }
+        finally
+        {
+            window.Close();
+            Directory.Delete(checkout, recursive: true);
+            Directory.Delete(sideCheckout, recursive: true);
+        }
+
+        return true;
+
+        bool Listed(string name) => commands.Any(command =>
+            command.StartsWith($"gh issue list --repo github.com/{name} ", StringComparison.Ordinal));
+
+        void Refresh() => window.GetVisualDescendants().OfType<Button>()
+            .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+            .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AnIssueOpensFromTheRepositoryThatListedItWhenAnotherHasTakenItsName() => s_session.Dispatch<bool>(async () =>
+    {
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var (renamed, taker) = (RepositoryKey("github.com/org/main").Id, RepositoryKey("github.com/org/taker").Id);
+        var names = new Dictionary<long, string> { [renamed] = "org/renamed", [taker] = "org/main" };
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService(async (_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            switch (program, args)
+            {
+                case ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]):
+                    // Following the renamed repository by its id is slow, so the other record's check finishes first.
+                    if (path.StartsWith("repositories/", StringComparison.Ordinal))
+                        await lookup.Task;
+                    return await FindRepository(path, names);
+                case ("gh", ["pr" or "issue", "list", ..]):
+                    return "[]";
+                case ("gh", ["issue", "view", "7", ..]):
+                    return """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN","author":{"login":"tester"}}""";
+                default:
+                    throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+            }
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        // Both records have the name until the first one's check finds its repository was renamed.
+        var (seed, first) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        (seed, var second) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main") { GitHubId = taker });
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both",
+                [WorkspaceItem.ForRepository(first.Id), WorkspaceItem.ForRepository(second.Id)])));
+        }
+
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(null, RepositoryKey("github.com/org/main"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main", [],
+                [new(7, "Rendering bug", "tester", []) { Repository = "github.com/org/main" }], HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => commands.Any(command => command.StartsWith("gh issue list --repo github.com/org/main ", StringComparison.Ordinal)));
+            await Task.Delay(100);
+            var opening = window.OpenIssueAsync(new Issue(7,  "Rendering bug", "tester", []) { Repository = "github.com/org/main" });
+            await Task.Delay(100);
+            lookup.SetResult();
+            await opening;
+            await WaitFor(() => commands.Any(command => command.StartsWith("gh issue view 7 --repo github.com/org/renamed", StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.StartsWith("gh issue view 7 --repo github.com/org/main", StringComparison.Ordinal)),
+                "The issue isn't loaded from the repository that has taken its listing's name.");
+        }
+        finally
+        {
+            lookup.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     /// <summary>A pull request whose head can move, for tests of how iterations survive refreshes.</summary>
     private sealed class MovingPullRequest
     {

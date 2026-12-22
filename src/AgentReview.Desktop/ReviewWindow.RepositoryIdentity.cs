@@ -165,12 +165,15 @@ public sealed partial class ReviewWindow
         else
             DisplayItemTabs();
 
-        ReviewWorkspace Renamed(ReviewWorkspace review) => review with
+        // Workspaces shown earlier are restored as they were, so they're listed again instead.
+        foreach (var (directory, snapshot) in _reviewCache.ToArray())
         {
-            Repository = name, RepositoryKey = record.GitHubKey,
-            PullRequests = [.. review.PullRequests.Select(request => request with { Repository = name })],
-            Issues = [.. review.Issues.Select(issue => issue with { Repository = name })],
-        };
+            if (record.Checkouts.Contains(directory, WorkspaceStore.PathComparer)
+                || string.Equals(snapshot.Workspace.Repository, old, StringComparison.OrdinalIgnoreCase))
+                _reviewCache.Remove(directory);
+        }
+
+        ReviewWorkspace Renamed(ReviewWorkspace review) => WithCurrentName(review, record);
 
         object WithRepository(object item) => item switch
         {
@@ -179,6 +182,17 @@ public sealed partial class ReviewWindow
             _ => item,
         };
     }
+
+    /// <summary>A listing of the record's repository under the name the record has now, which it may have been saved before.</summary>
+    private static ReviewWorkspace WithCurrentName(ReviewWorkspace review, RepositoryRecord? record) =>
+        record?.Slug is not { } name || string.Equals(name, review.Repository, StringComparison.Ordinal)
+            ? review with { RepositoryKey = record?.GitHubKey ?? review.RepositoryKey }
+            : review with
+            {
+                Repository = name, RepositoryKey = record.GitHubKey,
+                PullRequests = [.. review.PullRequests.Select(request => request with { Repository = name })],
+                Issues = [.. review.Issues.Select(issue => issue with { Repository = name })],
+            };
 
     /// <summary>
     /// The cataloged repository listed under this <c>host/owner/name</c>, preferring one whose name was checked against

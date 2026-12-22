@@ -78,7 +78,7 @@ public sealed partial class ReviewWindow
             && !token.IsCancellationRequested
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
-            _otherReviews[repository.Id] = cached.Workspace with { RepositoryKey = CurrentRecord(repository)?.GitHubKey };
+            _otherReviews[repository.Id] = WithCurrentName(cached.Workspace, CurrentRecord(repository));
             // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
             _otherSources[repository.Id] = (repository, directory);
             DisplayItemTabs();
@@ -159,6 +159,32 @@ public sealed partial class ReviewWindow
         }
 
         return KnownRepository(workspace.Repository);
+    }
+
+    /// <summary>
+    /// The cataloged repository whose listing or pinned items have the issue, which a name alone can't tell apart from
+    /// another repository that has taken the name.
+    /// </summary>
+    private RepositoryRecord? IssueRecord(Issue issue)
+    {
+        bool Same(Issue? other) => other is not null && other.Number == issue.Number
+            && string.Equals(other.Repository, issue.Repository, StringComparison.OrdinalIgnoreCase);
+
+        if (_workspace is { } primary && primary.Issues.Any(Same) && _activeWorkspace?.Repository is { } active)
+            return _catalog.FindRepository(active.Id) ?? active;
+        foreach (var (id, review) in _otherReviews)
+        {
+            if (review.Issues.Any(Same))
+                return _catalog.FindRepository(id);
+        }
+
+        foreach (var (key, details) in _pinnedDetails)
+        {
+            if (key.Kind == WorkspaceItemKind.Issue && Same(details.Item as Issue))
+                return _catalog.FindRepository(key.Repository);
+        }
+
+        return RepositoryIdFor(issue.Repository) is { } listed ? _catalog.FindRepository(listed) : null;
     }
 
     /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
