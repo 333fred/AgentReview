@@ -1589,12 +1589,19 @@ public sealed partial class DocumentSurfaceTests
         });
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+        }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         var count = window.FindControl<TextBlock>("ViewedCount")!;
+        window.Show();
         try
         {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
             await WaitFor(() => count.Text == "✓ 0/2");
             Press(Row("app.txt"));
@@ -1617,8 +1624,10 @@ public sealed partial class DocumentSurfaceTests
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         browser = window.FindControl<ListBox>("ReviewFiles")!;
         count = window.FindControl<TextBlock>("ViewedCount")!;
+        window.Show();
         try
         {
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
             await WaitFor(() => count.Text == "✓ 1/2");
             Assert.IsFalse(Row("app.txt").IsViewed, "A file whose change differs since it was viewed needs another look.");
@@ -2676,6 +2685,8 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("settings reload")]
     [DataRow("settings reopen")]
+    [DataRow("settings force-push")]
+    [DataRow("settings switch")]
     [DataRow("maximized items")]
     public Task HiddenReviewDoesNotVisitNewPush(string scenario) => s_session.Dispatch(async Task<bool> () =>
     {
@@ -2685,7 +2696,8 @@ public sealed partial class DocumentSurfaceTests
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
-            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]));
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -2708,20 +2720,23 @@ public sealed partial class DocumentSurfaceTests
             var nextHead = new string('4', 40);
             await WaitFor(() => state.Load(repository, 42).SeenHead == previousHead && pullRequest.ThreadLoads > 0);
 
-            pullRequest.Head = '4';
-            pullRequest.DetailsGate = gate;
-            var diffs = pullRequest.Diffs;
-            Task? reopen = null;
-            if (scenario == "settings reopen")
+            var reverted = scenario == "settings force-push";
+            if (reverted)
             {
-                reopen = window.OpenPullRequestAsync(workspace, Listed());
+                // The listing sees the new push, then a force-push returns to the head still open in the review.
+                pullRequest.ListedHead = '4';
+                Click(window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items"));
+                await WaitFor(() => Listed().HeadCommit == nextHead && Listed().HasNewPushes);
             }
             else
             {
-                var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
-                (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Refresh";
-                Click(await FindButton(overview, "Comment"));
+                pullRequest.Head = '4';
             }
+
+            pullRequest.DetailsGate = gate;
+            var diffs = pullRequest.Diffs;
+            var reload = scenario == "settings reopen"
+                ? window.OpenPullRequestAsync(workspace, Listed()) : MovingPullRequest.CommentAsync(window, "Refresh");
             await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
 
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
@@ -2742,18 +2757,36 @@ public sealed partial class DocumentSurfaceTests
             }
 
             gate.SetResult();
-            if (reopen is not null)
-                await reopen;
-            await WaitFor(() => Listed().HeadCommit == nextHead && pullRequest.Diffs > diffs && iterationBar.IsEnabled);
-            Assert.IsTrue(Listed().HasNewPushes, "The new head is still unseen while the review is hidden.");
+            await reload;
+            if (reverted)
+            {
+                Assert.AreEqual(previousHead, Listed().HeadCommit, "The reload replaces the listing's head after a force-push.");
+                Assert.IsFalse(Listed().HasNewPushes);
+            }
+            else
+            {
+                await WaitFor(() => Listed().HeadCommit == nextHead && pullRequest.Diffs > diffs && iterationBar.IsEnabled);
+                Assert.IsTrue(Listed().HasNewPushes, "The new head is still unseen while the review is hidden.");
+            }
             Assert.AreEqual(previousHead, state.Load(repository, 42).SeenHead);
 
             if (scenario == "maximized items")
                 dock.ToggleMaximized(itemsGroup);
+            else if (scenario == "settings switch")
+            {
+                var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+                rail.SelectedIndex = 1;
+                await WaitFor(() => !settingsPage.IsVisible && window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other"
+                    && requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == nextHead);
+                Assert.IsTrue(Listed().HasNewPushes);
+                Assert.AreEqual(previousHead, state.Load(repository, 42).SeenHead, "Switching from Settings does not visit the outgoing review.");
+                rail.SelectedIndex = 0;
+            }
             else
                 Click(await FindButton(settingsPage, "Done"));
             await WaitFor(() => diff.IsEffectivelyVisible && dock.IsShown(ReviewWindow.Panes.Document)
-                && !Listed().HasNewPushes && state.Load(repository, 42).SeenHead == nextHead);
+                && requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
+                && state.Load(repository, 42).SeenHead == (reverted ? previousHead : nextHead));
             return true;
 
             PullRequest Listed() => requests.Items.OfType<PullRequest>().Single();

@@ -4,7 +4,6 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AgentReview.Core;
 
@@ -129,9 +128,8 @@ public sealed partial class ReviewWindow
         {
             SavedWorkspaces.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
         }
-        // Selecting another workspace also closes Settings; let it replace the outgoing review first.
         if (leavingSettings)
-            Dispatcher.UIThread.Post(RecordCurrentVisit, DispatcherPriority.Loaded);
+            QueueCurrentVisit();
     }
 
     private void UpdateSidebarVisibility()
