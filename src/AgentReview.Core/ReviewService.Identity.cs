@@ -26,10 +26,17 @@ public sealed partial class ReviewService
     /// The repository GitHub knows by this <c>host/owner/name</c> now, which after a rename is the renamed repository
     /// until another one takes the name, or null if GitHub won't show it.
     /// </summary>
-    public Task<GitHubRepositoryIdentity?> FindRepositoryAsync(string repository, CancellationToken cancellationToken)
+    public async Task<GitHubRepositoryIdentity?> FindRepositoryAsync(string repository, CancellationToken cancellationToken)
     {
         var parts = repository.Split('/');
-        return FindRepositoryAsync(parts[0], $"repos/{parts[1]}/{parts[2]}", cancellationToken);
+        var found = await FindRepositoryAsync(parts[0], $"repos/{parts[1]}/{parts[2]}", cancellationToken).ConfigureAwait(false);
+        // The latest answer replaces an earlier one, so a name another repository has taken stops matching its old
+        // one. A name GitHub won't show isn't remembered, in case it shows it once access is granted.
+        if (found is null)
+            _identities.TryRemove(repository, out _);
+        else
+            _identities[repository] = Task.FromResult<GitHubRepositoryIdentity?>(found);
+        return found;
     }
 
     /// <summary>The repository with GitHub's id, by the name it has now, or null if GitHub won't show it.</summary>
@@ -75,7 +82,10 @@ public sealed partial class ReviewService
         var lookup = _identities.GetOrAdd(repository, name => FindRepositoryAsync(name, CancellationToken.None));
         try
         {
-            return await lookup.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var found = await lookup.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (found is null)
+                _identities.TryRemove(KeyValuePair.Create(repository, lookup));
+            return found;
         }
         catch when (lookup.IsFaulted || lookup.IsCanceled)
         {

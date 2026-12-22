@@ -251,10 +251,12 @@ public sealed class ReviewServiceTests
     [TestMethod]
     [DataRow("renamed")]
     [DataRow("reused")]
+    [DataRow("renamed, then reused")]
     public async Task ACheckoutWhoseRemoteNamesAnotherRepositoryIsNotFetchedThrough(string scenario)
     {
         using var directory = new TemporaryDirectory();
         var commands = new List<string>();
+        var reused = scenario == "reused";
         var service = new ReviewService((_, program, args, _) =>
         {
             lock (commands)
@@ -265,7 +267,7 @@ public sealed class ReviewServiceTests
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/old.git\n"),
                 ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) =>
-                    Task.FromResult(scenario == "renamed" ? "1\norg/new\n" : "2\norg/old\n"),
+                    Task.FromResult(reused ? "2\norg/old\n" : "1\norg/new\n"),
                 ("gh", ["api", "--hostname", "github.com", "repos/org/new", "--jq", ".id,.full_name"]) =>
                     Task.FromResult("1\norg/new\n"),
                 ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
@@ -276,12 +278,19 @@ public sealed class ReviewServiceTests
 
         var listing = await service.OpenAsync(directory.Root, "github.com/org/new", token);
         Assert.AreEqual("github.com/org/new", listing.Repository);
-        if (scenario == "renamed")
+        if (!reused)
         {
             Assert.IsTrue(listing.HasCheckout, "A remote with the repository's old name, which GitHub redirects, is still used.");
             Assert.IsNull(listing.Notice);
             Assert.AreEqual("origin", (await service.UseCheckoutAsync(listing, directory.Root, token)).Remote);
-            return;
+            if (scenario == "renamed")
+                return;
+
+            // Another repository takes the old name, which a later lookup of it finds.
+            reused = true;
+            Assert.AreEqual(2, (await service.FindRepositoryAsync("github.com/org/old", token))?.Id);
+            commands.Clear();
+            listing = await service.OpenAsync(directory.Root, "github.com/org/new", token);
         }
 
         Assert.IsFalse(listing.HasCheckout, "The repository is listed from GitHub instead.");
@@ -291,10 +300,12 @@ public sealed class ReviewServiceTests
         var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(
             () => service.UseCheckoutAsync(listing, directory.Root, token));
         Assert.AreEqual(listing.Notice, mismatch.Message);
-        Assert.AreEqual(1, commands.Count(command => command.StartsWith("gh api --hostname github.com repos/org/old", StringComparison.Ordinal)),
-            "Each name is looked up once.");
+        Assert.AreEqual(scenario == "reused" ? 1 : 0,
+            commands.Count(command => command.StartsWith("gh api --hostname github.com repos/org/old", StringComparison.Ordinal)),
+            "Each name is looked up once, and a later lookup's answer is used instead of asking again.");
         Assert.IsFalse(commands.Any(command => command.Contains("fetch", StringComparison.Ordinal)));
     }
+
     [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
