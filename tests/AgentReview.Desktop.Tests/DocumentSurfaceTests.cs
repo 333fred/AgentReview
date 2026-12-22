@@ -2083,6 +2083,118 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task APullRequestOpenedFromAStaleListingFindsItsItemByTheNewName() => s_session.Dispatch<bool>(async () =>
+    {
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pullRequest = new MovingPullRequest { ListedHead = '3', Name = "org/renamed", LookupGate = lookup.Task };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var takerCheckout = Directory.CreateTempSubdirectory("taker-checkout-").FullName;
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        (seed, _) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", takerCheckout)
+        {
+            GitHubId = RepositoryKey("github.com/org/main").Id + 1,
+        });
+        // The pull request's saved checkout is gone, which its item, and only its item, reports.
+        var item = WorkspaceItem.ForPullRequest(main.Id, 42) with { Checkout = Path.Combine(Path.GetTempPath(), $"gone-{Guid.NewGuid():N}") };
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), item])));
+        }
+
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(null, RepositoryKey("github.com/org/main"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main",
+                [new(42, "Iterate", "author", false) { Repository = "github.com/org/main", HeadCommit = new string('3', 40) }], [],
+                HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
+            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            lookup.SetResult();
+            await opening;
+            await WaitFor(() => status.Text?.Contains("Saved checkout is no longer registered", StringComparison.Ordinal) == true);
+        }
+        finally
+        {
+            lookup.TrySetResult();
+            window.Close();
+            Directory.Delete(takerCheckout, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RefreshingStopsWhenAnotherWorkspaceIsShownBeforeItsCheckFinishes() => s_session.Dispatch<bool>(async () =>
+    {
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var (a, b) = (RepositoryKey("github.com/org/a").Id, RepositoryKey("github.com/org/b").Id);
+        var names = new Dictionary<long, string> { [a] = "org/a", [b] = "org/b" };
+        TaskCompletionSource? hold = null;
+        var service = new ReviewService(async (_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            switch (program, args)
+            {
+                case ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]):
+                    if (path == "repos/org/a" && hold is { } gate)
+                        await gate.Task;
+                    return await FindRepository(path, names);
+                case ("gh", ["pr" or "issue", "list", ..]):
+                    return "[]";
+                default:
+                    throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+            }
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, first) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "a")));
+        (seed, var second) = seed.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "b")));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "A", [WorkspaceItem.ForRepository(first.Id)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "B", [WorkspaceItem.ForRepository(second.Id)])));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+        var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+        window.Show();
+        try
+        {
+            await WaitFor(() => title.Text == "A" && Listings("org/a") == 1 && rail.IsEnabled);
+
+            // Refreshing checks A's name again, which takes a while, and B is shown meanwhile.
+            hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => commands.Count(command => command.Contains("repos/org/a ", StringComparison.Ordinal)) == 2);
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "B" && Listings("org/b") == 1 && rail.IsEnabled);
+            hold.SetResult();
+            await Task.Delay(300);
+            Assert.AreEqual(1, Listings("org/b"), "The refresh of A doesn't list B, which it wasn't asked to.");
+        }
+        finally
+        {
+            hold?.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+
+        int Listings(string name) => commands.Count(command =>
+            command.StartsWith($"gh pr list --repo github.com/{name} ", StringComparison.Ordinal));
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task APullRequestOpenedFromAListingRenamedSinceKeepsItsReviewState() => s_session.Dispatch<bool>(async () =>
     {
         var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2296,12 +2408,14 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
     [TestMethod]
     [DataRow("switched away")]
+    [DataRow("refreshed while listing")]
     [DataRow("cached offline")]
     public Task RefreshingNeverListsANameTheRepositoryHadBefore(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var (id, other) = (RepositoryKey("github.com/org/main").Id, RepositoryKey("github.com/org/side").Id);
-        var switchedAway = scenario == "switched away";
+        var switchedAway = scenario != "cached offline";
+        TaskCompletionSource? holdMain = null;
         var names = new System.Collections.Concurrent.ConcurrentDictionary<long, string>
         {
             [id] = switchedAway ? "org/main" : "org/renamed", [other] = "org/side",
@@ -2319,6 +2433,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) =>
                     FindRepository(path, new Dictionary<long, string>(names)),
+                ("gh", ["issue", "list", "--repo", "github.com/org/main", ..]) when holdMain is { } hold => hold.Task.ContinueWith(_ => "[]"),
                 ("gh", ["pr" or "issue", "list", ..]) when listsOnline => Task.FromResult("[]"),
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult((isSide ? sideCheckout : checkout) + "\n"),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -2357,12 +2472,18 @@ public sealed partial class DocumentSurfaceTests
             {
                 await WaitFor(() => title.Text == "Main" && Listed("org/main") && rail.IsEnabled);
 
-                // Main's listing is kept while another workspace is shown, where the repository's rename is found.
+                // Main's listing is kept while another workspace is shown, where the repository's rename is found, by a
+                // refresh that may come while Side is still listing it.
+                if (scenario == "refreshed while listing")
+                    holdMain = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 rail.SelectedIndex = 1;
-                await WaitFor(() => title.Text == "Side" && Listed("org/side") && rail.IsEnabled);
+                await WaitFor(() => title.Text == "Side" && Listed("org/side") && rail.IsEnabled && Listings("org/main") == 2);
+                if (holdMain is null)
+                    await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.Contains("in 2 repositories", StringComparison.Ordinal) == true);
                 names[id] = "org/renamed";
                 names[id + 1] = "org/main";
                 Refresh();
+                holdMain?.SetResult();
                 await WaitFor(() => Listed("org/renamed"));
                 rail.SelectedIndex = 0;
                 await WaitFor(() => title.Text == "Main" && rail.IsEnabled);
@@ -2383,6 +2504,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            holdMain?.TrySetResult();
             window.Close();
             Directory.Delete(checkout, recursive: true);
             Directory.Delete(sideCheckout, recursive: true);
@@ -2390,7 +2512,9 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
 
-        bool Listed(string name) => commands.Any(command =>
+        bool Listed(string name) => Listings(name) > 0;
+
+        int Listings(string name) => commands.Count(command =>
             command.StartsWith($"gh issue list --repo github.com/{name} ", StringComparison.Ordinal));
 
         void Refresh() => window.GetVisualDescendants().OfType<Button>()
@@ -3688,6 +3812,8 @@ public sealed partial class DocumentSurfaceTests
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main" && requests.ContainerFromIndex(0) is not null
                 && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            // A change made before the app watches the checkout is only found when the window is activated again.
+            await WaitFor(() => window.IsWatching(checkout.FullName));
             var diffs = pullRequest.Diffs;
             pullRequest.Dirty = true;
             File.WriteAllText(Path.Combine(checkout.FullName, "app.txt"), "changed\n");

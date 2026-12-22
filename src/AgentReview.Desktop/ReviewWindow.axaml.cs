@@ -241,8 +241,10 @@ public sealed partial class ReviewWindow : Window
         }
 
         // Lists under the name the repository has now, which a rename found by the check moves the listing to.
+        var (shownId, shownDirectory) = (_activeWorkspace?.Id, _activeWorkspace?.Directory);
         await CheckRepositoryNamesAsync(_activeWorkspace?.Repository);
-        if (_workspace is null)
+        if (_workspace is null || _activeWorkspace?.Id != shownId
+            || !WorkspaceStore.PathComparer.Equals(_activeWorkspace?.Directory, shownDirectory))
             return;
 
         // A checkout that wasn't used, or a name that couldn't be checked, is checked again rather than listed as before.
@@ -266,6 +268,8 @@ public sealed partial class ReviewWindow : Window
     /// <summary>Lists the other repositories again. Their current items stay visible until the new lists arrive.</summary>
     private void RefreshOtherRepositories()
     {
+        // One being listed now started before the refresh, so it's listed again once it's done.
+        _otherRefreshAgain.UnionWith(_otherLoading);
         foreach (var id in _otherSources.Keys.Where(id => !_otherLoading.Contains(id)).ToArray())
         {
             if (_catalog.FindRepository(id) is { } repository && _otherLoading.Add(id))

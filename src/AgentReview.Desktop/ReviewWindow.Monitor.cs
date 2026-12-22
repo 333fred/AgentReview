@@ -79,6 +79,9 @@ public sealed partial class ReviewWindow
 
     private static string NormalizeRoot(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
+    /// <summary>Whether changes in the checkout are followed yet; starting to follow them waits for Git.</summary>
+    internal bool IsWatching(string checkout) => _monitors.ContainsKey(NormalizeRoot(checkout));
+
     private async Task CheckoutChangedAsync(string root, CheckoutChanges changes)
     {
         if (_closed || !_monitors.ContainsKey(root))

@@ -11,6 +11,8 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<Guid, ReviewWorkspace> _otherReviews = [];
     private readonly Dictionary<Guid, (RepositoryRecord Repository, string? Directory)> _otherSources = [];
     private readonly HashSet<Guid> _otherLoading = [];
+    /// <summary>Repositories a refresh asked for while they were being listed, which are listed again afterwards.</summary>
+    private readonly HashSet<Guid> _otherRefreshAgain = [];
     private CancellationTokenSource? _otherLoad;
     private IReadOnlyList<string> _sessionRoots = [];
     private HashSet<string> _sessionPins = new(StringComparer.Ordinal);
@@ -36,6 +38,7 @@ public sealed partial class ReviewWindow
         _otherReviews.Clear();
         _otherSources.Clear();
         _otherLoading.Clear();
+        _otherRefreshAgain.Clear();
     }
 
     /// <summary>
@@ -119,6 +122,7 @@ public sealed partial class ReviewWindow
         }
 
         _otherLoading.Remove(repository.Id);
+        var again = _otherRefreshAgain.Remove(repository.Id);
         if (!IsCurrent())
         {
             // The repository left the workspace or changed while it was listed.
@@ -145,6 +149,10 @@ public sealed partial class ReviewWindow
             else
                 UpdateReviewStatus();
         }
+
+        // The listing started before the refresh, so it may be from before a rename the refresh checks for.
+        if (again && _catalog.FindRepository(repository.Id) is { } refreshed && _otherLoading.Add(repository.Id))
+            _ = LoadOtherRepositoryAsync(refreshed, token);
     }
 
     /// <summary>The cataloged repository a listing came from, which a rename since doesn't change.</summary>
