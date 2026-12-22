@@ -95,6 +95,7 @@ public sealed partial class ReviewWindow
         IssueTitle.IsVisible = _showingIssue;
         if (activate)
             Dock.Activate(_showingIssue ? Panes.Issue : _showingChat ? Panes.Chat : Panes.Document);
+        RecordCurrentVisit();
         UpdateHeaderControls();
         UpdateDiffViewBar();
         UpdateItemMenuButton();

@@ -1667,6 +1667,9 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>When set, the open listing includes the pull request at this commit.</summary>
         public char? ListedHead { get; set; }
 
+        /// <summary>Whether the repository lists issue #7.</summary>
+        public bool HasIssue { get; init; }
+
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
         public string? Worktree { get; init; }
         public bool Dirty { get; set; }
@@ -1767,6 +1770,10 @@ public sealed partial class DocumentSurfaceTests
                     return "viewer\n";
                 case ("gh", ["pr", "list", ..]) when ListedHead is { } listed:
                     return $$"""[{"number":42,"title":"Iterate","author":{"login":"author"},"headRefOid":"{{Sha(listed)}}"}]""";
+                case ("gh", ["issue", "list", ..]) when HasIssue:
+                    return """[{"number":7,"title":"Rendering bug","author":{"login":"tester"}}]""";
+                case ("gh", ["issue", "view", "7", ..]) when HasIssue:
+                    return """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN","author":{"login":"tester"}}""";
                 case ("gh", ["pr", "list", ..] or ["issue", "list", ..]):
                     return "[]";
                 case ("git", ["worktree", "list", "--porcelain", "-z"]):
@@ -2596,6 +2603,64 @@ public sealed partial class DocumentSurfaceTests
 
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main" && state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+            return true;
+
+            bool Marked() => requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } request
+                && requests.ContainerFromIndex(requests.Items.IndexOf(request))?
+                    .GetVisualDescendants().OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "New pushes") == true;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReloadFinishingBehindAnIssueMarksItsPush() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "issue-reload");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42), WorkspaceItem.ForIssue(main.Id, 7)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any() && requests.Items.OfType<Issue>().Any());
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => state.Load("github.com/org/main", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
+
+            // Posting reloads the pull request, which has moved, but the reviewer turns to the issue before it finishes.
+            pullRequest.Head = '4';
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pullRequest.DetailsGate = gate;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Pushed";
+            Click(await FindButton(overview, "Comment"));
+            await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
+
+            requests.SelectedItem = requests.Items.OfType<Issue>().Single();
+            KeyInput.Send(requests, "<CR>");
+            await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
+            var loads = pullRequest.ThreadLoads;
+            gate.SetResult();
+            await WaitFor(() => pullRequest.ThreadLoads > loads);
+
+            await WaitFor(() => requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40) && Marked());
+            Assert.AreEqual(new string('3', 40), state.Load("github.com/org/main", 42).SeenHead,
+                "The push found behind the issue isn't visited.");
             return true;
 
             bool Marked() => requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } request

@@ -911,6 +911,109 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ChangingAHiddenPullRequestsCheckoutKeepsItsPushUnseen() => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        static string Sha(char c) => new(c, 40);
+        var root = Directory.CreateTempSubdirectory("hidden-checkout-visit-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42), WorkspaceItem.ForIssue(repository.Id, 7)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var commands = new ConcurrentQueue<(string Directory, string Command)>();
+        var head = Sha('1');
+        var @base = Sha('a');
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult(
+                $$"""[{"number":42,"title":"Iterate","author":{"login":"dev"},"headRefOid":"{{Volatile.Read(ref head)}}"}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""[{"number":7,"title":"Rendering bug","author":{"login":"tester"}}]"""),
+            ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Log(directory, "review", $$"""{"baseRefOid":"{{@base}}","headRefOid":"{{Volatile.Read(ref head)}}","state":"OPEN","body":""}"""),
+            ("gh", ["issue", "view", "7", .., "--json", var fields]) when fields.StartsWith("id,", StringComparison.Ordinal) =>
+                Task.FromResult("""{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN","author":{"login":"tester"}}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug","state":"OPEN","author":{"login":"tester"}}"""),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) =>
+                Task.FromResult($"worktree {primary}\0HEAD {@base}\0\0worktree {shared}\0HEAD {@base}\0\0"),
+            ("git", ["merge-base", ..]) => Task.FromResult(@base),
+            ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
+            ("git", ["diff", ..]) or ("gh", ["pr", "diff", "42", ..]) => Log(directory, "diff", ""),
+            ("git", ["ls-tree", ..]) or ("git", ["ls-files", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any() && tabs.Items.OfType<Issue>().Any());
+            tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await WaitFor(() => state.Load(slug, 42).SeenHead == Sha('1') && commands.Contains((primary, "diff")));
+
+            Volatile.Write(ref head, Sha('2'));
+            window.GetVisualDescendants().OfType<Button>().Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(Marked);
+
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Issue);
+
+            // Behind the issue, the pull request reloads in its new checkout at the push the reviewer hasn't seen.
+            var request = tabs.Items.OfType<PullRequest>().Single();
+            window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
+                .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
+                .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => commands.Contains((shared, "review")) && commands.Contains((shared, "diff")));
+            await Task.Delay(300);
+            Assert.AreEqual(Sha('1'), state.Load(slug, 42).SeenHead, "Reloading behind the issue doesn't visit the new push.");
+            Assert.IsTrue(Marked(), "The push stays marked until the pull request is shown.");
+
+            // Returning to the pull request's loaded pane shows the push.
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            await WaitFor(() => state.Load(slug, 42).SeenHead == Sha('2') && !Marked());
+            return true;
+
+            bool Marked() => tabs.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } listed
+                && tabs.ContainerFromIndex(tabs.Items.IndexOf(listed))?
+                    .GetVisualDescendants().OfType<TextBlock>().Any(text => text.IsVisible && text.Text == "New pushes") == true;
+        }
+        finally
+        {
+            window.Close();
+            try { Directory.Delete(root, recursive: true); }
+            catch (IOException) { }
+        }
+
+        Task<string> Log(string directory, string command, string result)
+        {
+            commands.Enqueue((directory, command));
+            return Task.FromResult(result);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("unsaved")]
     [DataRow("unsaved, cached listing during refresh")]
     [DataRow("missing checkout")]

@@ -170,6 +170,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
+            document.StateRead = true;
             if (_shownReview == document)
             {
                 Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
@@ -178,6 +179,7 @@ public sealed partial class ReviewWindow
             return;
         }
 
+        document.StateRead = true;
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
         // gh lists at most 100 commits, so the head comes from the pull request itself.
         var head = document.Details.Head;
@@ -189,7 +191,9 @@ public sealed partial class ReviewWindow
                 : $"{document.NewIterations.Count} new {(document.NewIterations.Count == 1 ? "iteration" : "iterations")} since your last visit";
         }
 
-        if (head != state.SeenHead)
+        // A visit before the state was read left saving its head to here; one behind another item waits until it's shown.
+        if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
+            && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
@@ -207,23 +211,45 @@ public sealed partial class ReviewWindow
 
     private void RecordVisitHead(ReviewDocument document, string repository)
     {
-        var number = document.Request.Number;
         var head = document.Details.Head;
         document.VisitedHead = head;
-        var identity = (repository.ToLowerInvariant(), number);
+        var identity = (repository.ToLowerInvariant(), document.Request.Number);
         _seenHeads[identity] = head;
         _seenObservations[identity] = document.Details.HeadObservation;
+        ObserveDocumentHead(document, repository);
+    }
+
+    /// <summary>Records the head fetched for a pull request as its newest, without marking it visited.</summary>
+    private void ObserveDocumentHead(ReviewDocument document, string repository)
+    {
+        var number = document.Request.Number;
+        var head = document.Details.Head;
         if (ObserveHead(repository, number, head, document.Details.HeadObservation))
             QueueLatestHeads(repository, [(number, head)]);
         DisplayItemTabs();
     }
 
-    /// <summary>Records the head a shown pull request moved to as seen, since the reviewer is now shown it.</summary>
+    /// <summary>Records the shown pull request's head as visited once it's the current item.</summary>
+    private void RecordCurrentVisit()
+    {
+        if (DocumentShown && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
+            RecordMovedHead(document, workspace.Repository);
+    }
+
+    /// <summary>
+    /// Records the head a shown pull request moved to as seen, since the reviewer is now shown it. Behind another item
+    /// it only observes the head, and the visit waits until the pull request is current again.
+    /// </summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
         if (document.VisitedHead == head)
             return;
+        if (!DocumentShown || _shownReview != document)
+        {
+            ObserveDocumentHead(document, repository);
+            return;
+        }
 
         // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
         if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
@@ -234,7 +260,8 @@ public sealed partial class ReviewWindow
         }
 
         RecordVisitHead(document, repository);
-        if (StateKey(document) is { } key)
+        // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
+        if (document.StateRead && StateKey(document) is { } key)
         {
             var number = document.Request.Number;
             QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
