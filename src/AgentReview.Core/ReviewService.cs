@@ -78,6 +78,9 @@ public sealed record ReviewWorkspace(
 {
     /// <summary>Why the repository's checkout wasn't used for this listing, and how to fix it.</summary>
     public string? Notice { get; init; }
+
+    /// <summary><see cref="Notice"/> as a short label.</summary>
+    public string? NoticeSummary { get; init; }
 }
 
 /// <param name="Head">The pull request commit that review comments anchor to.</param>
@@ -152,8 +155,11 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<ReviewWorkspace> OpenAsync(string directory, string? repository, CancellationToken cancellationToken)
     {
         var remote = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        if (repository is not null && await CheckRemoteAsync(remote, repository, cancellationToken).ConfigureAwait(false) is { } notice)
-            return await OpenRemoteAsync(repository, cancellationToken).ConfigureAwait(false) with { Notice = notice };
+        if (repository is not null && await CheckRemoteAsync(remote, repository, cancellationToken).ConfigureAwait(false) is { } problem)
+        {
+            return await OpenRemoteAsync(repository, cancellationToken).ConfigureAwait(false)
+                with { Notice = problem.Message, NoticeSummary = problem.Summary };
+        }
 
         var listed = repository ?? remote.Repository;
         var pullRequests = ListPullRequestsAsync(remote.Root, listed, cancellationToken);
@@ -199,7 +205,7 @@ public sealed partial class ReviewService(RunCommand run)
     {
         var remote = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
         if (await CheckRemoteAsync(remote, workspace.Repository, token).ConfigureAwait(false) is { } mismatch)
-            throw new RemoteMismatchException(mismatch);
+            throw new RemoteMismatchException(mismatch.Message);
         return workspace with { Directory = remote.Root, Remote = remote.Name, HasCheckout = true };
     }
 

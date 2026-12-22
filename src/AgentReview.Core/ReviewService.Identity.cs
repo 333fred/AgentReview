@@ -98,13 +98,14 @@ public sealed partial class ReviewService
     /// Null when the checkout's remote names <paramref name="repository"/>, by its name now or by one from before a
     /// rename that GitHub still redirects. Otherwise, why the checkout's remote can't be used and how to fix it.
     /// </summary>
-    private async Task<string?> CheckRemoteAsync(CheckoutRemote remote, string repository, CancellationToken cancellationToken)
+    private async Task<RemoteProblem?> CheckRemoteAsync(CheckoutRemote remote, string repository, CancellationToken cancellationToken)
     {
         if (string.Equals(remote.Repository, repository, StringComparison.OrdinalIgnoreCase))
             return null;
 
         var named = FindRepositoryOnceAsync(remote.Repository, cancellationToken);
         var expected = FindRepositoryOnceAsync(repository, cancellationToken);
+        Exception? failure = null;
         try
         {
             await Task.WhenAll(named, expected).ConfigureAwait(false);
@@ -112,19 +113,36 @@ public sealed partial class ReviewService
         // Names that can't be shown to be the same repository are treated as different ones, so nothing is fetched.
         catch (Exception error) when (error is CommandException and not GitHubAuthException or JsonException)
         {
-            if (new[] { named, expected }.Select(lookup => lookup.Exception?.InnerException).OfType<GitHubAuthException>()
-                .FirstOrDefault() is { } auth)
+            var errors = new[] { named, expected }.Select(lookup => lookup.Exception?.InnerException).OfType<Exception>().ToArray();
+            if (errors.OfType<GitHubAuthException>().FirstOrDefault() is { } auth)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(auth);
+            failure = errors.FirstOrDefault() ?? error;
         }
 
-        if (named.IsCompletedSuccessfully && expected.IsCompletedSuccessfully
-            && await named.ConfigureAwait(false) is { } actual && await expected.ConfigureAwait(false) is { } wanted
-            && actual.Key == wanted.Key)
+        var actual = named.IsCompletedSuccessfully ? await named.ConfigureAwait(false) : null;
+        var wanted = expected.IsCompletedSuccessfully ? await expected.ConfigureAwait(false) : null;
+        if (actual is not null && actual.Key == wanted?.Key)
             return null;
 
         var folder = Path.GetFileName(Path.TrimEndingDirectorySeparator(remote.Root)) is { Length: > 0 } name ? name : remote.Root;
-        return $"The {remote.Name} remote of checkout {folder} names {ItemReference.ShortRepository(remote.Repository)}, "
-            + $"which isn't {ItemReference.ShortRepository(repository)}, so nothing is fetched through it. To fix it, run "
-            + $"git remote set-url {remote.Name} {GitHubRepository.WithRepository(remote.Url, remote.Repository, repository)}";
+        var remoteName = ItemReference.ShortRepository(remote.Repository);
+        var repositoryName = ItemReference.ShortRepository(repository);
+        // The same repository would show under either name, so one GitHub won't show is another repository.
+        if (failure is null && wanted is not null)
+        {
+            return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, which isn't {repositoryName}, so "
+                + $"nothing is fetched through it. To fix it, run git remote set-url {remote.Name} "
+                + GitHubRepository.WithRepository(remote.Url, remote.Repository, repository),
+                $"checkout's {remote.Name} remote names {remoteName}");
+        }
+
+        var reason = failure is null ? $"GitHub doesn't show {repositoryName}"
+            : $"looking it up failed: {failure.Message.ReplaceLineEndings(" ").Trim()}";
+        return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, and GitHub couldn't confirm it's "
+            + $"{repositoryName} ({reason}), so nothing is fetched through it. It's checked again on the next refresh.",
+            $"checkout's {remote.Name} remote unconfirmed");
     }
 }
+
+/// <summary>Why a checkout's remote isn't used, in full and as a short label.</summary>
+internal sealed record RemoteProblem(string Message, string Summary);

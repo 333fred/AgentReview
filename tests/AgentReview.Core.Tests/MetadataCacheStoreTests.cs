@@ -35,7 +35,7 @@ public sealed class MetadataCacheStoreTests
         var cached = reopened.Load(checkout + Path.DirectorySeparatorChar, null)!;
         Assert.AreEqual(fetched, cached.FetchedAt);
         Assert.AreEqual(parser.Directory, cached.Workspace.Directory);
-        Assert.AreEqual("upstream", cached.Workspace.Remote);
+        Assert.AreEqual("", cached.Workspace.Remote, "The checkout's remote is checked again before anything is fetched through it.");
         Assert.IsTrue(cached.Workspace.HasCheckout);
         CollectionAssert.AreEqual(parser.PullRequests.ToArray(), cached.Workspace.PullRequests.ToArray());
         CollectionAssert.AreEqual(new[] { "bug", "needs: triage" }, cached.Workspace.Issues[0].Labels.ToArray());

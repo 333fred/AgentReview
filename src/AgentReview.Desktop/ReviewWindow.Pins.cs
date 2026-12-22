@@ -161,7 +161,10 @@ public sealed partial class ReviewWindow
         }
 
         if (saved.Count > 0)
+        {
+            MarkListedLive(repository);
             CachePinnedDetails(workspace.Repository, saved);
+        }
 
         ShowPinned(repository);
 
@@ -318,7 +321,7 @@ public sealed partial class ReviewWindow
             await OpenItemTabAsync(row.DataContext);
     }
 
-    private Task OpenItemTabAsync(object? item) => item switch
+    internal Task OpenItemTabAsync(object? item) => item switch
     {
         PullRequest request when ReviewFor(request.Repository) is { } workspace => OpenPullRequestAsync(workspace, request),
         Issue issue => OpenIssueAsync(issue),

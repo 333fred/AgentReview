@@ -96,7 +96,9 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                     statement =>
                     {
                         source = raw.sqlite3_column_int64(statement, 0);
-                        workspace = new(db.ReadText(statement, 1)!, db.ReadText(statement, 2)!, db.ReadText(statement, 3)!,
+                        // The checkout's remote is checked again before anything is fetched through it, since it may
+                        // name another repository by now.
+                        workspace = new(db.ReadText(statement, 1)!, "", db.ReadText(statement, 3)!,
                             [], [], raw.sqlite3_column_int(statement, 4) != 0);
                         fetchedAt = DateTimeOffset.FromUnixTimeMilliseconds(raw.sqlite3_column_int64(statement, 5));
                     }, key);

@@ -129,6 +129,7 @@ public sealed partial class ReviewWindow
         _otherSources[repository.Id] = (repository, directory);
         if (review is not null)
         {
+            MarkListedLive(repository.Id);
             review = Observe(review);
             _otherReviews[repository.Id] = review;
             ClearAuthExpired(review.Repository);

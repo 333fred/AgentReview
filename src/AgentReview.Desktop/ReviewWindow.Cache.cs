@@ -132,8 +132,11 @@ public sealed partial class ReviewWindow
             await CheckRepositoryNamesAsync(target.Repository);
             token.ThrowIfCancellationRequested();
             var slug = (target.Repository is { } repository ? _catalog.FindRepository(repository.Id) ?? repository : null)?.Slug;
-            return await Task.Run(() => directory is not null ? _reviews.OpenAsync(directory, slug, token)
+            var listed = await Task.Run(() => directory is not null ? _reviews.OpenAsync(directory, slug, token)
                 : _reviews.OpenRemoteAsync(slug!, token), token);
+            if (target.Repository is { } listedRepository)
+                MarkListedLive(listedRepository.Id);
+            return listed;
         }
 
         await RefreshPrimaryAsync(directory, Open, age);

@@ -13,6 +13,13 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<Guid, Task> _repositoryChecks = [];
     private readonly HashSet<Guid> _checkedRepositories = [];
 
+    // Records whose last check failed, whose names may belong to another repository by now.
+    private readonly HashSet<Guid> _failedChecks = [];
+
+    // Records listed from GitHub by a name that couldn't be checked. Their cached items were stored by id, so only
+    // items listed under such a name aren't attributed to the record.
+    private readonly HashSet<Guid> _unconfirmedRepositories = [];
+
     /// <summary>
     /// Checks each record's name against its GitHub id, once a run, before the record is listed or matched by name.
     /// A failed check is tried again next time, and doesn't stop the listing that asked for it.
@@ -21,6 +28,13 @@ public sealed partial class ReviewWindow
         Task.WhenAll(repositories.OfType<RepositoryRecord>().Where(repository => repository.Slug is not null)
             .Select(repository => repository.Id).Distinct().Select(id =>
                 _repositoryChecks.TryGetValue(id, out var check) ? check : _repositoryChecks[id] = CheckRepositoryNameAsync(id)));
+
+    /// <summary>Notes that the record's items came from GitHub by its name, which may not have been checked.</summary>
+    private void MarkListedLive(Guid id)
+    {
+        if (_failedChecks.Contains(id))
+            _unconfirmedRepositories.Add(id);
+    }
 
     /// <summary>Has the record's name checked again next time, unless a check of it is still running.</summary>
     private void ForgetRepositoryCheck(Guid id)
@@ -58,13 +72,21 @@ public sealed partial class ReviewWindow
 
             // A repository GitHub won't show by its id keeps the name it had.
             if (identity is null || await ApplyRepositoryIdentityAsync(record, identity))
+            {
                 _checkedRepositories.Add(id);
+                _failedChecks.Remove(id);
+                _unconfirmedRepositories.Remove(id);
+            }
             else
+            {
                 _repositoryChecks.Remove(id);
+                _failedChecks.Add(id);
+            }
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
             _repositoryChecks.Remove(id);
+            _failedChecks.Add(id);
         }
     }
 
@@ -109,6 +131,14 @@ public sealed partial class ReviewWindow
         : _catalog.Repositories.Where(record => string.Equals(record.Slug, repository, StringComparison.OrdinalIgnoreCase))
             .OrderBy(record => _checkedRepositories.Contains(record.Id) ? 0 : 1).FirstOrDefault();
 
-    /// <summary>GitHub's id for the repository listed under this name, which review state and cached details use.</summary>
-    private GitHubRepositoryKey? RepositoryKey(string? repository) => KnownRepository(repository)?.GitHubKey;
+    /// <summary>
+    /// GitHub's id for the repository listed under this name, which review state and cached details use. None while the
+    /// record's name couldn't be checked, so items listed under a name another repository may have taken aren't
+    /// attributed to it.
+    /// </summary>
+    private GitHubRepositoryKey? RepositoryKey(string? repository) => ConfirmedKey(KnownRepository(repository));
+
+    /// <summary>The record's GitHub id, unless its name couldn't be checked.</summary>
+    private GitHubRepositoryKey? ConfirmedKey(RepositoryRecord? record) =>
+        record is not null && !_unconfirmedRepositories.Contains(record.Id) ? record.GitHubKey : null;
 }

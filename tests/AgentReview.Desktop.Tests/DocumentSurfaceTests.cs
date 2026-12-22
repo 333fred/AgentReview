@@ -44,6 +44,11 @@ public sealed partial class DocumentSurfaceTests
         return new(repository[..repository.IndexOf('/')], (hash & int.MaxValue) + 1L);
     }
 
+    /// <summary>gh's answer to looking up a repository by <c>repos/owner/name</c>, as one cataloged with <see cref="RepositoryKey"/>.</summary>
+    private static Task<string> Cataloged(string path) => path.StartsWith("repos/", StringComparison.Ordinal)
+        ? Task.FromResult($"{RepositoryKey("github.com/" + path["repos/".Length..]).Id}\n{path["repos/".Length..]}\n")
+        : Task.FromException<string>(new CommandException("Not Found (HTTP 404)"));
+
     /// <summary>The record with GitHub's id for its repository, as one cataloged online has.</summary>
     private static RepositoryRecord Verified(RepositoryRecord repository) =>
         repository with { GitHubId = RepositoryKey(repository.Slug!).Id };
@@ -1797,11 +1802,16 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ACheckoutWhoseRemoteNamesAnotherRepositorySaysHowToFixIt() => s_session.Dispatch<bool>(async () =>
+    [DataRow("different repository")]
+    [DataRow("unconfirmed")]
+    [DataRow("cached")]
+    public Task ACheckoutWhoseRemoteNamesAnotherRepositorySaysHowToFixIt(string scenario) => s_session.Dispatch<bool>(async () =>
     {
+        static string Sha(char c) => new(c, 40);
         var checkout = Directory.CreateTempSubdirectory("remote-mismatch-").FullName;
         var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var names = new Dictionary<long, string> { [1] = "org/new", [2] = "org/old" };
+        var hold = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, _) =>
         {
             commands.Enqueue($"{program} {string.Join(' ', args)}");
@@ -1810,9 +1820,23 @@ public sealed partial class DocumentSurfaceTests
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/old.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) when scenario == "unconfirmed" =>
+                    Task.FromException<string>(new CommandException("HTTP 502: Bad Gateway")),
                 ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+                // The refresh of a cached listing doesn't land before the pull request is opened.
+                ("gh", ["pr", "list", ..]) when scenario == "cached" => hold.Task,
                 ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":9,"title":"Listed from GitHub","author":{"login":"dev"},"isDraft":false}]"""),
                 ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+                ("gh", ["pr", "view", "9", ..]) => Task.FromResult($$"""
+                    {"id":"PR_9","number":9,"title":"Cached","author":{"login":"dev"},"isDraft":false,
+                     "baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('b')}}","baseRefName":"main","headRefName":"topic",
+                     "state":"OPEN","body":"","commits":[{"oid":"{{Sha('b')}}","messageHeadline":"Change"}],"comments":[],"reviews":[]}
+                    """),
+                ("gh", ["pr", "diff", "9", ..]) => Task.FromResult("diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-x\n+y\n"),
+                // The checkout has the pull request's branch, behind its head, so loading the diff would fetch the head.
+                ("git", ["worktree", "list", ..]) => Task.FromResult($"worktree {checkout}\0HEAD {Sha('c')}\0branch refs/heads/topic\0\0"),
+                ("git", ["cat-file", ..]) => Task.FromException<string>(new CommandException("missing")),
+                ("git", ["fetch", ..]) => Task.FromResult(""),
                 _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
             };
         });
@@ -1825,20 +1849,56 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id)])));
         }
 
+        if (scenario == "cached")
+        {
+            // Listed through the checkout before its remote was pointed at another repository.
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            cache.Save(repository.LocalPath, null, new ReviewWorkspace(repository.LocalPath!, "origin", "github.com/org/new",
+                [new(9, "Cached", "dev", false) { Repository = "github.com/org/new", HeadCommit = Sha('b') }], []), DateTimeOffset.UtcNow);
+        }
+
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
             var status = window.FindControl<TextBlock>("Status")!;
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            var folder = Path.GetFileName(checkout);
+            if (scenario == "cached")
+            {
+                // A pull request the workspace doesn't save, opened from a link, takes the repository's listing as is.
+                await WaitFor(() => label.Text == "github.com/org/new");
+                await window.OpenItemTabAsync(new PullRequest(9, "Cached", "dev", false) { Repository = "github.com/org/new" });
+                await WaitFor(() => status.Text?.Contains("nothing is fetched through it", StringComparison.Ordinal) == true
+                    || commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
+                Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)),
+                    "A listing from the cache checks the checkout's remote before fetching through it.");
+                StringAssert.Contains(status.Text, "To fix it, run git remote set-url origin git@github.com:org/new.git");
+                return true;
+            }
+
             await WaitFor(() => status.Text?.Contains("1 open pull request", StringComparison.Ordinal) == true);
-            StringAssert.StartsWith(status.Text, $"The origin remote of checkout {Path.GetFileName(checkout)} names org/old, which "
-                + "isn't org/new, so nothing is fetched through it. To fix it, run git remote set-url origin git@github.com:org/new.git");
+            if (scenario == "unconfirmed")
+            {
+                StringAssert.StartsWith(status.Text, $"The origin remote of checkout {folder} names org/old, and GitHub couldn't "
+                    + "confirm it's org/new (looking it up failed: HTTP 502: Bad Gateway), so nothing is fetched through it.");
+                Assert.DoesNotContain("set-url", status.Text!, "A remote that may only have an old name isn't changed.");
+                Assert.AreEqual("github.com/org/new · checkout's origin remote unconfirmed", label.Text);
+            }
+            else
+            {
+                StringAssert.StartsWith(status.Text, $"The origin remote of checkout {folder} names org/old, which "
+                    + "isn't org/new, so nothing is fetched through it. To fix it, run git remote set-url origin git@github.com:org/new.git");
+                Assert.AreEqual("github.com/org/new · checkout's origin remote names org/old", label.Text);
+            }
+
             Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
             Assert.IsTrue(commands.Any(command => command.StartsWith("gh pr list", StringComparison.Ordinal)
                 && command.Contains("org/new", StringComparison.Ordinal)), "The repository is listed from GitHub under its record's name.");
         }
         finally
         {
+            hold.TrySetCanceled();
             window.Close();
             Directory.Delete(checkout, recursive: true);
         }
@@ -1846,6 +1906,49 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ItemsListedUnderANameThatCouldNotBeCheckedKeepNoReviewState(bool lookupFails) => s_session.Dispatch<bool>(async () =>
+    {
+        var pullRequest = new MovingPullRequest { ListedHead = '3', LookupFails = lookupFails };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any());
+            await window.OpenItemTabAsync(requests.Items.OfType<PullRequest>().Single());
+            await WaitFor(() => pullRequest.Diffs > 0 && window.FindControl<Border>("IterationBar")!.IsEnabled);
+            if (!lookupFails)
+            {
+                await WaitFor(() => state.Load(RepositoryKey("github.com/org/main"), 42).SeenHead == new string('3', 40));
+                return true;
+            }
+
+            // The name may belong to another repository by now, so what was seen under it isn't kept for this one.
+            await Task.Delay(300);
+            Assert.IsNull(state.Load(RepositoryKey("github.com/org/main"), 42).SeenHead);
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            Assert.IsNull(cache.Load(null, RepositoryKey("github.com/org/main")));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
     /// <summary>A pull request whose head can move, for tests of how iterations survive refreshes.</summary>
     private sealed class MovingPullRequest
     {
@@ -1871,6 +1974,9 @@ public sealed partial class DocumentSurfaceTests
 
         /// <summary>Whether the repository lists issue #7.</summary>
         public bool HasIssue { get; init; }
+
+        /// <summary>Whether looking the repository up on GitHub fails, as it does while GitHub is unreachable.</summary>
+        public bool LookupFails { get; init; }
 
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
         public string? Worktree { get; init; }
@@ -1970,6 +2076,8 @@ public sealed partial class DocumentSurfaceTests
                     return Patch($"{url[url.LastIndexOf('/') + 1]}{url[^1]}.txt", "y");
                 case ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]):
                     return "viewer\n";
+                case ("gh", ["api", "--hostname", "github.com", _, "--jq", ".id,.full_name"]) when LookupFails:
+                    throw new CommandException("HTTP 502: Bad Gateway");
                 case ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]):
                     return await FindRepository(path, new Dictionary<long, string> { [RepositoryKey("github.com/org/main").Id] = "org/main" });
                 case ("gh", ["pr", "list", ..]) when ListedHead is { } listed:
@@ -2237,6 +2345,7 @@ public sealed partial class DocumentSurfaceTests
         var online = false;
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) when online => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) when online => Task.FromResult("""[{"number":6,"title":"Fresh guide","author":{"login":"hubot"},"isDraft":false}]"""),
             ("gh", ["issue", "list", ..]) when online => Task.FromResult("[]"),
             ("gh", ["pr", "view", "3", ..]) when online => Task.FromResult(
@@ -2322,6 +2431,7 @@ public sealed partial class DocumentSurfaceTests
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) when scenario != "offline" => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) when scenario == "stale list" => Hold(refreshWaiting, list, token),
             ("gh", ["pr", "list", ..]) when scenario != "offline" => Task.FromResult(refreshedList),
             ("gh", ["issue", "list", ..]) when scenario == "stale list" => Task.FromResult("[]"),
@@ -2333,6 +2443,7 @@ public sealed partial class DocumentSurfaceTests
         });
         var listingService = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", .., "--json", var fields]) when fields.Split(',').Contains("headRefOid") =>
                 Task.FromResult($$"""
                     [{"number":42,"title":"Revise the guide","headRefOid":"{{newHead}}"},
@@ -2463,6 +2574,7 @@ public sealed partial class DocumentSurfaceTests
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) when listsOnline =>
                 Task.FromResult($$"""[{"number":42,"title":"Revise the guide","headRefOid":"{{listHead}}"}]"""),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
@@ -2571,6 +2683,7 @@ public sealed partial class DocumentSurfaceTests
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) =>
                 Task.FromResult($$"""[{"number":42,"title":"{{listTitle}}","headRefOid":"{{listHead}}"}]"""),
             ("gh", ["issue", "list", ..]) when Interlocked.Increment(ref issueCalls) == 1 && scenario == "startup refresh" =>
@@ -3225,6 +3338,7 @@ public sealed partial class DocumentSurfaceTests
         var details = $$"""{"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('c')}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) => Task.FromResult(Listing(Interlocked.Increment(ref listCalls))),
             ("gh", ["issue", "list", ..]) when Interlocked.Increment(ref issueCalls) == 1 && scenario == "startup listing" =>
                 Hold(startupWaiting, startupIssues, token),
@@ -3728,6 +3842,7 @@ public sealed partial class DocumentSurfaceTests
         var issueListing = 0;
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
                 [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false}]
                 """),

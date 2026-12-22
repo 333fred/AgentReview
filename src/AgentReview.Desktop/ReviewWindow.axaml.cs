@@ -341,7 +341,8 @@ public sealed partial class ReviewWindow : Window
         DisplayItemTabs();
         RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
             ? $"{workspace.Repository} and {others.Length} more"
-            : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
+            : workspace.HasCheckout ? workspace.Repository
+            : $"{workspace.Repository} · {workspace.NoticeSummary ?? "no local checkout"}";
         RemoteBadge.Text = workspace.HasCheckout ? workspace.Remote.ToUpperInvariant() : "GITHUB";
         if (!ShowingDocumentStatus)
             UpdateReviewStatus();

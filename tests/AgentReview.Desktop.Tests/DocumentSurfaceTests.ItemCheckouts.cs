@@ -747,6 +747,7 @@ public sealed partial class DocumentSurfaceTests
         {
             return (program, args) switch
             {
+                ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
@@ -940,6 +941,7 @@ public sealed partial class DocumentSurfaceTests
         var @base = Sha('a');
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
@@ -1080,6 +1082,7 @@ public sealed partial class DocumentSurfaceTests
         var @base = new string('a', 40);
         var service = new ReviewService((directory, program, args, token) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult(directory == main ? "https://github.com/org/main.git\n"
