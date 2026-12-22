@@ -146,7 +146,6 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
     /// <summary>The cataloged repository a listing came from, which a rename since doesn't change.</summary>
     private RepositoryRecord? ListingRepository(ReviewWorkspace workspace)
     {
@@ -161,6 +160,7 @@ public sealed partial class ReviewWindow
         return KnownRepository(workspace.Repository);
     }
 
+    /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
     private ReviewWorkspace? ReviewFor(string? repository)
     {
         if (_workspace is { } primary
