@@ -3545,8 +3545,12 @@ public sealed partial class DocumentSurfaceTests
         })];
         void Toggle()
         {
+            // The tabs fill in before the sidebar is rendered, and a click hit-tests against the last rendered frame.
+            Pump();
             var filter = Filter();
             var point = filter.TranslatePoint(new(12, filter.Bounds.Height / 2), window)!.Value;
+            Assert.IsTrue(window.InputHitTest(point) is Avalonia.Visual hit && (hit == filter || filter.IsVisualAncestorOf(hit)),
+                "The click should land on the finished-item filter.");
             window.MouseDown(point, MouseButton.Left);
             window.MouseUp(point, MouseButton.Left);
         }
