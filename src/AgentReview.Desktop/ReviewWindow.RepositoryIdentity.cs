@@ -152,7 +152,10 @@ public sealed partial class ReviewWindow
         bool Owns(string? repository, GitHubRepositoryKey? key) => key is { } id ? id == record.GitHubKey
             : onlyOwner && string.Equals(repository, old, StringComparison.OrdinalIgnoreCase);
         if (_shownReview is { Workspace: { } document } shownReview && Owns(document.Repository, shownReview.StateKey))
+        {
             shownReview.Workspace = Renamed(document);
+            shownReview.Request = shownReview.Request with { Repository = name };
+        }
         if (_shownIssue is { } issue && Owns(issue.Repository, null))
         {
             // Its comment and reaction actions are bound to the name it loaded under, so it loads again.

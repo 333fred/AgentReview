@@ -2015,6 +2015,74 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("opened after the rename")]
+    [DataRow("renamed while open")]
+    public Task APullRequestOpenedAcrossARenameStaysOpenWhenTheWorkspaceChanges(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var whileOpen = scenario == "renamed while open";
+        var pullRequest = new MovingPullRequest { ListedHead = '3', Name = whileOpen ? "org/main" : "org/renamed", LookupGate = lookup.Task };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var takerCheckout = Directory.CreateTempSubdirectory("taker-checkout-").FullName;
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        // Another cataloged repository, with a checkout, has taken the old name.
+        (seed, _) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", takerCheckout)
+        {
+            GitHubId = RepositoryKey("github.com/org/main").Id + 1,
+        });
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(null, RepositoryKey("github.com/org/main"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main",
+                [new(42, "Iterate", "author", false) { Repository = "github.com/org/main", HeadCommit = new string('3', 40) }], [],
+                HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            var hint = window.FindControl<TextBlock>("DiffHint")!;
+            await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
+            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            lookup.SetResult();
+            await opening;
+            await WaitFor(() => pullRequest.Commands.Any(command => command.StartsWith(
+                $"gh pr view 42 --repo github.com/org/{(whileOpen ? "main" : "renamed")}", StringComparison.Ordinal)) && !hint.IsVisible);
+            if (whileOpen)
+            {
+                // Refreshing finds the rename while the pull request is open.
+                pullRequest.Name = "org/renamed";
+                pullRequest.Commands.Clear();
+                window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => label.Text == "github.com/org/renamed · no local checkout");
+            }
+
+            // Pinning reloads an open item whose checkout has changed, which the pull request's hasn't.
+            await window.TogglePinnedAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/renamed" });
+            await Task.Delay(300);
+            Assert.IsFalse(hint.IsVisible, $"The pull request stays open: {hint.Text}");
+            Assert.IsFalse(pullRequest.Commands.Any(command => command.StartsWith("gh pr view 42 --repo github.com/org/main", StringComparison.Ordinal)),
+                "Nothing is loaded from the repository that has taken the old name.");
+        }
+        finally
+        {
+            lookup.TrySetResult();
+            window.Close();
+            Directory.Delete(takerCheckout, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task APullRequestOpenedFromAListingRenamedSinceKeepsItsReviewState() => s_session.Dispatch<bool>(async () =>
     {
         var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2425,7 +2493,7 @@ public sealed partial class DocumentSurfaceTests
         public bool LookupFails { get; init; }
 
         /// <summary>The repository's name on GitHub now; GitHub redirects org/main to it after a rename.</summary>
-        public string Name { get; init; } = "org/main";
+        public string Name { get; set; } = "org/main";
 
         /// <summary>When set, looking the repository up waits for it.</summary>
         public Task? LookupGate { get; init; }

@@ -429,6 +429,15 @@ public sealed partial class ReviewWindow : Window
         var record = listedBy is null ? null : _catalog.FindRepository(listedBy.Id);
         if (record?.Slug is { } current && !string.Equals(current, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             workspace = workspace with { Repository = current, Remote = "" };
+        if (record?.Slug is { } renamed && request.Repository is { } listed
+            && !string.Equals(renamed, listed, StringComparison.OrdinalIgnoreCase))
+        {
+            // Its checkout is found again by the name, which another repository may have taken.
+            request = request with { Repository = renamed };
+            checkout = ResolveItemCheckout(request);
+            checkoutDirectory = CheckoutDirectory(request, checkout);
+            _openingReview = opening = new(request, checkout, checkoutDirectory);
+        }
         if (record?.GitHubKey is { } repositoryKey)
             workspace = workspace with { RepositoryKey = repositoryKey };
         // The pull request is fetched from GitHub by the record's name, which may belong to another repository by now
@@ -1111,6 +1120,8 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
     {
+        /// <summary>The pull request, under the name its repository has now if it's been renamed since it opened.</summary>
+        public PullRequest Request { get; set; } = Request;
         /// <summary>
         /// GitHub's id for the repository the pull request was opened from, which keys its review state even if the
         /// repository is renamed while it's open.
