@@ -152,7 +152,7 @@ public sealed partial class ReviewWindow
         try
         {
             var repository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
-            if (repository?.Slug is not { } slug || ReviewFor(slug) is not { HasCheckout: true } source)
+            if (repository is null || (ListingFor(repository.Id) ?? ItemSource(repository)) is not { HasCheckout: true } source)
             {
                 Report("Couldn't check out item: Register an existing Git checkout for this repository first.");
                 return;
