@@ -34,6 +34,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR when its diff finishes before fetch fails")]
     [DataRow("check out open PR when its diff and file list finish after fetch fails")]
     [DataRow("check out open PR when its initial diff finishes before fetch fails")]
+    [DataRow("check out open PR when a key press precedes its initial diff finishing before fetch fails")]
     [DataRow("check out open PR when its initial diff finishes after fetch fails")]
     [DataRow("check out open PR during refresh at a taken path")]
     [DataRow("check out open PR when an unchanged file finishes after fetch fails")]
@@ -341,6 +342,9 @@ public sealed partial class DocumentSurfaceTests
                         }
                         else if (diffFinishesFirst)
                         {
+                            // A press that writes no status doesn't make older work's status the user's.
+                            if (scenario.Contains("key press", StringComparison.Ordinal))
+                                KeyInput.Send(tabs, "j");
                             resumeDiff.TrySetResult();
                             resumeExpansion.TrySetResult();
                             var refinement = initialDiff ? "Local checkout" : "shows changed lines only";

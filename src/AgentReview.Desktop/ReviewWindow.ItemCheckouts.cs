@@ -65,21 +65,23 @@ public sealed partial class ReviewWindow
 
     private bool _creatingItemWorktree;
 
-    /// <summary>
-    /// Counts key and pointer presses in any of the app's windows, dialogs, and menus, so status written since one comes
-    /// from something the user did.
-    /// </summary>
+    /// <summary>Counts key and pointer presses in any of the app's windows, dialogs, and menus.</summary>
     private static int s_userInput;
+
+    /// <summary>
+    /// The press that started the running work. It flows through awaits, so status that work writes later is still
+    /// attributed to that press rather than to whatever the user pressed since.
+    /// </summary>
+    private static readonly AsyncLocal<int> s_inputGeneration = new();
 
     private static bool s_countingUserInput;
 
-
-    /// <summary>The press count when the status bar last changed.</summary>
+    /// <summary>The newest press whose work has written to the status bar.</summary>
     private int _statusInput;
 
     /// <summary>
-    /// A checkout's outcome. Status from work that was already running when it finished shows after it rather than
-    /// replacing it, until the user presses something; the next status after that is theirs.
+    /// A checkout's outcome. Status from work that started before the checkout shows after it rather than replacing
+    /// it; status from anything the user started since replaces it.
     /// </summary>
     private (string Message, int Input, Guid Workspace)? _heldStatus;
 
@@ -90,18 +92,20 @@ public sealed partial class ReviewWindow
         if (!s_countingUserInput)
         {
             s_countingUserInput = true;
-            KeyDownEvent.AddClassHandler<TopLevel>((_, _) => s_userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
-            PointerPressedEvent.AddClassHandler<TopLevel>((_, _) => s_userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+            foreach (var press in (RoutedEvent[])[KeyDownEvent, PointerPressedEvent, PointerReleasedEvent])
+                press.AddClassHandler(typeof(TopLevel), (_, _) => s_inputGeneration.Value = ++s_userInput,
+                    RoutingStrategies.Tunnel, handledEventsToo: true);
         }
 
         Status.PropertyChanged += (_, args) =>
         {
             if (args.Property != TextBlock.TextProperty || _showingHeldStatus)
                 return;
-            _statusInput = s_userInput;
+            var generation = s_inputGeneration.Value;
+            _statusInput = Math.Max(_statusInput, generation);
             if (_heldStatus is not { } held)
                 return;
-            if (held.Input != s_userInput || _activeWorkspace?.Id != held.Workspace)
+            if (generation > held.Input || _activeWorkspace?.Id != held.Workspace)
             {
                 _heldStatus = null;
                 return;
@@ -127,11 +131,11 @@ public sealed partial class ReviewWindow
         var input = s_userInput;
         void Report(string message)
         {
-            // Status written after the user's next press belongs to whatever they did; older work's status doesn't.
+            // Status from something the user started since is newer; status from older work isn't.
             if (_statusInput > input || _activeWorkspace?.Id != workspaceId)
                 return;
             Status.Text = FrontPaneShowsItsOwnStatus() && Status.Text is { Length: > 0 } shown ? $"{message} · {shown}" : message;
-            _heldStatus = (message, s_userInput, workspaceId);
+            _heldStatus = (message, input, workspaceId);
         }
 
         using var lifetime = new CancellationTokenSource();
