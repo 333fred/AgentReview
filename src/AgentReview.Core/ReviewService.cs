@@ -81,6 +81,12 @@ public sealed record ReviewWorkspace(
 
     /// <summary><see cref="Notice"/> as a short label.</summary>
     public string? NoticeSummary { get; init; }
+
+    /// <summary>
+    /// GitHub's id for the repository, when known. A checkout's remote must name this repository, whatever its name,
+    /// before anything is fetched through it.
+    /// </summary>
+    public GitHubRepositoryKey? RepositoryKey { get; init; }
 }
 
 /// <param name="Head">The pull request commit that review comments anchor to.</param>
@@ -145,20 +151,26 @@ public sealed partial class ReviewService(RunCommand run)
     }
 
     public Task<ReviewWorkspace> OpenAsync(string directory, CancellationToken cancellationToken) =>
-        OpenAsync(directory, null, cancellationToken);
+        OpenAsync(directory, null, null, cancellationToken);
+
+    public Task<ReviewWorkspace> OpenAsync(string directory, string? repository, CancellationToken cancellationToken) =>
+        OpenAsync(directory, repository, null, cancellationToken);
 
     /// <param name="repository">
     /// The <c>host/owner/name</c> the checkout's repository is cataloged as. A remote naming it by a name from before a
     /// rename lists it under this one. A remote naming another repository isn't used: the repository is listed from
     /// GitHub instead, with a notice saying how to fix the remote.
     /// </param>
-    public async Task<ReviewWorkspace> OpenAsync(string directory, string? repository, CancellationToken cancellationToken)
+    /// <param name="key">GitHub's id for the cataloged repository, which the remote must name, if known.</param>
+    public async Task<ReviewWorkspace> OpenAsync(string directory, string? repository, GitHubRepositoryKey? key,
+        CancellationToken cancellationToken)
     {
         var remote = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        if (repository is not null && await CheckRemoteAsync(remote, repository, cancellationToken).ConfigureAwait(false) is { } problem)
+        if (repository is not null
+            && await CheckRemoteAsync(remote, repository, key, cancellationToken).ConfigureAwait(false) is { } problem)
         {
             return await OpenRemoteAsync(repository, cancellationToken).ConfigureAwait(false)
-                with { Notice = problem.Message, NoticeSummary = problem.Summary };
+                with { Notice = problem.Message, NoticeSummary = problem.Summary, RepositoryKey = key };
         }
 
         var listed = repository ?? remote.Repository;
@@ -166,7 +178,7 @@ public sealed partial class ReviewService(RunCommand run)
         var issues = ListIssuesAsync(remote.Root, listed, cancellationToken);
         await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
         return new(remote.Root, remote.Name, listed, await pullRequests.ConfigureAwait(false),
-            await issues.ConfigureAwait(false));
+            await issues.ConfigureAwait(false)) { RepositoryKey = key };
     }
 
     /// <summary>Lists a repository that has no checkout. Reviews of it come entirely from GitHub.</summary>
@@ -189,7 +201,7 @@ public sealed partial class ReviewService(RunCommand run)
         GitHubRepositoryIdentity? identity = null;
         try
         {
-            identity = await FindRepositoryOnceAsync(remote.Repository, cancellationToken).ConfigureAwait(false);
+            identity = await FindRepositoryAsync(remote.Repository, cancellationToken).ConfigureAwait(false);
         }
         // Without GitHub, the checkout is still added by the name its remote has; its id is filled in when it's listed.
         catch (Exception error) when (error is CommandException and not GitHubAuthException or JsonException)
@@ -204,7 +216,7 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
     {
         var remote = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
-        if (await CheckRemoteAsync(remote, workspace.Repository, token).ConfigureAwait(false) is { } mismatch)
+        if (await CheckRemoteAsync(remote, workspace.Repository, workspace.RepositoryKey, token).ConfigureAwait(false) is { } mismatch)
             throw new RemoteMismatchException(mismatch.Message);
         return workspace with { Directory = remote.Root, Remote = remote.Name, HasCheckout = true };
     }

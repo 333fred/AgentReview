@@ -320,8 +320,9 @@ public sealed partial class ReviewWindow
                         load.Token.ThrowIfCancellationRequested();
                         var current = _catalog.FindRepository(selected.Id) ?? selected;
                         listing = await Task.Run(() => current.LocalPath is { } local
-                            ? _reviews.OpenAsync(local, current.Slug, load.Token)
-                            : _reviews.OpenRemoteAsync(current.Slug!, load.Token), load.Token);
+                            ? _reviews.OpenAsync(local, current.Slug, current.GitHubKey, load.Token)
+                            : _reviews.OpenRemoteAsync(current.Slug!, load.Token), load.Token)
+                            with { RepositoryKey = current.GitHubKey };
                         MarkListedLive(selected.Id);
                     }
                     load.Token.ThrowIfCancellationRequested();

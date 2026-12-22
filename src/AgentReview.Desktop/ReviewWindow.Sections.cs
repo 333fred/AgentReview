@@ -78,7 +78,7 @@ public sealed partial class ReviewWindow
             && !token.IsCancellationRequested
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
-            _otherReviews[repository.Id] = cached.Workspace;
+            _otherReviews[repository.Id] = cached.Workspace with { RepositoryKey = CurrentRecord(repository)?.GitHubKey };
             // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
             _otherSources[repository.Id] = (repository, directory);
             DisplayItemTabs();
@@ -94,10 +94,11 @@ public sealed partial class ReviewWindow
         repository = _catalog.FindRepository(repository.Id) ?? repository;
         try
         {
-            var slug = repository.Slug;
-            review = await Task.Run(() => directory is { } local ? _reviews.OpenAsync(local, slug, token)
+            var (slug, key) = (repository.Slug, repository.GitHubKey);
+            review = await Task.Run(() => directory is { } local ? _reviews.OpenAsync(local, slug, key, token)
                 : slug is not null ? _reviews.OpenRemoteAsync(slug, token)
                 : throw new CommandException("It has neither a checkout nor a GitHub remote."), token);
+            review = review with { RepositoryKey = key };
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -178,8 +179,8 @@ public sealed partial class ReviewWindow
     private ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
         repository?.Slug is { } slug
             ? OtherRepositoryDirectory(repository) is { } directory
-                ? new(directory, "", slug, [], [], true)
-                : new(Path.GetTempPath(), "", slug, [], [], false)
+                ? new(directory, "", slug, [], [], true) { RepositoryKey = repository.GitHubKey }
+                : new(Path.GetTempPath(), "", slug, [], [], false) { RepositoryKey = repository.GitHubKey }
             : null;
 
     /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>

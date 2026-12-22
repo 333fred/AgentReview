@@ -14,7 +14,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// </summary>
 public sealed class MetadataCacheStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 5;
+    private const int SchemaVersion = 6;
 
     private const string Schema = """
         CREATE TABLE sources (
@@ -23,6 +23,8 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             directory TEXT NOT NULL,
             remote TEXT NOT NULL,
             repository TEXT NOT NULL,
+            host TEXT,
+            repository_id INTEGER,
             has_checkout INTEGER NOT NULL,
             fetched_at INTEGER NOT NULL
         );
@@ -57,7 +59,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             head_commit TEXT,
             PRIMARY KEY (host, repository_id, kind, number)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 5;
+        PRAGMA user_version = 6;
         """;
 
     // Label names are free text; the unit separator can't be typed into one.
@@ -148,6 +150,10 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
     }
 
     /// <summary>Replaces the cached listing of a checkout, or of a repository without one.</summary>
+    /// <param name="repository">
+    /// GitHub's id for the listed repository, if it's known to be the one listed. A listing without a checkout is cached
+    /// by it, and newer pull request heads are recorded in listings by it.
+    /// </param>
     public void Save(string? checkout, GitHubRepositoryKey? repository, ReviewWorkspace workspace, DateTimeOffset fetchedAt)
     {
         var key = Key(checkout, repository);
@@ -162,10 +168,10 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 EnsureSchema(create: true);
                 _database.Run("DELETE FROM sources WHERE key = ?1", key);
                 _database.Run("""
-                    INSERT INTO sources (key, directory, remote, repository, has_checkout, fetched_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    """, key, workspace.Directory, workspace.Remote, workspace.Repository, workspace.HasCheckout ? 1 : 0,
-                    fetchedAt.ToUnixTimeMilliseconds());
+                    INSERT INTO sources (key, directory, remote, repository, host, repository_id, has_checkout, fetched_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    """, key, workspace.Directory, workspace.Remote, workspace.Repository, repository?.Host, repository?.Id,
+                    workspace.HasCheckout ? 1 : 0, fetchedAt.ToUnixTimeMilliseconds());
                 const string insert = """
                     INSERT INTO items (source, kind, position, number, title, author, is_draft, labels, head_branch, head_owner, head_commit)
                     VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -222,8 +228,11 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
             });
 
     /// <summary>Records the newest known heads of a repository's pull requests in every cached listing and detail.</summary>
-    /// <param name="repository">The name the repository is listed under.</param>
-    /// <param name="key">GitHub's id for the repository, which its details are cached under, if known.</param>
+    /// <param name="repository">The name the repository is listed under, which only listings saved without an id match.</param>
+    /// <param name="key">
+    /// GitHub's id for the repository, if known, which its details and listings are cached under. Listings saved under
+    /// another repository's id aren't changed, even if they have the same name from before a rename.
+    /// </param>
     public void SetLatestHeads(string repository, GitHubRepositoryKey? key, IReadOnlyCollection<(int Number, string Head)> heads)
     {
         lock (_gate)
@@ -239,9 +248,11 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 {
                     _database.Run("""
                         UPDATE items SET head_commit = ?1
-                        WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
+                        WHERE source IN (SELECT id FROM sources WHERE CASE WHEN ?5 IS NULL
+                            THEN repository = ?2 COLLATE NOCASE AND repository_id IS NULL
+                            ELSE host = ?5 AND repository_id = ?6 END)
                           AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
-                        """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
+                        """, head, repository, (int)WorkspaceItemKind.PullRequest, number, key?.Host, key?.Id);
                     if (key is { } details)
                         _database.Run("""
                             UPDATE details SET head_commit = ?1

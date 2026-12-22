@@ -268,15 +268,14 @@ public sealed class ReviewServiceTests
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/old.git\n"),
                 ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) =>
                     Task.FromResult(reused ? "2\norg/old\n" : "1\norg/new\n"),
-                ("gh", ["api", "--hostname", "github.com", "repos/org/new", "--jq", ".id,.full_name"]) =>
-                    Task.FromResult("1\norg/new\n"),
                 ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
                 _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
             };
         });
         var token = TestContext.CancellationToken;
+        var key = new GitHubRepositoryKey("github.com", 1);
 
-        var listing = await service.OpenAsync(directory.Root, "github.com/org/new", token);
+        var listing = await service.OpenAsync(directory.Root, "github.com/org/new", key, token);
         Assert.AreEqual("github.com/org/new", listing.Repository);
         if (!reused)
         {
@@ -286,11 +285,9 @@ public sealed class ReviewServiceTests
             if (scenario == "renamed")
                 return;
 
-            // Another repository takes the old name, which a later lookup of it finds.
+            // Another repository takes the old name, which the next check asks GitHub about again.
             reused = true;
-            Assert.AreEqual(2, (await service.FindRepositoryAsync("github.com/org/old", token))?.Id);
-            commands.Clear();
-            listing = await service.OpenAsync(directory.Root, "github.com/org/new", token);
+            listing = await service.OpenAsync(directory.Root, "github.com/org/new", key, token);
         }
 
         Assert.IsFalse(listing.HasCheckout, "The repository is listed from GitHub instead.");
@@ -300,9 +297,56 @@ public sealed class ReviewServiceTests
         var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(
             () => service.UseCheckoutAsync(listing, directory.Root, token));
         Assert.AreEqual(listing.Notice, mismatch.Message);
-        Assert.AreEqual(scenario == "reused" ? 1 : 0,
-            commands.Count(command => command.StartsWith("gh api --hostname github.com repos/org/old", StringComparison.Ordinal)),
-            "Each name is looked up once, and a later lookup's answer is used instead of asking again.");
+        Assert.IsFalse(commands.Any(command => command.Contains("fetch", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow("same repository")]
+    [DataRow("name taken")]
+    [DataRow("rate limited")]
+    public async Task ARemoteWithTheRepositorysNameIsUsedOnlyIfItStillNamesTheRepository(string scenario)
+    {
+        using var directory = new TemporaryDirectory();
+        var commands = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            lock (commands)
+                commands.Add($"{program} {string.Join(' ', args)}");
+            return (program, args, scenario) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"], _) => Task.FromResult(directory.Root + "\n"),
+                ("git", ["remote"], _) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"], _) => Task.FromResult("git@github.com:org/main.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".id,.full_name"], "same repository") =>
+                    Task.FromResult("1\norg/main\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".id,.full_name"], "name taken") =>
+                    Task.FromResult("2\norg/main\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".id,.full_name"], "rate limited") =>
+                    Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
+                ("gh", ["pr" or "issue", "list", ..], _) => Task.FromResult("[]"),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            };
+        });
+        var token = TestContext.CancellationToken;
+
+        // The catalog's name for repository 1 may be out of date, if checking it failed.
+        var listing = await service.OpenAsync(directory.Root, "github.com/org/main", new GitHubRepositoryKey("github.com", 1), token);
+        if (scenario == "same repository")
+        {
+            Assert.IsTrue(listing.HasCheckout);
+            Assert.IsNull(listing.Notice);
+            return;
+        }
+
+        Assert.IsFalse(listing.HasCheckout, "A remote naming the repository by name alone isn't enough.");
+        var folder = Path.GetFileName(directory.Root);
+        Assert.AreEqual(scenario == "name taken"
+            ? $"The origin remote of checkout {folder} names org/main, and GitHub couldn't confirm it's org/main (GitHub gives "
+                + "org/main to another repository now), so nothing is fetched through it. It's checked again on the next refresh."
+            : $"The origin remote of checkout {folder} names org/main, and GitHub couldn't confirm it's org/main (looking it "
+                + "up failed: gh: API rate limit exceeded (HTTP 403)), so nothing is fetched through it. It's checked again on "
+                + "the next refresh.", listing.Notice);
+        await Assert.ThrowsExactlyAsync<RemoteMismatchException>(() => service.UseCheckoutAsync(listing, directory.Root, token));
         Assert.IsFalse(commands.Any(command => command.Contains("fetch", StringComparison.Ordinal)));
     }
 

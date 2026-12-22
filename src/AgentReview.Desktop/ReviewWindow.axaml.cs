@@ -235,6 +235,15 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        // A checkout that wasn't used, or a name that couldn't be checked, is checked again rather than listed as before.
+        if (_activeWorkspace is { } active
+            && (active.Directory is not null && (!_workspace.HasCheckout || _workspace.Notice is not null)
+                || active.Repository is { } record && _failedChecks.Contains(record.Id)))
+        {
+            await RefreshPrimaryAsync(active.Directory, token => OpenPrimaryAsync(active, token), "earlier");
+            return;
+        }
+
         await Task.WhenAll(
             RefreshListAsync(_requestsRefresh, "pull requests",
                 (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
@@ -410,6 +419,12 @@ public sealed partial class ReviewWindow : Window
         var record = listedBy is null ? null : _catalog.FindRepository(listedBy.Id);
         if (record?.Slug is { } current && !string.Equals(current, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             workspace = workspace with { Repository = current, Remote = "" };
+        if (record?.GitHubKey is { } repositoryKey)
+            workspace = workspace with { RepositoryKey = repositoryKey };
+        // The pull request is fetched from GitHub by the record's name, which may belong to another repository by now
+        // if it couldn't be checked.
+        if (record is not null)
+            MarkListedLive(record.Id);
         var stateKey = record is null ? RepositoryKey(request.Repository ?? workspace.Repository) : ConfirmedKey(record);
         await LoadAsync(loading, async token =>
         {

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 
@@ -18,25 +17,14 @@ public sealed class RemoteMismatchException(string message) : CommandException(m
 
 public sealed partial class ReviewService
 {
-    // Names already looked up, so a checkout whose remote has a repository's old name isn't checked on every use.
-    private readonly ConcurrentDictionary<string, Task<GitHubRepositoryIdentity?>> _identities =
-        new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>
     /// The repository GitHub knows by this <c>host/owner/name</c> now, which after a rename is the renamed repository
     /// until another one takes the name, or null if GitHub won't show it.
     /// </summary>
-    public async Task<GitHubRepositoryIdentity?> FindRepositoryAsync(string repository, CancellationToken cancellationToken)
+    public Task<GitHubRepositoryIdentity?> FindRepositoryAsync(string repository, CancellationToken cancellationToken)
     {
         var parts = repository.Split('/');
-        var found = await FindRepositoryAsync(parts[0], $"repos/{parts[1]}/{parts[2]}", cancellationToken).ConfigureAwait(false);
-        // The latest answer replaces an earlier one, so a name another repository has taken stops matching its old
-        // one. A name GitHub won't show isn't remembered, in case it shows it once access is granted.
-        if (found is null)
-            _identities.TryRemove(repository, out _);
-        else
-            _identities[repository] = Task.FromResult<GitHubRepositoryIdentity?>(found);
-        return found;
+        return FindRepositoryAsync(parts[0], $"repos/{parts[1]}/{parts[2]}", cancellationToken);
     }
 
     /// <summary>The repository with GitHub's id, by the name it has now, or null if GitHub won't show it.</summary>
@@ -76,39 +64,33 @@ public sealed partial class ReviewService
                 && !message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary><see cref="FindRepositoryAsync(string, CancellationToken)"/>, asking GitHub once per name.</summary>
-    private async Task<GitHubRepositoryIdentity?> FindRepositoryOnceAsync(string repository, CancellationToken cancellationToken)
-    {
-        var lookup = _identities.GetOrAdd(repository, name => FindRepositoryAsync(name, CancellationToken.None));
-        try
-        {
-            var found = await lookup.WaitAsync(cancellationToken).ConfigureAwait(false);
-            if (found is null)
-                _identities.TryRemove(KeyValuePair.Create(repository, lookup));
-            return found;
-        }
-        catch when (lookup.IsFaulted || lookup.IsCanceled)
-        {
-            _identities.TryRemove(KeyValuePair.Create(repository, lookup));
-            throw;
-        }
-    }
-
     /// <summary>
-    /// Null when the checkout's remote names <paramref name="repository"/>, by its name now or by one from before a
-    /// rename that GitHub still redirects. Otherwise, why the checkout's remote can't be used and how to fix it.
+    /// Null when the checkout's remote names the repository: the one with GitHub's id <paramref name="key"/> when
+    /// that's known, whatever either is called, and otherwise <paramref name="repository"/>, by its name now or by one
+    /// from before a rename that GitHub still redirects. Otherwise, why the checkout's remote can't be used and how to
+    /// fix it.
     /// </summary>
-    private async Task<RemoteProblem?> CheckRemoteAsync(CheckoutRemote remote, string repository, CancellationToken cancellationToken)
+    private async Task<RemoteProblem?> CheckRemoteAsync(CheckoutRemote remote, string repository, GitHubRepositoryKey? key,
+        CancellationToken cancellationToken)
     {
-        if (string.Equals(remote.Repository, repository, StringComparison.OrdinalIgnoreCase))
+        var sameName = string.Equals(remote.Repository, repository, StringComparison.OrdinalIgnoreCase);
+        if (sameName && key is null)
             return null;
 
-        var named = FindRepositoryOnceAsync(remote.Repository, cancellationToken);
-        var expected = FindRepositoryOnceAsync(repository, cancellationToken);
+        // Both are asked afresh each time, since another repository may have taken either name since.
+        var named = FindRepositoryAsync(remote.Repository, cancellationToken);
+        var expected = key is null ? FindRepositoryAsync(repository, cancellationToken)
+            : Task.FromResult<GitHubRepositoryIdentity?>(null);
         Exception? failure = null;
         try
         {
             await Task.WhenAll(named, expected).ConfigureAwait(false);
+            // A name GitHub won't show may still be the repository's, if GitHub won't show the repository either.
+            if (key is { } id && await named.ConfigureAwait(false) is null)
+            {
+                expected = FindRepositoryAsync(id, cancellationToken);
+                await expected.ConfigureAwait(false);
+            }
         }
         // Names that can't be shown to be the same repository are treated as different ones, so nothing is fetched.
         catch (Exception error) when (error is CommandException and not GitHubAuthException or JsonException)
@@ -121,14 +103,15 @@ public sealed partial class ReviewService
 
         var actual = named.IsCompletedSuccessfully ? await named.ConfigureAwait(false) : null;
         var wanted = expected.IsCompletedSuccessfully ? await expected.ConfigureAwait(false) : null;
-        if (actual is not null && actual.Key == wanted?.Key)
+        if (actual is not null && actual.Key == (key ?? wanted?.Key))
             return null;
 
         var folder = Path.GetFileName(Path.TrimEndingDirectorySeparator(remote.Root)) is { Length: > 0 } name ? name : remote.Root;
         var remoteName = ItemReference.ShortRepository(remote.Repository);
         var repositoryName = ItemReference.ShortRepository(repository);
-        // The same repository would show under either name, so one GitHub won't show is another repository.
-        if (failure is null && wanted is not null)
+        // The remote names another repository when GitHub shows that one by its name, or shows this one but not by the
+        // remote's name. When the names are the same, it's the name that's out of date, which the next check updates.
+        if (failure is null && !sameName && (wanted is not null || key is not null && actual is not null))
         {
             return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, which isn't {repositoryName}, so "
                 + $"nothing is fetched through it. To fix it, run git remote set-url {remote.Name} "
@@ -136,8 +119,9 @@ public sealed partial class ReviewService
                 $"{remote.Name} remote names {remoteName}");
         }
 
-        var reason = failure is null ? $"GitHub doesn't show {repositoryName}"
-            : $"looking it up failed: {failure.Message.ReplaceLineEndings(" ").Trim()}";
+        var reason = failure is not null ? $"looking it up failed: {failure.Message.ReplaceLineEndings(" ").Trim()}"
+            : sameName && actual is not null ? $"GitHub gives {remoteName} to another repository now"
+            : $"GitHub doesn't show {(sameName ? remoteName : repositoryName)}";
         return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, and GitHub couldn't confirm it's "
             + $"{repositoryName} ({reason}), so nothing is fetched through it. It's checked again on the next refresh.",
             $"{remote.Name} remote unconfirmed");

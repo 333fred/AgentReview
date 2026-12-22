@@ -49,6 +49,33 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
+    public void NewerHeadsUpdateListingsOfTheirRepositoryButNotOneThatHadItsName()
+    {
+        using var directory = new TemporaryDirectory();
+        using var store = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
+        const string name = "github.com/org/old";
+        var (old, now, newer) = (new string('a', 40), new string('b', 40), new string('c', 40));
+        ReviewWorkspace Listing(string path) => new(path, "origin", name,
+            [new(5, "Fix", "octocat", false) { Repository = name, HeadCommit = old }], []);
+        // Repository 11 was listed as org/old before its rename, repository 12 has that name now, and one listing's
+        // repository couldn't be identified.
+        var renamed = Path.Combine(directory.Root, "renamed");
+        var unidentified = Path.Combine(directory.Root, "unidentified");
+        store.Save(renamed, s_parser, Listing(renamed), DateTimeOffset.UnixEpoch);
+        store.Save(null, s_docs, Listing(Path.GetTempPath()) with { HasCheckout = false }, DateTimeOffset.UnixEpoch);
+        store.Save(unidentified, null, Listing(unidentified), DateTimeOffset.UnixEpoch);
+
+        store.SetLatestHeads(name, new("GitHub.com", 12), [(5, now)]);
+        store.SetLatestHeads(name, null, [(5, newer)]);
+
+        Assert.AreEqual(old, Head(store.Load(renamed, null)), "Another repository's push doesn't change a listing with its name.");
+        Assert.AreEqual(now, Head(store.Load(null, s_docs)));
+        Assert.AreEqual(newer, Head(store.Load(unidentified, null)), "A push seen by name alone only changes unidentified listings.");
+
+        static string? Head(CachedReview? cached) => cached!.Workspace.PullRequests.Single().HeadCommit;
+    }
+
+    [TestMethod]
     public void PinnedDetailsRoundTripByRepositoryAndNumber()
     {
         using var directory = new TemporaryDirectory();

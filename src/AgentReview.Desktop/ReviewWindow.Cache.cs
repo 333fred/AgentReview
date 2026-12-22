@@ -79,7 +79,8 @@ public sealed partial class ReviewWindow
     /// <summary>Caches a checkout's listing by its path, and a repository without one by GitHub's id, once that's known.</summary>
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
-        var repository = checkout is null ? RepositoryKey(workspace.Repository) : null;
+        // A listing under a name that couldn't be checked is kept by its path, but without an id to record heads under.
+        var repository = RepositoryKey(workspace.Repository);
         if (checkout is null && repository is null)
             return;
 
@@ -122,25 +123,30 @@ public sealed partial class ReviewWindow
         string? age = null;
         if (cached is not null)
         {
-            DisplayReview(cached.Workspace);
+            DisplayReview(cached.Workspace with { RepositoryKey = CurrentRecord(target.Repository)?.GitHubKey });
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 
-        async Task<ReviewWorkspace> Open(CancellationToken token)
-        {
-            // The repository is listed under the name GitHub has for it now.
-            await CheckRepositoryNamesAsync(target.Repository);
-            token.ThrowIfCancellationRequested();
-            var slug = (target.Repository is { } repository ? _catalog.FindRepository(repository.Id) ?? repository : null)?.Slug;
-            var listed = await Task.Run(() => directory is not null ? _reviews.OpenAsync(directory, slug, token)
-                : _reviews.OpenRemoteAsync(slug!, token), token);
-            if (target.Repository is { } listedRepository)
-                MarkListedLive(listedRepository.Id);
-            return listed;
-        }
-
-        await RefreshPrimaryAsync(directory, Open, age);
+        await RefreshPrimaryAsync(directory, token => OpenPrimaryAsync(target, token), age);
     }
+
+    /// <summary>Lists the repository a workspace opens under the name GitHub has for it now.</summary>
+    private async Task<ReviewWorkspace> OpenPrimaryAsync(WorkspaceEntry target, CancellationToken token)
+    {
+        await CheckRepositoryNamesAsync(target.Repository);
+        token.ThrowIfCancellationRequested();
+        var directory = target.Directory;
+        var repository = CurrentRecord(target.Repository);
+        var (slug, key) = (repository?.Slug, repository?.GitHubKey);
+        var listed = await Task.Run(() => directory is not null ? _reviews.OpenAsync(directory, slug, key, token)
+            : _reviews.OpenRemoteAsync(slug!, token), token);
+        if (repository is not null)
+            MarkListedLive(repository.Id);
+        return listed with { RepositoryKey = key };
+    }
+
+    private RepositoryRecord? CurrentRecord(RepositoryRecord? repository) =>
+        repository is null ? null : _catalog.FindRepository(repository.Id) ?? repository;
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.

@@ -1611,6 +1611,7 @@ public sealed partial class DocumentSurfaceTests
         var head = '2';
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
                  "state":"OPEN","body":"","commits":[{{string.Join(',', Enumerable.Range('1', head - '0')
@@ -1812,6 +1813,7 @@ public sealed partial class DocumentSurfaceTests
         var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var names = new Dictionary<long, string> { [1] = "org/new", [2] = "org/old" };
         var hold = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remote = "git@github.com:org/old.git";
         var service = new ReviewService((_, program, args, _) =>
         {
             commands.Enqueue($"{program} {string.Join(' ', args)}");
@@ -1819,7 +1821,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
-                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/old.git\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult(remote + "\n"),
                 ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) when scenario == "unconfirmed" =>
                     Task.FromException<string>(new CommandException("HTTP 502: Bad Gateway")),
                 ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
@@ -1914,6 +1916,17 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
             Assert.IsTrue(commands.Any(command => command.StartsWith("gh pr list", StringComparison.Ordinal)
                 && command.Contains("org/new", StringComparison.Ordinal)), "The repository is listed from GitHub under its record's name.");
+
+            if (scenario == "different repository")
+            {
+                // Once the remote is fixed, refreshing uses the checkout again.
+                remote = "git@github.com:org/new.git";
+                window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                    .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => label.Text == "github.com/org/new");
+                Assert.AreEqual("ORIGIN", window.FindControl<TextBlock>("RemoteBadge")!.Text);
+                Assert.DoesNotContain("remote", status.Text!);
+            }
         }
         finally
         {
@@ -1926,18 +1939,35 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task ItemsListedUnderANameThatCouldNotBeCheckedKeepNoReviewState(bool lookupFails) => s_session.Dispatch<bool>(async () =>
+    [DataRow("checked")]
+    [DataRow("lookup fails")]
+    [DataRow("name taken, repository gone")]
+    [DataRow("opened before the listing")]
+    public Task ItemsListedUnderANameThatCouldNotBeCheckedKeepNoReviewState(string scenario) => s_session.Dispatch<bool>(async () =>
     {
-        var pullRequest = new MovingPullRequest { ListedHead = '3', LookupFails = lookupFails };
+        var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeListing = scenario == "opened before the listing";
+        var pullRequest = new MovingPullRequest
+        {
+            ListedHead = '3', LookupFails = scenario is "lookup fails" or "opened before the listing",
+            NameTaken = scenario == "name taken, repository gone", ListGate = beforeListing ? listing.Task : null,
+        };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
-            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
-                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", beforeListing
+                ? [WorkspaceItem.ForRepository(main.Id)]
+                : [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+
+        if (beforeListing)
+        {
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            cache.Save(null, RepositoryKey("github.com/org/main"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main",
+                [new(42, "Iterate", "author", false) { Repository = "github.com/org/main", HeadCommit = new string('3', 40) }], [],
+                HasCheckout: false), DateTimeOffset.UtcNow);
         }
 
         var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
@@ -1946,10 +1976,21 @@ public sealed partial class DocumentSurfaceTests
         {
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
-            await WaitFor(() => requests.Items.OfType<PullRequest>().Any());
-            await window.OpenItemTabAsync(requests.Items.OfType<PullRequest>().Single());
+            if (beforeListing)
+            {
+                // The cached pull request is opened while the repository's listing is still loading.
+                var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+                await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
+                await window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            }
+            else
+            {
+                await WaitFor(() => requests.Items.OfType<PullRequest>().Any());
+                await window.OpenItemTabAsync(requests.Items.OfType<PullRequest>().Single());
+            }
+
             await WaitFor(() => pullRequest.Diffs > 0 && window.FindControl<Border>("IterationBar")!.IsEnabled);
-            if (!lookupFails)
+            if (scenario == "checked")
             {
                 await WaitFor(() => state.Load(RepositoryKey("github.com/org/main"), 42).SeenHead == new string('3', 40));
                 return true;
@@ -1958,11 +1999,15 @@ public sealed partial class DocumentSurfaceTests
             // The name may belong to another repository by now, so what was seen under it isn't kept for this one.
             await Task.Delay(300);
             Assert.IsNull(state.Load(RepositoryKey("github.com/org/main"), 42).SeenHead);
-            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-            Assert.IsNull(cache.Load(null, RepositoryKey("github.com/org/main")));
+            if (!beforeListing)
+            {
+                using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+                Assert.IsNull(cache.Load(null, RepositoryKey("github.com/org/main")));
+            }
         }
         finally
         {
+            listing.TrySetResult();
             window.Close();
         }
 
@@ -2013,6 +2058,71 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RepositoriesRenamedAtOnceAreAllListedUnderTheirNewNames() => s_session.Dispatch<bool>(async () =>
+    {
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var (a, b) = (RepositoryKey("github.com/org/a").Id, RepositoryKey("github.com/org/b").Id);
+        var names = new Dictionary<long, string> { [a] = "org/a2", [b] = "org/b2" };
+        var redirects = new Dictionary<string, long> { ["org/a"] = a, ["org/b"] = b };
+        // Both lookups answer together, so both records are renamed at once.
+        var lookups = 0;
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService(async (_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            switch (program, args)
+            {
+                case ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]):
+                    if (Interlocked.Increment(ref lookups) == 2)
+                        answer.TrySetResult();
+                    await answer.Task;
+                    return await FindRepository(path, names, redirects);
+                case ("gh", ["pr" or "issue", "list", ..]):
+                    return "[]";
+                default:
+                    throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+            }
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, first) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "a")));
+        (seed, var second) = seed.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "b")));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both",
+                [WorkspaceItem.ForRepository(first.Id), WorkspaceItem.ForRepository(second.Id)])));
+        }
+
+        // A cached listing shows first, so the other repository starts listing while the first one's name is checked.
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(null, RepositoryKey("github.com/org/a"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/a", [], [],
+                HasCheckout: false), DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => Listed("org/a2") && Listed("org/b2"));
+            Assert.IsFalse(Listed("org/a") || Listed("org/b"), "Neither repository is listed under its old name.");
+            using var store = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEquivalent(new[] { "github.com/org/a2", "github.com/org/b2" },
+                store.Load().Repositories.Select(repository => repository.Slug).ToArray());
+        }
+        finally
+        {
+            answer.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+
+        bool Listed(string name) => commands.Any(command =>
+            command.StartsWith($"gh pr list --repo github.com/{name} ", StringComparison.Ordinal));
+    }, TestContext.CancellationToken);
     /// <summary>A pull request whose head can move, for tests of how iterations survive refreshes.</summary>
     private sealed class MovingPullRequest
     {
@@ -2047,6 +2157,15 @@ public sealed partial class DocumentSurfaceTests
 
         /// <summary>When set, looking the repository up waits for it.</summary>
         public Task? LookupGate { get; init; }
+
+        /// <summary>
+        /// Whether another repository has taken org/main and the one cataloged under it is gone, so GitHub shows neither
+        /// by the cataloged id.
+        /// </summary>
+        public bool NameTaken { get; init; }
+
+        /// <summary>When set, listing the repository's pull requests waits for it.</summary>
+        public Task? ListGate { get; init; }
 
         public System.Collections.Concurrent.ConcurrentQueue<string> Commands { get; } = new();
 
@@ -2151,6 +2270,8 @@ public sealed partial class DocumentSurfaceTests
                     return "viewer\n";
                 case ("gh", ["api", "--hostname", "github.com", _, "--jq", ".id,.full_name"]) when LookupFails:
                     throw new CommandException("HTTP 502: Bad Gateway");
+                case ("gh", ["api", "--hostname", "github.com", var taken, "--jq", ".id,.full_name"]) when NameTaken:
+                    return taken == "repos/org/main" ? "99\norg/main\n" : throw new CommandException("gh: Not Found (HTTP 404)");
                 case ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]):
                     if (LookupGate is { } lookupGate)
                         await lookupGate;
@@ -2158,6 +2279,8 @@ public sealed partial class DocumentSurfaceTests
                     return await FindRepository(path, new Dictionary<long, string> { [id] = Name },
                         new Dictionary<string, long> { ["org/main"] = id });
                 case ("gh", ["pr", "list", ..]) when ListedHead is { } listed:
+                    if (ListGate is { } listGate)
+                        await listGate;
                     return $$"""[{"number":42,"title":"Iterate","author":{"login":"author"},"headRefOid":"{{Sha(listed)}}"}]""";
                 case ("gh", ["issue", "list", ..]) when HasIssue:
                     return """[{"number":7,"title":"Rendering bug","author":{"login":"tester"}}]""";
@@ -2508,7 +2631,7 @@ public sealed partial class DocumentSurfaceTests
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
         var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
-            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) when scenario != "offline" => Cataloged(lookup),
+            ("gh", ["api", "--hostname", "github.com", var lookup, "--jq", ".id,.full_name"]) => Cataloged(lookup),
             ("gh", ["pr", "list", ..]) when scenario == "stale list" => Hold(refreshWaiting, list, token),
             ("gh", ["pr", "list", ..]) when scenario != "offline" => Task.FromResult(refreshedList),
             ("gh", ["issue", "list", ..]) when scenario == "stale list" => Task.FromResult("[]"),

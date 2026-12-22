@@ -70,8 +70,9 @@ public sealed partial class ReviewWindow
                 return;
             }
 
-            // A repository GitHub won't show by its id keeps the name it had.
-            if (identity is null || await ApplyRepositoryIdentityAsync(record, identity))
+            // A repository GitHub won't show by its id may have lost its name to another one, so its name stays
+            // unconfirmed and is checked again next time.
+            if (identity is not null && await ApplyRepositoryIdentityAsync(record, identity))
             {
                 _checkedRepositories.Add(id);
                 _failedChecks.Remove(id);
@@ -119,7 +120,7 @@ public sealed partial class ReviewWindow
             var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
             SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
             _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
-        }, quiet: true);
+        }, quiet: true, wait: true);
         return applied;
     }
 
