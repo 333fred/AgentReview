@@ -40,6 +40,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR when an unchanged file finishes after fetch fails")]
     [DataRow("check out unopened PR while its listing refreshes")]
     [DataRow("check out PR while its load fails")]
+    [DataRow("check out PR while its load fails after a key press")]
+    [DataRow("check out open PR when its reload on the worktree fails")]
     [DataRow("resume PR after its expansion was interrupted")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
@@ -60,7 +62,9 @@ public sealed partial class DocumentSurfaceTests
         var refreshDiff = scenario.Contains("during refresh", StringComparison.Ordinal);
         var loadingUnchangedFile = scenario.Contains("unchanged file", StringComparison.Ordinal);
         var refreshBehindPicker = scenario == "check out unopened PR while its listing refreshes";
-        var failingLoad = scenario == "check out PR while its load fails";
+        var failingLoad = scenario.StartsWith("check out PR while its load fails", StringComparison.Ordinal);
+        var pressAfterFailure = scenario.EndsWith("after a key press", StringComparison.Ordinal);
+        var reloadFails = scenario == "check out open PR when its reload on the worktree fails";
         var resumedDiff = scenario == "resume PR after its expansion was interrupted";
         var gitHubPatch = fetchFails || resumedDiff;
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
@@ -159,6 +163,9 @@ public sealed partial class DocumentSurfaceTests
                 Task.FromResult("""{"closingIssuesReferences":[]}"""),
             ("gh", ["pr", "view", "42", .., "--json", "headRefOid"]) =>
                 Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+            ("gh", ["pr", "view", "42", .., "--json", var fields])
+                when reloadFails && directory == created && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromException<string>(new CommandException("GitHub is unavailable.")),
             ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 CountReviewLoad($$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix rendering"}"""),
@@ -185,7 +192,7 @@ public sealed partial class DocumentSurfaceTests
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
-            if (refreshBehindPicker || failingLoad || resumedDiff)
+            if (refreshBehindPicker || failingLoad || resumedDiff || reloadFails)
             {
                 const string takenReason = "The worktree destination already exists";
                 await WaitFor(() => tabs.Items.OfType<PullRequest>().Any());
@@ -193,6 +200,18 @@ public sealed partial class DocumentSurfaceTests
                 var target = window.DescribeItem(row)!;
                 MenuItem CheckOut() => window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
                     .Single(entry => Equals(entry.Header, "Check out"));
+                if (reloadFails)
+                {
+                    KeyInput.Send(tabs, "<CR>");
+                    await WaitFor(() => status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
+                    CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    await WaitFor(() => status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true);
+                    StringAssert.Contains(status.Text, "GitHub is unavailable.",
+                        "The open item's failure to reload on the worktree stays beside the checkout's outcome.");
+                    using var saved = new WorkspaceCatalogStore(path);
+                    Assert.AreEqual(created, saved.Load().Workspaces.Single().Items.Single(entry => entry.Kind == item.Kind).Checkout);
+                    return true;
+                }
                 if (resumedDiff)
                 {
                     var rail = window.FindControl<ListBox>("WorkspaceRail")!;
@@ -252,6 +271,17 @@ public sealed partial class DocumentSurfaceTests
                 CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                 Volatile.Write(ref holdReviews, null);
+                if (pressAfterFailure)
+                {
+                    // Any press ends the hold, even one that writes no status of its own.
+                    KeyInput.Send(tabs, "j");
+                    hold.SetException(new CommandException("GitHub is unavailable."));
+                    await WaitFor(() => status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
+                    Assert.IsFalse(status.Text!.Contains("Couldn't check out item", StringComparison.Ordinal),
+                        $"A press since the checkout's outcome ends its hold: {status.Text}");
+                    return true;
+                }
+
                 hold.SetException(new CommandException("GitHub is unavailable."));
                 await WaitFor(() => status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
                 StringAssert.StartsWith(status.Text, $"Couldn't check out item: {takenReason}",

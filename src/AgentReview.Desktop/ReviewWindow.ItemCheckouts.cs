@@ -81,9 +81,12 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// A checkout's outcome. Status from work that started before the checkout shows after it rather than replacing
-    /// it; status from anything the user started since replaces it.
+    /// it until the user presses anything; status from anything the user started since the checkout replaces it.
     /// </summary>
-    private (string Message, int Input, Guid Workspace)? _heldStatus;
+    private (string Message, int Input, int Shown, Guid Workspace)? _heldStatus;
+
+    /// <summary>Counts writes to the status bar, so a checkout can tell whether anything reported while it ran.</summary>
+    private int _statusWrites;
 
     private bool _showingHeldStatus;
 
@@ -102,10 +105,11 @@ public sealed partial class ReviewWindow
             if (args.Property != TextBlock.TextProperty || _showingHeldStatus)
                 return;
             var generation = s_inputGeneration.Value;
+            _statusWrites++;
             _statusInput = Math.Max(_statusInput, generation);
             if (_heldStatus is not { } held)
                 return;
-            if (generation > held.Input || _activeWorkspace?.Id != held.Workspace)
+            if (generation > held.Input || s_userInput > held.Shown || _activeWorkspace?.Id != held.Workspace)
             {
                 _heldStatus = null;
                 return;
@@ -129,13 +133,16 @@ public sealed partial class ReviewWindow
             return;
 
         var input = s_userInput;
+        var writes = _statusWrites;
         void Report(string message)
         {
             // Status from something the user started since is newer; status from older work isn't.
             if (_statusInput > input || _activeWorkspace?.Id != workspaceId)
                 return;
-            Status.Text = FrontPaneShowsItsOwnStatus() && Status.Text is { Length: > 0 } shown ? $"{message} · {shown}" : message;
-            _heldStatus = (message, input, workspaceId);
+            // What reported while the checkout ran, such as the open item failing to reload, stays after its outcome.
+            var keep = (FrontPaneShowsItsOwnStatus() || _statusWrites != writes) && Status.Text is { Length: > 0 };
+            Status.Text = keep ? $"{message} · {Status.Text}" : message;
+            _heldStatus = (message, input, s_userInput, workspaceId);
         }
 
         using var lifetime = new CancellationTokenSource();
