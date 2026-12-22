@@ -229,23 +229,25 @@ public sealed partial class ReviewWindow
         DisplayItemTabs();
     }
 
-    /// <summary>Records the shown pull request's head as visited once it's the current item.</summary>
+    private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
+
+    /// <summary>Records the current pull request's head as visited once its review is visible.</summary>
     private void RecordCurrentVisit()
     {
-        if (DocumentShown && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
+        if (ReviewVisible && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
             RecordMovedHead(document, workspace.Repository);
     }
 
     /// <summary>
-    /// Records the head a shown pull request moved to as seen, since the reviewer is now shown it. Behind another item
-    /// it only observes the head, and the visit waits until the pull request is current again.
+    /// Records the head a visible pull request moved to as seen. When hidden, it only observes the head; the visit
+    /// waits until the review is visible again.
     /// </summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
         if (document.VisitedHead == head)
             return;
-        if (!DocumentShown || _shownReview != document)
+        if (!ReviewVisible || _shownReview != document)
         {
             ObserveDocumentHead(document, repository);
             return;

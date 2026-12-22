@@ -412,8 +412,7 @@ public sealed partial class ReviewWindow : Window
         }, document =>
         {
             DisplayPullRequest(document);
-            // A pull request loaded behind another item isn't visited until it's shown.
-            if (DocumentShown)
+            if (ReviewVisible)
                 RecordVisitHead(document, document.Workspace!.Repository);
             else
                 ObserveDocumentHead(document, document.Workspace!.Repository);

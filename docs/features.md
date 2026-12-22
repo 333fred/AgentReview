@@ -8,7 +8,7 @@ Use **+** above Settings in the workspace rail to create a workspace. **Add item
 
 **Hide finished items** shows how many merged or closed pins are hidden without unpinning them. The filter is saved separately for each workspace.
 
-PRs marked **New pushes** have a different head than when you last opened them. Opening the PR clears the mark, and cached listings can show it before GitHub refreshes.
+PRs marked **New pushes** have a different head than when you last viewed them. The mark clears when the review is shown, not while it refreshes behind Settings or another pane. Cached listings can show the mark before GitHub refreshes.
 
 Use **Item checkout** in the item's actions (or `,C` on the item in the sidebar or its repository in Settings) to choose a registered checkout. Items can share a checkout. Without an assignment, repository and issue items use the primary checkout, and PR reviews can discover local Git worktrees. A newly added PR starts with its last reviewed checkout if it's registered. If an assigned checkout is forgotten, the item falls back to the primary and the status bar explains why.
 

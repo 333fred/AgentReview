@@ -2674,6 +2674,98 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("settings reload")]
+    [DataRow("settings reopen")]
+    [DataRow("maximized items")]
+    public Task HiddenReviewDoesNotVisitNewPush(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Path.Combine(Path.GetTempPath(), "hidden-review");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var diff = window.FindControl<Grid>("DiffPane")!;
+            var iterationBar = window.FindControl<Border>("IterationBar")!;
+            var workspace = new ReviewWorkspace(checkout, "origin", repository, [], []);
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any());
+            await window.OpenPullRequestAsync(workspace, Listed());
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            var previousHead = new string('3', 40);
+            var nextHead = new string('4', 40);
+            await WaitFor(() => state.Load(repository, 42).SeenHead == previousHead && pullRequest.ThreadLoads > 0);
+
+            pullRequest.Head = '4';
+            pullRequest.DetailsGate = gate;
+            var diffs = pullRequest.Diffs;
+            Task? reopen = null;
+            if (scenario == "settings reopen")
+            {
+                reopen = window.OpenPullRequestAsync(workspace, Listed());
+            }
+            else
+            {
+                var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+                (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Refresh";
+                Click(await FindButton(overview, "Comment"));
+            }
+            await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
+
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var itemsGroup = dock.Layout.GroupOf(ReviewWindow.Panes.Items)!.Id;
+            var settingsPage = window.FindControl<Grid>("SettingsPage")!;
+            if (scenario == "maximized items")
+            {
+                dock.ToggleMaximized(itemsGroup);
+                Assert.IsFalse(dock.IsShown(ReviewWindow.Panes.Document));
+            }
+            else
+            {
+                var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+                settings.IsChecked = true;
+                Click(settings);
+                Assert.IsTrue(settingsPage.IsVisible);
+                Assert.IsFalse(diff.IsEffectivelyVisible);
+            }
+
+            gate.SetResult();
+            if (reopen is not null)
+                await reopen;
+            await WaitFor(() => Listed().HeadCommit == nextHead && pullRequest.Diffs > diffs && iterationBar.IsEnabled);
+            Assert.IsTrue(Listed().HasNewPushes, "The new head is still unseen while the review is hidden.");
+            Assert.AreEqual(previousHead, state.Load(repository, 42).SeenHead);
+
+            if (scenario == "maximized items")
+                dock.ToggleMaximized(itemsGroup);
+            else
+                Click(await FindButton(settingsPage, "Done"));
+            await WaitFor(() => diff.IsEffectivelyVisible && dock.IsShown(ReviewWindow.Panes.Document)
+                && !Listed().HasNewPushes && state.Load(repository, 42).SeenHead == nextHead);
+            return true;
+
+            PullRequest Listed() => requests.Items.OfType<PullRequest>().Single();
+        }
+        finally
+        {
+            gate.TrySetResult();
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RefreshingFilesKeepsANewerSeenHead() => s_session.Dispatch(async Task<bool> () =>
     {
         var checkout = Directory.CreateTempSubdirectory("seen-refresh-");
