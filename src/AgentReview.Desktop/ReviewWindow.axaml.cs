@@ -108,7 +108,7 @@ public sealed partial class ReviewWindow : Window
             WorkspaceTitle.Text = target.Name;
             if (target.Directory is null)
             {
-                RepositoryLabel.Text = target.Detail;
+                SetRepositoryLabel(target.Detail);
             }
 
             // The workspace's other repositories may have changed.
@@ -168,7 +168,7 @@ public sealed partial class ReviewWindow : Window
         }
 
         WorkspaceTitle.Text = target.Name;
-        RepositoryLabel.Text = target.Detail;
+        SetRepositoryLabel(target.Detail);
         if (target.Directory is not { } directory)
         {
             if (target.Repository?.Slug is null)
@@ -358,14 +358,21 @@ public sealed partial class ReviewWindow : Window
         DiffHint.IsVisible = true;
     }
 
+    /// <summary>Shows the subtitle, whose tooltip also has the whole notice it may only summarize.</summary>
+    private void SetRepositoryLabel(string? text, string? notice = null)
+    {
+        RepositoryLabel.Text = text;
+        ToolTip.SetTip(RepositoryLabel, notice is null ? text : $"{text}{Environment.NewLine}{notice}");
+    }
+
     private void DisplayReview(ReviewWorkspace workspace)
     {
         _workspace = workspace;
         DisplayItemTabs();
-        RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
+        SetRepositoryLabel(OtherRepositories() is { Length: > 0 } others
             ? $"{workspace.Repository} and {others.Length} more"
             : workspace.HasCheckout ? workspace.Repository
-            : $"{workspace.Repository} · {workspace.NoticeSummary ?? "no local checkout"}";
+            : $"{workspace.Repository} · {workspace.NoticeSummary ?? "no local checkout"}", workspace.Notice);
         RemoteBadge.Text = workspace.HasCheckout ? workspace.Remote.ToUpperInvariant() : "GITHUB";
         if (!ShowingDocumentStatus)
             UpdateReviewStatus();

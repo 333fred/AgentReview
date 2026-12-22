@@ -446,8 +446,7 @@
                   <StackPanel Spacing="2">
                     <TextBlock x:Name="WorkspaceTitle" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Base06}"
                                TextTrimming="CharacterEllipsis" />
-                    <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis"
-                               ToolTip.Tip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                    <TextBlock x:Name="RepositoryLabel" Classes="muted" FontSize="11.5" TextTrimming="CharacterEllipsis" />
                   </StackPanel>
                   <Button x:Name="AddWorkspaceItemsButton" Grid.Column="1" Content="Add items…" Click="AddWorkspaceItems" />
                   <Button Grid.Column="2" Classes="ghost" Click="RefreshWorkspaceItems" ToolTip.Tip="Refresh workspace items"

@@ -1905,12 +1905,16 @@ public sealed partial class DocumentSurfaceTests
                     + "confirm it's org/new (looking it up failed: HTTP 502: Bad Gateway), so nothing is fetched through it.");
                 Assert.DoesNotContain("set-url", status.Text!, "A remote that may only have an old name isn't changed.");
                 Assert.AreEqual("github.com/org/new · origin remote unconfirmed", label.Text);
+                StringAssert.Contains(ToolTip.GetTip(label) as string, "looking it up failed: HTTP 502: Bad Gateway",
+                    "The tooltip has the reason the subtitle only summarizes.");
             }
             else
             {
                 StringAssert.StartsWith(status.Text, $"The origin remote of checkout {folder} names org/old, which "
                     + "isn't org/new, so nothing is fetched through it. To fix it, run git remote set-url origin git@github.com:org/new.git");
                 Assert.AreEqual("github.com/org/new · origin remote names org/old", label.Text);
+                StringAssert.Contains(ToolTip.GetTip(label) as string, "git remote set-url origin git@github.com:org/new.git",
+                    "The tooltip has the fix the subtitle only summarizes.");
             }
 
             Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
