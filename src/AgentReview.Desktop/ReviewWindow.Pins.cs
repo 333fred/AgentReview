@@ -100,7 +100,7 @@ public sealed partial class ReviewWindow
         }
 
         if (reopened is not null)
-            CachePinnedDetails(workspace.Repository, reopened);
+            CachePinnedDetails(_catalog.FindRepository(repository), reopened);
 
         return items;
     }
@@ -112,19 +112,8 @@ public sealed partial class ReviewWindow
         List<int> numbers, Func<int, T> failed, Func<ReviewWorkspace, int, CancellationToken, Task<T>> load)
         where T : class
     {
-        var fetches = numbers.Select(number => Task.Run(async () =>
-        {
-            try
-            {
-                return (number, Item: await load(workspace, number, CancellationToken.None), Fetched: true);
-            }
-            catch (Exception error) when (error is CommandException or IOException or System.Text.Json.JsonException)
-            {
-                return (number, Item: failed(number), Fetched: false);
-            }
-        })).ToArray();
-
-        var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
+        var record = _catalog.FindRepository(repository);
+        var cached = await ReadPinnedCacheAsync(record, workspace.Repository, kind, numbers);
         foreach (var (number, item) in cached)
         {
             var key = (repository, kind, number);
@@ -136,6 +125,27 @@ public sealed partial class ReviewWindow
         {
             ShowPinned(repository);
         }
+
+        // The listing the request came from may have a name another repository has taken since, so the items are
+        // fetched under the name the record has once that's checked.
+        await CheckRepositoryNamesAsync(record);
+        if (_catalog.FindRepository(repository) is { Slug: { } checkedName }
+            && !string.Equals(checkedName, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+            workspace = workspace with { Repository = checkedName };
+        if (!numbers.Any(IsCurrent))
+            return;
+
+        var fetches = numbers.Select(number => Task.Run(async () =>
+        {
+            try
+            {
+                return (number, Item: await load(workspace, number, CancellationToken.None), Fetched: true);
+            }
+            catch (Exception error) when (error is CommandException or IOException or System.Text.Json.JsonException)
+            {
+                return (number, Item: failed(number), Fetched: false);
+            }
+        })).ToArray();
 
         var fetchedItems = (await Task.WhenAll(fetches)).Where(result => IsCurrent(result.number)).ToArray();
         var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
@@ -163,7 +173,7 @@ public sealed partial class ReviewWindow
         if (saved.Count > 0)
         {
             MarkListedLive(repository);
-            CachePinnedDetails(workspace.Repository, saved);
+            CachePinnedDetails(_catalog.FindRepository(repository), saved);
         }
 
         ShowPinned(repository);
@@ -171,9 +181,9 @@ public sealed partial class ReviewWindow
         bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)) == numbers;
     }
 
-    private void CachePinnedDetails(string repository, List<object> items)
+    private void CachePinnedDetails(RepositoryRecord? repository, List<object> items)
     {
-        if (RepositoryKey(repository) is { } key)
+        if (ConfirmedKey(repository) is { } key)
             QueueBackgroundWrite(() => _metadataCache.SaveDetails(key, items.OfType<PullRequest>(), items.OfType<Issue>()),
                 "Couldn't update the metadata cache");
     }

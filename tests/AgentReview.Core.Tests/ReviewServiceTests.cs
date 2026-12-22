@@ -351,6 +351,39 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow("worktree")]
+    [DataRow("update")]
+    public async Task ARemoteRepointedSinceItWasCheckedIsNotFetchedThrough(string scenario)
+    {
+        var commands = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            lock (commands)
+                commands.Add($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                // The remote was pointed at another repository after the listing checked it.
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/other.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/other", "--jq", ".id,.full_name"]) => Task.FromResult("2\norg/other\n"),
+                ("gh", ["api", "--hostname", "github.com", "repositories/1", "--jq", ".id,.full_name"]) => Task.FromResult("1\norg/main\n"),
+                ("git", ["cat-file", ..]) => Task.FromException<string>(new CommandException("missing")),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            };
+        });
+        var token = TestContext.CancellationToken;
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], [])
+            { RepositoryKey = new("github.com", 1) };
+
+        var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(() => scenario == "worktree"
+            ? service.CreateWorktreeAsync(workspace, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")), 42, true, token)
+            : service.UpdatePullRequestCheckoutAsync(workspace, 42,
+                new PullRequestDetails(new string('a', 40), new string('b', 40), "main", "topic", "OPEN", "", null, null, null, null, null, null),
+                new PullRequestCheckout("checkout", new string('c', 40), "topic", CheckoutState.Behind), token));
+        StringAssert.Contains(mismatch.Message, "names org/other, which isn't org/main");
+        Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
         string Sha(char c) => new(c, 40);
@@ -814,6 +847,8 @@ public sealed class ReviewServiceTests
 
             var service = new ReviewService((directory, program, args, cancellationToken) => program == "gh"
                 ? Task.FromResult(args is ["pr", "view", .., "headRefOid"] ? $$"""{"headRefOid":"{{head}}"}""" : "@@ -0,0 +1 @@\n+remote\n")
+                // The clone fetches from a local origin, which stands in for the GitHub repository its remote names.
+                : args is ["remote", "get-url", "origin"] ? Task.FromResult("git@github.com:org/main.git\n")
                 : CommandRunner.RunAsync(directory, program, args, cancellationToken));
             var workspace = new ReviewWorkspace(local, "origin", "github.com/org/main", [], []);
             var details = new PullRequestDetails(baseTip, head, "main", "feature", "OPEN", "", null, null, null, null, null, null);

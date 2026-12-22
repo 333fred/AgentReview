@@ -221,7 +221,12 @@ public sealed partial class ReviewWindow : Window
     private async void RefreshWorkspaceItems(object? sender, RoutedEventArgs args)
     {
         if (_activeWorkspace is not null)
+        {
+            // A repository may have been renamed, and its name taken by another, since its name was last checked.
+            foreach (var record in OtherRepositories().Prepend(_activeWorkspace.Repository).OfType<RepositoryRecord>())
+                ForgetRepositoryCheck(record.Id);
             await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
+        }
     }
 
     private async Task RefreshRepositoryItemsAsync()
@@ -234,6 +239,11 @@ public sealed partial class ReviewWindow : Window
                 await LoadPrimaryAsync(shown);
             return;
         }
+
+        // Lists under the name the repository has now, which a rename found by the check moves the listing to.
+        await CheckRepositoryNamesAsync(_activeWorkspace?.Repository);
+        if (_workspace is null)
+            return;
 
         // A checkout that wasn't used, or a name that couldn't be checked, is checked again rather than listed as before.
         if (_activeWorkspace is { } active

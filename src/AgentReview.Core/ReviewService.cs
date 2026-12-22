@@ -221,6 +221,21 @@ public sealed partial class ReviewService(RunCommand run)
         return workspace with { Directory = remote.Root, Remote = remote.Name, HasCheckout = true };
     }
 
+    /// <summary>
+    /// Checks again, just before fetching through the workspace's remote, that it still names the workspace's
+    /// repository, since it may have been pointed elsewhere, or its name taken by another repository, since it was
+    /// listed.
+    /// </summary>
+    /// <exception cref="RemoteMismatchException">The remote names a different repository, or one GitHub can't confirm.</exception>
+    private async Task CheckFetchRemoteAsync(ReviewWorkspace workspace, CancellationToken token)
+    {
+        var url = (await run(workspace.Directory, "git", ["remote", "get-url", workspace.Remote], token)
+            .ConfigureAwait(false)).TrimEnd('\r', '\n');
+        var remote = new CheckoutRemote(workspace.Directory, workspace.Remote, url, GitHubRepository.ParseRemote(workspace.Remote, url));
+        if (await CheckRemoteAsync(remote, workspace.Repository, workspace.RepositoryKey, token).ConfigureAwait(false) is { } problem)
+            throw new RemoteMismatchException(problem.Message);
+    }
+
     private async Task<CheckoutRemote> ResolveRemoteAsync(string directory, CancellationToken cancellationToken)
     {
         var root = await FindCheckoutAsync(directory, cancellationToken).ConfigureAwait(false);
@@ -393,6 +408,8 @@ public sealed partial class ReviewService(RunCommand run)
         {
             if (workspace.Remote.Length == 0)
                 workspace = await UseCheckoutAsync(workspace, workspace.Directory, cancellationToken).ConfigureAwait(false);
+            else
+                await CheckFetchRemoteAsync(workspace, cancellationToken).ConfigureAwait(false);
             var reference = $"refs/agent-review/pull/{item}";
             await run(workspace.Directory, "git",
                 ["fetch", "--", workspace.Remote, $"+refs/pull/{item}/head:{reference}"], cancellationToken).ConfigureAwait(false);

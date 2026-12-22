@@ -120,8 +120,64 @@ public sealed partial class ReviewWindow
             var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
             SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
             _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
+            if (record.Slug is { } old && !string.Equals(old, identity.Repository, StringComparison.OrdinalIgnoreCase))
+                RebindRenamed(updated, old);
         }, quiet: true, wait: true);
         return applied;
+    }
+
+    /// <summary>
+    /// Moves what's loaded for a renamed repository to its new name, so nothing is found, or fetched for it, by a name
+    /// another repository may take.
+    /// </summary>
+    private void RebindRenamed(RepositoryRecord record, string old)
+    {
+        var name = record.Slug!;
+        foreach (var (id, review) in _otherReviews.ToArray())
+        {
+            if (id == record.Id)
+                _otherReviews[id] = Renamed(review);
+        }
+
+        foreach (var (pin, details) in _pinnedDetails.ToArray())
+        {
+            if (pin.Repository == record.Id)
+                _pinnedDetails[pin] = (WithRepository(details.Item), details.NeedsRefresh);
+        }
+
+        // An open document is the record's if it was opened under its id, or under its old name while no other record
+        // has that name.
+        var onlyOwner = !_catalog.Repositories.Any(other => other.Id != record.Id
+            && string.Equals(other.Slug, old, StringComparison.OrdinalIgnoreCase));
+        bool Owns(string? repository, GitHubRepositoryKey? key) => key is { } id ? id == record.GitHubKey
+            : onlyOwner && string.Equals(repository, old, StringComparison.OrdinalIgnoreCase);
+        if (_shownReview is { Workspace: { } document } shownReview && Owns(document.Repository, shownReview.StateKey))
+            shownReview.Workspace = Renamed(document);
+        if (_shownIssue is { } issue && Owns(issue.Repository, null))
+        {
+            // Its comment and reaction actions are bound to the name it loaded under, so it loads again.
+            _shownIssue = issue with { Repository = name };
+            _ = ShowIssueAsync(_shownIssue, refresh: true, activate: false);
+        }
+
+        if (_workspace is { } primary && _activeWorkspace?.Repository?.Id == record.Id)
+            DisplayReview(Renamed(primary));
+        else
+            DisplayItemTabs();
+
+        ReviewWorkspace Renamed(ReviewWorkspace review) => review with
+        {
+            Repository = name, RepositoryKey = record.GitHubKey,
+            PullRequests = [.. review.PullRequests.Select(request => request with { Repository = name })],
+            Issues = [.. review.Issues.Select(issue => issue with { Repository = name })],
+        };
+
+        object WithRepository(object item) => item switch
+        {
+            PullRequest request => request with { Repository = name },
+            Issue issue => issue with { Repository = name },
+            _ => item,
+        };
     }
 
     /// <summary>

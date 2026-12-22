@@ -57,6 +57,26 @@ public sealed partial class ReviewWindow
             if (activate)
                 SelectItemTab(issue);
             InvalidateCheckoutSearch();
+
+            // A listing shown before its repository's name was checked may have a name another repository has taken
+            // since, so the issue is loaded under the name its record has once that's checked.
+            var navigation = _navigation;
+            var record = RepositoryIdFor(repository) is { } id ? _catalog.FindRepository(id) : null;
+            if (record is not null)
+            {
+                await CheckRepositoryNamesAsync(record);
+                if (_navigation != navigation || !ReferenceEquals(_shownIssue, issue))
+                    return;
+                if (_catalog.FindRepository(record.Id) is { Slug: { } current } checkedRecord)
+                {
+                    MarkListedLive(checkedRecord.Id);
+                    if (!string.Equals(current, repository, StringComparison.OrdinalIgnoreCase))
+                    {
+                        repository = current;
+                        _shownIssue = issue = issue with { Repository = current };
+                    }
+                }
+            }
         }
 
         List<MarkdownCodeFence> fences = [];

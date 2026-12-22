@@ -53,10 +53,11 @@ public sealed partial class ReviewWindow
 
     private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
 
-    private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
-        IReadOnlyList<int> numbers)
+    /// <summary>The record's cached details, which were saved under its id, returned under the name it's listed by.</summary>
+    private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(RepositoryRecord? record, string repository,
+        WorkspaceItemKind kind, IReadOnlyList<int> numbers)
     {
-        if (RepositoryKey(repository) is not { } key)
+        if (record?.GitHubKey is not { } key)
             return [];
 
         try

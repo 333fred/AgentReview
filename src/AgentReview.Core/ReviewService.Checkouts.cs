@@ -178,6 +178,7 @@ public sealed partial class ReviewService
         if (!await HasCommitAsync(worktree, details.Base, token).ConfigureAwait(false) && details.BaseBranch is { Length: > 0 } branch)
         {
             // The base branch usually moved on since the last fetch; GitHub reports its current tip.
+            await CheckFetchRemoteAsync(workspace, token).ConfigureAwait(false);
             await run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
                 $"+refs/heads/{branch}:refs/agent-review/base/{branch}"], token).ConfigureAwait(false);
         }
@@ -187,9 +188,13 @@ public sealed partial class ReviewService
         return IsObjectId(mergeBase) ? mergeBase : throw new CommandException("Git did not return a valid merge base.");
     }
 
-    private Task FetchPullRequestAsync(ReviewWorkspace workspace, int number, CancellationToken token) =>
-        run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
-            $"+refs/pull/{number.ToString(CultureInfo.InvariantCulture)}/head:{PullRequestReference(number)}"], token);
+    private async Task FetchPullRequestAsync(ReviewWorkspace workspace, int number, CancellationToken token)
+    {
+        await CheckFetchRemoteAsync(workspace, token).ConfigureAwait(false);
+        await run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
+            $"+refs/pull/{number.ToString(CultureInfo.InvariantCulture)}/head:{PullRequestReference(number)}"], token)
+            .ConfigureAwait(false);
+    }
 
     internal static string PullRequestReference(int number) =>
         $"refs/agent-review/pull/{number.ToString(CultureInfo.InvariantCulture)}";

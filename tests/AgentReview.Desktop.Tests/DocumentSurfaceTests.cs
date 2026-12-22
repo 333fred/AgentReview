@@ -2123,6 +2123,109 @@ public sealed partial class DocumentSurfaceTests
         bool Listed(string name) => commands.Any(command =>
             command.StartsWith($"gh pr list --repo github.com/{name} ", StringComparison.Ordinal));
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("issue")]
+    [DataRow("pinned pull request")]
+    public Task ItemsFromAListingRenamedSinceLoadUnderTheCurrentName(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pinned = scenario == "pinned pull request";
+        var pullRequest = new MovingPullRequest { HasIssue = !pinned, Name = "org/renamed", LookupGate = lookup.Task };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", pinned
+                ? [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]
+                : [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        // Listed before the repository was renamed to org/renamed, whose old name may belong to another one by now.
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(null, RepositoryKey("github.com/org/main"), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/main", [],
+                pinned ? [] : [new(7, "Rendering bug", "tester", []) { Repository = "github.com/org/main" }], HasCheckout: false),
+                DateTimeOffset.UtcNow);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
+            Task opening = Task.CompletedTask;
+            if (!pinned)
+                opening = window.OpenIssueAsync(new Issue(7, "Rendering bug", "tester", []) { Repository = "github.com/org/main" });
+            await Task.Delay(100);
+            lookup.SetResult();
+            await opening;
+            var view = pinned ? "gh pr view 42 --repo github.com/" : "gh issue view 7 --repo github.com/";
+            await WaitFor(() => pullRequest.Commands.Any(command => command.StartsWith(view + "org/renamed", StringComparison.Ordinal)));
+            Assert.IsFalse(pullRequest.Commands.Any(command => command.StartsWith(view + "org/main", StringComparison.Ordinal)),
+                "Nothing is loaded under the name before it's checked.");
+        }
+        finally
+        {
+            lookup.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RefreshingListsARepositoryRenamedSinceItWasCheckedUnderItsNewName() => s_session.Dispatch<bool>(async () =>
+    {
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var id = RepositoryKey("github.com/org/main").Id;
+        var names = new Dictionary<long, string> { [id] = "org/main" };
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            await WaitFor(() => label.Text == "github.com/org/main · no local checkout"
+                && commands.Any(command => command.StartsWith("gh issue list", StringComparison.Ordinal)));
+
+            // While the app is open, the repository is renamed and another one takes its old name.
+            names[id] = "org/renamed";
+            names[id + 1] = "org/main";
+            commands.Clear();
+            window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => label.Text == "github.com/org/renamed · no local checkout"
+                && commands.Any(command => command.StartsWith("gh issue list --repo github.com/org/renamed ", StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.Contains("list --repo github.com/org/main ", StringComparison.Ordinal)),
+                "The name another repository has taken isn't listed.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
     /// <summary>A pull request whose head can move, for tests of how iterations survive refreshes.</summary>
     private sealed class MovingPullRequest
     {
