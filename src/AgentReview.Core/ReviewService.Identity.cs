@@ -133,14 +133,14 @@ public sealed partial class ReviewService
             return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, which isn't {repositoryName}, so "
                 + $"nothing is fetched through it. To fix it, run git remote set-url {remote.Name} "
                 + GitHubRepository.WithRepository(remote.Url, remote.Repository, repository),
-                $"checkout's {remote.Name} remote names {remoteName}");
+                $"{remote.Name} remote names {remoteName}");
         }
 
         var reason = failure is null ? $"GitHub doesn't show {repositoryName}"
             : $"looking it up failed: {failure.Message.ReplaceLineEndings(" ").Trim()}";
         return new($"The {remote.Name} remote of checkout {folder} names {remoteName}, and GitHub couldn't confirm it's "
             + $"{repositoryName} ({reason}), so nothing is fetched through it. It's checked again on the next refresh.",
-            $"checkout's {remote.Name} remote unconfirmed");
+            $"{remote.Name} remote unconfirmed");
     }
 }
 

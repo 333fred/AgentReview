@@ -147,6 +147,20 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
+    /// <summary>The cataloged repository a listing came from, which a rename since doesn't change.</summary>
+    private RepositoryRecord? ListingRepository(ReviewWorkspace workspace)
+    {
+        if (ReferenceEquals(workspace, _workspace) && _activeWorkspace?.Repository is { } primary)
+            return primary;
+        foreach (var (id, review) in _otherReviews)
+        {
+            if (ReferenceEquals(review, workspace))
+                return _catalog.FindRepository(id);
+        }
+
+        return KnownRepository(workspace.Repository);
+    }
+
     private ReviewWorkspace? ReviewFor(string? repository)
     {
         if (_workspace is { } primary

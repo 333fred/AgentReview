@@ -394,6 +394,23 @@ public sealed partial class ReviewWindow : Window
             SelectItemTab(request);
             Diff.Focus();
         }
+
+        // A listing shown before its repository's name was checked may have a name from before a rename, which
+        // another repository may have taken since; the checkout's remote is checked again under the current one.
+        var listedBy = ListingRepository(workspace);
+        var check = CheckRepositoryNamesAsync(listedBy);
+        if (!check.IsCompleted)
+        {
+            CancelLoad();
+            await check;
+            if (!ReferenceEquals(_openingReview, opening))
+                return;
+        }
+
+        var record = listedBy is null ? null : _catalog.FindRepository(listedBy.Id);
+        if (record?.Slug is { } current && !string.Equals(current, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+            workspace = workspace with { Repository = current, Remote = "" };
+        var stateKey = record is null ? RepositoryKey(request.Repository ?? workspace.Repository) : ConfirmedKey(record);
         await LoadAsync(loading, async token =>
         {
             var source = checkout switch
@@ -409,7 +426,10 @@ public sealed partial class ReviewWindow : Window
                 _ => workspace,
             };
             var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
-            return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
+            return new ReviewDocument(title, request, details)
+            {
+                Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory, StateKey = stateKey,
+            };
         }, document =>
         {
             DisplayPullRequest(document);
@@ -461,7 +481,7 @@ public sealed partial class ReviewWindow : Window
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
         (string? Path, bool Reopen) reopen = default)
     {
-        var key = StateKey(document) ?? RepositoryKey(workspace.Repository);
+        var key = StateKey(document);
         var details = document.Details;
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
@@ -1066,6 +1086,12 @@ public sealed partial class ReviewWindow : Window
 
     private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
     {
+        /// <summary>
+        /// GitHub's id for the repository the pull request was opened from, which keys its review state even if the
+        /// repository is renamed while it's open.
+        /// </summary>
+        public GitHubRepositoryKey? StateKey { get; init; }
+
         /// <summary>The latest details; replaced when a write refreshes the conversation.</summary>
         public PullRequestDetails Details
         {

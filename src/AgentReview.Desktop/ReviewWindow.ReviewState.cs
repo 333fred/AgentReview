@@ -155,8 +155,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private GitHubRepositoryKey? StateKey(ReviewDocument document) =>
-        RepositoryKey(document.Request.Repository ?? document.Workspace?.Repository);
+    private static GitHubRepositoryKey? StateKey(ReviewDocument document) => document.StateKey;
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
     private async Task LoadReviewStateAsync(ReviewDocument document)

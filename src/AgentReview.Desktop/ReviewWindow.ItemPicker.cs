@@ -239,13 +239,13 @@ public sealed partial class ReviewWindow
             add.Content = alreadyAdded ? "Already added" : "Add selected";
             add.IsEnabled = !working && selected is not null && !alreadyAdded;
             worktree.IsVisible = category is WorkspaceItemKind.Issue or WorkspaceItemKind.PullRequest;
-            worktree.IsEnabled = !working && selected?.Source is { HasCheckout: true, Remote.Length: > 0 };
+            worktree.IsEnabled = !working && selected?.Source is { HasCheckout: true };
             var isPr = category == WorkspaceItemKind.PullRequest;
             worktree.Content = isPr
                 ? (alreadyAdded ? "Check out PR in worktree…" : "Check out PR in worktree and add…")
                 : (alreadyAdded ? "Start issue branch in worktree…" : "Start issue branch in worktree and add…");
             ToolTip.SetTip(worktree, selected is null ? "Select an item first."
-                : selected.Source is not { HasCheckout: true, Remote.Length: > 0 }
+                : selected.Source is not { HasCheckout: true }
                     ? "Register an existing Git checkout for this repository first."
                     : isPr ? "Check out the PR's changes in a separate folder."
                     : "Create a branch for this issue in a separate folder, starting at the local checkout's current commit.");
