@@ -37,6 +37,9 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out open PR when its initial diff finishes after fetch fails")]
     [DataRow("check out open PR during refresh at a taken path")]
     [DataRow("check out open PR when an unchanged file finishes after fetch fails")]
+    [DataRow("check out unopened PR while its listing refreshes")]
+    [DataRow("check out PR while its load fails")]
+    [DataRow("resume PR after its expansion was interrupted")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
@@ -55,6 +58,10 @@ public sealed partial class DocumentSurfaceTests
         var initialDiff = scenario.Contains("initial diff", StringComparison.Ordinal);
         var refreshDiff = scenario.Contains("during refresh", StringComparison.Ordinal);
         var loadingUnchangedFile = scenario.Contains("unchanged file", StringComparison.Ordinal);
+        var refreshBehindPicker = scenario == "check out unopened PR while its listing refreshes";
+        var failingLoad = scenario == "check out PR while its load fails";
+        var resumedDiff = scenario == "resume PR after its expansion was interrupted";
+        var gitHubPatch = fetchFails || resumedDiff;
         var root = Directory.CreateTempSubdirectory("item-worktrees-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
@@ -81,7 +88,9 @@ public sealed partial class DocumentSurfaceTests
         using (var seed = new WorkspaceCatalogStore(path))
         {
             seed.Load();
-            seed.Save(catalog.AddWorkspace(workspace));
+            seed.Save(resumedDiff
+                ? catalog.AddWorkspace(workspace).AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []))
+                : catalog.AddWorkspace(workspace));
         }
 
         using (var state = new ReviewStateStore(Path.ChangeExtension(path, ".review-state.db")))
@@ -134,12 +143,12 @@ public sealed partial class DocumentSurfaceTests
                 $"worktree {primary}\0HEAD {@base}\0\0worktree {remembered}\0HEAD {(refreshDiff && Volatile.Read(ref worktreeUpdated) == 0 ? @base : head)}\0\0"
                 + (Directory.Exists(created) ? $"worktree {created}\0HEAD {head}\0\0" : "")),
             ("git", ["merge-base", ..]) => Task.FromResult(@base),
-            ("git", ["show", var file]) when fetchFails && file == $"{head}:app.txt" => HoldExpansion(),
+            ("git", ["show", var file]) when gitHubPatch && file == $"{head}:app.txt" => HoldExpansion(),
             ("git", ["show", var file]) when loadingUnchangedFile && file == $"{head}:readme.md" => HoldFile(),
             ("git", ["ls-tree", "-r", "--name-only", "-z", _]) when fetchFails => HoldList(),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) when initialDiff || refreshDiff => HoldDiff(),
-            ("git", ["diff", ..]) when fetchFails => Task.FromException<string>(new CommandException("Use the fixture's GitHub patch.")),
+            ("git", ["diff", ..]) when gitHubPatch => Task.FromException<string>(new CommandException("Use the fixture's GitHub patch.")),
             ("git", ["diff", ..]) => CountDiff(directory),
             ("gh", ["pr", "list", ..]) when Volatile.Read(ref failListing) != 0 =>
                 Task.FromException<string>(new CommandException("GitHub is unavailable.")),
@@ -156,13 +165,14 @@ public sealed partial class DocumentSurfaceTests
                 Record(directCheckout && directory == created ? reopenedOnWorktree : issueDirectory, directory,
                     """{"number":7,"title":"Rendering bug","body":"Broken.","state":"OPEN"}"""),
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug"}"""),
-            ("gh", ["pr", "diff", ..]) => Task.FromResult(fetchFails ? patch : ""),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(gitHubPatch ? patch : ""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
+        Func<Window, string, Task<string?>> pickFolder = (_, _) => Task.FromResult<string?>(root);
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path),
             sessions: new SessionCatalog(sessionState, _ => false))
         {
-            PickWorkspaceItemFolder = (_, _) => Task.FromResult<string?>(root),
+            PickWorkspaceItemFolder = (owner, title) => pickFolder(owner, title),
         };
         window.Show();
         try
@@ -174,6 +184,70 @@ public sealed partial class DocumentSurfaceTests
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
                 : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
+            if (refreshBehindPicker || failingLoad || resumedDiff)
+            {
+                const string takenReason = "The worktree destination already exists";
+                await WaitFor(() => tabs.Items.OfType<PullRequest>().Any());
+                tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+                var target = window.DescribeItem(row)!;
+                MenuItem CheckOut() => window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
+                    .Single(entry => Equals(entry.Header, "Check out"));
+                if (resumedDiff)
+                {
+                    var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+                    var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+                    _ = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                    await expansionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    rail.SelectedIndex = 1;
+                    await WaitFor(() => title.Text == "Other");
+                    rail.SelectedIndex = 0;
+                    await WaitFor(() => title.Text == "Review" && status.Text == "Highlighting diff...");
+                    resumeExpansion.TrySetResult();
+                    await WaitFor(() => status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
+                    StringAssert.StartsWith(status.Text, "GitHub patch", "A resumed diff ends on its own status.");
+                    return true;
+                }
+
+                if (refreshBehindPicker)
+                {
+                    var refresh = window.GetVisualDescendants().OfType<Button>()
+                        .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
+                    pickFolder = async (_, _) =>
+                    {
+                        // The listing's summary is written while the picker is open, before the checkout's outcome.
+                        status.Text = "";
+                        refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        await WaitFor(() => status.Text?.Contains("1 open pull requests", StringComparison.Ordinal) == true);
+                        File.WriteAllText(created, "Not a worktree");
+                        return root;
+                    };
+                    CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    StringAssert.Contains(status.Text, takenReason);
+                    return true;
+                }
+
+                var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref holdReviews, hold);
+                var loads = Volatile.Read(ref reviewLoads);
+                KeyInput.Send(tabs, "<CR>");
+                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
+                File.WriteAllText(created, "Not a worktree");
+                CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                Volatile.Write(ref holdReviews, null);
+                hold.SetException(new CommandException("GitHub is unavailable."));
+                await WaitFor(() => status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
+                StringAssert.StartsWith(status.Text, $"Couldn't check out item: {takenReason}",
+                    "The open that was already running when the checkout failed doesn't replace its reason.");
+
+                KeyInput.Send(tabs, "<CR>");
+                await WaitFor(() => status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
+                Assert.IsFalse(status.Text!.Contains("Couldn't check out item", StringComparison.Ordinal),
+                    $"Opening the item again is newer than the checkout's outcome: {status.Text}");
+                return true;
+            }
+
             if (directCheckout)
             {
                 await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));

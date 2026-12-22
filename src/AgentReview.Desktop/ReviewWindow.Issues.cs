@@ -141,8 +141,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice),
-                    refinement: true);
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
                     Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
@@ -156,7 +155,7 @@ public sealed partial class ReviewWindow
             {
                 var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
                 if (!token.IsCancellationRequested && notice is not null)
-                    SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), refinement: true);
+                    SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
             {
                 _shownIssueFailed = true;
@@ -164,16 +163,10 @@ public sealed partial class ReviewWindow
             });
     }
 
-    private void SetIssueStatus(string? message, bool refinement = false)
+    private void SetIssueStatus(string? message)
     {
-        var ownsStatus = _showingIssue && Status.Text == _shownIssueStatus;
         _shownIssueStatus = message;
-        if (refinement)
-        {
-            if (ownsStatus)
-                RefineItemStatus(message);
-        }
-        else if (_showingIssue)
+        if (_showingIssue)
             Status.Text = message;
     }
 

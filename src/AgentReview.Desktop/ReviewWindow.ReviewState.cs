@@ -178,7 +178,6 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var refreshStatus = DiffPane.IsVisible && ShowsDiffStatus(document);
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
         // gh lists at most 100 commits, so the head comes from the pull request itself.
         var head = document.Details.Head;
@@ -199,9 +198,9 @@ public sealed partial class ReviewWindow
         {
             UpdateReviewFiles();
             UpdateIterationBar();
-            if (refreshStatus)
+            if (DiffPane.IsVisible)
             {
-                UpdateDiffStatus(document, refinement: true);
+                UpdateDiffStatus(document);
             }
         }
     }

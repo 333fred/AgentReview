@@ -48,6 +48,7 @@ public sealed partial class ReviewWindow : Window
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         InitializeKeys();
+        InitializeCheckoutStatus();
         foreach (var list in (ListBox[])[ItemTabs, RepositoryList])
         {
             list.AddHandler(ContextRequestedEvent, PrepareItemMenu, RoutingStrategies.Tunnel | RoutingStrategies.Bubble,
@@ -450,7 +451,7 @@ public sealed partial class ReviewWindow : Window
 
     private async Task LoadReviewFilesAsync(
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
-        (string? Path, string Progress)? reopen = null)
+        (string? Path, bool Reopen) reopen = default)
     {
         var key = StateKey(document) ?? workspace.Repository;
         var details = document.Details;
@@ -471,8 +472,6 @@ public sealed partial class ReviewWindow : Window
             return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
-        var refreshStatus = DiffPane.IsVisible && _shownReview == document
-            && (Status.Text == (reopen?.Progress ?? _reviewLoadStatus) || ShowsDiffStatus(document));
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
         if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
@@ -495,9 +494,9 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        if (reopen is { } page)
+        if (reopen.Reopen)
         {
-            ShowFileSet(document, page.Path, showStatus: false);
+            ShowFileSet(document, reopen.Path);
         }
         else
         {
@@ -506,9 +505,9 @@ public sealed partial class ReviewWindow : Window
 
         _ = EnsureAllFilesAsync(document);
         UpdateHeaderControls();
-        if (refreshStatus)
+        if (DiffPane.IsVisible)
         {
-            UpdateDiffStatus(document, refinement: true);
+            UpdateDiffStatus(document);
         }
 
         await FinishFileSetAsync(document, whole, token);
@@ -582,7 +581,6 @@ public sealed partial class ReviewWindow : Window
                 }
             }), token);
         token.ThrowIfCancellationRequested();
-        var refreshStatus = DiffPane.IsVisible && ShowsDiffStatus(document) && document.Current == set;
         foreach (var (block, lines) in expanded)
         {
             block.ShowWholeFile(lines);
@@ -618,9 +616,9 @@ public sealed partial class ReviewWindow : Window
             _ = AttachEditableFileAsync(document, document.ActivePage);
         }
 
-        if (refreshStatus)
+        if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
         {
-            UpdateDiffStatus(document, refinement: true);
+            UpdateDiffStatus(document);
         }
     }
 
@@ -829,7 +827,7 @@ public sealed partial class ReviewWindow : Window
         return true;
     }
 
-    private void DisplayReviewPage(ReviewDocument document, bool showStatus = true)
+    private void DisplayReviewPage(ReviewDocument document)
     {
         MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
@@ -849,13 +847,12 @@ public sealed partial class ReviewWindow : Window
         }
         else if (!document.ActivePage.IsOverview)
         {
-            _ = ShowUnchangedFileAsync(document, document.ActivePage, showStatus);
+            _ = ShowUnchangedFileAsync(document, document.ActivePage);
         }
 
         UpdatePullRequestView();
         UpdateFileTitle();
-        if (showStatus)
-            UpdateDiffStatus(document);
+        UpdateDiffStatus(document);
         UpdateHeaderControls();
     }
 
@@ -929,7 +926,6 @@ public sealed partial class ReviewWindow : Window
             notice ??= highlight.Notice;
         }
 
-        var refreshStatus = DiffPane.IsVisible && ShowsDiffStatus(document) && document.Current == set;
         set.Highlighted = true;
         set.HighlightNotice = notice;
         if (_shownReview != document || document.Current != set)
@@ -939,41 +935,19 @@ public sealed partial class ReviewWindow : Window
 
         Diff.RefreshSyntaxHighlighting();
         HighlightSemantically(document);
-        if (refreshStatus)
+        if (DiffPane.IsVisible)
         {
-            UpdateDiffStatus(document, refinement: true);
+            UpdateDiffStatus(document);
         }
     }
 
-    private bool _refiningItemStatus;
-
-    private void UpdateDiffStatus(ReviewDocument document, bool refinement = false)
+    private void UpdateDiffStatus(ReviewDocument document)
     {
         if (DiffStatusText(document) is { } text)
         {
-            if (refinement)
-                RefineItemStatus(text);
-            else
-                Status.Text = text;
-        }
-    }
-
-    private void RefineItemStatus(string? text)
-    {
-        var refining = _refiningItemStatus;
-        _refiningItemStatus = true;
-        try
-        {
             Status.Text = text;
         }
-        finally
-        {
-            _refiningItemStatus = refining;
-        }
     }
-
-    private bool ShowsDiffStatus(ReviewDocument document) =>
-        _shownReview == document && DiffStatusText(document) is { } shown && Status.Text == shown;
 
     private string? DiffStatusText(ReviewDocument document)
     {

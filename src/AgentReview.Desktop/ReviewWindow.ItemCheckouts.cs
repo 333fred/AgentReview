@@ -1,6 +1,6 @@
-using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
 using AgentReview.Core;
 using AgentReview.Desktop.Palette;
 
@@ -65,26 +65,68 @@ public sealed partial class ReviewWindow
 
     private bool _creatingItemWorktree;
 
+    /// <summary>Counts key and pointer presses in the window, so status written since one comes from something the user did.</summary>
+    private int _userInput;
+
+    /// <summary>The press count when the status bar last changed.</summary>
+    private int _statusInput;
+
+    /// <summary>
+    /// A checkout's outcome. Status from work that was already running when it finished shows after it rather than
+    /// replacing it, until the user presses something; the next status after that is theirs.
+    /// </summary>
+    private (string Message, int Input, Guid Workspace)? _heldStatus;
+
+    private bool _showingHeldStatus;
+
+    private void InitializeCheckoutStatus()
+    {
+        AddHandler(KeyDownEvent, (_, _) => _userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerPressedEvent, (_, _) => _userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+        Status.PropertyChanged += (_, args) =>
+        {
+            if (args.Property != TextBlock.TextProperty || _showingHeldStatus)
+                return;
+            _statusInput = _userInput;
+            if (_heldStatus is not { } held)
+                return;
+            if (held.Input != _userInput || _activeWorkspace?.Id != held.Workspace)
+            {
+                _heldStatus = null;
+                return;
+            }
+
+            _showingHeldStatus = true;
+            try
+            {
+                Status.Text = Status.Text is { Length: > 0 } text ? $"{held.Message} · {text}" : held.Message;
+            }
+            finally
+            {
+                _showingHeldStatus = false;
+            }
+        };
+    }
+
     private async Task CheckoutWorkspaceItemAsync(Guid workspaceId, WorkspaceItem item, ItemTarget target)
     {
         if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || !ReferenceEquals(UnassignedWorktreeItem(target), item))
             return;
 
-        var navigation = _navigation;
-        var statusChanged = false;
-        void ObserveStatus(object? sender, AvaloniaPropertyChangedEventArgs args) =>
-            statusChanged |= args.Property == TextBlock.TextProperty && !_refiningItemStatus;
+        var input = _userInput;
         void Report(string message)
         {
-            if (!statusChanged && navigation == _navigation && _activeWorkspace?.Id == workspaceId)
-                Status.Text = message;
+            // Status written after the user's next press belongs to whatever they did; older work's status doesn't.
+            if (_statusInput > input || _activeWorkspace?.Id != workspaceId)
+                return;
+            Status.Text = FrontPaneShowsItsOwnStatus() && Status.Text is { Length: > 0 } shown ? $"{message} · {shown}" : message;
+            _heldStatus = (message, _userInput, workspaceId);
         }
 
         using var lifetime = new CancellationTokenSource();
         void Cancel(object? sender, EventArgs args) => lifetime.Cancel();
         _creatingItemWorktree = true;
         Closed += Cancel;
-        Status.PropertyChanged += ObserveStatus;
         try
         {
             var repository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
@@ -108,7 +150,6 @@ public sealed partial class ReviewWindow
         }
         finally
         {
-            Status.PropertyChanged -= ObserveStatus;
             Closed -= Cancel;
             _creatingItemWorktree = false;
         }
@@ -231,7 +272,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>Whether the pane in front settled and still shows its own status, so nothing newer has replaced it.</summary>
     private bool FrontPaneShowsItsOwnStatus() => DocumentShown
-        ? _shownReview is { } document && ShowsDiffStatus(document)
+        ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
         : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
 
     private Task ReloadChangedItemCheckoutAsync() => ReloadChangedItemCheckouts().Reload;

@@ -55,12 +55,11 @@ public sealed partial class ReviewWindow
         var waiting = document.SelectedIterations.Count > 0 ? new ReviewFileSet("", []) : null;
         document.Current = waiting ?? document.FileSets[""];
         UpdateIterationBar();
-        const string progress = "Reloading changed files...";
-        await LoadAsync(progress, _ => Task.FromResult(document), _ => { },
+        await LoadAsync("Reloading changed files...", _ => Task.FromResult(document), _ => { },
             () => FailFileSet(document, document.Current),
             async (document, token) =>
             {
-                await LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, progress));
+                await LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true));
                 // Uncommitted changes may have gone with the reload.
                 if (document.IterationAnchor > document.RangeIterations.Count)
                     document.IterationAnchor = null;
