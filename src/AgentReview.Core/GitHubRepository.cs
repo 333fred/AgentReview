@@ -52,6 +52,22 @@ internal static class GitHubRepository
         return $"{host}/{path}";
     }
 
+    /// <summary>
+    /// The remote URL with <paramref name="from"/>'s owner and name replaced by <paramref name="to"/>'s, keeping its
+    /// transport, or an HTTPS URL when the owner and name can't be found in it.
+    /// </summary>
+    public static string WithRepository(string url, string from, string to)
+    {
+        var old = from[(from.IndexOf('/') + 1)..];
+        var current = to[(to.IndexOf('/') + 1)..];
+        var at = url.LastIndexOf(old, StringComparison.OrdinalIgnoreCase);
+        return at > 0 && url[at - 1] is '/' or ':'
+            && url.AsSpan(at + old.Length).TrimEnd('/') is "" or ".git"
+            && string.Equals(from[..from.IndexOf('/')], to[..to.IndexOf('/')], StringComparison.OrdinalIgnoreCase)
+            ? url[..at] + current + url[(at + old.Length)..]
+            : $"https://{to}.git";
+    }
+
     private static bool IsName(ReadOnlySpan<char> name)
     {
         if (name.IsEmpty || name is "." or "..")

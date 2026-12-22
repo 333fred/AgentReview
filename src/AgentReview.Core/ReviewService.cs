@@ -74,7 +74,11 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
 /// <param name="HasCheckout">False for a repository reviewed only through GitHub.</param>
 public sealed record ReviewWorkspace(
     string Directory, string Remote, string Repository,
-    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true);
+    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true)
+{
+    /// <summary>Why the repository's checkout wasn't used for this listing, and how to fix it.</summary>
+    public string? Notice { get; init; }
+}
 
 /// <param name="Head">The pull request commit that review comments anchor to.</param>
 public sealed record PullRequestDiff(
@@ -137,13 +141,26 @@ public sealed partial class ReviewService(RunCommand run)
             .ToArray();
     }
 
-    public async Task<ReviewWorkspace> OpenAsync(string directory, CancellationToken cancellationToken)
+    public Task<ReviewWorkspace> OpenAsync(string directory, CancellationToken cancellationToken) =>
+        OpenAsync(directory, null, cancellationToken);
+
+    /// <param name="repository">
+    /// The <c>host/owner/name</c> the checkout's repository is cataloged as. A remote naming it by a name from before a
+    /// rename lists it under this one. A remote naming another repository isn't used: the repository is listed from
+    /// GitHub instead, with a notice saying how to fix the remote.
+    /// </param>
+    public async Task<ReviewWorkspace> OpenAsync(string directory, string? repository, CancellationToken cancellationToken)
     {
-        var (root, remote, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        var pullRequests = ListPullRequestsAsync(root, repository, cancellationToken);
-        var issues = ListIssuesAsync(root, repository, cancellationToken);
+        var remote = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        if (repository is not null && await CheckRemoteAsync(remote, repository, cancellationToken).ConfigureAwait(false) is { } notice)
+            return await OpenRemoteAsync(repository, cancellationToken).ConfigureAwait(false) with { Notice = notice };
+
+        var listed = repository ?? remote.Repository;
+        var pullRequests = ListPullRequestsAsync(remote.Root, listed, cancellationToken);
+        var issues = ListIssuesAsync(remote.Root, listed, cancellationToken);
         await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
-        return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
+        return new(remote.Root, remote.Name, listed, await pullRequests.ConfigureAwait(false),
+            await issues.ConfigureAwait(false));
     }
 
     /// <summary>Lists a repository that has no checkout. Reviews of it come entirely from GitHub.</summary>
@@ -157,23 +174,36 @@ public sealed partial class ReviewService(RunCommand run)
             HasCheckout: false);
     }
 
+    /// <summary>
+    /// The repository a checkout's remote names, with GitHub's id for it and the name it has now when GitHub can say.
+    /// </summary>
     public async Task<RepositoryRecord> IdentifyRepositoryAsync(string directory, CancellationToken cancellationToken)
     {
-        var (root, _, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        var parts = repository.Split('/');
-        return new(Guid.NewGuid(), parts[0], parts[1], parts[2], Path.GetFullPath(root));
+        var remote = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        GitHubRepositoryIdentity? identity = null;
+        try
+        {
+            identity = await FindRepositoryOnceAsync(remote.Repository, cancellationToken).ConfigureAwait(false);
+        }
+        // Without GitHub, the checkout is still added by the name its remote has; its id is filled in when it's listed.
+        catch (Exception error) when (error is CommandException and not GitHubAuthException or JsonException)
+        {
+        }
+
+        var parts = (identity?.Repository ?? remote.Repository).Split('/');
+        return new(Guid.NewGuid(), parts[0], parts[1], parts[2], Path.GetFullPath(remote.Root)) { GitHubId = identity?.Id };
     }
 
+    /// <exception cref="RemoteMismatchException">The checkout's remote names a different repository.</exception>
     internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
     {
-        var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
-        if (!string.Equals(repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
-            throw new CommandException($"{directory} reviews {repository}, not {workspace.Repository}.");
-        return workspace with { Directory = root, Remote = remote, HasCheckout = true };
+        var remote = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
+        if (await CheckRemoteAsync(remote, workspace.Repository, token).ConfigureAwait(false) is { } mismatch)
+            throw new RemoteMismatchException(mismatch);
+        return workspace with { Directory = remote.Root, Remote = remote.Name, HasCheckout = true };
     }
 
-    private async Task<(string Root, string Remote, string Repository)> ResolveRemoteAsync(
-        string directory, CancellationToken cancellationToken)
+    private async Task<CheckoutRemote> ResolveRemoteAsync(string directory, CancellationToken cancellationToken)
     {
         var root = await FindCheckoutAsync(directory, cancellationToken).ConfigureAwait(false);
         var remotes = await run(root, "git", ["remote"], cancellationToken).ConfigureAwait(false);
@@ -183,7 +213,7 @@ public sealed partial class ReviewService(RunCommand run)
             : throw new CommandException("This checkout has neither an 'upstream' nor an 'origin' remote.");
         var url = (await run(root, "git", ["remote", "get-url", remote], cancellationToken)
             .ConfigureAwait(false)).TrimEnd('\r', '\n');
-        return (root, remote, GitHubRepository.ParseRemote(remote, url));
+        return new(root, remote, url, GitHubRepository.ParseRemote(remote, url));
     }
 
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
@@ -292,61 +322,6 @@ public sealed partial class ReviewService(RunCommand run)
             && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
         return new(repository, found, kind, title);
-    }
-
-    /// <summary>How many repositories <see cref="FindRenamedFromAsync"/> asks GitHub about at once.</summary>
-    internal const int RenameLookupLimit = 4;
-
-    /// <summary>
-    /// Which of these repositories GitHub now knows by <paramref name="repository"/>'s name, as it does after a rename,
-    /// or null if none. A repository an item was transferred from keeps its own name, so it doesn't match.
-    /// </summary>
-    /// <exception cref="CommandException">GitHub couldn't say what one of them is called now.</exception>
-    public async Task<string?> FindRenamedFromAsync(IReadOnlyList<string> repositories, string repository,
-        CancellationToken cancellationToken)
-    {
-        var matches = new bool[repositories.Count];
-        await Parallel.ForEachAsync(Enumerable.Range(0, repositories.Count),
-            new ParallelOptions { MaxDegreeOfParallelism = RenameLookupLimit, CancellationToken = cancellationToken },
-            async (index, token) => matches[index] = string.Equals(
-                await FindCurrentNameAsync(repositories[index], token).ConfigureAwait(false), repository,
-                StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
-        var match = Array.IndexOf(matches, true);
-        return match < 0 ? null : repositories[match];
-    }
-
-    /// <summary>
-    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
-    /// won't show it.
-    /// </summary>
-    private async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
-    {
-        var parts = repository.Split('/');
-        try
-        {
-            var name = (await RunGitHubAsync(Path.GetTempPath(), repository,
-                ["api", "--hostname", parts[0], $"repos/{parts[1]}/{parts[2]}", "--jq", ".full_name"],
-                cancellationToken).ConfigureAwait(false)).Trim();
-            return name.Length == 0 ? null : $"{parts[0]}/{name}";
-        }
-        // A repository GitHub won't show can't be the one it just resolved the reference to, so only failures that
-        // might hide the answer, such as rate limits, stop the add.
-        catch (CommandException error) when (error is not GitHubAuthException && IsUnreadable(error.Message))
-        {
-            return null;
-        }
-        catch (CommandException error) when (error is not GitHubAuthException)
-        {
-            throw new CommandException(
-                $"Couldn't check whether {ItemReference.ShortRepository(repository)} is a renamed repository: {error.Message}",
-                error);
-        }
-
-        static bool IsUnreadable(string message) => message.Contains("(HTTP 404)", StringComparison.Ordinal)
-            || message.Contains("(HTTP 410)", StringComparison.Ordinal)
-            || message.Contains("(HTTP 451)", StringComparison.Ordinal)
-            || (message.Contains("(HTTP 403)", StringComparison.Ordinal)
-                && !message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(

@@ -5,6 +5,9 @@ namespace AgentReview.Core.Tests;
 [TestClass]
 public sealed class MetadataCacheStoreTests
 {
+    private static readonly GitHubRepositoryKey s_parser = new("github.com", 11);
+    private static readonly GitHubRepositoryKey s_docs = new("github.com", 12);
+
     [TestMethod]
     public void CachedListingsRoundTripPerCheckoutOrRepository()
     {
@@ -23,9 +26,9 @@ public sealed class MetadataCacheStoreTests
         {
             Assert.IsNull(store.Load(checkout, null));
             Assert.IsFalse(File.Exists(path));
-            store.Save(checkout, parser with { PullRequests = [], Issues = [] }, fetched.AddDays(-1));
-            store.Save(checkout, parser, fetched);
-            store.Save(null, docs, fetched);
+            store.Save(checkout, null, parser with { PullRequests = [], Issues = [] }, fetched.AddDays(-1));
+            store.Save(checkout, null, parser, fetched);
+            store.Save(null, s_docs, docs, fetched);
         }
 
         using var reopened = new MetadataCacheStore(path);
@@ -39,10 +42,10 @@ public sealed class MetadataCacheStoreTests
         Assert.AreEqual("Docs", cached.Workspace.Issues[1].Title);
         Assert.IsEmpty(cached.Workspace.Issues[1].Labels);
 
-        var remote = reopened.Load(null, "GitHub.com/example/docs")!;
+        var remote = reopened.Load(null, new("GitHub.com", 12))!;
         Assert.IsFalse(remote.Workspace.HasCheckout);
         Assert.AreEqual(12, remote.Workspace.PullRequests.Single().Number);
-        Assert.IsNull(reopened.Load(null, "github.com/example/parser"), "A checkout's listing is cached by its path.");
+        Assert.IsNull(reopened.Load(null, s_parser), "A checkout's listing is cached by its path.");
     }
 
     [TestMethod]
@@ -50,24 +53,25 @@ public sealed class MetadataCacheStoreTests
     {
         using var directory = new TemporaryDirectory();
         using var store = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
-        Assert.IsEmpty(store.LoadPullRequestDetails("github.com/example/parser", [1]));
-        store.SaveDetails("github.com/example/parser",
+        Assert.IsEmpty(store.LoadPullRequestDetails(s_parser, "github.com/example/parser", [1]));
+        store.SaveDetails(s_parser,
             [new(1, "Old", "octocat", false, "CLOSED"), new(2, "Fork", "hubot", true, "MERGED") { HeadBranch = "fix", HeadOwner = "hubot" }],
             [new(1, "Same number", "monalisa", ["bug", "docs"], "CLOSED")]);
-        store.SaveDetails("GitHub.com/Example/Parser", [new(1, "Renamed", "octocat", false, "CLOSED")], []);
+        store.SaveDetails(new("GitHub.com", 11), [new(1, "Renamed", "octocat", false, "CLOSED")], []);
 
-        var requests = store.LoadPullRequestDetails("github.com/example/parser", [1, 2, 3]);
+        var requests = store.LoadPullRequestDetails(s_parser, "github.com/example/lexer", [1, 2, 3]);
         CollectionAssert.AreEquivalent(new[] { 1, 2 }, requests.Keys.ToArray());
         Assert.AreEqual("Renamed", requests[1].Title);
         Assert.AreEqual(new PullRequest(2, "Fork", "hubot", true, "MERGED")
-            { Repository = "github.com/example/parser", HeadBranch = "fix", HeadOwner = "hubot" }, requests[2]);
-        var issue = store.LoadIssueDetails("github.com/example/parser", [1])[1];
+            { Repository = "github.com/example/lexer", HeadBranch = "fix", HeadOwner = "hubot" }, requests[2],
+            "Details are returned under the repository's name now.");
+        var issue = store.LoadIssueDetails(s_parser, "github.com/example/parser", [1])[1];
         Assert.AreEqual("Same number", issue.Title);
         CollectionAssert.AreEqual(new[] { "bug", "docs" }, issue.Labels.ToArray());
-        Assert.IsEmpty(store.LoadIssueDetails("github.com/example/docs", [1]));
+        Assert.IsEmpty(store.LoadIssueDetails(s_docs, "github.com/example/parser", [1]));
 
-        store.Forget(null, "github.com/example/parser");
-        Assert.IsEmpty(store.LoadPullRequestDetails("github.com/example/parser", [1, 2]));
+        store.Forget(null, s_parser);
+        Assert.IsEmpty(store.LoadPullRequestDetails(s_parser, "github.com/example/parser", [1, 2]));
     }
 
     [TestMethod]
@@ -79,13 +83,13 @@ public sealed class MetadataCacheStoreTests
         var docs = new ReviewWorkspace(Path.GetTempPath(), "", "github.com/example/docs", [], [], HasCheckout: false);
         using var store = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
         store.Forget(checkout, null);
-        store.Save(checkout, parser, DateTimeOffset.UnixEpoch);
-        store.Save(null, docs, DateTimeOffset.UnixEpoch);
+        store.Save(checkout, null, parser, DateTimeOffset.UnixEpoch);
+        store.Save(null, s_docs, docs, DateTimeOffset.UnixEpoch);
 
-        store.Forget(checkout, "github.com/example/docs");
+        store.Forget(checkout, s_docs);
 
         Assert.IsNull(store.Load(checkout, null));
-        Assert.IsNull(store.Load(null, "github.com/example/docs"));
+        Assert.IsNull(store.Load(null, s_docs));
     }
 
     [TestMethod]
@@ -98,31 +102,30 @@ public sealed class MetadataCacheStoreTests
         var removedCheckout = Path.Combine(directory.Root, "removed");
         var parser = new RepositoryRecord(Guid.NewGuid(), "GitHub.com", "Example", "Parser", checkout)
         {
+            GitHubId = s_parser.Id,
             OtherCheckouts = [worktree],
         };
-        var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs");
-        const string parserSlug = "github.com/example/parser";
-        const string upstreamSlug = "github.com/upstream/parser";
-        const string removedSlug = "github.com/example/removed";
-        var catalog = new WorkspaceCatalog([parser, docs],
-            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(parser.Id, 1)]),
+        var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs") { GitHubId = s_docs.Id };
+        var unverified = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "unverified");
+        GitHubRepositoryKey removed = new("github.com", 13);
+        var catalog = new WorkspaceCatalog([parser, docs, unverified],
+            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(parser.Id, 1), WorkspaceItem.ForPullRequest(unverified.Id, 1)]),
                 new(Guid.NewGuid(), "Triage", [WorkspaceItem.ForIssue(docs.Id, 1)])]);
-        var listing = new ReviewWorkspace(checkout, "origin", parserSlug, [new(10, "Open", "octocat", false)], []);
+        var listing = new ReviewWorkspace(checkout, "origin", "github.com/example/parser", [new(10, "Open", "octocat", false)], []);
         var cachedCheckout = OperatingSystem.IsWindows() ? checkout.ToLowerInvariant() : checkout;
         using (var seed = new MetadataCacheStore(path))
         {
             foreach (var local in new[] { cachedCheckout, worktree, removedCheckout })
             {
-                var repository = local == cachedCheckout ? upstreamSlug : local == worktree ? parserSlug : removedSlug;
-                seed.Save(local, listing with { Directory = local, Repository = repository }, DateTimeOffset.UnixEpoch);
+                seed.Save(local, null, listing with { Directory = local }, DateTimeOffset.UnixEpoch);
             }
 
-            foreach (var repository in new[] { docs.Slug!, removedSlug })
+            foreach (var repository in new[] { s_docs, removed })
             {
-                seed.Save(null, listing with { Repository = repository, HasCheckout = false }, DateTimeOffset.UnixEpoch);
+                seed.Save(null, repository, listing with { HasCheckout = false }, DateTimeOffset.UnixEpoch);
             }
 
-            foreach (var repository in new[] { parserSlug, upstreamSlug, docs.Slug!, removedSlug })
+            foreach (var repository in new[] { s_parser, s_docs, removed })
             {
                 seed.SaveDetails(repository, [new(1, "Closed PR", "octocat", false), new(2, "Unpinned PR", "octocat", false)],
                     [new(1, "Closed issue", "octocat", [])]);
@@ -137,44 +140,16 @@ public sealed class MetadataCacheStoreTests
         using var cache = new MetadataCacheStore(path);
         Assert.AreEqual(10, cache.Load(cachedCheckout, null)!.Workspace.PullRequests.Single().Number);
         Assert.AreEqual(10, cache.Load(worktree, null)!.Workspace.PullRequests.Single().Number);
-        Assert.AreEqual(10, cache.Load(null, docs.Slug)!.Workspace.PullRequests.Single().Number);
+        Assert.AreEqual(10, cache.Load(null, s_docs)!.Workspace.PullRequests.Single().Number);
         Assert.IsNull(cache.Load(removedCheckout, null));
-        Assert.IsNull(cache.Load(null, removedSlug));
-        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(parserSlug, [1, 2]).Keys.ToArray());
-        Assert.IsEmpty(cache.LoadIssueDetails(parserSlug, [1]));
-        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(upstreamSlug, [1, 2]).Keys.ToArray());
-        Assert.IsEmpty(cache.LoadIssueDetails(upstreamSlug, [1]));
-        Assert.IsEmpty(cache.LoadPullRequestDetails(docs.Slug!, [1, 2]));
-        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadIssueDetails(docs.Slug!, [1]).Keys.ToArray());
-        Assert.IsEmpty(cache.LoadPullRequestDetails(removedSlug, [1, 2]));
-        Assert.IsEmpty(cache.LoadIssueDetails(removedSlug, [1]));
+        Assert.IsNull(cache.Load(null, removed));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(s_parser, "", [1, 2]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadIssueDetails(s_parser, "", [1]));
+        Assert.IsEmpty(cache.LoadPullRequestDetails(s_docs, "", [1, 2]));
+        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadIssueDetails(s_docs, "", [1]).Keys.ToArray());
+        Assert.IsEmpty(cache.LoadPullRequestDetails(removed, "", [1, 2]));
+        Assert.IsEmpty(cache.LoadIssueDetails(removed, "", [1]));
     }
-
-    [TestMethod]
-    public void PruneKeepsCheckoutOnlyPinsUnderTheirListedRemoteOnly()
-    {
-        using var directory = new TemporaryDirectory();
-        using var cache = new MetadataCacheStore(Path.Combine(directory.Root, "cache.db"));
-        var path = Path.Combine(directory.Root, "checkout");
-        var checkout = new RepositoryRecord(Guid.NewGuid(), LocalPath: path);
-        var catalog = new WorkspaceCatalog([checkout],
-            [new(Guid.NewGuid(), "Review", [WorkspaceItem.ForPullRequest(checkout.Id, 1)])]);
-        const string slug = "github.com/example/parser";
-        const string unrelated = "github.com/example/unrelated";
-        cache.Save(path, new ReviewWorkspace(path, "origin", slug, [], []), DateTimeOffset.UnixEpoch);
-        foreach (var repository in new[] { slug, unrelated })
-        {
-            cache.SaveDetails(repository, [new(1, "Pull request", "octocat", false), new(2, "Unpinned", "octocat", false)],
-                [new(1, "Unpinned", "octocat", [])]);
-        }
-
-        cache.Prune(() => catalog);
-
-        CollectionAssert.AreEqual(new[] { 1 }, cache.LoadPullRequestDetails(slug, [1, 2]).Keys.ToArray());
-        Assert.IsEmpty(cache.LoadIssueDetails(slug, [1]));
-        Assert.IsEmpty(cache.LoadPullRequestDetails(unrelated, [1, 2]));
-    }
-
     [TestMethod]
     public void AnotherSchemaVersionIsAMissAndIsReplacedOnSave()
     {
@@ -183,7 +158,7 @@ public sealed class MetadataCacheStoreTests
         var docs = new ReviewWorkspace(Path.GetTempPath(), "", "github.com/example/docs", [], [], HasCheckout: false);
         using (var store = new MetadataCacheStore(path))
         {
-            store.Save(null, docs, DateTimeOffset.UnixEpoch);
+            store.Save(null, s_docs, docs, DateTimeOffset.UnixEpoch);
         }
 
         using (var raw = new WorkspaceCatalogStore(path))
@@ -192,8 +167,8 @@ public sealed class MetadataCacheStoreTests
         }
 
         using var cache = new MetadataCacheStore(path);
-        Assert.IsNull(cache.Load(null, "github.com/example/docs"));
-        cache.Save(null, docs, DateTimeOffset.UnixEpoch);
-        Assert.IsNotNull(cache.Load(null, "github.com/example/docs"));
+        Assert.IsNull(cache.Load(null, s_docs));
+        cache.Save(null, s_docs, docs, DateTimeOffset.UnixEpoch);
+        Assert.IsNotNull(cache.Load(null, s_docs));
     }
 }

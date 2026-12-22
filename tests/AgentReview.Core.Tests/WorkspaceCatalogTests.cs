@@ -260,33 +260,58 @@ public sealed class WorkspaceCatalogTests
     }
 
     [TestMethod]
-    public void VersionOneCatalogsLoadAndUpgradeOnSave()
+    [DataRow(1)]
+    [DataRow(3)]
+    public void CatalogsThatIdentifyRepositoriesByNameAreDiscarded(int version)
     {
         using var directory = new TemporaryDirectory();
         var path = Path.Combine(directory.Root, "catalog.db");
-        var main = Path.Combine(directory.Root, "parser");
-        var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", main));
+        using (var store = Seeded(directory.Root))
+        {
+            store.ExecuteForTesting($"PRAGMA user_version = {version}");
+        }
+
         using (var store = new WorkspaceCatalogStore(path))
         {
-            store.Load();
+            var discarded = store.Load();
+            Assert.IsEmpty(discarded.Repositories);
+            Assert.IsEmpty(discarded.Workspaces);
+            var (catalog, _) = discarded.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs")
+            {
+                GitHubId = 4,
+            });
             store.Save(catalog);
-            store.ExecuteForTesting("DROP TABLE checkouts; PRAGMA user_version = 1");
         }
 
-        using (var store = new WorkspaceCatalogStore(path))
-        {
-            catalog = store.Load();
-            Assert.AreEqual(main, catalog.Repositories.Single().LocalPath);
-            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Parser", [WorkspaceItem.ForRepository(parser.Id)])));
-            store.ExecuteForTesting("CREATE TABLE checkouts (x); DROP TABLE checkouts");
-            store.Save(store.Load().AddRepository(parser with { Id = Guid.NewGuid(), LocalPath = main + "-tree" }).Catalog);
-        }
-
-        using var upgraded = new WorkspaceCatalogStore(path);
-        CollectionAssert.AreEqual(new[] { main + "-tree" }, upgraded.Load().Repositories.Single().OtherCheckouts);
+        using var reopened = new WorkspaceCatalogStore(path);
+        Assert.AreEqual(new GitHubRepositoryKey("github.com", 4), reopened.Load().Repositories.Single().GitHubKey);
     }
 
+    [TestMethod]
+    public void RepositoriesAreIdentifiedByGitHubIdWhenTheyHaveOne()
+    {
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old") { GitHubId = 1 });
+
+        var (withReused, reused) = catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old") { GitHubId = 2 });
+        Assert.AreNotEqual(renamed.Id, reused.Id, "A repository reusing another's old name gets its own record.");
+        Assert.HasCount(2, withReused.Repositories);
+
+        var (withRename, same) = withReused.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "GitHub.com", "org", "new") { GitHubId = 1 });
+        Assert.AreEqual(renamed.Id, same.Id, "A repository is found by its id under a new name.");
+        Assert.AreEqual(renamed, withRename.FindRepository(new GitHubRepositoryKey("github.com", 1)));
+
+        var (unverified, existing) = withReused.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "lexer"));
+        var (verified, found) = unverified.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "lexer") { GitHubId = 3 });
+        Assert.AreEqual(existing.Id, found.Id, "A record without an id yet is matched by name and takes the id.");
+        Assert.AreEqual(3, verified.FindRepository(existing.Id)!.GitHubId);
+
+        Assert.ThrowsExactly<InvalidDataException>(() => new WorkspaceCatalog(
+            [renamed, reused with { Id = Guid.NewGuid(), Name = "other", GitHubId = 1 }], []).Validate());
+    }
     [TestMethod]
     public void SessionsAreIdentifiedBySessionIdAlone()
     {
@@ -451,10 +476,11 @@ public sealed class WorkspaceCatalogTests
     public TestContext TestContext { get; set; } = null!;
 
     [TestMethod]
-    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 1, randomblob(16), 1, NULL)")]
-    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 7, NULL, NULL, 's')")]
-    [DataRow("INSERT INTO workspace_items SELECT workspace_id, 9, randomblob(16), kind, repository_id, number, NULL FROM workspace_items")]
-    [DataRow("INSERT INTO repositories VALUES (randomblob(16), 'GITHUB.COM', 'Example', 'Parser', NULL, 1)")]
+    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 1, randomblob(16), 1, NULL, NULL)")]
+    [DataRow("INSERT INTO workspace_items VALUES ((SELECT id FROM workspaces), 9, randomblob(16), 7, NULL, NULL, 's', NULL)")]
+    [DataRow("INSERT INTO workspace_items SELECT workspace_id, 9, randomblob(16), kind, repository_id, number, NULL, NULL FROM workspace_items")]
+    [DataRow("UPDATE repositories SET github_id = 7; INSERT INTO repositories VALUES (randomblob(16), 'GITHUB.COM', 'other', 'name', 7, NULL, 1)")]
+    [DataRow("INSERT INTO repositories VALUES (randomblob(16), NULL, NULL, NULL, 7, '/x', 1)")]
     public void TheSchemaRejectsRowsThatBypassValidation(string sql)
     {
         using var directory = new TemporaryDirectory();
@@ -466,8 +492,9 @@ public sealed class WorkspaceCatalogTests
     [TestMethod]
     [DataRow("UPDATE repositories SET local_path = 'relative'")]
     [DataRow("UPDATE workspaces SET id = randomblob(15)")]
-    [DataRow("PRAGMA user_version = 4")]
-    [DataRow("INSERT INTO workspace_items VALUES (randomblob(16), 0, randomblob(16), 3, NULL, NULL, 's')")]
+    [DataRow("PRAGMA user_version = 5")]
+    [DataRow("INSERT INTO workspace_items VALUES (randomblob(16), 0, randomblob(16), 3, NULL, NULL, 's', NULL)")]
+    [DataRow("UPDATE repositories SET github_id = 0")]
     [DataRow("UPDATE workspace_items SET number = 5000000000")]
     [DataRow("CREATE TABLE stray (x); PRAGMA user_version = 0")]
     public void CorruptOrNewerCatalogsAreNotLoaded(string sql)

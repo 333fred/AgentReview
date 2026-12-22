@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 [assembly: Parallelize(Scope = ExecutionScope.MethodLevel)]
@@ -128,13 +129,16 @@ public sealed class ReviewServiceTests
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(root + "\n"),
                 ("git", ["remote"]) => Task.FromResult("origin\nupstream\n"),
                 ("git", ["remote", "get-url", "upstream"]) => Task.FromResult("git@ssh.github.com:dotnet/roslyn.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/dotnet/roslyn", "--jq", ".id,.full_name"]) =>
+                    Task.FromResult("29078997\ndotnet/Roslyn\n"),
                 _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
             });
 
         var repository = await service.IdentifyRepositoryAsync("checkout/src", TestContext.CancellationToken);
 
-        Assert.AreEqual(("github.com", "dotnet", "roslyn", root),
-            (repository.Host, repository.Owner, repository.Name, repository.LocalPath));
+        Assert.AreEqual(("github.com", "dotnet", "Roslyn", 29078997L, root),
+            (repository.Host, repository.Owner, repository.Name, repository.GitHubId, repository.LocalPath),
+            "The repository is recorded with GitHub's id and the name it has now.");
     }
 
     [TestMethod]
@@ -193,9 +197,6 @@ public sealed class ReviewServiceTests
                 """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/new/issues/99"]) =>
                 Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".full_name"]) => Task.FromResult("org/New\n"),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/gone", "--jq", ".full_name"]) =>
-                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
             ("gh", ["api", "--hostname", "github.com", "repos/org/source/issues/12"]) => Task.FromResult("""
                 {"number":34,"title":"Moved","html_url":"https://github.com/org/destination/issues/34"}
                 """),
@@ -209,10 +210,6 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
             await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
             "A transferred issue resolves to where it is now.");
-        Assert.AreEqual("github.com/org/old",
-            await service.FindRenamedFromAsync(["github.com/org/gone", "github.com/org/old"], "github.com/org/new", token),
-            "A repository GitHub now knows by the name is the one renamed; a missing one isn't.");
-        Assert.IsNull(await service.FindRenamedFromAsync(["github.com/org/old"], "github.com/org/other", token));
         Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
             await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
             "GitHub's answer decides the kind, whatever the URL said.");
@@ -222,40 +219,82 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
-    public async Task RenameLookupsRunAFewAtATimeAndSayWhenTheyFail()
+    public async Task RepositoriesAreFoundByNameOrGitHubIdAndMissingOnesAreNull()
     {
-        var active = 0;
-        var most = 0;
-        var gate = new Lock();
-        var service = new ReviewService(async (_, _, args, cancellationToken) =>
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
-            var repository = args[3];
-            if (repository == "repos/org/limited")
-                throw new CommandException("gh: API rate limit exceeded (HTTP 403)");
-            if (repository == "repos/sso/private")
-                throw new CommandException("gh: Resource protected by organization SAML enforcement. (HTTP 403)");
-            lock (gate)
-                most = Math.Max(most, ++active);
-            await Task.Delay(20, cancellationToken);
-            lock (gate)
-                active--;
-            return repository["repos/".Length..];
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) => Task.FromResult("7\norg/New\n"),
+            ("gh", ["api", "--hostname", "ghe.example.com", "repositories/9", "--jq", ".id,.full_name"]) =>
+                Task.FromResult("9\ncore/main\n"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/gone", ..]) =>
+                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/sso/private", ..]) =>
+                Task.FromException<string>(new CommandException("gh: Resource protected by organization SAML enforcement. (HTTP 403)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/limited", ..]) =>
+                Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/odd", ..]) => Task.FromResult("org/odd\n"),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
         });
         var token = TestContext.CancellationToken;
-        string[] repositories = [.. Enumerable.Range(0, 12).Select(i => $"github.com/org/r{i}")];
 
-        Assert.IsNull(await service.FindRenamedFromAsync(repositories, "github.com/org/new", token));
-        Assert.AreEqual(4, most, "Lookups wait for a free slot rather than all starting at once.");
-
-        var failure = await Assert.ThrowsExactlyAsync<CommandException>(() =>
-            service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
-        Assert.AreEqual("Couldn't check whether org/limited is a renamed repository: gh: API rate limit exceeded (HTTP 403)",
-            failure.Message, "A failed lookup isn't taken to mean the repository wasn't renamed.");
-        Assert.AreEqual("github.com/org/new",
-            await service.FindRenamedFromAsync(["github.com/sso/private", "github.com/org/new"], "github.com/org/new", token),
-            "A repository GitHub won't show can't be the one it resolved, so it doesn't stop the lookup.");
+        Assert.AreEqual(new GitHubRepositoryIdentity("github.com/org/New", 7),
+            await service.FindRepositoryAsync("github.com/org/old", token), "A renamed repository is found by its old name.");
+        Assert.AreEqual(new GitHubRepositoryIdentity("ghe.example.com/core/main", 9),
+            await service.FindRepositoryAsync(new GitHubRepositoryKey("GHE.example.com", 9), token));
+        Assert.IsNull(await service.FindRepositoryAsync("github.com/org/gone", token));
+        Assert.IsNull(await service.FindRepositoryAsync("github.com/sso/private", token));
+        await Assert.ThrowsExactlyAsync<CommandException>(() => service.FindRepositoryAsync("github.com/org/limited", token),
+            "A rate limit doesn't mean the repository is gone.");
+        await Assert.ThrowsExactlyAsync<JsonException>(() => service.FindRepositoryAsync("github.com/org/odd", token));
     }
 
+    [TestMethod]
+    [DataRow("renamed")]
+    [DataRow("reused")]
+    public async Task ACheckoutWhoseRemoteNamesAnotherRepositoryIsNotFetchedThrough(string scenario)
+    {
+        using var directory = new TemporaryDirectory();
+        var commands = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            lock (commands)
+                commands.Add($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory.Root + "\n"),
+                ("git", ["remote"]) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("git@github.com:org/old.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) =>
+                    Task.FromResult(scenario == "renamed" ? "1\norg/new\n" : "2\norg/old\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/new", "--jq", ".id,.full_name"]) =>
+                    Task.FromResult("1\norg/new\n"),
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+            };
+        });
+        var token = TestContext.CancellationToken;
+
+        var listing = await service.OpenAsync(directory.Root, "github.com/org/new", token);
+        Assert.AreEqual("github.com/org/new", listing.Repository);
+        if (scenario == "renamed")
+        {
+            Assert.IsTrue(listing.HasCheckout, "A remote with the repository's old name, which GitHub redirects, is still used.");
+            Assert.IsNull(listing.Notice);
+            Assert.AreEqual("origin", (await service.UseCheckoutAsync(listing, directory.Root, token)).Remote);
+            return;
+        }
+
+        Assert.IsFalse(listing.HasCheckout, "The repository is listed from GitHub instead.");
+        Assert.AreEqual($"The origin remote of checkout {Path.GetFileName(directory.Root)} names org/old, which isn't "
+            + "org/new, so nothing is fetched through it. To fix it, run git remote set-url origin git@github.com:org/new.git",
+            listing.Notice);
+        var mismatch = await Assert.ThrowsExactlyAsync<RemoteMismatchException>(
+            () => service.UseCheckoutAsync(listing, directory.Root, token));
+        Assert.AreEqual(listing.Notice, mismatch.Message);
+        Assert.AreEqual(1, commands.Count(command => command.StartsWith("gh api --hostname github.com repos/org/old", StringComparison.Ordinal)),
+            "Each name is looked up once.");
+        Assert.IsFalse(commands.Any(command => command.Contains("fetch", StringComparison.Ordinal)));
+    }
     [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {

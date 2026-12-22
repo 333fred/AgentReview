@@ -20,13 +20,28 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
 
     public IEnumerable<string> Checkouts => LocalPath is null ? [] : [LocalPath, .. OtherCheckouts];
 
+    /// <summary>
+    /// GitHub's id for the repository, which survives renames, so a repository that takes over an old name stays a
+    /// separate repository. Null until GitHub has been asked.
+    /// </summary>
+    public long? GitHubId { get; init; }
+
     public string? Slug => Host is null || Owner is null || Name is null ? null : $"{Host}/{Owner}/{Name}";
 
+    /// <summary>The key review state and cached details are stored under, once GitHub's id is known.</summary>
+    public GitHubRepositoryKey? GitHubKey => Host is not null && GitHubId is { } id ? new(Host, id) : null;
+
     public bool Equals(RepositoryRecord? other) => other is not null && Id == other.Id && Host == other.Host
-        && Owner == other.Owner && Name == other.Name && LocalPath == other.LocalPath
+        && Owner == other.Owner && Name == other.Name && GitHubId == other.GitHubId && LocalPath == other.LocalPath
         && OtherCheckouts.SequenceEqual(other.OtherCheckouts);
 
-    public override int GetHashCode() => HashCode.Combine(Id, Host, Owner, Name, LocalPath, OtherCheckouts.Length);
+    public override int GetHashCode() => HashCode.Combine(Id, Host, Owner, Name, GitHubId, LocalPath, OtherCheckouts.Length);
+
+    /// <summary>Whether both name the same GitHub repository: by id when both know it, and otherwise by name.</summary>
+    internal bool Identifies(RepositoryRecord other) =>
+        Slug is not null && other.Slug is not null && string.Equals(Host, other.Host, StringComparison.OrdinalIgnoreCase)
+        && (GitHubId is { } id && other.GitHubId is { } otherId ? id == otherId
+            : string.Equals(Slug, other.Slug, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Whether the path is one of the repository's checkouts.</summary>
     public bool HasCheckout(string path)
@@ -36,14 +51,30 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
     }
 
     internal bool HasValidIdentity =>
-        Host is null && Owner is null && Name is null ||
+        Host is null && Owner is null && Name is null && GitHubId is null ||
         Slug is not null && System.Text.Ascii.IsValid(Host) && Uri.CheckHostName(Host) == UriHostNameType.Dns &&
-        IsComponent(Owner!) && IsComponent(Name!);
+        IsComponent(Owner!) && IsComponent(Name!) && GitHubId is null or > 0;
 
     internal static string NormalizePath(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
     private static bool IsComponent(string value) => value.Length > 0 && value is not ("." or "..") &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+}
+
+/// <summary>A GitHub repository by its host and GitHub's id for it, which survive renames.</summary>
+public readonly record struct GitHubRepositoryKey
+{
+    public GitHubRepositoryKey(string host, long id)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(host);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(id);
+        Host = host.ToLowerInvariant();
+        Id = id;
+    }
+
+    public string Host { get; }
+
+    public long Id { get; }
 }
 
 public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? RepositoryId = null,
@@ -100,6 +131,14 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public RepositoryRecord? FindRepositoryBySlug(string slug) => Repositories.FirstOrDefault(repository =>
         string.Equals(repository.Slug, slug, StringComparison.OrdinalIgnoreCase));
 
+    public RepositoryRecord? FindRepository(GitHubRepositoryKey key) => Repositories.FirstOrDefault(repository =>
+        repository.GitHubId == key.Id && string.Equals(repository.Host, key.Host, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The record naming the same GitHub repository, preferring one with its id over one with its name.</summary>
+    private RepositoryRecord? FindIdentity(RepositoryRecord repository) =>
+        (repository.GitHubKey is { } key ? FindRepository(key) : null)
+        ?? Repositories.FirstOrDefault(existing => existing.Identifies(repository));
+
     /// <summary>
     /// Adds a repository, or returns the existing record with the same checkout or remote identity. Another checkout of
     /// a known remote becomes one of its checkouts. A checkout already known as a different remote, or matching a
@@ -119,19 +158,23 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         }
 
         var byPath = repository.LocalPath is { } path ? FindRepositoryByPath(path) : null;
-        var bySlug = repository.Slug is { } slug ? FindRepositoryBySlug(slug) : null;
-        if (byPath is not null && bySlug is not null && byPath.Id != bySlug.Id ||
-            byPath?.Slug is { } known && repository.Slug is { } incoming &&
-            !string.Equals(known, incoming, StringComparison.OrdinalIgnoreCase))
+        var byIdentity = FindIdentity(repository);
+        if (byPath is not null && byIdentity is not null && byPath.Id != byIdentity.Id ||
+            byPath?.Slug is not null && repository.Slug is not null && !byPath.Identifies(repository))
         {
             throw new InvalidOperationException(
                 $"{repository.LocalPath ?? repository.Slug} conflicts with a repository already in the catalog.");
         }
 
-        if ((byPath ?? bySlug) is { } existing)
+        if ((byPath ?? byIdentity) is { } existing)
         {
-            var merged = existing.Slug is null && repository.Slug is not null
-                ? existing with { Host = repository.Host, Owner = repository.Owner, Name = repository.Name }
+            // GitHub's id, and the name it has now, replace a name that was never checked against GitHub.
+            var merged = repository.Slug is not null
+                && (existing.Slug is null || existing.GitHubId is null && repository.GitHubId is not null)
+                ? existing with
+                {
+                    Host = repository.Host, Owner = repository.Owner, Name = repository.Name, GitHubId = repository.GitHubId,
+                }
                 : existing;
             merged = repository.LocalPath is not { } added || merged.HasCheckout(added) ? merged
                 : merged.LocalPath is null ? merged with { LocalPath = added }
@@ -303,10 +346,11 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
             }
         }
 
+        // Names needn't be unique, since a repository can take over the name another one had before a rename.
         var checkouts = Repositories.SelectMany(r => r.Checkouts).ToArray();
-        if (checkouts.Distinct(WorkspaceStore.PathComparer).Count() != checkouts.Length ||
-            Repositories.Where(r => r.Slug is not null).Select(r => r.Slug!).Distinct(StringComparer.OrdinalIgnoreCase)
-                .Count() != Repositories.Count(r => r.Slug is not null))
+        var keys = Repositories.Select(r => r.GitHubKey).OfType<GitHubRepositoryKey>().ToArray();
+        if (checkouts.Distinct(WorkspaceStore.PathComparer).Count() != checkouts.Length
+            || keys.Distinct().Count() != keys.Length)
         {
             throw Invalid("duplicate repository");
         }
