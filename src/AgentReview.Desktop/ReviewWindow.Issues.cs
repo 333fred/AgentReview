@@ -61,7 +61,7 @@ public sealed partial class ReviewWindow
 
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
-            : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
+            : ReviewFor(repository)?.Directory ?? KnownRepository(repository)?.LocalPath ?? Path.GetTempPath();
         await LoadAsync(loading, async token =>
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);

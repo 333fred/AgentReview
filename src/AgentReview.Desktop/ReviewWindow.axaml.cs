@@ -440,14 +440,17 @@ public sealed partial class ReviewWindow : Window
             _openingReview = null;
     }
 
-    /// <summary>The checkout with its GitHub remote, or as it was when it has none to fetch from.</summary>
+    /// <summary>
+    /// The checkout with its GitHub remote, or as it was when it has none to fetch from. A remote naming another
+    /// repository fails, so nothing is fetched through it.
+    /// </summary>
     private async Task<ReviewWorkspace> WithRemoteAsync(ReviewWorkspace workspace, CancellationToken token)
     {
         try
         {
             return await _reviews.UseCheckoutAsync(workspace, RepositoryRecord.NormalizePath(workspace.Directory), token);
         }
-        catch (CommandException) when (!token.IsCancellationRequested)
+        catch (CommandException error) when (error is not RemoteMismatchException && !token.IsCancellationRequested)
         {
             return workspace;
         }
@@ -457,7 +460,7 @@ public sealed partial class ReviewWindow : Window
         ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
         (string? Path, bool Reopen) reopen = default)
     {
-        var key = StateKey(document) ?? workspace.Repository;
+        var key = StateKey(document) ?? RepositoryKey(workspace.Repository);
         var details = document.Details;
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
@@ -477,9 +480,9 @@ public sealed partial class ReviewWindow : Window
         }, token);
         token.ThrowIfCancellationRequested();
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
-        if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
+        if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is { } stateKey
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
-            QueueReviewStateWrite(store => store.SetCheckout(key, number, found.Path));
+            QueueReviewStateWrite(store => store.SetCheckout(stateKey, number, found.Path));
         document.Workspace = workspace;
         document.Diff = diff;
         document.Fingerprints = fingerprints;

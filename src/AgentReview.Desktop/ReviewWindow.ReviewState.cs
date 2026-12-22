@@ -13,7 +13,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
-    private Dictionary<(string Repository, int Number), string> _seenHeads = [];
+    private Dictionary<(GitHubRepositoryKey Repository, int Number), string> _seenHeads = [];
     // When each head visited this session was observed, so an older reload shown later doesn't replace it.
     private readonly Dictionary<(string Repository, int Number), long> _seenObservations = [];
     // The newest head seen this session for each pull request, from listings, pinned details, or visits, so no copy of an
@@ -39,8 +39,8 @@ public sealed partial class ReviewWindow
     private PullRequest WithPushNotice(PullRequest request)
     {
         request = WithLatestHead(request);
-        var changed = request.Repository is { } repository && request.HeadCommit is { Length: > 0 } head
-            && _seenHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var seen)
+        var changed = RepositoryKey(request.Repository) is { } key && request.HeadCommit is { Length: > 0 } head
+            && _seenHeads.TryGetValue((key, request.Number), out var seen)
             && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
         return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
     }
@@ -90,8 +90,12 @@ public sealed partial class ReviewWindow
     private void QueueLatestHeads(string repository, List<(int Number, string Head)> heads)
     {
         if (heads.Count > 0)
-            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, heads), "Couldn't update the metadata cache");
+        {
+            var key = RepositoryKey(repository);
+            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, key, heads), "Couldn't update the metadata cache");
+        }
     }
+
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
     /// base branch keeps a file viewed while any change to its diff clears it.
@@ -137,13 +141,13 @@ public sealed partial class ReviewWindow
         .ToDictionary(group => group.Key, group => Fingerprint(group.Select(file => file.Block!)), StringComparer.Ordinal);
 
     /// <summary>The worktree this pull request was last reviewed in, if review state can be read.</summary>
-    private string? RememberedCheckout(string? key, int number)
+    private string? RememberedCheckout(GitHubRepositoryKey? key, int number)
     {
         if (key is null)
             return null;
         try
         {
-            return _reviewState.Load(key, number).Checkout;
+            return _reviewState.Load(key.Value, number).Checkout;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -151,7 +155,8 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
+    private GitHubRepositoryKey? StateKey(ReviewDocument document) =>
+        RepositoryKey(document.Request.Repository ?? document.Workspace?.Repository);
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
     private async Task LoadReviewStateAsync(ReviewDocument document)
@@ -192,8 +197,8 @@ public sealed partial class ReviewWindow
         }
 
         // A visit before the state was read left saving its head to here; a hidden review waits until it's shown.
-        if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
-            && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
+        if (head != state.SeenHead && document.VisitedHead == head
+            && _seenHeads.GetValueOrDefault((key, document.Request.Number)) == head)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
@@ -214,7 +219,8 @@ public sealed partial class ReviewWindow
         var head = document.Details.Head;
         document.VisitedHead = head;
         var identity = (repository.ToLowerInvariant(), document.Request.Number);
-        _seenHeads[identity] = head;
+        if (RepositoryKey(repository) is { } key)
+            _seenHeads[(key, document.Request.Number)] = head;
         _seenObservations[identity] = document.Details.HeadObservation;
         ObserveDocumentHead(document, repository, visitChanged: true);
     }

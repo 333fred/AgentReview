@@ -168,9 +168,12 @@ public sealed partial class ReviewWindow
         bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)) == numbers;
     }
 
-    private void CachePinnedDetails(string repository, List<object> items) =>
-        QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, items.OfType<PullRequest>(), items.OfType<Issue>()),
-            "Couldn't update the metadata cache");
+    private void CachePinnedDetails(string repository, List<object> items)
+    {
+        if (RepositoryKey(repository) is { } key)
+            QueueBackgroundWrite(() => _metadataCache.SaveDetails(key, items.OfType<PullRequest>(), items.OfType<Issue>()),
+                "Couldn't update the metadata cache");
+    }
 
     private void ShowPinned(Guid repository)
     {

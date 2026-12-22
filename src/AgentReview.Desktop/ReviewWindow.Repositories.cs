@@ -102,15 +102,19 @@ public sealed partial class ReviewWindow
             throw new InvalidOperationException($"{found.LocalPath} is already the checkout for {RepositoryTitle(owner)}.");
         }
 
-        if (current.Slug is { } slug && !string.Equals(found.Slug, slug, StringComparison.OrdinalIgnoreCase))
+        if (current.Slug is { } slug && (found.Slug is null || !current.Identifies(found)))
         {
             throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {slug}.");
         }
 
         // An identity another repository already has stays with it, so this one remains local-only.
-        var located = current.Slug is not null || found.Slug is null || _catalog.FindRepositoryBySlug(found.Slug) is not null
-            ? current with { LocalPath = found.LocalPath }
-            : current with { Host = found.Host, Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
+        var located = current.Slug is not null || found.Slug is null
+            || _catalog.Repositories.Any(repository => repository.Identifies(found))
+            ? current with { LocalPath = found.LocalPath, GitHubId = current.GitHubId ?? (current.Slug is null ? null : found.GitHubId) }
+            : current with
+            {
+                Host = found.Host, Owner = found.Owner, Name = found.Name, GitHubId = found.GitHubId, LocalPath = found.LocalPath,
+            };
         located = located with
         {
             OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
@@ -151,7 +155,7 @@ public sealed partial class ReviewWindow
                 _reviewCache.Remove(directory);
             }
 
-            ForgetListing(selected.Repository.LocalPath, selected.Repository.Slug);
+            ForgetListing(selected.Repository.LocalPath, selected.Repository.GitHubKey);
 
             SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
         }))

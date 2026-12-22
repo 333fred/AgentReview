@@ -50,9 +50,10 @@ public sealed partial class ReviewWindow
         if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
             && catalog.FindRepository(prRepository) is { } knownRepository)
         {
-            var slug = knownRepository.Slug ?? (_activeWorkspace?.Repository?.Id == prRepository ? _workspace?.Repository : null);
+            var key = knownRepository.GitHubKey
+                ?? (_activeWorkspace?.Repository?.Id == prRepository ? RepositoryKey(_workspace?.Repository) : null);
             await _backgroundWrites;
-            var remembered = await Task.Run(() => RememberedCheckout(slug, prNumber));
+            var remembered = await Task.Run(() => RememberedCheckout(key, prNumber));
             if (remembered is not null && Path.IsPathFullyQualified(remembered) && knownRepository.HasCheckout(remembered))
                 item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
         }
@@ -157,8 +158,8 @@ public sealed partial class ReviewWindow
             reportError: unassignedItem is null ? null : error => failure = error.Message))
             throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {failure ?? SettingsStatus.Text}");
 
-        if (isPr)
-            QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
+        if (isPr && (_catalog.FindRepository(id)?.GitHubKey ?? RepositoryKey(source.Repository)) is { } key)
+            QueueReviewStateWrite(store => store.SetCheckout(key, number, path));
         if (_activeWorkspace?.Id == workspaceId)
             await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
         return $"Worktree created at {path}." + linkWarning;
@@ -300,7 +301,7 @@ public sealed partial class ReviewWindow
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
                         if (sessionRepository is null && session.Repository is { } name)
-                            sessionRepository = _catalog.FindRepositoryBySlug("github.com/" + name)?.Id;
+                            sessionRepository = KnownRepository("github.com/" + name)?.Id;
                         return new PickerRow(session.Directory,
                             new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
                     })];
@@ -312,9 +313,16 @@ public sealed partial class ReviewWindow
                 }
                 else if (selected is not null)
                 {
-                    var listing = ListingFor(selected.Id) ?? await Task.Run(() => selected.LocalPath is { } local
-                        ? _reviews.OpenAsync(local, load.Token)
-                        : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
+                    var listing = ListingFor(selected.Id);
+                    if (listing is null)
+                    {
+                        await CheckRepositoryNamesAsync(selected);
+                        load.Token.ThrowIfCancellationRequested();
+                        var current = _catalog.FindRepository(selected.Id) ?? selected;
+                        listing = await Task.Run(() => current.LocalPath is { } local
+                            ? _reviews.OpenAsync(local, current.Slug, load.Token)
+                            : _reviews.OpenRemoteAsync(current.Slug!, load.Token), load.Token);
+                    }
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(

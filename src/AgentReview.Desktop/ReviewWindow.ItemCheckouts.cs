@@ -29,11 +29,15 @@ public sealed partial class ReviewWindow
     private static string WithCheckoutNotice(string message, string? notice) =>
         notice is null ? message : $"{notice} · {message}";
 
+    /// <summary>
+    /// Why the shown repositories' checkouts aren't used: a saved checkout that's no longer registered, or a remote
+    /// naming a different repository.
+    /// </summary>
     private string? RepositoryCheckoutNotices()
     {
         var notices = OtherRepositories().Prepend(_activeWorkspace?.Repository).OfType<RepositoryRecord>()
-            .Select(repository => RepositoryCheckoutNotice(repository) is { } notice
-                ? $"{RepositoryTitle(repository)}: {notice}" : null)
+            .SelectMany(repository => (string?[])[RepositoryCheckoutNotice(repository) is { } notice
+                ? $"{RepositoryTitle(repository)}: {notice}" : null, ListingFor(repository.Id)?.Notice])
             .OfType<string>().ToArray();
         return notices.Length == 0 ? null : string.Join(" · ", notices);
     }
@@ -184,7 +188,7 @@ public sealed partial class ReviewWindow
     private string? CheckoutDirectory(object row, ItemCheckout? checkout) => checkout is not null ? checkout.Directory
         : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
             ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
-                : _catalog.FindRepositoryBySlug(slug)?.LocalPath
+                : KnownRepository(slug)?.LocalPath
             : null;
 
     /// <summary>

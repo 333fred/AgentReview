@@ -74,7 +74,8 @@ public sealed partial class ReviewWindow
 
         ReviewWorkspace? review = null;
         string? failure = null;
-        if (await ReadCacheAsync(directory, repository.Slug) is { } cached && !token.IsCancellationRequested
+        if (await ReadCacheAsync(directory, directory is null ? repository.GitHubKey : null) is { } cached
+            && !token.IsCancellationRequested
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
             _otherReviews[repository.Id] = cached.Workspace;
@@ -83,10 +84,19 @@ public sealed partial class ReviewWindow
             DisplayItemTabs();
         }
 
+        await CheckRepositoryNamesAsync(repository);
+        if (token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        // A renamed repository is listed under its new name.
+        repository = _catalog.FindRepository(repository.Id) ?? repository;
         try
         {
-            review = await Task.Run(() => directory is { } local ? _reviews.OpenAsync(local, token)
-                : repository.Slug is { } slug ? _reviews.OpenRemoteAsync(slug, token)
+            var slug = repository.Slug;
+            review = await Task.Run(() => directory is { } local ? _reviews.OpenAsync(local, slug, token)
+                : slug is not null ? _reviews.OpenRemoteAsync(slug, token)
                 : throw new CommandException("It has neither a checkout nor a GitHub remote."), token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -146,7 +156,7 @@ public sealed partial class ReviewWindow
 
         return _otherReviews.Values.FirstOrDefault(review =>
             string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
-            ?? ItemSource(repository is null ? _activeWorkspace?.Repository : _catalog.FindRepositoryBySlug(repository));
+            ?? ItemSource(repository is null ? _activeWorkspace?.Repository : KnownRepository(repository));
     }
 
     /// <summary>A repository's items before its listing loads, in the checkout its repository item uses.</summary>
@@ -170,7 +180,7 @@ public sealed partial class ReviewWindow
                 }
             }
 
-            if (_catalog.FindRepositoryBySlug(repository) is { } known)
+            if (KnownRepository(repository) is { } known)
                 return known.Id;
             if (!string.Equals(_workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase))
                 return null;

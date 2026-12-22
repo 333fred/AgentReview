@@ -1,0 +1,114 @@
+using System.Text.Json;
+using AgentReview.Core;
+
+namespace AgentReview.Desktop;
+
+/// <summary>
+/// Keeps cataloged repositories' names in step with GitHub. A record follows its repository through renames by GitHub's
+/// id, so a repository that takes over its old name gets a record of its own.
+/// </summary>
+public sealed partial class ReviewWindow
+{
+    // Checks of each record's name against GitHub this run, finished or running.
+    private readonly Dictionary<Guid, Task> _repositoryChecks = [];
+    private readonly HashSet<Guid> _checkedRepositories = [];
+
+    /// <summary>
+    /// Checks each record's name against its GitHub id, once a run, before the record is listed or matched by name.
+    /// A failed check is tried again next time, and doesn't stop the listing that asked for it.
+    /// </summary>
+    private Task CheckRepositoryNamesAsync(params IEnumerable<RepositoryRecord?> repositories) =>
+        Task.WhenAll(repositories.OfType<RepositoryRecord>().Where(repository => repository.Slug is not null)
+            .Select(repository => repository.Id).Distinct().Select(id =>
+                _repositoryChecks.TryGetValue(id, out var check) ? check : _repositoryChecks[id] = CheckRepositoryNameAsync(id)));
+
+    /// <summary>Has the record's name checked again next time, unless a check of it is still running.</summary>
+    private void ForgetRepositoryCheck(Guid id)
+    {
+        if (_repositoryChecks.TryGetValue(id, out var check) && check.IsCompleted)
+        {
+            _repositoryChecks.Remove(id);
+            _checkedRepositories.Remove(id);
+        }
+    }
+
+    private async Task CheckRepositoryNameAsync(Guid id)
+    {
+        // Lets the caller record the check before it finishes.
+        await Task.Yield();
+        var record = _catalog.FindRepository(id);
+        try
+        {
+            if (record?.Slug is not { } slug)
+                return;
+
+            var identity = await Task.Run(async () =>
+            {
+                var named = await _reviews.FindRepositoryAsync(slug, CancellationToken.None);
+                // Without an id yet, the record is whichever repository has its name now.
+                return record.GitHubKey is not { } key || named?.Key == key ? named
+                    : await _reviews.FindRepositoryAsync(key, CancellationToken.None);
+            });
+
+            if (_closed || _catalog.FindRepository(id) != record)
+            {
+                _repositoryChecks.Remove(id);
+                return;
+            }
+
+            // A repository GitHub won't show by its id keeps the name it had.
+            if (identity is null || await ApplyRepositoryIdentityAsync(record, identity))
+                _checkedRepositories.Add(id);
+            else
+                _repositoryChecks.Remove(id);
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException)
+        {
+            _repositoryChecks.Remove(id);
+        }
+    }
+
+    /// <summary>
+    /// Gives the record the name GitHub has now for its repository, and GitHub's id when it had none, unless another
+    /// record already has that id.
+    /// </summary>
+    /// <returns>Whether the record has the identity now.</returns>
+    private async Task<bool> ApplyRepositoryIdentityAsync(RepositoryRecord record, GitHubRepositoryIdentity identity)
+    {
+        var parts = identity.Repository.Split('/');
+        var updated = record with { Host = parts[0], Owner = parts[1], Name = parts[2], GitHubId = identity.Id };
+        if (updated == record)
+            return true;
+        if (_catalog.FindRepository(identity.Key) is { } other && other.Id != record.Id)
+            return true;
+
+        var applied = false;
+        await RunSettingsChangeAsync(async () =>
+        {
+            if (_catalog.FindRepository(record.Id) != record)
+                return;
+
+            var catalog = _catalog.ReplaceRepository(updated);
+            await Task.Run(() => _store.Save(catalog));
+            applied = true;
+
+            // The user may have switched workspaces during the save, so keep whatever is selected now.
+            var shown = _activeWorkspace?.Id;
+            var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
+            SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
+            _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
+        }, quiet: true);
+        return applied;
+    }
+
+    /// <summary>
+    /// The cataloged repository listed under this <c>host/owner/name</c>, preferring one whose name was checked against
+    /// GitHub this run over one that may still have a name from before a rename.
+    /// </summary>
+    private RepositoryRecord? KnownRepository(string? repository) => repository is null ? null
+        : _catalog.Repositories.Where(record => string.Equals(record.Slug, repository, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(record => _checkedRepositories.Contains(record.Id) ? 0 : 1).FirstOrDefault();
+
+    /// <summary>GitHub's id for the repository listed under this name, which review state and cached details use.</summary>
+    private GitHubRepositoryKey? RepositoryKey(string? repository) => KnownRepository(repository)?.GitHubKey;
+}

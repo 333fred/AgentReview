@@ -31,7 +31,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async Task<CachedReview?> ReadCacheAsync(string? checkout, string? repository)
+    private async Task<CachedReview?> ReadCacheAsync(string? checkout, GitHubRepositoryKey? repository)
     {
         if (checkout is null && repository is null)
         {
@@ -56,12 +56,16 @@ public sealed partial class ReviewWindow
     private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
         IReadOnlyList<int> numbers)
     {
+        if (RepositoryKey(repository) is not { } key)
+            return [];
+
         try
         {
             return await Task.Run(() => kind == WorkspaceItemKind.PullRequest
-                ? _metadataCache.LoadPullRequestDetails(repository, numbers)
+                ? _metadataCache.LoadPullRequestDetails(key, repository, numbers)
                     .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
-                : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
+                : _metadataCache.LoadIssueDetails(key, repository, numbers)
+                    .ToDictionary(pair => pair.Key, pair => (object)pair.Value));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
@@ -69,13 +73,19 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void ForgetListing(string? checkout, string? repository) =>
+    private void ForgetListing(string? checkout, GitHubRepositoryKey? repository) =>
         QueueBackgroundWrite(() => _metadataCache.Forget(checkout, repository), "Couldn't update the metadata cache");
 
+    /// <summary>Caches a checkout's listing by its path, and a repository without one by GitHub's id, once that's known.</summary>
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
+        var repository = checkout is null ? RepositoryKey(workspace.Repository) : null;
+        if (checkout is null && repository is null)
+            return;
+
         var fetched = DateTimeOffset.UtcNow;
-        QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache");
+        QueueBackgroundWrite(() => _metadataCache.Save(checkout, repository, workspace, fetched),
+            "Couldn't update the metadata cache");
     }
 
     private static string Age(DateTimeOffset fetched, DateTimeOffset now)
@@ -96,18 +106,14 @@ public sealed partial class ReviewWindow
         ResetReview();
         var generation = _primaryGeneration;
         var directory = target.Directory;
-        var slug = target.Repository?.Slug;
-        if (directory is null && slug is null)
+        if (directory is null && target.Repository?.Slug is null)
         {
             LoadOtherRepositories();
             DisplayItemTabs();
             return;
         }
 
-        Task<ReviewWorkspace> Open(CancellationToken token) =>
-            directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
-
-        var cached = await ReadCacheAsync(directory, slug);
+        var cached = await ReadCacheAsync(directory, directory is null ? target.Repository?.GitHubKey : null);
         if (generation != _primaryGeneration)
         {
             return;
@@ -120,12 +126,23 @@ public sealed partial class ReviewWindow
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 
+        async Task<ReviewWorkspace> Open(CancellationToken token)
+        {
+            // The repository is listed under the name GitHub has for it now.
+            await CheckRepositoryNamesAsync(target.Repository);
+            token.ThrowIfCancellationRequested();
+            var slug = (target.Repository is { } repository ? _catalog.FindRepository(repository.Id) ?? repository : null)?.Slug;
+            return await Task.Run(() => directory is not null ? _reviews.OpenAsync(directory, slug, token)
+                : _reviews.OpenRemoteAsync(slug!, token), token);
+        }
+
         await RefreshPrimaryAsync(directory, Open, age);
     }
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
+    /// <param name="open">Lists the repository, starting on the UI thread.</param>
     private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
         string? age)
     {
@@ -140,7 +157,7 @@ public sealed partial class ReviewWindow
         SetLoading(true);
         try
         {
-            var fresh = await Task.Run(() => open(load.Token), load.Token);
+            var fresh = await open(load.Token);
             if (_primaryRefresh == load)
             {
                 fresh = Observe(fresh);
