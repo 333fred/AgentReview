@@ -103,22 +103,41 @@ public sealed partial class ReviewWindow
 
     private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
 
+    private async Task<string?> PickWorkspaceItemWorktreePathAsync(Window owner, ItemTarget target)
+    {
+        var prefix = target.Item.Kind == WorkspaceItemKind.PullRequest ? "pr" : "issue";
+        var name = $"{prefix}-{target.Item.Number}";
+        var parent = await PickWorkspaceItemFolder(owner, $"Choose the parent folder for {name}");
+        return parent is null ? null : Path.Combine(parent, name);
+    }
+
     private async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
-        string path, CancellationToken token)
+        string path, CancellationToken token, WorkspaceItem? unassignedItem = null)
     {
         if (target.Item is not { Number: { } number, RepositoryId: { } id,
             Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue })
             throw new ArgumentException("Only a pull request or issue can start a worktree.", nameof(target));
-        if (Path.Exists(path))
-            throw new IOException($"The worktree destination already exists: {path}");
+        WorkspaceRecord CurrentWorkspace() => _catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
+            ?? throw new InvalidOperationException("The workspace was removed.");
 
+        WorkspaceItem? CurrentItem(WorkspaceRecord workspace)
+        {
+            var item = workspace.Items.FirstOrDefault(entry => WorkspaceCatalog.SameTarget(entry, target.Item));
+            // Assignment replaces the catalog item even if it is later cleared back to the same value.
+            if (unassignedItem is not null && !ReferenceEquals(item, unassignedItem))
+                throw new InvalidOperationException("The item was removed or its checkout changed.");
+            return item;
+        }
+
+        if (unassignedItem is not null)
+            CurrentItem(CurrentWorkspace());
         var isPr = target.Item.Kind == WorkspaceItemKind.PullRequest;
         await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
         string? linkWarning = null;
+        string? failure = null;
         if (!await RunSettingsChangeAsync(async () =>
         {
-            var workspace = _catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
-                ?? throw new InvalidOperationException("The workspace was removed.");
+            var existing = CurrentItem(CurrentWorkspace());
             var repository = _catalog.FindRepository(id)
                 ?? throw new InvalidOperationException("The repository was removed.");
             var fullPath = RepositoryRecord.NormalizePath(path);
@@ -126,7 +145,7 @@ public sealed partial class ReviewWindow
             {
                 OtherCheckouts = [.. repository.OtherCheckouts, fullPath],
             });
-            if (workspace.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target.Item)) is { } existing)
+            if (existing is not null)
                 catalog = catalog.SetItemCheckout(workspaceId, existing.Id, fullPath);
             else
                 (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId,
@@ -134,8 +153,9 @@ public sealed partial class ReviewWindow
 
             await Task.Run(() => _store.Save(catalog));
             SetWorkspaceLists(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        }))
-            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {SettingsStatus.Text}");
+        }, wait: unassignedItem is not null, cancellationToken: token,
+            reportError: unassignedItem is null ? null : error => failure = error.Message))
+            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {failure ?? SettingsStatus.Text}");
 
         if (isPr)
             QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
@@ -434,15 +454,11 @@ public sealed partial class ReviewWindow
         });
         worktree.Click += async (_, _) => await ApplyAsync(async () =>
         {
-            if (rows.SelectedItem is not PickerRow { Source: { } source } row
-                || row.Target.Item.Number is not { } number)
+            if (rows.SelectedItem is not PickerRow { Source: { } source } row)
                 return;
-            var isPr = row.Target.Item.Kind == WorkspaceItemKind.PullRequest;
-            var name = $"{(isPr ? "pr" : "issue")}-{number}";
-            var parent = await PickWorkspaceItemFolder(dialog, $"Choose the parent folder for {name}");
-            if (parent is null)
+            var path = await PickWorkspaceItemWorktreePathAsync(dialog, row.Target);
+            if (path is null)
                 return;
-            var path = Path.Combine(parent, name);
             hint.Text = await CreateWorkspaceItemWorktreeAsync(workspaceId, row.Target, source, path, lifetime.Token);
             chatDirectory = path;
         });

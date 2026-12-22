@@ -400,7 +400,7 @@ public sealed partial class ReviewWindow
     /// </param>
     /// <param name="cancellationToken">Gives up on waiting, and on starting the change, once whoever asked for it has.</param>
     private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false, bool wait = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<Exception>? reportError = null)
     {
         // A quiet change is a background save the user didn't ask for. It leaves the controls enabled, so a change the
         // user starts meanwhile waits for it instead of being dropped.
@@ -447,7 +447,10 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException)
         {
-            SettingsStatus.Text = error.Message;
+            if (reportError is null)
+                SettingsStatus.Text = error.Message;
+            else
+                reportError(error);
             return false;
         }
         finally

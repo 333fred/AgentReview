@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
 using AgentReview.Core;
 using AgentReview.Desktop.Palette;
 
@@ -47,6 +48,134 @@ public sealed partial class ReviewWindow
     }
 
     private sealed record ItemCheckout(string? Directory, string? Notice, bool IsAssigned);
+
+    private WorkspaceItem? UnassignedWorktreeItem(ItemTarget target) =>
+        SavedItem(target.Item) is { Checkout: null, Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue } item
+            ? item : null;
+
+    private bool CheckoutWorkspaceItemFromKey(ListBox list)
+    {
+        if (list.SelectedItem is not { } row || DescribeItem(row) is not { } target ||
+            ShownWorkspaceRecord is not { } workspace || UnassignedWorktreeItem(target) is not { } item)
+            return false;
+
+        _ = CheckoutWorkspaceItemAsync(workspace.Id, item, target);
+        return true;
+    }
+
+    private bool _creatingItemWorktree;
+
+    /// <summary>Counts key and pointer presses in any of the app's windows, dialogs, and menus.</summary>
+    private static int s_userInput;
+
+    /// <summary>
+    /// The press that started the running work. It flows through awaits, so status that work writes later is still
+    /// attributed to that press rather than to whatever the user pressed since.
+    /// </summary>
+    private static readonly AsyncLocal<int> s_inputGeneration = new();
+
+    private static bool s_countingUserInput;
+
+    /// <summary>The newest press whose work has written to the status bar.</summary>
+    private int _statusInput;
+
+    /// <summary>
+    /// A checkout's outcome. Status from work that started before the checkout shows after it rather than replacing
+    /// it until the user presses anything; status from anything the user started since the checkout replaces it.
+    /// </summary>
+    private (string Message, int Input, int Shown, Guid Workspace)? _heldStatus;
+
+    /// <summary>Counts writes to the status bar, so a checkout can tell whether anything reported while it ran.</summary>
+    private int _statusWrites;
+
+    private bool _showingHeldStatus;
+
+    private void InitializeCheckoutStatus()
+    {
+        if (!s_countingUserInput)
+        {
+            s_countingUserInput = true;
+            foreach (var press in (RoutedEvent[])[KeyDownEvent, PointerPressedEvent, PointerReleasedEvent])
+                press.AddClassHandler(typeof(TopLevel), (_, _) => s_inputGeneration.Value = ++s_userInput,
+                    RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+
+        Status.PropertyChanged += (_, args) =>
+        {
+            if (args.Property != TextBlock.TextProperty || _showingHeldStatus)
+                return;
+            var generation = s_inputGeneration.Value;
+            _statusWrites++;
+            _statusInput = Math.Max(_statusInput, generation);
+            if (_heldStatus is not { } held)
+                return;
+            if (generation > held.Input || s_userInput > held.Shown || _activeWorkspace?.Id != held.Workspace)
+            {
+                _heldStatus = null;
+                return;
+            }
+
+            _showingHeldStatus = true;
+            try
+            {
+                Status.Text = Status.Text is { Length: > 0 } text ? $"{held.Message} · {text}" : held.Message;
+            }
+            finally
+            {
+                _showingHeldStatus = false;
+            }
+        };
+    }
+
+    private async Task CheckoutWorkspaceItemAsync(Guid workspaceId, WorkspaceItem item, ItemTarget target)
+    {
+        if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || !ReferenceEquals(UnassignedWorktreeItem(target), item))
+            return;
+
+        var input = s_userInput;
+        var writes = _statusWrites;
+        void Report(string message)
+        {
+            // Status from something the user started since is newer; status from older work isn't.
+            if (_statusInput > input || _activeWorkspace?.Id != workspaceId)
+                return;
+            // What reported while the checkout ran, such as the open item failing to reload, stays after its outcome.
+            var keep = (FrontPaneShowsItsOwnStatus() || _statusWrites != writes) && Status.Text is { Length: > 0 };
+            Status.Text = keep ? $"{message} · {Status.Text}" : message;
+            _heldStatus = (message, input, s_userInput, workspaceId);
+        }
+
+        using var lifetime = new CancellationTokenSource();
+        void Cancel(object? sender, EventArgs args) => lifetime.Cancel();
+        _creatingItemWorktree = true;
+        Closed += Cancel;
+        try
+        {
+            var repository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
+            if (repository?.Slug is not { } slug || ReviewFor(slug) is not { HasCheckout: true } source)
+            {
+                Report("Couldn't check out item: Register an existing Git checkout for this repository first.");
+                return;
+            }
+
+            var path = await PickWorkspaceItemWorktreePathAsync(this, target);
+            if (path is not null)
+                Report(await CreateWorkspaceItemWorktreeAsync(workspaceId, target, source, path, lifetime.Token, item));
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or InvalidOperationException or NotSupportedException)
+        {
+            Report($"Couldn't check out item: {OneLine(error.Message)}");
+        }
+        finally
+        {
+            Closed -= Cancel;
+            _creatingItemWorktree = false;
+        }
+    }
 
     /// <summary>
     /// The directory a view of the row opened with <paramref name="checkout"/> uses now. Without a saved item, that's its

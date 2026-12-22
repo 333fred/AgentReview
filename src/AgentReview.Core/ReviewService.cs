@@ -395,11 +395,15 @@ public sealed partial class ReviewService(RunCommand run)
             throw new ArgumentException("A local checkout and a positive item number are required.");
 
         var item = number.ToString(CultureInfo.InvariantCulture);
+        CheckDestination();
         if (pullRequest)
         {
+            if (workspace.Remote.Length == 0)
+                workspace = await UseCheckoutAsync(workspace, workspace.Directory, cancellationToken).ConfigureAwait(false);
             var reference = $"refs/agent-review/pull/{item}";
             await run(workspace.Directory, "git",
                 ["fetch", "--", workspace.Remote, $"+refs/pull/{item}/head:{reference}"], cancellationToken).ConfigureAwait(false);
+            CheckDestination();
             await run(workspace.Directory, "git", ["worktree", "add", "--detach", "--", path, reference],
                 cancellationToken).ConfigureAwait(false);
         }
@@ -407,6 +411,12 @@ public sealed partial class ReviewService(RunCommand run)
         {
             await run(workspace.Directory, "git", ["worktree", "add", "-b", $"issue-{item}", "--", path, "HEAD"],
                 cancellationToken).ConfigureAwait(false);
+        }
+
+        void CheckDestination()
+        {
+            if (Path.Exists(path))
+                throw new IOException($"The worktree destination already exists: {path}");
         }
     }
 

@@ -48,6 +48,7 @@ public sealed partial class ReviewWindow : Window
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
         InitializeKeys();
+        InitializeCheckoutStatus();
         foreach (var list in (ListBox[])[ItemTabs, RepositoryList])
         {
             list.AddHandler(ContextRequestedEvent, PrepareItemMenu, RoutingStrategies.Tunnel | RoutingStrategies.Bubble,
