@@ -65,8 +65,14 @@ public sealed partial class ReviewWindow
 
     private bool _creatingItemWorktree;
 
-    /// <summary>Counts key and pointer presses in the window, so status written since one comes from something the user did.</summary>
-    private int _userInput;
+    /// <summary>
+    /// Counts key and pointer presses in any of the app's windows, dialogs, and menus, so status written since one comes
+    /// from something the user did.
+    /// </summary>
+    private static int s_userInput;
+
+    private static bool s_countingUserInput;
+
 
     /// <summary>The press count when the status bar last changed.</summary>
     private int _statusInput;
@@ -81,16 +87,21 @@ public sealed partial class ReviewWindow
 
     private void InitializeCheckoutStatus()
     {
-        AddHandler(KeyDownEvent, (_, _) => _userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
-        AddHandler(PointerPressedEvent, (_, _) => _userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+        if (!s_countingUserInput)
+        {
+            s_countingUserInput = true;
+            KeyDownEvent.AddClassHandler<TopLevel>((_, _) => s_userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+            PointerPressedEvent.AddClassHandler<TopLevel>((_, _) => s_userInput++, RoutingStrategies.Tunnel, handledEventsToo: true);
+        }
+
         Status.PropertyChanged += (_, args) =>
         {
             if (args.Property != TextBlock.TextProperty || _showingHeldStatus)
                 return;
-            _statusInput = _userInput;
+            _statusInput = s_userInput;
             if (_heldStatus is not { } held)
                 return;
-            if (held.Input != _userInput || _activeWorkspace?.Id != held.Workspace)
+            if (held.Input != s_userInput || _activeWorkspace?.Id != held.Workspace)
             {
                 _heldStatus = null;
                 return;
@@ -113,14 +124,14 @@ public sealed partial class ReviewWindow
         if (_creatingItemWorktree || _activeWorkspace?.Id != workspaceId || !ReferenceEquals(UnassignedWorktreeItem(target), item))
             return;
 
-        var input = _userInput;
+        var input = s_userInput;
         void Report(string message)
         {
             // Status written after the user's next press belongs to whatever they did; older work's status doesn't.
             if (_statusInput > input || _activeWorkspace?.Id != workspaceId)
                 return;
             Status.Text = FrontPaneShowsItsOwnStatus() && Status.Text is { Length: > 0 } shown ? $"{message} · {shown}" : message;
-            _heldStatus = (message, _userInput, workspaceId);
+            _heldStatus = (message, s_userInput, workspaceId);
         }
 
         using var lifetime = new CancellationTokenSource();

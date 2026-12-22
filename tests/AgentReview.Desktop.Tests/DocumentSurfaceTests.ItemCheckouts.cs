@@ -224,6 +224,21 @@ public sealed partial class DocumentSurfaceTests
                     CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                     await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     StringAssert.Contains(status.Text, takenReason);
+
+                    // Presses in the Add items dialog are the user's too, so its status replaces the checkout's outcome.
+                    window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                    var picker = window.WorkspaceItemPicker!;
+                    picker.FindControl<ListBox>("PickerKind")!.SelectedItem = "Issues";
+                    var pickItems = picker.FindControl<ListBox>("PickerItems")!;
+                    await WaitFor(() => pickItems.ItemCount == 1);
+                    KeyInput.Send(pickItems, "<Down>");
+                    var add = picker.FindControl<Button>("PickerAdd")!;
+                    Assert.IsTrue(add.IsEnabled);
+                    add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    await WaitFor(() => status.Text?.Contains("Added", StringComparison.Ordinal) == true);
+                    StringAssert.StartsWith(status.Text, "Added");
+                    picker.Close();
                     return true;
                 }
 
