@@ -119,6 +119,7 @@ public sealed partial class ReviewWindow
     private void ShowSettings(bool visible)
     {
         CancelRemovalConfirmation();
+        var leavingSettings = SettingsPage.IsVisible && !visible;
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
@@ -127,6 +128,8 @@ public sealed partial class ReviewWindow
         {
             SavedWorkspaces.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
         }
+        if (leavingSettings)
+            QueueCurrentVisit();
     }
 
     private void UpdateSidebarVisibility()

@@ -191,7 +191,7 @@ public sealed partial class ReviewWindow
                 : $"{document.NewIterations.Count} new {(document.NewIterations.Count == 1 ? "iteration" : "iterations")} since your last visit";
         }
 
-        // A visit before the state was read left saving its head to here; one behind another item waits until it's shown.
+        // A visit before the state was read left saving its head to here; a hidden review waits until it's shown.
         if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
             && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
         {
@@ -216,36 +216,41 @@ public sealed partial class ReviewWindow
         var identity = (repository.ToLowerInvariant(), document.Request.Number);
         _seenHeads[identity] = head;
         _seenObservations[identity] = document.Details.HeadObservation;
-        ObserveDocumentHead(document, repository);
+        ObserveDocumentHead(document, repository, visitChanged: true);
     }
 
-    /// <summary>Records the head fetched for a pull request as its newest, without marking it visited.</summary>
-    private void ObserveDocumentHead(ReviewDocument document, string repository)
+    /// <summary>Records the head fetched for a pull request as its newest and refreshes the listing when needed.</summary>
+    private void ObserveDocumentHead(ReviewDocument document, string repository, bool visitChanged = false)
     {
         var number = document.Request.Number;
         var head = document.Details.Head;
-        if (ObserveHead(repository, number, head, document.Details.HeadObservation))
+        var headChanged = ObserveHead(repository, number, head, document.Details.HeadObservation);
+        if (headChanged)
             QueueLatestHeads(repository, [(number, head)]);
-        DisplayItemTabs();
+        if (headChanged || visitChanged)
+            DisplayItemTabs();
     }
 
-    /// <summary>Records the shown pull request's head as visited once it's the current item.</summary>
+    private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
+
+    // Docking can refresh while a document is opening, and closing Settings can also switch workspaces.
+    private void QueueCurrentVisit() => Dispatcher.UIThread.Post(RecordCurrentVisit, DispatcherPriority.Loaded);
+
+    /// <summary>Records the current pull request's head as visited once its review is visible.</summary>
     private void RecordCurrentVisit()
     {
-        if (DocumentShown && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
+        if (ReviewVisible && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
             RecordMovedHead(document, workspace.Repository);
     }
 
     /// <summary>
-    /// Records the head a shown pull request moved to as seen, since the reviewer is now shown it. Behind another item
-    /// it only observes the head, and the visit waits until the pull request is current again.
+    /// Records the head a visible pull request moved to as seen. When hidden, it only observes the head; the visit
+    /// waits until the review is visible again.
     /// </summary>
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
-        if (document.VisitedHead == head)
-            return;
-        if (!DocumentShown || _shownReview != document)
+        if (document.VisitedHead == head || !ReviewVisible || _shownReview != document)
         {
             ObserveDocumentHead(document, repository);
             return;

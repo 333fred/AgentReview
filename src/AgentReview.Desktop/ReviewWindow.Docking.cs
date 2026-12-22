@@ -101,6 +101,7 @@ public sealed partial class ReviewWindow
         Dock.FocusContent = FocusPaneContent;
         Dock.FallbackPane = Panes.Document;
         Dock.PaneFocused += PaneFocused;
+        Dock.PanesRefreshed += QueueCurrentVisit;
         Dock.LayoutChanged += DockLayoutChanged;
         Dock.SetLayout(DefaultLayout());
         _layoutSave.Tick += (_, _) => SaveLayoutNow();

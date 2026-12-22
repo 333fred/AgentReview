@@ -150,9 +150,15 @@ public sealed partial class ReviewWindow
             if (_conversationLoad != load)
                 return;
 
-            var moved = details.Head != document.Details.Head || details.Base != document.Details.Base;
+            var headMoved = details.Head != document.Details.Head;
+            var moved = headMoved || details.Base != document.Details.Base;
+            // A force-push can take this review back to a head it already visited.
+            if (headMoved)
+                document.VisitedHead = null;
             document.Details = details;
             document.Conversation = conversation;
+            if (reloadDetails && _shownReview == document)
+                RecordMovedHead(document, workspace.Repository);
             // Threads anchor to the new head, so the diff they're placed on has to be the new head's too.
             if (moved)
             {
