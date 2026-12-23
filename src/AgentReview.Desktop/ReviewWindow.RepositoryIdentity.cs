@@ -27,7 +27,7 @@ public sealed partial class ReviewWindow
     private Task CheckRepositoryNamesAsync(params IEnumerable<RepositoryRecord?> repositories) =>
         Task.WhenAll(repositories.OfType<RepositoryRecord>().Where(repository => repository.Slug is not null)
             .Select(repository => repository.Id).Distinct().Select(id =>
-                _repositoryChecks.TryGetValue(id, out var check) ? check : _repositoryChecks[id] = CheckRepositoryNameAsync(id)));
+                _repositoryChecks.TryGetValue(id, out var check) ? check : _repositoryChecks[id] = CheckRepositoryNameAsync(id, 0)));
 
     /// <summary>Notes that the record's items came from GitHub by its name, which may not have been checked.</summary>
     private void MarkListedLive(Guid id)
@@ -46,7 +46,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async Task CheckRepositoryNameAsync(Guid id)
+    private async Task CheckRepositoryNameAsync(Guid id, int edits)
     {
         // Lets the caller record the check before it finishes.
         await Task.Yield();
@@ -72,10 +72,19 @@ public sealed partial class ReviewWindow
             }
 
             // The record was edited during the lookup, so the record as it is now is checked instead; callers waiting
-            // on this check list by its name afterward.
+            // on this check list by its name afterward. A record that keeps changing is left unconfirmed for now.
             if (_catalog.FindRepository(id) != record)
             {
-                await CheckRepositoryNameAsync(id);
+                if (edits < 3)
+                {
+                    await CheckRepositoryNameAsync(id, edits + 1);
+                }
+                else
+                {
+                    _repositoryChecks.Remove(id);
+                    _failedChecks.Add(id);
+                }
+
                 return;
             }
 
