@@ -91,6 +91,10 @@ public sealed partial class ReviewService
             throw IdentityFailure(workspace, directory, remote, failure.Message);
         }
 
+        var host = SplitRepository(workspace.Repository).Host;
+        if (!string.Equals(SplitRepository(slug).Host, host, StringComparison.OrdinalIgnoreCase))
+            throw IdentityFailure(workspace, directory, remote, $"The '{remote}' remote names {slug}, which isn't on {host}.");
+
         RepositoryRecord found;
         try
         {

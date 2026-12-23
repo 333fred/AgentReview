@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace AgentReview.Core;
@@ -280,15 +281,65 @@ public sealed partial class ReviewService(RunCommand run)
     }
 
     private async Task<string> ReadRepositoryItemAsync(string directory, string repository, bool pullRequest, int number,
-        string fields, string projection, CancellationToken token)
+        string fields, string projection, CancellationToken token, params ItemConnection[] connections)
     {
         var (host, _) = SplitRepository(repository);
         var node = await RepositoryNodeAsync(repository, token).ConfigureAwait(false);
         var field = pullRequest ? "pullRequest" : "issue";
-        return await RunGitHubRawAsync(directory, host, ["api", "--hostname", host, "graphql", "-f",
-            $"query=query($id: ID!, $number: Int!) {{ node(id: $id) {{ ... on Repository {{ {field}(number: $number) {{ {fields} }} }} }} }}",
+        var after = connections.Length > 0 ? ", $after: String" : "";
+        var pages = string.Concat(connections.Select(connection =>
+            $" | .pages_.{connection.Name} = {{id: {connection.Owner}.id, page: {connection.Owner}.{connection.Field}.pageInfo}}"
+            + $" | .{connection.Name} = (({connection.Owner}.{connection.Field}.nodes // []){connection.Map})"));
+        var json = await RunGitHubRawAsync(directory, host, ["api", "--hostname", host, "graphql", "-f",
+            $"query=query($id: ID!, $number: Int!{after}) {{ node(id: $id) {{ ... on Repository {{ {field}(number: $number) {{ {fields} }} }} }} }}",
             "-f", $"id={node}", "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}", "--jq",
-            $".data.node.{field}{projection}"], token).ConfigureAwait(false);
+            $".data.node.{field}{pages}{projection}"], token).ConfigureAwait(false);
+        return connections.Length == 0 ? json : await ReadRemainingPagesAsync(directory, host, json, connections, token)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A list in an item query that can run past one page. GitHub returns at most 100 entries at a time, and the
+    /// newest comments and the failing checks are as likely as any to be past the first page.
+    /// </summary>
+    /// <param name="Name">The flattened property the entries are returned in.</param>
+    /// <param name="Owner">The jq path, from the item, of the node that has the list; empty for the item itself.</param>
+    /// <param name="OwnerType">The GraphQL type of that node, to read further pages from it by its ID.</param>
+    /// <param name="Field">The list's field on that node.</param>
+    /// <param name="Map">A jq filter applied to each page's entries.</param>
+    private sealed record ItemConnection(string Name, string Owner, string OwnerType, string Field, string Nodes, string Map = "")
+    {
+        public string Selection => $"{Field}(first: 100, after: $after) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {Nodes} }} }}";
+    }
+
+    private async Task<string> ReadRemainingPagesAsync(string directory, string host, string json,
+        IReadOnlyList<ItemConnection> connections, CancellationToken token)
+    {
+        if (JsonNode.Parse(json) is not JsonObject item)
+            return json;
+        var pages = item["pages_"] as JsonObject;
+        item.Remove("pages_");
+        foreach (var connection in connections)
+        {
+            var owner = pages?[connection.Name]?["id"]?.GetValue<string>();
+            var page = pages?[connection.Name]?["page"];
+            var entries = item[connection.Name] as JsonArray;
+            while (page?["hasNextPage"]?.GetValue<bool>() == true)
+            {
+                if (owner is null || entries is null || page["endCursor"]?.GetValue<string>() is not { } cursor)
+                    throw new JsonException($"GitHub didn't say where the next page of {connection.Name} starts.");
+                var next = JsonNode.Parse(await RunGitHubRawAsync(directory, host, ["api", "--hostname", host, "graphql", "-f",
+                        $"query=query($id: ID!, $after: String) {{ node(id: $id) {{ ... on {connection.OwnerType} {{ {connection.Selection} }} }} }}",
+                        "-f", $"id={owner}", "-f", $"after={cursor}", "--jq",
+                        $".data.node.{connection.Field} | {{pageInfo, nodes: ((.nodes // []){connection.Map})}}"], token)
+                    .ConfigureAwait(false))
+                    ?? throw new JsonException($"GitHub returned no further {connection.Name}.");
+                foreach (var entry in next["nodes"] as JsonArray ?? [])
+                    entries.Add(entry?.DeepClone());
+                page = next["pageInfo"];
+            }
+        }
+        return item.ToJsonString();
     }
 
     /// <summary>
@@ -347,10 +398,10 @@ public sealed partial class ReviewService(RunCommand run)
     {
         var json = await ReadRepositoryItemAsync(directory, repository, false, number, $$"""
             id number title author { login } labels(first: 100) { nodes { name } } state stateReason body
-            {{CommentFields}} createdAt closedAt assignees(first: 100) { nodes { login } } milestone { title }
+            {{IssueComments.Selection}} createdAt closedAt assignees(first: 100) { nodes { login } } milestone { title }
             reactionGroups { content users { totalCount } }
-            """, " | .labels = .labels.nodes | .comments = .comments.nodes | .assignees = .assignees.nodes",
-            cancellationToken).ConfigureAwait(false);
+            """, " | .labels = .labels.nodes | .assignees = .assignees.nodes",
+            cancellationToken, IssueComments).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
     }
@@ -376,8 +427,8 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<GitHubIssueReference[]> LoadLinkedIssuesAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
-        var json = await ReadRepositoryItemAsync(directory, repository, true, number, LinkedIssueFields,
-            " | .closingIssuesReferences = .closingIssuesReferences.nodes", cancellationToken).ConfigureAwait(false);
+        var json = await ReadRepositoryItemAsync(directory, repository, true, number, $"id {ClosingIssues.Selection}",
+            "", cancellationToken, ClosingIssues).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueReferences)?.Issues
             ?? throw new JsonException("GitHub CLI returned no linked issues field.");
     }
@@ -511,29 +562,22 @@ public sealed partial class ReviewService(RunCommand run)
         ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        const string reviewFields = "id author { login } state body submittedAt commit { oid }";
         var json = await ReadRepositoryItemAsync(workspace.Directory, workspace.Repository, true, number, $$"""
             id baseRefOid headRefOid baseRefName headRefName isCrossRepository state body
-            labels(first: 100) { nodes { name } } {{CommentFields}}
-            reviews(first: 100) { nodes { {{reviewFields}} } }
-            latestReviews(first: 100) { nodes { {{reviewFields}} } }
+            labels(first: 100) { nodes { name } } {{PullRequestComments.Selection}}
+            {{Reviews.Selection}}
+            latestReviews(first: 100) { nodes { {{ReviewFields}} } }
             reviewDecision
-            checks: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
-              ... on CheckRun { name status conclusion workflowName: checkSuite { workflowRun { workflow { name } } } }
-              ... on StatusContext { context state }
-            } } } } } }
+            checks: commits(last: 1) { nodes { commit { statusCheckRollup { id {{Checks.Selection}} } } } }
             commits(first: 100) { nodes { commit { oid messageHeadline committedDate
               authors(first: 100) { nodes { user { login } name } }
             } } }
-            {{LinkedIssueFields}} createdAt url
+            {{ClosingIssues.Selection}} createdAt url
             """, """
-             | .labels = .labels.nodes | .comments = .comments.nodes | .reviews = .reviews.nodes
-             | .latestReviews = .latestReviews.nodes | .closingIssuesReferences = .closingIssuesReferences.nodes
-             | .statusCheckRollup = ((.checks.nodes[0].commit.statusCheckRollup.contexts.nodes // [])
-                | map(if has("workflowName") then .workflowName = .workflowName.workflowRun.workflow.name else . end))
+             | .labels = .labels.nodes | .latestReviews = .latestReviews.nodes
              | del(.checks)
              | .commits = (.commits.nodes | map(.commit | .authors = (.authors.nodes | map({login: .user.login, name}))))
-            """, cancellationToken).ConfigureAwait(false);
+            """, cancellationToken, PullRequestComments, Reviews, Checks, ClosingIssues).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
         {
@@ -544,12 +588,22 @@ public sealed partial class ReviewService(RunCommand run)
     }
 
     private const string CommentFields = """
-        comments(first: 100) { nodes { id author { login } body createdAt isMinimized authorAssociation
-            includesCreatedEdit reactionGroups { content users { totalCount } } viewerDidAuthor } }
+        id author { login } body createdAt isMinimized authorAssociation
+            includesCreatedEdit reactionGroups { content users { totalCount } } viewerDidAuthor
         """;
 
-    private const string LinkedIssueFields =
-        "closingIssuesReferences(first: 100) { nodes { url number repository { fullDatabaseId } } }";
+    private const string ReviewFields = "id author { login } state body submittedAt commit { oid }";
+
+    private static readonly ItemConnection IssueComments = new("comments", "", "Issue", "comments", CommentFields);
+    private static readonly ItemConnection PullRequestComments = new("comments", "", "PullRequest", "comments", CommentFields);
+    private static readonly ItemConnection Reviews = new("reviews", "", "PullRequest", "reviews", ReviewFields);
+    private static readonly ItemConnection ClosingIssues = new("closingIssuesReferences", "", "PullRequest",
+        "closingIssuesReferences", "url number repository { fullDatabaseId }");
+    private static readonly ItemConnection Checks = new("statusCheckRollup", ".checks.nodes[0].commit.statusCheckRollup",
+        "StatusCheckRollup", "contexts", """
+            ... on CheckRun { name status conclusion workflowName: checkSuite { workflowRun { workflow { name } } } }
+            ... on StatusContext { context state }
+            """, """ | map(if has("workflowName") then .workflowName = .workflowName.workflowRun.workflow.name else . end)""");
 
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
     /// <param name="onlyWorkspaceCheckout">Whether to look for the pull request only in the workspace's directory.</param>

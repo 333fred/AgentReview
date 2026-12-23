@@ -247,15 +247,16 @@ public sealed class ReviewServiceTests
     [TestMethod]
     [DataRow("gh: Not Found (HTTP 404)", true)]
     [DataRow("gh: Server Error (HTTP 502)", false)]
-    public async Task OnlyAMissingRepositoryMakesACheckoutUnusable(string failure, bool unusable)
+    [DataRow("To get started with GitHub CLI, please run:  gh auth login", true, "gitlab.com")]
+    public async Task OnlyAMissingRepositoryMakesACheckoutUnusable(string failure, bool unusable, string remoteHost = "github.com")
     {
         using var directory = new TemporaryDirectory();
         var service = new ReviewService((_, tool, args, _) => (tool, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory.Root),
             ("git", ["remote"]) => Task.FromResult("origin"),
-            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/parser.git"),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/parser"]) => throw new CommandException(failure),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"https://{remoteHost}/org/parser.git"),
+            ("gh", ["api", "--hostname", var host, "repos/org/parser"]) when host == remoteHost => throw new CommandException(failure),
             _ => throw new AssertFailedException($"Unexpected command: {tool} {args[0]}"),
         });
         var workspace = new ReviewWorkspace(directory.Root, "origin", "github.com/91", [], [])
@@ -404,6 +405,57 @@ public sealed class ReviewServiceTests
         StringAssert.EndsWith(commands[^2], $"{Sha('b')}...{Sha('c')} --");
         Assert.AreEqual($"api --hostname github.com -H Accept: application/vnd.github.diff repos/org/main/compare/{Sha('b')}...{Sha('c')}",
             commands[^1]);
+    }
+
+    [TestMethod]
+    public async Task PullRequestDetailsReadEveryPageOfCommentsAndChecks()
+    {
+        string Sha(char c) => new(c, 40);
+        var pages = new List<string>();
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/7", "--jq", ".node_id"]) => Task.FromResult("R_7\n"),
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", "id=R_7", "-F", "number=42", "--jq", _]) =>
+                Task.FromResult($$"""
+                    {"id":"PR_42","baseRefOid":"{{Sha('0')}}","headRefOid":"{{Sha('c')}}","baseRefName":"main","headRefName":"f",
+                     "state":"OPEN","body":"","labels":[],"latestReviews":[],"reviewDecision":null,"commits":[],
+                     "comments":[{"body":"oldest","createdAt":"2024-01-01T00:00:00Z","isMinimized":false}],
+                     "reviews":[],"closingIssuesReferences":[],
+                     "statusCheckRollup":[{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}],
+                     "pages_":{"comments":{"id":"PR_42","page":{"hasNextPage":true,"endCursor":"c1"} },
+                       "reviews":{"id":"PR_42","page":{"hasNextPage":false,"endCursor":null} },
+                       "statusCheckRollup":{"id":"SCR_1","page":{"hasNextPage":true,"endCursor":"k1"} },
+                       "closingIssuesReferences":{"id":"PR_42","page":null} } }
+                    """),
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", var query, "-f", var owner, "-f", var after, "--jq", _]) =>
+                Page(query, owner, after),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        Task<string> Page(string query, string owner, string after)
+        {
+            pages.Add($"{owner} {after} {query.Contains("... on StatusCheckRollup { contexts(", StringComparison.Ordinal)}");
+            return Task.FromResult((owner, after) switch
+            {
+                ("id=PR_42", "after=c1") => """
+                    {"pageInfo":{"hasNextPage":false,"endCursor":"c2"},
+                     "nodes":[{"body":"newest","createdAt":"2024-01-02T00:00:00Z","isMinimized":false}]}
+                    """,
+                ("id=SCR_1", "after=k1") => """
+                    {"pageInfo":{"hasNextPage":true,"endCursor":"k2"},"nodes":[{"name":"test","status":"COMPLETED","conclusion":"FAILURE"}]}
+                    """,
+                ("id=SCR_1", "after=k2") => """{"pageInfo":{"hasNextPage":false},"nodes":[{"context":"cla","state":"SUCCESS"}]}""",
+                _ => throw new AssertFailedException($"Unexpected page {owner} {after}"),
+            });
+        }
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/7", [], [], false);
+
+        var details = await service.LoadPullRequestDetailsAsync(workspace, 42, TestContext.CancellationToken);
+
+        Assert.AreEqual("oldest, newest", string.Join(", ", details.Comments!.Select(comment => comment.Body)));
+        Assert.AreEqual("build SUCCESS, test FAILURE, cla SUCCESS",
+            string.Join(", ", details.Checks!.Select(check => $"{check.Name ?? check.Context} {check.Conclusion ?? check.State}")));
+        CollectionAssert.AreEqual(new[] { "id=PR_42 after=c1 False", "id=SCR_1 after=k1 True", "id=SCR_1 after=k2 True" }, pages);
     }
 
     [TestMethod]
