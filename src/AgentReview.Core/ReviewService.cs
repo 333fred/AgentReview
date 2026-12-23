@@ -78,6 +78,10 @@ public sealed record ReviewWorkspace(
     IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true)
 {
     public string? RepositoryName { get; init; }
+
+    /// <summary>When <see cref="RepositoryName"/> was asked for, so an older answer can't replace a newer one.</summary>
+    internal long RepositoryNameObservation { get; init; }
+
     public string? CheckoutNotice { get; init; }
 }
 
@@ -154,9 +158,10 @@ public sealed partial class ReviewService(RunCommand run)
 
     internal async Task<ReviewWorkspace> OpenAsync(RepositoryRecord repository, string? checkout, CancellationToken cancellationToken)
     {
+        var observation = NextHeadObservation();
         var current = await ReadRepositoryAsync(repository.Id, cancellationToken).ConfigureAwait(false);
         var workspace = new ReviewWorkspace(Path.GetTempPath(), "", current.Id, [], [], HasCheckout: false)
-            { RepositoryName = current.Slug };
+            { RepositoryName = current.Slug, RepositoryNameObservation = observation };
         workspace = await UseCheckoutIfValidAsync(workspace, checkout, cancellationToken).ConfigureAwait(false);
         var pullRequests = ListPullRequestsAsync(workspace.Directory, current.Id, cancellationToken);
         var issues = ListIssuesAsync(workspace.Directory, current.Id, cancellationToken);

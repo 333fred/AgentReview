@@ -140,7 +140,8 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
 
         if ((byPath ?? byId) is { } existing)
         {
-            var merged = existing with { Owner = repository.Owner, Name = repository.Name };
+            // The existing record keeps its name: a name read for the add may be older than the one it has.
+            var merged = existing;
             merged = repository.LocalPath is not { } added || merged.HasCheckout(added) ? merged
                 : merged.LocalPath is null ? merged with { LocalPath = added }
                 : merged with { OtherCheckouts = [.. merged.OtherCheckouts, added] };

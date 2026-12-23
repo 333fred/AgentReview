@@ -397,15 +397,28 @@ public sealed partial class ReviewWindow
         SetWorkspaceLists(catalog, active, selected);
     }
 
-    private async Task RecordRepositoryNameAsync(ReviewWorkspace review, CancellationToken token)
+    private Task RecordRepositoryNameAsync(ReviewWorkspace review, CancellationToken token) =>
+        RecordRepositoryNameAsync(review.Repository, review.RepositoryName, review.RepositoryNameObservation, token);
+
+    /// <summary>When the name each repository's record was last given was asked for.</summary>
+    private readonly Dictionary<string, long> _repositoryNameObservations = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// only through here, in the order they were asked for, so a slow listing can't undo a newer rename.
+    /// </summary>
+    private async Task RecordRepositoryNameAsync(string repositoryId, string? slug, long observation, CancellationToken token)
     {
-        if (review.RepositoryName?.Split('/') is not [_, var owner, var name]
-            || _catalog.FindRepository(review.Repository) is not { } known || known.Slug == review.RepositoryName)
+        if (slug?.Split('/') is not [_, var owner, var name]
+            || _repositoryNameObservations.GetValueOrDefault(repositoryId) >= observation)
+            return;
+        _repositoryNameObservations[repositoryId] = observation;
+        if (_catalog.FindRepository(repositoryId) is not { } known || known.Slug == slug)
             return;
 
         await RunSettingsChangeAsync(async () =>
         {
-            if (_catalog.FindRepository(review.Repository) is not { } repository || repository.Slug == review.RepositoryName)
+            if (_repositoryNameObservations.GetValueOrDefault(repositoryId) != observation
+                || _catalog.FindRepository(repositoryId) is not { } repository || repository.Slug == slug)
                 return;
             var catalog = _catalog.ReplaceRepository(repository with { Owner = owner, Name = name });
             await Task.Run(() => _store.Save(catalog));

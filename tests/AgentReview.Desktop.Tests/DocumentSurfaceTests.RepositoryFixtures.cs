@@ -122,6 +122,65 @@ public sealed partial class DocumentSurfaceTests
 
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task ASlowListingDoesNotUndoANewerRename() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        const string id = "github.com/51007";
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(id), WorkspaceItem.ForPullRequest(id, 1)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(new([new(id, "org", "before")], [workspace]));
+        }
+
+        var renamed = 0;
+        var listed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> Rename()
+        {
+            Volatile.Write(ref renamed, 1);
+            return Task.FromResult("""{"id":51007,"full_name":"org/after"}""");
+        }
+
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/51007"]) => Task.FromResult(Volatile.Read(ref renamed) == 1
+                ? """{"id":51007,"full_name":"org/after"}""" : """{"id":51007,"full_name":"org/before"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/after"]) => Rename(),
+            ("gh", ["api", "--hostname", "github.com", "repositories/51007/issues/7"]) =>
+                Task.FromResult("""{"number":7,"title":"Seven"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repositories/51007", "--jq", ".node_id"]) => Task.FromResult("node-51007"),
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", "id=node-51007", "--jq", ".data.node.pullRequests.nodes"]) =>
+                listed.Task,
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", _, "--jq", var projection])
+                when projection.StartsWith(".data.node.issues.nodes", StringComparison.Ordinal) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {tool} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        try
+        {
+            window.Show();
+            await WaitFor(() => window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().Any());
+            var result = await window.AddReferenceAsync(workspace.Id, "org/after#7", CancellationToken.None);
+            Assert.IsTrue(result.Added, result.Message);
+            using (var added = new WorkspaceCatalogStore(database))
+                Assert.AreEqual("github.com/org/after", added.Load().FindRepository(id)?.Slug);
+
+            listed.SetResult("""[{"number":1,"title":"Listed"}]""");
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any(pr => pr.Title == "Listed"));
+
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual("github.com/org/after", saved.Load().FindRepository(id)?.Slug,
+                "The listing asked for the name before the reference did, so its answer is older.");
+        }
+        finally
+        {
+            window.Close();
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
     private static readonly ConcurrentDictionary<string, long> s_ids = new(StringComparer.OrdinalIgnoreCase);
     private static long s_nextId;
 

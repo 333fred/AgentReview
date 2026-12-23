@@ -26,8 +26,10 @@ public sealed partial class ReviewWindow
                 + $"Register a local checkout from {host} first, then add items from it by reference.");
 
         ResolvedItem resolved;
+        long nameObservation;
         try
         {
+            nameObservation = ReviewService.NextHeadObservation();
             resolved = await Task.Run(() => _reviews.ResolveReferenceAsync(reference, cancellationToken), cancellationToken);
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
@@ -50,14 +52,14 @@ public sealed partial class ReviewWindow
             return (false, "The workspace was removed.");
         if (Contains(workspace, item))
         {
-            await RecordRepositoryNameAsync(new ReviewWorkspace(Path.GetTempPath(), "", repository.Id, [], [], false)
-                { RepositoryName = repository.Slug }, cancellationToken);
+            await RecordRepositoryNameAsync(repository.Id, repository.Slug, nameObservation, cancellationToken);
             return (false, $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
         }
 
         var message = await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             repository), include: true, cancellationToken: cancellationToken,
             wait: true);
+        await RecordRepositoryNameAsync(repository.Id, repository.Slug, nameObservation, cancellationToken);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         var added = saved is not null && Contains(saved, item);
         return (added, message ?? Status.Text ?? "");

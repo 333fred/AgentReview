@@ -244,14 +244,21 @@ public sealed partial class ReviewWindow : Window
                 async (workspace, token) =>
                 {
                     var items = await _reviews.ListPullRequestsAsync(Path.GetTempPath(), workspace.Repository, token);
+                    var observation = ReviewService.NextHeadObservation();
                     var repository = await _reviews.ReadRepositoryAsync(workspace.Repository, token);
-                    return await _reviews.UseCheckoutIfValidAsync(workspace with { PullRequests = items, RepositoryName = repository.Slug },
-                        checkout, token);
+                    return await _reviews.UseCheckoutIfValidAsync(workspace with
+                        {
+                            PullRequests = items, RepositoryName = repository.Slug, RepositoryNameObservation = observation,
+                        }, checkout, token);
                 },
                 (workspace, refreshed) => WorkspaceStore.PathComparer.Equals(_activeWorkspace?.Directory, checkout)
                     ? refreshed with { Issues = workspace.Issues }
                     // The checkout changed while listing, so only the list and name apply.
-                    : workspace with { PullRequests = refreshed.PullRequests, RepositoryName = refreshed.RepositoryName }),
+                    : workspace with
+                    {
+                        PullRequests = refreshed.PullRequests, RepositoryName = refreshed.RepositoryName,
+                        RepositoryNameObservation = refreshed.RepositoryNameObservation,
+                    }),
             RefreshListAsync(_issuesRefresh, "issues",
                 (workspace, token) => _reviews.ListIssuesAsync(Path.GetTempPath(), workspace.Repository, token),
                 (workspace, items) => workspace with { Issues = items }));
@@ -291,7 +298,7 @@ public sealed partial class ReviewWindow : Window
                 && _workspace is { } current && current.Repository == workspace.Repository)
             {
                 _workspace = Observe(update(current, items));
-                if (_workspace.RepositoryName != current.RepositoryName)
+                if (_workspace.RepositoryNameObservation != current.RepositoryNameObservation)
                     await RecordRepositoryNameAsync(_workspace, load.Token);
                 if (refresh.Load != load || load.IsCancellationRequested)
                     return;
