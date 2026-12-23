@@ -178,17 +178,28 @@ public sealed partial class ReviewService(RunCommand run)
         {
             throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which GitHub doesn't have.");
         }
-        catch (CommandException) when (SplitRepository(slug).Host is var host && host != "github.com")
+        catch (CommandException failure) when (SplitRepository(slug).Host is var host && host != "github.com"
+            && IsDefiniteAnswer(failure.Message))
         {
-            // Only a host gh has no account for is another forge. An expired login, or not being able to tell,
-            // keeps the failure so it can be fixed rather than recorded as a repository without a GitHub identity.
+            // Only a host gh has no account for is another forge, and only once it has answered. An expired login,
+            // or not being able to tell, keeps the failure so it can be fixed rather than recorded without a GitHub identity.
             if (await HasGitHubAccountAsync(host, cancellationToken).ConfigureAwait(false) == false)
                 throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, on a host GitHub CLI has no account for.");
             throw;
         }
 
         return repository with { LocalPath = Path.GetFullPath(root) };
+
+        // gh's not-signed-in error, or a client error from the host other than sign-in and rate limits. Network
+        // failures carry no status, and server errors may pass, so neither says what the host is.
+        static bool IsDefiniteAnswer(string message) =>
+            message.Contains("gh auth login", StringComparison.Ordinal) && !message.Contains("HTTP 401", StringComparison.Ordinal)
+            || HttpStatus().Match(message) is { Success: true } match
+                && int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture) is >= 400 and < 500 and not (401 or 403 or 429);
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\bHTTP ([1-5][0-9]{2})\b")]
+    private static partial System.Text.RegularExpressions.Regex HttpStatus();
 
     /// <summary>Whether GitHub CLI has an account for <paramref name="host"/>, or null if that can't be told.</summary>
     private async Task<bool?> HasGitHubAccountAsync(string host, CancellationToken token)

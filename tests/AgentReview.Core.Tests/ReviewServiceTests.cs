@@ -226,6 +226,11 @@ public sealed class ReviewServiceTests
     [DataRow("github.com", "HTTP 401: Bad credentials", null, false)]
     [DataRow("github.example.com", "HTTP 401: Bad credentials (gh auth refresh)", """{"hosts":{"github.example.com":[{"active":true,"login":"me"}]}}""", false)]
     [DataRow("github.example.com", "To get started with GitHub CLI, please run:  gh auth login", "", false)]
+    [DataRow("gitlab.com", "gh: HTTP 410", """{"hosts":{}}""", true)]
+    [DataRow("github.example.com", "error connecting to github.example.com", """{"hosts":{}}""", false)]
+    [DataRow("github.example.com", "net/http: TLS handshake timeout", """{"hosts":{}}""", false)]
+    [DataRow("github.example.com", "gh: HTTP 502", """{"hosts":{}}""", false)]
+    [DataRow("github.example.com", "gh: API rate limit exceeded (HTTP 429)", """{"hosts":{}}""", false)]
     public async Task OnlyARemoteGitHubDoesNotHaveMakesALocalRepository(string host, string failure, string? status, bool local)
     {
         var service = new ReviewService((_, tool, args, _) => (tool, args) switch
