@@ -12,6 +12,7 @@ public sealed class LocalFileChangedException(string message) : IOException(mess
 /// </summary>
 public sealed class LocalTextFile
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly byte[] _preamble;
@@ -163,7 +164,28 @@ public sealed class LocalTextFile
     /// <see cref="LocalFileChangedException"/> when the file changed on disk since it was loaded or last saved. Another
     /// process can still change the file between the final check and the replacement; nothing locks it.
     /// </summary>
-    public async Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken)
+    public Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken) =>
+        SaveAsync(text, force, maximumBytes, TimeProvider.System, cancellationToken);
+
+    internal async Task SaveAsync(string text, bool force, int maximumBytes, TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        for (var retries = 0; ; retries++)
+        {
+            try
+            {
+                await SaveOnceAsync(text, force, maximumBytes, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (IOException error) when (OperatingSystem.IsWindows() && error.HResult == WindowsSharingViolation && retries < 3)
+            {
+                // Retry the whole attempt so a file changed while blocked is checked again.
+                await Task.Delay(TimeSpan.FromMilliseconds(50), timeProvider, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task SaveOnceAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken)
     {
         if (CheckoutPaths.Resolve(Root, Path) is not { } full || !string.Equals(full, FullPath, StringComparison.Ordinal))
             throw new IOException("The file is no longer inside its checkout.");

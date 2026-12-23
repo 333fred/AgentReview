@@ -56,8 +56,7 @@ public static class CheckoutPaths
         string root, string relativePath, int maximumBytes, CancellationToken cancellationToken)
     {
         var full = Resolve(root, relativePath) ?? throw new IOException("The file is outside its checkout.");
-        await using var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var stream = OpenRead(full);
         // Bound the read itself, not just the initial length: a running process may grow the file.
         var bytes = new byte[Math.Min(stream.Length, maximumBytes) + 1];
         var count = 0;
@@ -84,4 +83,8 @@ public static class CheckoutPaths
         Array.Resize(ref bytes, count);
         return bytes;
     }
+
+    internal static FileStream OpenRead(string fullPath) =>
+        new(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
 }

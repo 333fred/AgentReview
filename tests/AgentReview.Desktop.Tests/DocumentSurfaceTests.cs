@@ -910,12 +910,19 @@ public sealed partial class DocumentSurfaceTests
             window.UpdateLayout();
             AssertUnclippedMarker(RowText(text => Grid.GetColumn(text) == 1), RowMark());
 
-            surface.Focus();
-            KeyInput.Send(surface, ":w<CR>");
-            await WaitFor(() => status.Text == $"Saved {fileName}.");
+            await using (var reader = CheckoutPaths.OpenRead(file))
+            {
+                Assert.AreNotEqual(-1, reader.ReadByte());
+                surface.Focus();
+                KeyInput.Send(surface, ":w<CR>");
+                await WaitFor(() => status.Text == $"Saved {fileName}."
+                    || status.Text?.StartsWith("Couldn't save ", StringComparison.Ordinal) == true);
+                Assert.AreEqual($"Saved {fileName}.", status.Text);
+                Assert.AreEqual("notes!\n", File.ReadAllText(file));
+            }
+
             Assert.IsFalse(titleMark.IsVisible);
             Assert.IsFalse(RowMark().IsVisible);
-            Assert.AreEqual("notes!\n", File.ReadAllText(file));
             return true;
         }
         finally
