@@ -220,7 +220,7 @@ public sealed class ReviewServiceTests
 
     [TestMethod]
     [DataRow("github.com", "gh: Not Found (HTTP 404)", null, true)]
-    [DataRow("bitbucket.org", "To get started with GitHub CLI, please run:  gh auth login", """{"hosts":{}}""", true)]
+    [DataRow("github.example.com", "To get started with GitHub CLI, please run:  gh auth login", """{"hosts":{}}""", false)]
     [DataRow("github.example.com", "gh: Not Found (HTTP 404)", """{"hosts":{"github.example.com":[{"active":true}]}}""", true)]
     [DataRow("github.com", "gh: Server Error (HTTP 502)", null, false)]
     [DataRow("github.com", "HTTP 401: Bad credentials", null, false)]
@@ -251,9 +251,9 @@ public sealed class ReviewServiceTests
             service.IdentifyRepositoryAsync("checkout", TestContext.CancellationToken));
 
         Assert.AreEqual(local, error is NoReviewRemoteException, error.Message);
-        if (failure.StartsWith("HTTP 401", StringComparison.Ordinal))
+        if (failure.StartsWith("HTTP 401", StringComparison.Ordinal) || failure.Contains("gh auth login", StringComparison.Ordinal))
             Assert.AreEqual(host, Assert.IsInstanceOfType<GitHubAuthException>(error).Host,
-                "An expired login is reported as a sign-in failure for its host.");
+                "A missing or expired login is reported as a sign-in failure for its host.");
     }
 
     [TestMethod]

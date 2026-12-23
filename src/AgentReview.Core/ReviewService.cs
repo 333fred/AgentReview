@@ -178,23 +178,23 @@ public sealed partial class ReviewService(RunCommand run)
         {
             throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which GitHub doesn't have.");
         }
-        catch (CommandException failure) when (SplitRepository(slug).Host is var host && host != "github.com"
-            && IsDefiniteAnswer(failure.Message))
+        catch (CommandException failure) when (failure is not GitHubAuthException
+            && SplitRepository(slug).Host is var host && host != "github.com" && IsNotFound(failure.Message))
         {
-            // Only a host gh has no account for is another forge, and only once it has answered. An expired login,
-            // or not being able to tell, keeps the failure so it can be fixed rather than recorded without a GitHub identity.
+            // gh asks the host even without an account for it, and another forge answers that it has no such API or
+            // repository. Without an account for the host that answer is all there is to go on; with one, the host is
+            // GitHub's and its answer stays an error. Sign-in errors, network failures and other statuses don't say
+            // what the host is.
             if (await HasGitHubAccountAsync(host, cancellationToken).ConfigureAwait(false) == false)
-                throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, on a host GitHub CLI has no account for.");
+                throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which its host says it doesn't have.");
             throw;
         }
 
         return repository with { LocalPath = Path.GetFullPath(root) };
 
-        // gh's not-signed-in error, or the host saying it has no such API or repository: Not Found, or Gone as
-        // gitlab.com answers. Other statuses, network failures and timeouts don't say what the host is.
-        static bool IsDefiniteAnswer(string message) =>
-            message.Contains("gh auth login", StringComparison.Ordinal) && !message.Contains("HTTP 401", StringComparison.Ordinal)
-            || HttpStatus().Match(message) is { Success: true } match && match.Groups[1].Value is "404" or "410";
+        // Not Found, or Gone as gitlab.com answers GitHub's API.
+        static bool IsNotFound(string message) =>
+            HttpStatus().Match(message) is { Success: true } match && match.Groups[1].Value is "404" or "410";
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"\bHTTP ([1-5][0-9]{2})\b")]
