@@ -223,7 +223,39 @@ public sealed partial class ReviewWindow
                     }
                 }
 
-                return (await _sessionCatalog.ListAsync([], load.Token, pinned), roots);
+                var listed = await _sessionCatalog.ListAsync([], load.Token, pinned);
+                var recorded = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                var sessions = new List<CopilotSession>(listed.Count);
+                foreach (var session in listed)
+                {
+                    // The Copilot CLI records only a name, so it's looked up on the host of the checkout's repository.
+                    if (session.Repository is { Length: > 0 } name && name.Split('/') is [var owner, var repository]
+                        && RepositoryRecord.IsComponent(owner) && RepositoryRecord.IsComponent(repository)
+                        && RootRepository(roots, session.Directory) is { } root
+                        && !root.StartsWith("local/", StringComparison.Ordinal) && root[..root.IndexOf('/')] is var host)
+                    {
+                        var slug = $"{host}/{name}";
+                        if (!recorded.TryGetValue(slug, out var id))
+                        {
+                            try
+                            {
+                                id = (await _reviews.ResolveRepositoryAsync(slug, load.Token)).Id;
+                            }
+                            catch (Exception error) when (error is CommandException or JsonException or ArgumentException)
+                            {
+                                id = null;
+                            }
+                            recorded[slug] = id;
+                        }
+                        sessions.Add(session with { RecordedRepositoryId = id });
+                    }
+                    else
+                    {
+                        sessions.Add(session);
+                    }
+                }
+
+                return ((IReadOnlyList<CopilotSession>)sessions, roots);
             }, load.Token);
             if (_sessionLoad != load)
             {
@@ -233,9 +265,9 @@ public sealed partial class ReviewWindow
             _sessionRootRepositories.Clear();
             foreach (var (root, repository) in rootRepositories)
             {
-                if (repository is { } id)
+                if (repository is not null)
                 {
-                    _sessionRootRepositories[root] = id;
+                    _sessionRootRepositories[root] = repository;
                 }
             }
 

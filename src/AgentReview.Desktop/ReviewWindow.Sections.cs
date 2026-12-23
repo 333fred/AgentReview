@@ -14,7 +14,7 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _otherLoad;
     private IReadOnlyList<string> _sessionRoots = [];
     private HashSet<string> _sessionPins = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _sessionRootRepositories = new(WorkspaceStore.PathComparer);
+    private readonly Dictionary<string, string?> _sessionRootRepositories = new(WorkspaceStore.PathComparer);
 
     /// <summary>The shown workspace's repositories other than the one its review opens, in item order.</summary>
     private RepositoryRecord[] OtherRepositories()
@@ -171,13 +171,22 @@ public sealed partial class ReviewWindow
     /// <summary>The repository whose checkout, or a worktree of it, a session ran in.</summary>
     private string? SessionRepository(CopilotSession session)
     {
-        var directory = RepositoryRecord.NormalizePath(session.Directory);
+        return RootRepository(_sessionRootRepositories, session.Directory)
+            ?? _catalog.FindRepositoryByPath(session.Directory)?.Id
+            ?? ShownWorkspaceRecord?.Items.FirstOrDefault(item =>
+                item.Kind == WorkspaceItemKind.Session && item.SessionId == session.Id)?.RepositoryId;
+    }
+
+    /// <summary>The repository of the innermost root that contains <paramref name="directory"/>.</summary>
+    private static string? RootRepository(IEnumerable<KeyValuePair<string, string?>> roots, string directory)
+    {
+        directory = RepositoryRecord.NormalizePath(directory);
         string? best = null;
         var bestLength = -1;
-        foreach (var (root, repository) in _sessionRootRepositories)
+        foreach (var (root, repository) in roots)
         {
             var normalized = RepositoryRecord.NormalizePath(root);
-            if (normalized.Length > bestLength && (WorkspaceStore.PathComparer.Equals(directory, normalized)
+            if (repository is not null && normalized.Length > bestLength && (WorkspaceStore.PathComparer.Equals(directory, normalized)
                 || directory.StartsWith(normalized.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
                     OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
             {
@@ -186,9 +195,7 @@ public sealed partial class ReviewWindow
             }
         }
 
-        return best ?? _catalog.FindRepositoryByPath(session.Directory)?.Id
-            ?? ShownWorkspaceRecord?.Items.FirstOrDefault(item =>
-                item.Kind == WorkspaceItemKind.Session && item.SessionId == session.Id)?.RepositoryId;
+        return best;
     }
 
 }

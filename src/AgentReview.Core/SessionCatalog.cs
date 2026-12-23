@@ -13,6 +13,12 @@ public sealed record CopilotSession(
     /// <summary>The <c>owner/name</c> GitHub repository the Copilot CLI recorded for the session's checkout.</summary>
     public string? Repository { get; init; }
 
+    /// <summary>
+    /// The <c>host/repository-ID</c> that <see cref="Repository"/> named when the session was listed. In a fork's
+    /// checkout this is the fork, while the checkout's catalog record is the upstream it reviews.
+    /// </summary>
+    public string? RecordedRepositoryId { get; init; }
+
     /// <summary>The open pull request whose head branch the session ran on.</summary>
     public int? PullRequest { get; init; }
 
