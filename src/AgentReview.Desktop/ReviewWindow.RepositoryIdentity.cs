@@ -64,9 +64,18 @@ public sealed partial class ReviewWindow
                     : await _reviews.FindRepositoryAsync(key, CancellationToken.None);
             });
 
-            if (_closed || _catalog.FindRepository(id) != record)
+            if (_closed)
             {
                 _repositoryChecks.Remove(id);
+                _failedChecks.Add(id);
+                return;
+            }
+
+            // The record was edited during the lookup, so the record as it is now is checked instead; callers waiting
+            // on this check list by its name afterward.
+            if (_catalog.FindRepository(id) != record)
+            {
+                await CheckRepositoryNameAsync(id);
                 return;
             }
 

@@ -387,6 +387,70 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task ANameCheckOutlastedByAnEditToItsRepositoryChecksItAgain() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("located-").FullName;
+        var commands = new ConcurrentQueue<string>();
+        // The repository was renamed, and another took its old name.
+        var names = new ConcurrentDictionary<long, string> { [1] = "org/new", [2] = "org/old" };
+        var check = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lookups = 0;
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+                ("git", ["remote"]) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/old.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) =>
+                    Interlocked.Increment(ref lookups) switch
+                    {
+                        // The first check is still waiting for GitHub when the checkout is located, whose lookup
+                        // answers as GitHub did before the rename.
+                        1 => check.Task.ContinueWith(_ => FindRepository("repos/org/old", names), TaskScheduler.Default).Unwrap(),
+                        2 => Task.FromResult("1\norg/old\n"),
+                        _ => FindRepository("repos/org/old", names),
+                    },
+                ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, old) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old") { GitHubId = 1 });
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(old.Id)])));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => lookups == 1);
+            await window.LocateRepositoryAsync(old.Id, checkout);
+            check.SetResult();
+
+            // The check that the edit outlasted is made again, which finds the rename, so nothing is listed under the
+            // name the other repository has now.
+            await WaitFor(() => commands.Any(command => command.StartsWith("gh pr list --repo github.com/org/new ", StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.StartsWith("gh pr list --repo github.com/org/old ", StringComparison.Ordinal)),
+                string.Join(", ", commands));
+            using var store = new WorkspaceCatalogStore(database);
+            Assert.AreEqual("github.com/org/new", store.Load().FindRepository(old.Id)?.Slug);
+        }
+        finally
+        {
+            check.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     /// <summary>A workspace of org/main, cataloged with GitHub's id, optionally with pull request 42 pinned and its listing cached.</summary>
     private static (string Database, RepositoryRecord Main) SeedMain(bool pinned, bool cached)
     {
