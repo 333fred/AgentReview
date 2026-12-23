@@ -219,11 +219,14 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
-    [DataRow("github.com", "gh: Not Found (HTTP 404)", true)]
-    [DataRow("bitbucket.org", "To get started with GitHub CLI, please run:  gh auth login", true)]
-    [DataRow("github.com", "gh: Server Error (HTTP 502)", false)]
-    [DataRow("github.com", "HTTP 401: Bad credentials", false)]
-    public async Task OnlyARemoteGitHubDoesNotHaveMakesALocalRepository(string host, string failure, bool local)
+    [DataRow("github.com", "gh: Not Found (HTTP 404)", null, true)]
+    [DataRow("bitbucket.org", "To get started with GitHub CLI, please run:  gh auth login", """{"hosts":{}}""", true)]
+    [DataRow("github.example.com", "gh: Not Found (HTTP 404)", """{"hosts":{"github.example.com":[{"active":true}]}}""", true)]
+    [DataRow("github.com", "gh: Server Error (HTTP 502)", null, false)]
+    [DataRow("github.com", "HTTP 401: Bad credentials", null, false)]
+    [DataRow("github.example.com", "HTTP 401: Bad credentials (gh auth refresh)", """{"hosts":{"github.example.com":[{"active":true,"login":"me"}]}}""", false)]
+    [DataRow("github.example.com", "To get started with GitHub CLI, please run:  gh auth login", "", false)]
+    public async Task OnlyARemoteGitHubDoesNotHaveMakesALocalRepository(string host, string failure, string? status, bool local)
     {
         var service = new ReviewService((_, tool, args, _) => (tool, args) switch
         {
@@ -231,6 +234,8 @@ public sealed class ReviewServiceTests
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"git@{host}:o/r.git\n"),
             ("gh", ["api", "--hostname", var lookup, "repos/o/r"]) when lookup == host => throw new CommandException(failure),
+            ("gh", ["auth", "status", "--hostname", var lookup, "--json", "hosts"]) when lookup == host && status is not null =>
+                status.Length > 0 ? Task.FromResult(status) : throw new CommandException("gh: couldn't read the configuration"),
             _ => throw new AssertFailedException($"Unexpected {tool} {string.Join(' ', args)}"),
         });
 
@@ -238,6 +243,9 @@ public sealed class ReviewServiceTests
             service.IdentifyRepositoryAsync("checkout", TestContext.CancellationToken));
 
         Assert.AreEqual(local, error is NoReviewRemoteException, error.Message);
+        if (failure.StartsWith("HTTP 401", StringComparison.Ordinal))
+            Assert.AreEqual(host, Assert.IsInstanceOfType<GitHubAuthException>(error).Host,
+                "An expired login is reported as a sign-in failure for its host.");
     }
 
     [TestMethod]

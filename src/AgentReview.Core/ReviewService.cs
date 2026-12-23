@@ -173,15 +173,45 @@ public sealed partial class ReviewService(RunCommand run)
         {
             repository = await ResolveRepositoryAsync(slug, cancellationToken).ConfigureAwait(false);
         }
-        catch (CommandException failure) when (failure.Message.Contains("(HTTP 404)", StringComparison.Ordinal)
-            && failure is not GitHubAuthException || failure is GitHubAuthException { Host: not "github.com" })
+        catch (CommandException failure) when (failure is not GitHubAuthException
+            && failure.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
         {
-            // Another forge, or a repository GitHub doesn't have. It can still gain a GitHub identity once added again;
-            // network failures and github.com sign-in failures still fail the add.
-            throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which isn't a GitHub repository.");
+            throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which GitHub doesn't have.");
+        }
+        catch (CommandException) when (SplitRepository(slug).Host is var host && host != "github.com")
+        {
+            // Only a host gh has no account for is another forge. An expired login, or not being able to tell,
+            // keeps the failure so it can be fixed rather than recorded as a repository without a GitHub identity.
+            if (await HasGitHubAccountAsync(host, cancellationToken).ConfigureAwait(false) == false)
+                throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, on a host GitHub CLI has no account for.");
+            throw;
         }
 
         return repository with { LocalPath = Path.GetFullPath(root) };
+    }
+
+    /// <summary>Whether GitHub CLI has an account for <paramref name="host"/>, or null if that can't be told.</summary>
+    private async Task<bool?> HasGitHubAccountAsync(string host, CancellationToken token)
+    {
+        try
+        {
+            var json = await run(Path.GetTempPath(), "gh", ["auth", "status", "--hostname", host, "--json", "hosts"], token)
+                .ConfigureAwait(false);
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("hosts", out var hosts) || hosts.ValueKind != JsonValueKind.Object)
+                return null;
+            foreach (var entry in hosts.EnumerateObject())
+            {
+                if (string.Equals(entry.Name, host, StringComparison.OrdinalIgnoreCase)
+                    && entry.Value.ValueKind == JsonValueKind.Array && entry.Value.GetArrayLength() > 0)
+                    return true;
+            }
+            return false;
+        }
+        catch (Exception error) when (error is CommandException or JsonException)
+        {
+            return null;
+        }
     }
 
     internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
