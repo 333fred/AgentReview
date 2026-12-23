@@ -219,6 +219,28 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow("github.com", "gh: Not Found (HTTP 404)", true)]
+    [DataRow("bitbucket.org", "To get started with GitHub CLI, please run:  gh auth login", true)]
+    [DataRow("github.com", "gh: Server Error (HTTP 502)", false)]
+    [DataRow("github.com", "HTTP 401: Bad credentials", false)]
+    public async Task OnlyARemoteGitHubDoesNotHaveMakesALocalRepository(string host, string failure, bool local)
+    {
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"git@{host}:o/r.git\n"),
+            ("gh", ["api", "--hostname", var lookup, "repos/o/r"]) when lookup == host => throw new CommandException(failure),
+            _ => throw new AssertFailedException($"Unexpected {tool} {string.Join(' ', args)}"),
+        });
+
+        var error = await Assert.ThrowsAsync<CommandException>(() =>
+            service.IdentifyRepositoryAsync("checkout", TestContext.CancellationToken));
+
+        Assert.AreEqual(local, error is NoReviewRemoteException, error.Message);
+    }
+
+    [TestMethod]
     public async Task WorktreeCreationDoesNotFetchThroughARemoteWhoseNameWasReused()
     {
         using var directory = new TemporaryDirectory();

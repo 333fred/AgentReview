@@ -73,6 +73,11 @@ public sealed partial class ReviewWindow
                     return;
 
                 var details = view.Details;
+                // The name GitHub returned with the issue is current, and is the only one for an uncataloged repository.
+                var repositoryName = details.RepositoryName?.Split('/') is [var owner, var name]
+                    && RepositoryRecord.IsComponent(owner) && RepositoryRecord.IsComponent(name)
+                        ? $"{repository[..repository.IndexOf('/')]}/{owner}/{name}"
+                        : RepositoryName(repository);
                 _shownIssue = issue with { Title = details.Title };
                 IssueTitle.Text = $"#{issue.Number} {details.Title}";
                 IssueContent.Children.Clear();
@@ -104,7 +109,7 @@ public sealed partial class ReviewWindow
                     "CLOSED" => "Closed",
                     _ => null,
                 };
-                var summary = IssueText(JoinDetails(state, RepositoryName(repository), $"{comments.Length} {(comments.Length == 1 ? "comment" : "comments")}",
+                var summary = IssueText(JoinDetails(state, repositoryName, $"{comments.Length} {(comments.Length == 1 ? "comment" : "comments")}",
                     details.ClosedAt is { } closed ? $"Closed {closed.ToLocalTime():g}" : null));
                 summary.Bind(SelectableTextBlock.ForegroundProperty, new DynamicResourceExtension("Base04"));
                 IssueContent.Children.Add(summary);
@@ -127,7 +132,7 @@ public sealed partial class ReviewWindow
                     _issueNotice = null;
                     return Task.CompletedTask;
                 };
-                var surface = Comments(directory, repository, refreshIssue, href => IssueLink(href, repository), fences);
+                var surface = Comments(directory, repository, refreshIssue, href => IssueLink(href, repository, repositoryName), fences);
                 IssueContent.Children.Add(surface.Card(new(
                     PostHeading(details.Author?.Login, "opened this issue", details.CreatedAt, null, false),
                     details.Body, details.Id, ReactionsFor(view.Reactions, details.Id, details.Reactions))));
@@ -141,7 +146,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {RepositoryName(repository) ?? repository}", checkout?.Notice));
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repositoryName ?? repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
                     Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
@@ -284,8 +289,8 @@ public sealed partial class ReviewWindow
     private static SelectableTextBlock IssueText(string text, double size = 13) =>
         new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
 
-    private Func<Task>? IssueLink(string href, string repository) =>
-        RepositoryName(repository) is { } name && TryIssueReference(href, name, out var target, out var number)
+    private Func<Task>? IssueLink(string href, string repository, string? repositoryName) =>
+        repositoryName is { } name && TryIssueReference(href, name, out var target, out var number)
             ? href.StartsWith("issues/", StringComparison.Ordinal) || href.StartsWith("./issues/", StringComparison.Ordinal)
                 ? () => OpenIssueAsync(new(number, "", "", []) { Repository = repository })
                 : () => OpenIssueReferenceAsync(new(target, number, WorkspaceItemKind.Issue))

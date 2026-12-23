@@ -2151,6 +2151,46 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task IssuesInUncatalogedRepositoriesShowTheNameGitHubReturnsWithThem() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Repo("github.com", "org", "uncataloged-main"));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var docs = RepoId("github.com/org/uncataloged-docs");
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""
+                {"id":"I_7","number":7,"title":"Moved docs","author":{"login":"reporter"},"state":"OPEN",
+                 "body":"See #8.","comments":[],"repositoryName":"org/renamed-docs"}
+                """),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var status = window.FindControl<TextBlock>("Status")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().Any());
+            await window.OpenIssueAsync(new(7, "", "", []) { Repository = docs });
+            await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Moved docs");
+            Assert.AreEqual("Issue #7 · github.com/org/renamed-docs", status.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public Task PullRequestFromACachedListingOpensFromGitHubWhenItsCheckoutNamesAnotherRepository(bool pinned) =>

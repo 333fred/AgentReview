@@ -167,8 +167,21 @@ public sealed partial class ReviewService(RunCommand run)
 
     public async Task<RepositoryRecord> IdentifyRepositoryAsync(string directory, CancellationToken cancellationToken)
     {
-        var (root, _, slug, _) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        return (await ResolveRepositoryAsync(slug, cancellationToken).ConfigureAwait(false)) with { LocalPath = Path.GetFullPath(root) };
+        var (root, remote, slug, _) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        RepositoryRecord repository;
+        try
+        {
+            repository = await ResolveRepositoryAsync(slug, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CommandException failure) when (failure.Message.Contains("(HTTP 404)", StringComparison.Ordinal)
+            && failure is not GitHubAuthException || failure is GitHubAuthException { Host: not "github.com" })
+        {
+            // Another forge, or a repository GitHub doesn't have. It can still gain a GitHub identity once added again;
+            // network failures and github.com sign-in failures still fail the add.
+            throw new NoReviewRemoteException($"The '{remote}' remote names {slug}, which isn't a GitHub repository.");
+        }
+
+        return repository with { LocalPath = Path.GetFullPath(root) };
     }
 
     internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
@@ -401,8 +414,8 @@ public sealed partial class ReviewService(RunCommand run)
         var json = await ReadRepositoryItemAsync(directory, repository, false, number, $$"""
             id number title author { login } labels(first: 100) { nodes { name } } state stateReason body
             {{IssueComments.Selection}} createdAt closedAt assignees(first: 100) { nodes { login } } milestone { title }
-            reactionGroups { content users { totalCount } }
-            """, " | .labels = .labels.nodes | .assignees = .assignees.nodes",
+            reactionGroups { content users { totalCount } } repository { nameWithOwner }
+            """, " | .labels = .labels.nodes | .assignees = .assignees.nodes | .repositoryName = .repository.nameWithOwner | del(.repository)",
             cancellationToken, IssueComments).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
@@ -968,7 +981,12 @@ internal sealed record GitHubIssue(
     [property: JsonPropertyName("assignees")] GitHubAuthor[]? Assignees = null,
     [property: JsonPropertyName("milestone")] GitHubMilestone? Milestone = null,
     [property: JsonPropertyName("reactionGroups")] GitHubReaction[]? Reactions = null,
-    [property: JsonPropertyName("id")] string? Id = null);
+    [property: JsonPropertyName("id")] string? Id = null)
+{
+    /// <summary>The repository's current <c>owner/name</c>, read with the issue by the repository's ID.</summary>
+    [JsonPropertyName("repositoryName")]
+    public string? RepositoryName { get; init; }
+}
 
 internal sealed record GitHubMilestone([property: JsonPropertyName("title")] string? Title);
 internal sealed record GitHubReaction(

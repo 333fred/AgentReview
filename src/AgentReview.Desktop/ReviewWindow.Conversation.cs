@@ -90,7 +90,8 @@ public sealed partial class ReviewWindow
     {
         var workspace = document.Workspace ?? _workspace;
         var repository = workspace?.Repository;
-        Func<string, Func<Task>?> links = href => repository is null ? null : IssueLink(href, repository);
+        Func<string, Func<Task>?> links = href => repository is null ? null
+            : IssueLink(href, repository, RepositoryName(repository) ?? workspace?.RepositoryName);
         var surface = workspace is null || document.Conversation is null
             ? new CommentSurface(message => Status.Text = message, _drafts) { ResolveLink = links }
             : Comments(workspace.Directory, workspace.Repository, () => _shownReview == document
