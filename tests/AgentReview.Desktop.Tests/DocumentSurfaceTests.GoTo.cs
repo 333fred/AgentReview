@@ -40,15 +40,17 @@ public sealed partial class DocumentSurfaceTests
                 Task.FromResult("""{"body":"Fixes **the parser** loop."}"""),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
 
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
-            await WaitFor(() => rail.ContainerFromIndex(0) is not null);
+            await IdleAsync(window);
+            Assert.IsTrue(rail.ContainerFromIndex(0) is not null);
             var start = rail.ContainerFromIndex(0)!;
             start.Focus();
 
@@ -58,22 +60,22 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(palette.Query.IsFocused, "Typing goes straight to the query.");
             KeyInput.Send(palette.Query, "<C-h>");
             Assert.IsTrue(palette.IsOpen && palette.Query.IsFocused, "Window keys don't reach behind the palette.");
-            await WaitFor(() => Texts(palette).Count == 2);
+            await WaitFor(() => Texts(palette).Count == 2, window);
 
             palette.Query.Text = "parcs";
-            await WaitFor(() => Texts(palette) is ["src/Parser.cs"]);
-            await WaitFor(() => palette.CodePreview.Blocks is [CodeBlock { } code] && code.GetRow(0) == "class Parser");
+            await WaitFor(() => Texts(palette) is ["src/Parser.cs"], window);
+            await WaitFor(() => palette.CodePreview.Blocks is [CodeBlock { } code] && code.GetRow(0) == "class Parser", window);
             Assert.AreEqual("src/Parser.cs", palette.PreviewTitle);
 
             KeyInput.Send(palette.Query, "<M-p>");
             Assert.AreEqual(GoToSources.Files | GoToSources.PullRequests, palette.Sources);
             palette.Query.Text = "parser cleanup";
-            await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"]);
-            await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")));
+            await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"], window);
+            await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")), window);
             Assert.AreEqual("org/main pull request #1", palette.PreviewTitle);
 
             palette.Query.Text = "zzz";
-            await WaitFor(() => palette.EmptyText == "No matches.");
+            await WaitFor(() => palette.EmptyText == "No matches.", window);
 
             KeyInput.Send(palette.Query, "<Esc>");
             Assert.IsFalse(palette.IsOpen);
@@ -82,7 +84,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(start, ",,");
             Assert.AreEqual(GoToSources.All, palette.Sources);
             palette.Query.Text = "parser";
-            await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs");
+            await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs", window);
             // Enter on a new query as an older rank finishes, before its results can consume the pending open.
             palette.ResultsShown += OpenReadme;
             KeyInput.Send(palette.Query, "<M-p>");
@@ -93,7 +95,8 @@ public sealed partial class DocumentSurfaceTests
                 KeyInput.Send(palette.Query, "<CR>");
             }
             var diff = window.FindControl<DocumentSurface>("Diff")!;
-            await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
+            await IdleAsync(window);
+            Assert.IsTrue(diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
             Assert.IsFalse(palette.IsOpen);
             Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
             KeyInput.Send(diff, "j");
@@ -114,18 +117,22 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(dirtyMark.IsVisible);
             KeyInput.Send(diff, "<C-r>");
             KeyInput.Send(diff, ":w<CR>");
-            await WaitFor(() => ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
-            await WaitFor(() => !dirtyMark.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
+            await IdleAsync(window);
+            Assert.IsTrue(!dirtyMark.IsVisible);
 
             File.WriteAllText(readme, "Changed elsewhere.\n");
             KeyInput.Send(diff, "x");
             KeyInput.Send(diff, ":w<CR>");
-            await WaitFor(() => status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
             Assert.AreEqual("Changed elsewhere.\n", File.ReadAllText(readme), "Saving doesn't overwrite changes made on disk.");
             KeyInput.Send(diff, ":e<CR>");
             Assert.Contains("unsaved changes", status.Text!);
             KeyInput.Send(diff, ":e!<CR>");
-            await WaitFor(() => diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
+            await IdleAsync(window);
+            Assert.IsTrue(diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
             Assert.AreEqual("docs/readme.md", title.Text);
 
             KeyInput.Send(diff, "dd");
@@ -177,17 +184,17 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => issues.Task,
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible, window);
             Assert.IsTrue(window.OpenGoTo(GoToSources.Issues));
-            await WaitFor(() => palette.EmptyText == "No issues in this workspace.");
+            await WaitFor(() => palette.EmptyText == "No issues in this workspace.", window);
 
             issues.SetResult("""[{"number":3,"title":"Crash on empty input","author":{"login":"c"},"labels":[]}]""");
-            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]));
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]), window);
         }
         finally
         {

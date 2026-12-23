@@ -37,7 +37,7 @@ public sealed partial class ReviewWindow
         try
         {
             var catalog = await Task.Run(_store.Load);
-            _ = PruneCacheAsync();
+            Track(PruneCacheAsync());
             _settingsReady = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
             SetWorkspaceLists(catalog, first, first);
@@ -94,6 +94,7 @@ public sealed partial class ReviewWindow
     }
     private async void WorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
             ShowSettings(false);
@@ -269,6 +270,7 @@ public sealed partial class ReviewWindow
 
     private async void AddCheckout(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (await RunSettingsChangeAsync(async () =>
         {
             var folders = await StorageProvider.OpenFolderPickerAsync(new() { Title = "Create a workspace from a checkout" });
@@ -323,6 +325,7 @@ public sealed partial class ReviewWindow
 
     private async void RenameWorkspace(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (SavedWorkspaces.SelectedItem is not WorkspaceEntry selected
             || WorkspaceName.Text?.Trim() is not { Length: > 0 } name || name == selected.Name)
         {
@@ -342,6 +345,7 @@ public sealed partial class ReviewWindow
 
     private async void RemoveWorkspace(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (SavedWorkspaces.SelectedItem is not WorkspaceEntry selected)
         {
             return;

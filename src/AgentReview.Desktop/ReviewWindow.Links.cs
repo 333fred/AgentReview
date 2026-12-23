@@ -57,10 +57,14 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static MenuItem MenuAction(string header, Func<Task> run)
+    private MenuItem MenuAction(string header, Func<Task> run)
     {
         var item = new MenuItem { Header = header };
-        item.Click += async (_, _) => await run();
+        item.Click += async (_, _) =>
+        {
+            using var busy = _work.Begin();
+            await run();
+        };
         return item;
     }
 }

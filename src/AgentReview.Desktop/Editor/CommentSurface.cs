@@ -55,7 +55,8 @@ internal sealed class CommentDrafts
 /// Builds comment cards and composers shared by issues, PR conversations, and review threads. A successful write clears
 /// its draft and then calls <see cref="Refresh"/>; a failed one is reported and keeps the user's text so they can retry.
 /// </summary>
-internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts)
+/// <param name="work">The work of the window the surface is in, which its writes and refreshes count toward.</param>
+internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts, BackgroundWork? work = null)
 {
     public Func<string, string, bool, Task>? React { get; init; }
     public Func<string, string, Task>? Edit { get; init; }
@@ -372,6 +373,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
 
         async Task Submit(ComposerAction action)
         {
+            using var busy = work?.Begin();
             // Keyboard shortcuts bypass the buttons, and refresh can rebuild this composer before it finishes.
             if (box.IsReadOnly || drafts.PendingWrite(key) is not null)
                 return;
@@ -442,6 +444,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
     /// <summary>Runs a write from <paramref name="source"/>, disabling it meanwhile, then refreshes or reports a failure.</summary>
     public async Task Run(Control source, Func<Task> action)
     {
+        using var busy = work?.Begin();
         source.IsEnabled = false;
         try
         {

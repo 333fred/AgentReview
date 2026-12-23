@@ -105,7 +105,7 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     /// <summary>A window showing a workspace of one repository, checked out in a new temporary directory.</summary>
-    private static (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow(
+    private (ReviewWindow Window, string Checkout, string Database, WorkspaceRecord Workspace) DockWindow(
         Task<string>? pendingPullRequests = null)
     {
         var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
@@ -130,7 +130,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         return (window, checkout, database, workspace);
     }
@@ -147,17 +147,18 @@ public sealed partial class DocumentSurfaceTests
             var diff = window.FindControl<DocumentSurface>("Diff")!;
             var status = window.FindControl<TextBlock>("Status")!;
             var remote = window.FindControl<TextBlock>("RemoteBadge")!;
-            await WaitFor(() => status.Text == "Loading pull requests and issues...");
+            await WaitFor(() => status.Text == "Loading pull requests and issues...", window);
             await window.OpenCheckoutFileAsync(checkout, "notes.txt");
             Assert.IsTrue(diff.Blocks is [CodeBlock], status.Text);
             var buffer = (CodeBlock)diff.Blocks[0];
             listing.SetResult("[]");
-            await WaitFor(() => remote.Text == "ORIGIN");
+            await WaitFor(() => remote.Text == "ORIGIN", window);
             Assert.AreEqual(Path.Combine(checkout, "notes.txt"), status.Text);
 
             // :vsplit opens the file again to the right, sharing its buffer, with its own caret.
             KeyInput.Send(diff, "j:vs<CR>");
-            await WaitFor(() => dock.FocusedPane is { } pane && pane.StartsWith("editor-", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.StartsWith("editor-", dock.FocusedPane ?? "");
             var pane = dock.FocusedPane!;
             var side = window.EditorSurface(pane)!;
             Assert.AreSame(buffer, side.Blocks.Single());
@@ -189,7 +190,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("zero one!", buffer.GetRow(0));
             // Closing it takes it out of the layout; the buffer and its edits stay.
             KeyInput.Send(side, ":q<CR>");
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document, window);
             Assert.IsFalse(dock.Panes.Contains(pane));
             Assert.IsNull(dock.Layout.GroupOf(pane));
             Assert.IsTrue(buffer.IsDirty);
@@ -213,7 +214,8 @@ public sealed partial class DocumentSurfaceTests
             var dock = window.FindControl<DockHost>("Dock")!;
             var items = window.FindControl<ListBox>("ItemTabs")!;
             var diff = window.FindControl<Control>("Diff")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             Assert.IsTrue(dock.IsShown(ReviewWindow.Panes.Items) && dock.IsShown(ReviewWindow.Panes.Document));
             Assert.IsFalse(dock.IsAvailable(ReviewWindow.Panes.Files), "The file list waits for a pull request.");
             Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Output));
@@ -228,15 +230,19 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(SplitAxis.Row, root.Axis);
             var right = (DockGroup)root.Children[^1];
             CollectionAssert.AreEqual(new[] { ReviewWindow.Panes.Items }, right.Panes.ToArray(), "Ctrl+W L moves the pane to the right edge.");
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Items);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.FocusedPane == ReviewWindow.Panes.Items);
 
             KeyInput.Send((Control)window.FocusManager!.GetFocusedElement()!, "<C-w>h");
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.FocusedPane == ReviewWindow.Panes.Document);
             KeyInput.Send(diff, ",o");
-            await WaitFor(() => dock.IsShown(ReviewWindow.Panes.Output) && dock.FocusedPane == ReviewWindow.Panes.Output);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.IsShown(ReviewWindow.Panes.Output) && dock.FocusedPane == ReviewWindow.Panes.Output);
             KeyInput.Send(window.FindControl<Control>("OutputView")!, "<C-w>c");
             Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Output));
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.FocusedPane == ReviewWindow.Panes.Document);
 
             KeyInput.Send(diff, "<C-b>");
             Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Items));
@@ -247,7 +253,8 @@ public sealed partial class DocumentSurfaceTests
             // Layouts save shortly after they change, for this workspace and for workspaces that have none yet.
             var expected = dock.Layout.Describe();
             using var layouts = new WorkspaceLayoutStore(Path.ChangeExtension(database, ".layouts.db"));
-            await WaitFor(() => layouts.Load(workspace.Id)?.Describe() == expected);
+            await AdvanceAsync(window, TimeSpan.FromMilliseconds(400));
+            Assert.IsTrue(layouts.Load(workspace.Id)?.Describe() == expected);
             Assert.AreEqual(expected, layouts.Load(Guid.NewGuid())?.Describe());
         }
         finally

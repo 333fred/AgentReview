@@ -220,7 +220,7 @@ public sealed partial class ReviewWindow
     /// <summary>Creates the comment surface for one GitHub conversation; every write refreshes it afterward.</summary>
     private CommentSurface Comments(string directory, string repository, Func<Task> refresh,
         Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences) =>
-        new(message => Status.Text = message, _drafts)
+        new(message => Status.Text = message, _drafts, _work)
         {
             ResolveLink = resolveLink,
             Fences = fences,
@@ -264,6 +264,7 @@ public sealed partial class ReviewWindow
 
     private async void OpenIssueOnGitHub(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownIssue is { Repository: { } repository } issue
             && !await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{issue.Number}")))
             Status.Text = "Couldn't open the issue in your browser.";

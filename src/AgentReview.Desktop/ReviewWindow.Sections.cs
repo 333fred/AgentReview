@@ -61,7 +61,7 @@ public sealed partial class ReviewWindow
         {
             if (!_otherSources.ContainsKey(repository.Id) && _otherLoading.Add(repository.Id))
             {
-                _ = LoadOtherRepositoryAsync(repository, token);
+                Track(LoadOtherRepositoryAsync(repository, token));
             }
         }
     }

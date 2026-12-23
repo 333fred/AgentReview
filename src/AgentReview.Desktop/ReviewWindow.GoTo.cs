@@ -232,7 +232,7 @@ public sealed partial class ReviewWindow
         var icon = new GoToIcon("Base04", Geometry: "FileIcon");
         foreach (var (root, label, repository) in roots)
         {
-            _ = ListGoToFiles(root);
+            Track(ListGoToFiles(root));
             foreach (var path in IndexFor(root).Paths ?? [])
                 items.Add(new(GoToSources.Files, path, roots.Count > 1 ? label : "", new GoToFile(root, path, repository), icon));
         }
@@ -474,7 +474,7 @@ public sealed partial class ReviewWindow
             if (!_goToBodies.TryGetValue((slug, number), out var load) || load.IsFaulted || load.IsCanceled)
                 _goToBodies[(slug, number)] = load = Task.Run(() =>
                     _reviews.LoadBodyAsync(review.Directory, slug, pullRequest, number, _goToLifetime.Token));
-            _ = ShowBodyAsync(load, body);
+            Track(ShowBodyAsync(load, body));
             return card;
         });
     }
@@ -743,7 +743,7 @@ public sealed partial class ReviewWindow
             _symbolQuery = query;
             _symbolSearch?.Cancel();
             var search = _symbolSearch = CancellationTokenSource.CreateLinkedTokenSource(window._goToLifetime.Token);
-            _ = SearchAsync();
+            window.Track(SearchAsync());
 
             async Task SearchAsync()
             {
@@ -798,7 +798,7 @@ public sealed partial class ReviewWindow
             if (!_documentStarted)
             {
                 _documentStarted = true;
-                _ = LoadDocumentSymbolsAsync();
+                window.Track(LoadDocumentSymbolsAsync());
             }
 
             return [];

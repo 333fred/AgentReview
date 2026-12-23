@@ -23,7 +23,7 @@ public sealed partial class ReviewWindow
 
     private const double ResizeStep = 0.05;
 
-    private readonly DispatcherTimer _layoutSave = new() { Interval = TimeSpan.FromMilliseconds(400) };
+    private Debounce _layoutSave = null!;
     private readonly WorkspaceLayoutStore _layouts;
     private (Guid Workspace, DockLayout Layout)? _unsavedLayout;
 
@@ -104,7 +104,7 @@ public sealed partial class ReviewWindow
         Dock.PanesRefreshed += QueueCurrentVisit;
         Dock.LayoutChanged += DockLayoutChanged;
         Dock.SetLayout(DefaultLayout());
-        _layoutSave.Tick += (_, _) => SaveLayoutNow();
+        _layoutSave = Debounced(400, SaveLayoutNow);
         Closed += (_, _) => SaveLayoutNow();
     }
 
@@ -167,8 +167,7 @@ public sealed partial class ReviewWindow
         _unsavedLayout = (workspace.Id, layout);
         _arrangedLayouts[workspace.Id] = layout;
         _lastArrangedLayout = layout;
-        _layoutSave.Stop();
-        _layoutSave.Start();
+        _layoutSave.Restart();
     }
 
     private void SaveLayoutNow()
@@ -336,7 +335,7 @@ public sealed partial class ReviewWindow
             (file, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
         if (file is not { Root: not null })
             return false;
-        _ = OpenBesideAsync(file, line, side);
+        Track(OpenBesideAsync(file, line, side));
         return true;
     }
 
@@ -388,7 +387,7 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = ReopenPaneAsync(closed);
+        Track(ReopenPaneAsync(closed));
         return true;
     }
 

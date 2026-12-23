@@ -11,7 +11,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
 
-    private readonly DispatcherTimer _outputRefresh = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private Debounce _outputRefresh = null!;
     private OutputChannel? _outputChannel;
     private CodeBlock? _outputBlock;
     private int _outputDirty;
@@ -19,11 +19,7 @@ public sealed partial class ReviewWindow
 
     private void InitializeOutput()
     {
-        _outputRefresh.Tick += (_, _) =>
-        {
-            _outputRefresh.Stop();
-            RefreshOutput();
-        };
+        _outputRefresh = Debounced(200, RefreshOutput);
         OutputChannels.Shared.ChannelAdded += OutputChannelAdded;
         foreach (var channel in OutputChannels.Shared.Channels)
             AddOutputChannel(channel);
@@ -67,7 +63,7 @@ public sealed partial class ReviewWindow
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_outputClosed)
-                    _outputRefresh.Start();
+                    _outputRefresh.Restart();
             });
     }
 
@@ -81,7 +77,7 @@ public sealed partial class ReviewWindow
         if (_outputBlock is { } previous && OutputView.CursorPosition.Row < previous.RowCount - 1)
         {
             Interlocked.Exchange(ref _outputDirty, 1);
-            _outputRefresh.Start();
+            _outputRefresh.Restart();
             return;
         }
 

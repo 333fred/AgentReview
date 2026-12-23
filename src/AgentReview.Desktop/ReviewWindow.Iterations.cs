@@ -60,6 +60,7 @@ public partial class ReviewWindow
                 button.AddHandler(KeyDownEvent, (_, _) => extend = false, RoutingStrategies.Tunnel);
                 button.Click += async (_, _) =>
                 {
+                    using var busy = _work.Begin();
                     var range = extend;
                     extend = false;
                     await ToggleIterationAsync(iteration.Number, range);
@@ -100,12 +101,14 @@ public partial class ReviewWindow
 
     private async void AllIterationsToggled(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is { } document)
             await SelectIterationsAsync(document, []);
     }
 
     private async void SinceReviewClicked(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is { ReviewIterations.Count: > 0 } document)
             await SelectIterationsAsync(document, document.ReviewIterations);
     }

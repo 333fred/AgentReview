@@ -13,6 +13,10 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow : Window
 {
     private readonly ReviewService _reviews;
+    private readonly Core.FileWatching.FileWatchService _watchers;
+    private readonly TimeProvider _time;
+    private readonly BackgroundWork _work = new();
+    private readonly List<Debounce> _debounces = [];
     private ReviewWorkspace? _workspace;
     private CancellationTokenSource? _load;
     private ReviewDocument? _shownReview;
@@ -34,9 +38,11 @@ public sealed partial class ReviewWindow : Window
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
         ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null,
-        WorkspaceLayoutStore? layouts = null)
+        WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null)
     {
         _reviews = reviews;
+        _watchers = watchers ?? Core.FileWatching.FileWatchService.Shared;
+        _time = time ?? TimeProvider.System;
         _sessionCatalog = sessions ?? SessionCatalog.CreateDefault();
         _store = store;
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
@@ -87,15 +93,34 @@ public sealed partial class ReviewWindow : Window
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
             CancelTranscript();
-            _ = Task.Run(_store.Dispose);
+            foreach (var debounce in _debounces)
+                debounce.Dispose();
+            Track(Task.Run(_store.Dispose));
 
             // Viewed markers and the cache are saved in the background; give pending writes a moment to land.
             _backgroundWrites.Wait(TimeSpan.FromSeconds(2));
-            _ = Task.Run(_reviewState.Dispose);
-            _ = Task.Run(_metadataCache.Dispose);
-            _ = Task.Run(_layouts.Dispose);
+            Track(Task.Run(_reviewState.Dispose));
+            Track(Task.Run(_metadataCache.Dispose));
+            Track(Task.Run(_layouts.Dispose));
         };
-        Opened += async (_, _) => await InitializeWorkspacesAsync(checkout);
+        Opened += async (_, _) =>
+        {
+            using var busy = _work.Begin();
+            await InitializeWorkspacesAsync(checkout);
+        };
+    }
+
+    /// <summary>Waits until all the work the window started has finished, then throws the first failure in it.</summary>
+    internal Task IdleAsync() => _work.IdleAsync();
+
+    private void Track(Task task) => _work.Track(task);
+
+    /// <summary>A debounce the window disposes when it closes.</summary>
+    private Debounce Debounced(int milliseconds, Action tick)
+    {
+        var debounce = new Debounce(_time, _work, TimeSpan.FromMilliseconds(milliseconds), tick);
+        _debounces.Add(debounce);
+        return debounce;
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)
@@ -175,17 +200,17 @@ public sealed partial class ReviewWindow : Window
             {
                 LoadOtherRepositories();
                 DisplayItemTabs();
-                _ = LoadSessionsAsync(SessionRoots());
+                Track(LoadSessionsAsync(SessionRoots()));
                 return;
             }
 
-            _ = LoadSessionsAsync(SessionRoots());
+            Track(LoadSessionsAsync(SessionRoots()));
             await LoadPrimaryAsync(target);
             return;
         }
 
 
-        _ = LoadSessionsAsync(SessionRoots());
+        Track(LoadSessionsAsync(SessionRoots()));
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
             DisplayReview(cached.Workspace);
@@ -220,6 +245,7 @@ public sealed partial class ReviewWindow : Window
 
     private async void RefreshWorkspaceItems(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_activeWorkspace is not null)
             await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
     }
@@ -251,7 +277,7 @@ public sealed partial class ReviewWindow : Window
         {
             if (_catalog.FindRepository(id) is { } repository && _otherLoading.Add(id))
             {
-                _ = LoadOtherRepositoryAsync(repository, (_otherLoad ??= new()).Token);
+                Track(LoadOtherRepositoryAsync(repository, (_otherLoad ??= new()).Token));
             }
         }
 
@@ -347,7 +373,7 @@ public sealed partial class ReviewWindow : Window
             UpdateReviewStatus();
         ClearAuthExpired(workspace.Repository);
         LoadOtherRepositories();
-        _ = RecordRepositoryIdentityAsync(workspace);
+        Track(RecordRepositoryIdentityAsync(workspace));
     }
 
     private void UpdateReviewStatus()
@@ -416,7 +442,7 @@ public sealed partial class ReviewWindow : Window
                 RecordVisitHead(document, document.Workspace!.Repository);
             else
                 ObserveDocumentHead(document, document.Workspace!.Repository);
-            _ = LoadReviewStateAsync(document);
+            Track(LoadReviewStateAsync(document));
             if (activate && DocumentShown)
             {
                 FocusList(ReviewFiles);
@@ -507,7 +533,7 @@ public sealed partial class ReviewWindow : Window
             UpdateReviewFiles();
         }
 
-        _ = EnsureAllFilesAsync(document);
+        Track(EnsureAllFilesAsync(document));
         UpdateHeaderControls();
         if (DiffPane.IsVisible)
         {
@@ -617,7 +643,7 @@ public sealed partial class ReviewWindow : Window
             Diff.SetBlocks(document.ActivePage.Blocks);
             if (atFirstChange)
                 Diff.FocusFirstChange();
-            _ = AttachEditableFileAsync(document, document.ActivePage);
+            Track(AttachEditableFileAsync(document, document.ActivePage));
         }
 
         if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
@@ -685,9 +711,9 @@ public sealed partial class ReviewWindow : Window
         ReviewBrowser.IsVisible = true;
         ReviewFileSearch.Text = document.Filter;
         UpdateReviewBrowserHeading(document);
-        _ = EnsureAllFilesAsync(document);
+        Track(EnsureAllFilesAsync(document));
         ShowOverview(document);
-        _ = LoadConversationAsync(document);
+        Track(LoadConversationAsync(document));
         UpdateReviewFiles();
         DisplayReviewPage(document);
         UpdateItemMenuButton();
@@ -846,12 +872,12 @@ public sealed partial class ReviewWindow : Window
             Diff.IsReadOnly = document.IsReadOnly;
             Diff.SetBlocks(blocks);
             Diff.FocusFirstChange();
-            _ = AttachEditableFileAsync(document, document.ActivePage);
+            Track(AttachEditableFileAsync(document, document.ActivePage));
             HighlightSemantically(document);
         }
         else if (!document.ActivePage.IsOverview)
         {
-            _ = ShowUnchangedFileAsync(document, document.ActivePage);
+            Track(ShowUnchangedFileAsync(document, document.ActivePage));
         }
 
         UpdatePullRequestView();
@@ -893,7 +919,7 @@ public sealed partial class ReviewWindow : Window
             .Where(block => ReviewDiffPaths.SidePath(block, right: true) is { } path && Core.Language.LanguageServerDefinition.For(path) is not null)
             .ToArray();
         if (blocks.Length > 0)
-            _ = HighlightShownDiffAsync(blocks);
+            Track(HighlightShownDiffAsync(blocks));
     }
 
     private void UpdateHeaderControls()

@@ -18,6 +18,7 @@ public sealed partial class ReviewWindow
 
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         var previous = _activeWorkspace?.Id;
         await CreateWorkspaceAsync(null);
         if (_activeWorkspace is { } workspace && workspace.Id != previous)
@@ -29,6 +30,7 @@ public sealed partial class ReviewWindow
 
     private async void AddWorkspaceItems(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_activeWorkspace is { } workspace)
             await ShowItemPickerAsync(workspace.Id);
     }
@@ -273,6 +275,7 @@ public sealed partial class ReviewWindow
 
         async Task DiscoverAsync()
         {
+            using var busy = _work.Begin();
             if (lifetime.IsCancellationRequested)
                 return;
             discovery?.Cancel();
@@ -347,6 +350,8 @@ public sealed partial class ReviewWindow
 
         async Task ApplyAsync(Func<Task> action)
         {
+            // The dialog's handlers await this without anything else awaiting them.
+            using var busy = _work.Begin();
             if (working)
                 return;
             working = true;
@@ -395,7 +400,7 @@ public sealed partial class ReviewWindow
                     .SequenceEqual(repositories.Select(entry => entry.Repository)))
             {
                 SetRepositories(SelectedRepository()?.Id);
-                _ = DiscoverAsync();
+                Track(DiscoverAsync());
             }
             hint.Text = message;
             hintVersion++;
@@ -481,12 +486,12 @@ public sealed partial class ReviewWindow
         dialog.Opened += async (_, _) => await DiscoverAsync();
         WorkspaceItemPicker = dialog;
         dialog.FitTo(this);
-        try { await dialog.ShowDialog(this); }
+        try { await _work.ForUserAsync(dialog.ShowDialog(this)); }
         finally
         {
             WorkspaceItemPicker = null;
             if (_activeWorkspace?.Id == workspaceId && _startingChats.Count > 0)
-                _ = LoadSessionsAsync(SessionRoots());
+                Track(LoadSessionsAsync(SessionRoots()));
         }
 
         static string RepositoryLabel(RepositoryEntry entry) =>

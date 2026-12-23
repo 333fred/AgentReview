@@ -109,7 +109,7 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = WriteReviewFromKeyAsync(found.Document, () => SetThreadResolvedAsync(found.Document, thread, resolved));
+        Track(WriteReviewFromKeyAsync(found.Document, () => SetThreadResolvedAsync(found.Document, thread, resolved)));
         return true;
     }
 }

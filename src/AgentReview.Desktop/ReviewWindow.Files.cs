@@ -12,6 +12,7 @@ public sealed partial class ReviewWindow
 
     private async void AllFilesToggled(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is not { } document)
         {
             return;

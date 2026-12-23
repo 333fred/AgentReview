@@ -354,7 +354,7 @@ public sealed partial class ReviewWindow
     private void QueueBackgroundWrite(Action write, string failure)
     {
         var previous = _backgroundWrites;
-        _backgroundWrites = Task.Run(async () =>
+        Track(_backgroundWrites = Task.Run(async () =>
         {
             await previous;
             try
@@ -365,6 +365,6 @@ public sealed partial class ReviewWindow
             {
                 Dispatcher.UIThread.Post(() => Status.Text = $"{failure}: {OneLine(error.Message)}");
             }
-        });
+        }));
     }
 }

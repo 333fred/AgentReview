@@ -42,7 +42,7 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = SelectIterationsAsync(document, iterations);
+        Track(SelectIterationsAsync(document, iterations));
         return true;
     }
 
@@ -98,12 +98,12 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = WriteReviewFromKeyAsync(document, async () =>
+        Track(WriteReviewFromKeyAsync(document, async () =>
         {
             await WriteAsync(document, (directory, repository, token) =>
                 _reviews.StartReviewAsync(directory, repository, document.Details.Id!, head, token));
             Status.Text = "Review started. Comments are held until you submit it with \\ru.";
-        });
+        }));
         return true;
     }
 
@@ -122,7 +122,7 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = SubmitReviewFromKeyAsync(document, pending);
+        Track(SubmitReviewFromKeyAsync(document, pending));
         return true;
     }
 
@@ -136,11 +136,11 @@ public sealed partial class ReviewWindow
         var kind = choice switch { 1 => ReviewEvent.Approve, 2 => ReviewEvent.RequestChanges, _ => ReviewEvent.Comment };
         if (kind == ReviewEvent.Approve)
         {
-            _ = WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, ""));
+            Track(WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, "")));
             return;
         }
 
-        var surface = new Editor.CommentSurface(message => Status.Text = message, _drafts)
+        var surface = new Editor.CommentSurface(message => Status.Text = message, _drafts, _work)
         {
             Refresh = () => _shownReview == document ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
         };
@@ -173,7 +173,7 @@ public sealed partial class ReviewWindow
         }
 
         Status.Text = $"Approving #{document.Request.Number}...";
-        _ = WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, ""));
+        Track(WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, "")));
         return true;
     }
 
@@ -191,7 +191,7 @@ public sealed partial class ReviewWindow
             return true;
         }
 
-        _ = DiscardReviewFromKeyAsync(document, pending);
+        Track(DiscardReviewFromKeyAsync(document, pending));
         return true;
     }
 
@@ -213,11 +213,11 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        _ = WriteReviewFromKeyAsync(document, async () =>
+        Track(WriteReviewFromKeyAsync(document, async () =>
         {
             await WriteAsync(document, (directory, repository, token) => _reviews.DiscardReviewAsync(directory, repository, pending.Id, token));
             Status.Text = "Review discarded.";
-        });
+        }));
     }
 
     /// <summary>Whether <paramref name="document"/> is still shown with the pending review a prompt was opened for.</summary>

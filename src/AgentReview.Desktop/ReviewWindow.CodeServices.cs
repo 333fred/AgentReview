@@ -31,9 +31,9 @@ public sealed partial class ReviewWindow
     private int _jumpIndex;
     private CancellationTokenSource? _codeRequest;
     private CancellationTokenSource? _passive;
-    private DispatcherTimer? _highlightTimer;
-    private DispatcherTimer? _outlineTimer;
-    private DispatcherTimer? _diagnosticsTimer;
+    private Debounce? _highlightTimer;
+    private Debounce? _outlineTimer;
+    private Debounce? _diagnosticsTimer;
     private readonly HashSet<CodeBlock> _diagnosticsDue = [];
     private object? _highlightKey;
     private AssistKind _assistKind;
@@ -134,10 +134,6 @@ public sealed partial class ReviewWindow
                 request.Cancel();
             EndSnippet();
             UntrackAnnotations();
-            _highlightTimer?.Stop();
-            _outlineTimer?.Stop();
-            _diagnosticsTimer?.Stop();
-            _annotationsTimer?.Stop();
             if (_looseRoot is { } root)
             {
                 try
@@ -179,21 +175,14 @@ public sealed partial class ReviewWindow
         };
     }
 
-    private void Restart(ref DispatcherTimer? timer, int milliseconds, Action tick)
+    private void Restart(ref Debounce? timer, int milliseconds, Action tick)
     {
-        if (timer is null)
+        timer ??= Debounced(milliseconds, () =>
         {
-            var created = timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(milliseconds) };
-            created.Tick += (_, _) =>
-            {
-                created.Stop();
-                if (!_closed)
-                    tick();
-            };
-        }
-
-        timer.Stop();
-        timer.Start();
+            if (!_closed)
+                tick();
+        });
+        timer.Restart();
     }
 
     // ---- What the caret is on ----
@@ -350,13 +339,13 @@ public sealed partial class ReviewWindow
                     });
             };
             if (!session.Loose && !workspace.Ready.IsCompleted)
-                _ = workspace.Ready.ContinueWith(_ => Dispatcher.UIThread.Post(() =>
+                Track(workspace.Ready.ContinueWith(_ => Dispatcher.UIThread.Post(() =>
                 {
                     foreach (var buffer in ShownBuffers())
                         _diagnosticsDue.Add(buffer);
                     PullDueDiagnostics();
                     AnnotateShown();
-                }), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+                }), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default));
         }
 
         return session;
@@ -469,7 +458,7 @@ public sealed partial class ReviewWindow
     {
         if (CodeTargetAtCaret() is not { } target)
             return false;
-        _ = RunCodeAsync("show hover information", async token =>
+        Track(RunCodeAsync("show hover information", async token =>
         {
             if (await SessionAsync(target, ask: true, token) is not { } session)
             {
@@ -487,7 +476,7 @@ public sealed partial class ReviewWindow
             }
 
             ShowAssist(AssistKind.Hover, CodeAssistCards.Hover(hover.Markdown));
-        });
+        }));
         return true;
     }
 
@@ -523,7 +512,7 @@ public sealed partial class ReviewWindow
     {
         if (CodeTargetAtCaret() is not { } target)
             return false;
-        _ = RunCodeAsync($"find {what}", token => LocationsAsync(target, method, what, token));
+        Track(RunCodeAsync($"find {what}", token => LocationsAsync(target, method, what, token)));
         return true;
     }
 
@@ -788,7 +777,7 @@ public sealed partial class ReviewWindow
         if (ActiveEditor.Blocks.Contains(jump.Block))
             ActiveEditor.MoveCaretTo(jump.Block, jump.Line, jump.Column);
         else if (jump.File is { } file)
-            _ = OpenLocationAsync(new GoToLocation(file, jump.Line, jump.Column));
+            Track(OpenLocationAsync(new GoToLocation(file, jump.Line, jump.Column)));
         else
             Status.Text = "That place isn't open anymore.";
         return true;
@@ -921,7 +910,7 @@ public sealed partial class ReviewWindow
     {
         if (CodeTargetAtCaret() is not { } target)
             return false;
-        _ = RunCodeAsync("rename", async token =>
+        Track(RunCodeAsync("rename", async token =>
         {
             var session = await SessionAsync(target, ask: true, token);
             if (session is null || session.Loose)
@@ -959,11 +948,11 @@ public sealed partial class ReviewWindow
                 var newName = box.Text?.Trim() ?? "";
                 Prompt.Close();
                 if (newName.Length > 0 && newName != name)
-                    _ = RunCodeAsync("rename", next => RenameAsync(session, target, newName, next));
+                    Track(RunCodeAsync("rename", next => RenameAsync(session, target, newName, next)));
             };
             box.AttachedToVisualTree += (_, _) => Dispatcher.UIThread.Post(box.SelectAll, DispatcherPriority.Loaded);
             Prompt.ShowContent($"Rename {name}", box, "Enter rename   Esc cancel", FocusRestorer());
-        });
+        }));
         return true;
     }
 
@@ -1078,7 +1067,7 @@ public sealed partial class ReviewWindow
         if (CodeTargetAtCaret() is not { } target)
             return false;
         var selection = ActiveEditor.CodeSelection();
-        _ = RunCodeAsync("list code actions", async token =>
+        Track(RunCodeAsync("list code actions", async token =>
         {
             if (await SessionAsync(target, ask: true, token) is not { } session)
             {
@@ -1101,7 +1090,7 @@ public sealed partial class ReviewWindow
             var before = OpenRevisions();
             var actions = await LanguageFeatures.CodeActionsAsync(session.Workspace, session.Path, range, diagnostics, token);
             await ChooseActionAsync(session, [.. actions.Where(action => action.Disabled is null)], "Code actions", before, token);
-        });
+        }));
         return true;
     }
 
@@ -1170,15 +1159,15 @@ public sealed partial class ReviewWindow
             switch (key)
             {
                 case "<CR>" or "<Tab>" when completion.Card.Count > 0:
-                    _ = AcceptCompletionAsync(completion);
+                    Track(AcceptCompletionAsync(completion));
                     return true;
                 case "<Down>" or "<C-n>":
                     completion.Card.Move(1);
-                    _ = ResolveSelectedAsync(completion);
+                    Track(ResolveSelectedAsync(completion));
                     return true;
                 case "<Up>" or "<C-p>":
                     completion.Card.Move(-1);
-                    _ = ResolveSelectedAsync(completion);
+                    Track(ResolveSelectedAsync(completion));
                     return true;
                 case "<C-e>":
                     CloseCompletion();
@@ -1206,7 +1195,7 @@ public sealed partial class ReviewWindow
     {
         if (CodeTargetAtCaret() is not { Buffer: { } buffer } target || !ReferenceEquals(ActiveEditor.EditableFile, buffer))
             return false;
-        _ = RunCodeAsync("complete", async token =>
+        Track(RunCodeAsync("complete", async token =>
         {
             if (await SessionAsync(target, ask: true, token) is not { } session)
             {
@@ -1230,7 +1219,7 @@ public sealed partial class ReviewWindow
             CloseCompletion();
             var completion = _completion = new CompletionState(buffer, session, start);
             await RequestCompletionAsync(completion);
-        });
+        }));
         return true;
     }
 
@@ -1308,7 +1297,7 @@ public sealed partial class ReviewWindow
 
         // A server that sent only some items is asked again as the word grows.
         if (request && completion.IsIncomplete && typed != completion.RequestedFor)
-            _ = RequestCompletionAsync(completion);
+            Track(RequestCompletionAsync(completion));
         var shown = LanguageFeatures.FilterCompletions(completion.Items, typed);
         if (shown.Count == 0)
         {
@@ -1425,7 +1414,7 @@ public sealed partial class ReviewWindow
     private void RunCompletionCommand(CompletionState completion, JsonElement command)
     {
         if (command.TryGetProperty("command", out var name) && name.GetString() is { } id && !id.StartsWith("roslyn.client.", StringComparison.Ordinal))
-            _ = RunCodeAsync("finish the completion", token => LanguageFeatures.ExecuteCommandAsync(completion.Session.Workspace, command, token));
+            Track(RunCodeAsync("finish the completion", token => LanguageFeatures.ExecuteCommandAsync(completion.Session.Workspace, command, token)));
     }
 
     private void ApplyComplexEdit(CodeBlock buffer, SurfaceBlock block, ComplexCompletionEdit complex)
@@ -1494,7 +1483,7 @@ public sealed partial class ReviewWindow
         _signatureRequest?.Cancel();
         var request = _signatureRequest = CancellationTokenSource.CreateLinkedTokenSource(_goToLifetime.Token);
         var retrigger = _signatureCard is not null;
-        _ = SignatureAsync();
+        Track(SignatureAsync());
         return true;
 
         async Task SignatureAsync()
@@ -1574,7 +1563,7 @@ public sealed partial class ReviewWindow
         }
 
         _passive?.Cancel();
-        Restart(ref _highlightTimer, 300, () => _ = HighlightReferencesAsync());
+        Restart(ref _highlightTimer, 300, () => Track(HighlightReferencesAsync()));
     }
 
     /// <summary>
@@ -1686,11 +1675,11 @@ public sealed partial class ReviewWindow
             return;
         var key = DocumentSurface.DecorationKey(block);
         var text = ShownText(block);
-        _ = Task.Run(() => CodeOutlines.Analyze(path, text, CancellationToken.None)).ContinueWith(task =>
+        Track(Task.Run(() => CodeOutlines.Analyze(path, text, CancellationToken.None)).ContinueWith(task =>
         {
             if (task.IsCompletedSuccessfully && surface.Blocks is [{ } shown] && ReferenceEquals(DocumentSurface.DecorationKey(shown), key))
                 surface.SetScopes(key, [.. task.Result.Scopes.Select(scope => new StickyScope(scope.Start, scope.End))]);
-        }, TaskScheduler.FromCurrentSynchronizationContext());
+        }, TaskScheduler.FromCurrentSynchronizationContext()));
     }
 
     // ---- Diagnostics ----
@@ -1704,7 +1693,7 @@ public sealed partial class ReviewWindow
             if (buffer.File is not { } file || !_languages.IsTrusted(file.Root) || LanguageServerDefinition.For(file.FullPath) is null
                 || !ShownBuffers().Contains(buffer))
                 continue;
-            _ = PullAsync(buffer, file.Root, file.FullPath);
+            Track(PullAsync(buffer, file.Root, file.FullPath));
         }
 
         async Task PullAsync(CodeBlock buffer, string root, string full)
