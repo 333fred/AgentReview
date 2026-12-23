@@ -910,12 +910,32 @@ public sealed partial class DocumentSurfaceTests
             window.UpdateLayout();
             AssertUnclippedMarker(RowText(text => Grid.GetColumn(text) == 1), RowMark());
 
-            surface.Focus();
-            KeyInput.Send(surface, ":w<CR>");
-            await WaitFor(() => status.Text == $"Saved {fileName}.");
+            var diffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishDiff = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var workspaceFiles = new WorkspaceFiles((_, _, _, _) =>
+            {
+                diffStarted.SetResult();
+                return finishDiff.Task;
+            });
+            var open = workspaceFiles.OpenAsync(checkout.FullName, fileName, TestContext.CancellationToken);
+            try
+            {
+                await diffStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                surface.Focus();
+                KeyInput.Send(surface, ":w<CR>");
+                await WaitFor(() => status.Text == $"Saved {fileName}."
+                    || status.Text?.StartsWith("Couldn't save ", StringComparison.Ordinal) == true);
+                Assert.AreEqual($"Saved {fileName}.", status.Text);
+                Assert.AreEqual("notes!\n", File.ReadAllText(file));
+            }
+            finally
+            {
+                finishDiff.SetResult("");
+                await open;
+            }
+
             Assert.IsFalse(titleMark.IsVisible);
             Assert.IsFalse(RowMark().IsVisible);
-            Assert.AreEqual("notes!\n", File.ReadAllText(file));
             return true;
         }
         finally
