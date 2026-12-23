@@ -1032,6 +1032,8 @@ public sealed partial class DocumentSurfaceTests
     {
         const string slug = "github.com/org/docs";
         var unsaved = scenario.StartsWith("unsaved", StringComparison.Ordinal);
+        // Without the head, opening the pull request would have to fetch it through the checkout's remote.
+        var headMissing = unsaved || scenario == "failed open, then another checkout";
         var searchesFiles = scenario == "file search after an issue file";
         var root = Directory.CreateTempSubdirectory("item-checkouts-").FullName;
         var main = Directory.CreateDirectory(Path.Combine(root, "main")).FullName;
@@ -1103,7 +1105,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["rev-parse", "-q", "--verify", var reference]) when reference.StartsWith("refs/agent-review/pull/9", StringComparison.Ordinal) =>
                 Task.FromResult(stacked),
             ("git", ["fetch", "--quiet", "--no-tags", "--", var remote, _]) => Log(directory, $"fetch from '{remote}'", ""),
-            ("git", ["cat-file", "-e", var commit]) when unsaved && commit.StartsWith(head, StringComparison.Ordinal) =>
+            ("git", ["cat-file", "-e", var commit]) when headMissing && commit.StartsWith(head, StringComparison.Ordinal) =>
                 Task.FromException<string>(new CommandException("Not fetched.")),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) => Log(directory, "diff", ""),
@@ -1150,9 +1152,12 @@ public sealed partial class DocumentSurfaceTests
             if (scenario == "failed open, then another checkout")
             {
                 var status = window.FindControl<TextBlock>("Status")!;
-                await WaitFor(() => status.Text?.Contains("names org/other, which isn't org/docs", StringComparison.Ordinal) == true);
-                Assert.IsFalse(commands.Any(command => command.Directory == shared && command.Command.StartsWith("fetch", StringComparison.Ordinal)),
-                    "Nothing is fetched through a remote naming another repository.");
+                bool FetchedThroughShared() =>
+                    commands.Any(command => command.Directory == shared && command.Command.StartsWith("fetch", StringComparison.Ordinal));
+                await WaitFor(() => FetchedThroughShared()
+                    || status.Text?.Contains("names org/other, which isn't org/docs", StringComparison.Ordinal) == true);
+                Assert.IsFalse(FetchedThroughShared(), "Nothing is fetched through a remote naming another repository.");
+                StringAssert.Contains(status.Text, "names org/other, which isn't org/docs");
                 window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
                     .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
                     .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), docs) && choice.Header is not "Find PR checkout automatically")
