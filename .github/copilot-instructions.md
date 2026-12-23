@@ -18,6 +18,7 @@
 - A test earns its place by catching a regression someone could plausibly introduce: new behavior, or a bug fixed. It should fail without the change.
 - Don't write tests that only restate the implementation, check constants or defaults, or prove something is absent. Removing a feature removes its tests; it doesn't add one showing the feature is gone, since there would have been no such test had it never existed.
 - Don't suggest such tests in issues or plans either.
+- Don't wait for status text that a later event replaces. Assert the final state, or hold the operation that would replace it.
 
 ## Screenshots
 
@@ -27,7 +28,7 @@
 
 ## Local code review
 
-- Before reporting a commit as ready for review or pushing it, run the `code-review` agent over the branch's whole diff from its base, and give it the checklist below. Copilot code review on the pull request catches the same kinds of problems, and finding them locally saves a publish-and-fix round trip.
+- Before reporting a commit as ready for review or pushing it, run the `code-review` agent over the branch's whole diff. Give it only the base, the head, the checklist below, and earlier review findings framed as kinds of problems to look for across the change. Do not give it the author's design summary. Copilot code review on the pull request catches the same kinds of problems, and finding them locally saves a publish-and-fix round trip.
 - Fix the findings that hold up, in new commits. List any you reject in your report, each with the reason, so the reviewer can check them.
 
 ### Review checklist
@@ -38,7 +39,13 @@ These are the kinds of problems review keeps finding after a pull request opens.
 - **Unusual inputs.** List the inputs each changed function can receive, then try the awkward ones. For git diffs, try renames and copies without content changes, mode-only changes, files deleted and then recreated across iterations, binary files, and quoted paths with line breaks or non-ASCII characters. For text, try surrogate pairs, tabs, empty lines, and text wider than the view.
 - **Copies of the same fact.** When the change computes a key, label, width, or position, find every other place that computes the same thing, such as rendering versus caret placement, a visual marker versus its accessible name, or a row index versus the path a buffer opens. Check that they agree, and keep agreeing after edits and saves.
 - **State that outlives what it refers to.** For each stored index, anchor, selection, or set, check that it still points at something valid after a refresh, a force push, a cancelled load, a workspace switch, or the item it refers to disappearing.
+- **Every outcome of a check.** Trace what callers do with each possible result. Check that "couldn't tell" and "confirmed different" lead to different behavior.
+- **Unchanged code the change relies on.** Read it too: an old catch may swallow a new exception, or a map may still use the old key.
+- **Loads replaced by newer loads.** When two loads of the same thing race, check that the older one finishing last cannot overwrite the newer result.
+- **Secrets in displayed text.** Check whether text shown to users can expose secrets, such as tokens embedded in remote URLs.
 - **Work on the UI thread.** Look for I/O or work that grows with input size added to anything that runs on each keystroke, list rebuild, or row.
+- **States the change adds.** List each new state a value can be in (unknown, pending, failed, stale, mismatched) and every place that reads that value. If a state needs handling in more than a few places, prefer a design that removes the state.
+- **Order forced, not assumed.** A test of two racing operations controls which one finishes first, in both orders. Waiting for an unrelated UI state doesn't establish order.
 
 ## Pull request feedback
 
@@ -50,3 +57,4 @@ These are the kinds of problems review keeps finding after a pull request opens.
 - Work from an issue labelled `accepted`; its **Done when** list is the bar for finishing. Issues labelled `needs design` need a decision first, so write up options rather than implementing.
 - A pull request into `main` closes completed issues with `Closes #N`. Issue PRs into `automation/<milestone-slug>-milestone` use `Relates to #N`; the milestone PR closes the completed issues when it lands on `main`.
 - Follow-ups found along the way become new issues, not edits to a checklist file.
+- Keep an issue's change to one reviewable step. If a design or the work in progress grows past about 800 non-test lines, split it into issues that each land on their own.
