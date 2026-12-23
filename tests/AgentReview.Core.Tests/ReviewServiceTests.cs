@@ -231,6 +231,9 @@ public sealed class ReviewServiceTests
     [DataRow("github.example.com", "net/http: TLS handshake timeout", """{"hosts":{}}""", false)]
     [DataRow("github.example.com", "gh: HTTP 502", """{"hosts":{}}""", false)]
     [DataRow("github.example.com", "gh: API rate limit exceeded (HTTP 429)", """{"hosts":{}}""", false)]
+    [DataRow("bitbucket.org", "gh: HTTP 404", """{"hosts":{}}""", true)]
+    [DataRow("github.example.com", "gh: Validation Failed (HTTP 422)", """{"hosts":{}}""", false)]
+    [DataRow("github.example.com", "gh: HTTP 400", """{"hosts":{}}""", false)]
     public async Task OnlyARemoteGitHubDoesNotHaveMakesALocalRepository(string host, string failure, string? status, bool local)
     {
         var service = new ReviewService((_, tool, args, _) => (tool, args) switch

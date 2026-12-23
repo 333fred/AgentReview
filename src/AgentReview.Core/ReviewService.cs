@@ -190,12 +190,11 @@ public sealed partial class ReviewService(RunCommand run)
 
         return repository with { LocalPath = Path.GetFullPath(root) };
 
-        // gh's not-signed-in error, or a client error from the host other than sign-in and rate limits. Network
-        // failures carry no status, and server errors may pass, so neither says what the host is.
+        // gh's not-signed-in error, or the host saying it has no such API or repository: Not Found, or Gone as
+        // gitlab.com answers. Other statuses, network failures and timeouts don't say what the host is.
         static bool IsDefiniteAnswer(string message) =>
             message.Contains("gh auth login", StringComparison.Ordinal) && !message.Contains("HTTP 401", StringComparison.Ordinal)
-            || HttpStatus().Match(message) is { Success: true } match
-                && int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture) is >= 400 and < 500 and not (401 or 403 or 429);
+            || HttpStatus().Match(message) is { Success: true } match && match.Groups[1].Value is "404" or "410";
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"\bHTTP ([1-5][0-9]{2})\b")]
