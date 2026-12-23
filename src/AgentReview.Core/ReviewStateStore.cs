@@ -206,13 +206,28 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
         }
 
         _database.Connect(create: false);
-        var version = _database.Scalar("PRAGMA user_version");
+        // A reader takes both values from one snapshot, so a schema another connection is creating isn't seen half done;
+        // writes already hold the write lock.
+        if (!create)
+            _database.Exec("BEGIN");
+        long version;
+        bool empty;
+        try
+        {
+            version = _database.Scalar("PRAGMA user_version");
+            empty = version == 0 && _database.Scalar("SELECT count(*) FROM sqlite_schema") == 0;
+        }
+        finally
+        {
+            if (!create)
+                _database.Exec("COMMIT");
+        }
+
         if (version == SchemaVersion)
         {
             return _hasSchema = true;
         }
 
-        var empty = version == 0 && _database.Scalar("SELECT count(*) FROM sqlite_schema") == 0;
         if (!empty && version is not (>= 1 and < SchemaVersion))
         {
             throw new InvalidDataException(
