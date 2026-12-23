@@ -80,8 +80,11 @@ public sealed partial class ReviewWindow
     /// <summary>Caches a checkout's listing by its path, and a repository without one by GitHub's id, once that's known.</summary>
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
-        // A listing under a name that couldn't be checked is kept by its path, but without an id to record heads under.
-        var repository = RepositoryKey(workspace.Repository);
+        // Nothing listed under a name that couldn't be checked is kept, since it may be another repository's.
+        var record = RecordOf(workspace.RecordId);
+        if (record is not null && (_unconfirmedRepositories.Contains(record.Id) || !FetchedUnderCurrentName(record, workspace.Repository)))
+            return;
+        var repository = record?.GitHubKey;
         if (checkout is null && repository is null)
             return;
 
@@ -121,10 +124,11 @@ public sealed partial class ReviewWindow
             return;
         }
 
+        // A listing saved under a name the repository no longer has may be of another repository by now.
         string? age = null;
-        if (cached is not null)
+        if (cached is not null && FetchedUnderCurrentName(target.Repository, cached.Workspace.Repository))
         {
-            DisplayReview(WithCurrentName(cached.Workspace, CurrentRecord(target.Repository)));
+            DisplayReview(Stamp(cached.Workspace, target.Repository));
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 
@@ -143,7 +147,7 @@ public sealed partial class ReviewWindow
             : _reviews.OpenRemoteAsync(slug!, token), token);
         if (repository is not null)
             MarkListedLive(repository.Id);
-        return listed with { RepositoryKey = key };
+        return Stamp(listed with { RepositoryKey = key }, repository);
     }
 
     private RepositoryRecord? CurrentRecord(RepositoryRecord? repository) =>
@@ -168,6 +172,13 @@ public sealed partial class ReviewWindow
         try
         {
             var fresh = await open(load.Token);
+            if (_primaryRefresh == load && !FetchedUnderCurrentName(RecordOf(fresh.RecordId), fresh.Repository))
+            {
+                // Renamed while it was listed, so it's listed again under the new name.
+                _ = RefreshPrimaryAsync(directory, open, age);
+                return;
+            }
+
             if (_primaryRefresh == load)
             {
                 fresh = Observe(fresh);

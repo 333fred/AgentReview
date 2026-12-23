@@ -186,9 +186,9 @@ public sealed partial class ReviewWindow
     /// repository's listing directory, which a repository item's checkout can change.
     /// </summary>
     private string? CheckoutDirectory(object row, ItemCheckout? checkout) => checkout is not null ? checkout.Directory
-        : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
-            ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
-                : KnownRepository(slug)?.LocalPath
+        : RecordIdOf(row) is { } id
+            ? ReviewFor(id) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
+                : _catalog.FindRepository(id)?.LocalPath
             : null;
 
     /// <summary>
@@ -313,7 +313,7 @@ public sealed partial class ReviewWindow
         var (reloadReview, reloadIssue) = ChangedItemCheckouts();
         var issue = _shownIssue;
         var frontReloads = (DocumentShown && reloadReview) || (_showingIssue && reloadIssue);
-        var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
+        var reviewSource = reloadReview ? ReviewFor(review!.Request.RecordId) : null;
         if (reloadReview && reviewSource is null)
         {
             CancelLoad();

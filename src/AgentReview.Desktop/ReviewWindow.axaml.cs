@@ -123,7 +123,7 @@ public sealed partial class ReviewWindow : Window
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
-                _workspace, ItemTabs.SelectedItem is PullRequest selected && ReviewFor(selected.Repository) == _workspace
+                _workspace, ItemTabs.SelectedItem is PullRequest selected && selected.RecordId == _workspace.RecordId
                     ? selected.Number : null,
                 _shownReview is { Diff: not null } review ? review : null,
                 Diff.CursorPosition, ++_accessOrder);
@@ -186,11 +186,12 @@ public sealed partial class ReviewWindow : Window
 
 
         _ = LoadSessionsAsync(SessionRoots());
-        if (_reviewCache.TryGetValue(directory, out var cached))
+        if (_reviewCache.TryGetValue(directory, out var cached)
+            && FetchedUnderCurrentName(RecordOf(cached.Workspace.RecordId), cached.Workspace.Repository))
         {
             DisplayReview(cached.Workspace);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
-                request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
+                request.Number == cached.RequestNumber && request.RecordId == cached.Workspace.RecordId);
             if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout, document.CheckoutDirectory))
             {
                 DisplayPullRequest(document);
@@ -247,10 +248,12 @@ public sealed partial class ReviewWindow : Window
             || !WorkspaceStore.PathComparer.Equals(_activeWorkspace?.Directory, shownDirectory))
             return;
 
-        // A checkout that wasn't used, or a name that couldn't be checked, is checked again rather than listed as before.
+        // A checkout that wasn't used, or a name that couldn't be checked, is checked again rather than listed as before,
+        // and a renamed repository is listed under its new name.
         if (_activeWorkspace is { } active
             && (active.Directory is not null && (!_workspace.HasCheckout || _workspace.Notice is not null)
-                || active.Repository is { } record && _failedChecks.Contains(record.Id)))
+                || active.Repository is { } record && (_failedChecks.Contains(record.Id)
+                    || !FetchedUnderCurrentName(record, _workspace.Repository))))
         {
             await RefreshPrimaryAsync(active.Directory, token => OpenPrimaryAsync(active, token), "earlier");
             return;
@@ -297,11 +300,14 @@ public sealed partial class ReviewWindow : Window
         try
         {
             var items = await Task.Run(() => fetch(workspace, load.Token), load.Token);
+            // A list fetched under a name the repository has lost since may be another repository's.
             if (refresh.Load == load && _workspace is { } current
                 && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory)
-                && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+                && current.RecordId == workspace.RecordId
+                && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase)
+                && FetchedUnderCurrentName(RecordOf(workspace.RecordId), workspace.Repository))
             {
-                _workspace = Observe(update(current, items));
+                _workspace = Observe(Stamp(update(current, items), RecordOf(current.RecordId)));
                 DisplayItemTabs();
                 CacheListing(_activeWorkspace?.Directory, _workspace);
                 if (!ShowingDocumentStatus)
@@ -381,22 +387,31 @@ public sealed partial class ReviewWindow : Window
         _ = RecordRepositoryIdentityAsync(workspace);
     }
 
-    private void UpdateReviewStatus()
+    /// <param name="keepNewer">
+    /// Whether something shown since the caller started, such as an item change's message, is newer news that stays
+    /// unless a summary is shown.
+    /// </param>
+    private void UpdateReviewStatus(bool keepNewer = false)
     {
         var notices = RepositoryCheckoutNotices();
+        var replace = !keepNewer || Status.Text == _reviewSummary;
         if (_workspace is { } workspace)
         {
             var reviews = _otherReviews.Values.Prepend(workspace).ToArray();
-            Status.Text = _reviewSummary = WithCheckoutNotice($"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
+            _reviewSummary = WithCheckoutNotice($"{reviews.Sum(review => review.PullRequests.Count)} open pull requests · "
                 + $"{reviews.Sum(review => review.Issues.Count)} open issues"
                 + (reviews.Length > 1 ? $" in {reviews.Length} repositories" : ""), notices);
+            if (replace)
+                Status.Text = _reviewSummary;
         }
-        else if (notices is not null)
+        else if (notices is not null && replace)
             Status.Text = notices;
     }
 
     /// <summary>The last listing summary shown, which an item change's message may replace again.</summary>
     private string? _reviewSummary;
+
+    internal string? ReviewSummary => _reviewSummary;
 
     private static string OneLine(string message) => message.ReplaceLineEndings(" ");
 
@@ -425,10 +440,11 @@ public sealed partial class ReviewWindow : Window
             Diff.Focus();
         }
 
-        // A listing shown before its repository's name was checked may have a name from before a rename, which
-        // another repository may have taken since; the checkout's remote is checked again under the current one.
-        var listedBy = ListingRepository(workspace);
-        var check = CheckRepositoryNamesAsync(listedBy);
+        // The pull request is its record's, which is checked first; it's fetched under the name the record has then, and
+        // the checkout's remote is checked again under it. A rename found later opens it again.
+        var record = RecordOf(request.RecordId ?? workspace.RecordId)
+            ?? (workspace.HasCheckout ? _catalog.FindRepositoryByPath(workspace.Directory) : null);
+        var check = CheckRepositoryNamesAsync(record);
         if (!check.IsCompleted)
         {
             CancelLoad();
@@ -437,25 +453,18 @@ public sealed partial class ReviewWindow : Window
                 return;
         }
 
-        var record = listedBy is null ? null : _catalog.FindRepository(listedBy.Id);
+        record = CurrentRecord(record);
         if (record?.Slug is { } current && !string.Equals(current, workspace.Repository, StringComparison.OrdinalIgnoreCase))
             workspace = workspace with { Repository = current, Remote = "" };
-        if (record?.Slug is { } renamed && request.Repository is { } listed
-            && !string.Equals(renamed, listed, StringComparison.OrdinalIgnoreCase))
-        {
-            // Its checkout is found again by the name, which another repository may have taken.
-            request = request with { Repository = renamed };
-            checkout = ResolveItemCheckout(request);
-            checkoutDirectory = CheckoutDirectory(request, checkout);
-            _openingReview = opening = new(request, checkout, checkoutDirectory);
-        }
-        if (record?.GitHubKey is { } repositoryKey)
-            workspace = workspace with { RepositoryKey = repositoryKey };
-        // The pull request is fetched from GitHub by the record's name, which may belong to another repository by now
-        // if it couldn't be checked.
         if (record is not null)
+        {
+            workspace = workspace with { RepositoryKey = record.GitHubKey, RecordId = record.Id };
+            request = request with { RecordId = record.Id };
+            // The pull request is fetched by the record's name, which may belong to another repository by now if it
+            // couldn't be checked.
             MarkListedLive(record.Id);
-        var stateKey = record is null ? RepositoryKey(request.Repository ?? workspace.Repository) : ConfirmedKey(record);
+        }
+        var stateKey = ConfirmedKey(record);
         await LoadAsync(loading, async token =>
         {
             var source = checkout switch
@@ -545,6 +554,10 @@ public sealed partial class ReviewWindow : Window
             return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
+        // A diff fetched under a name the repository has lost since may be another repository's; the rename opens the
+        // pull request again.
+        if (!FetchedUnderCurrentName(RecordOf(document.Request.RecordId), workspace.Repository))
+            return;
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
         if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is { } stateKey
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))

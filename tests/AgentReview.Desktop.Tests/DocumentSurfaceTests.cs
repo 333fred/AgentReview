@@ -1623,12 +1623,12 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")));
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []) { RecordId = main.Id };
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
-            store.Save(WorkspaceCatalog.Empty.AddRepository(Verified(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main")))
-                .Catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
         }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
@@ -1694,9 +1694,13 @@ public sealed partial class DocumentSurfaceTests
     {
         var head = new string('2', 40);
         var names = new System.Collections.Concurrent.ConcurrentDictionary<long, string> { [1] = "org/old" };
+        // Holds the listing of the repository that takes the old name, so it finishes after the item's message.
+        TaskCompletionSource? reusedListing = null;
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+            ("gh", ["pr" or "issue", "list", ..]) when reusedListing is { } held && args.Contains("github.com/org/old") =>
+                held.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/old/issues/5"]) => Task.FromResult("""
                 {"number":5,"title":"Reused","html_url":"https://github.com/org/old/pull/5","pull_request":{}}
@@ -1731,7 +1735,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
-            await window.OpenPullRequestAsync(Listing("github.com/org/old"), new(3, "Pull request 3", "dev", false));
+            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/old"), new(3, "Pull request 3", "dev", false));
             await WaitFor(() => Viewed() == "✓ 0/1");
             var browser = window.FindControl<ListBox>("ReviewFiles")!;
             browser.SelectedItem = browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Label == "app.txt");
@@ -1748,6 +1752,7 @@ public sealed partial class DocumentSurfaceTests
         // GitHub renames the repository, and a new repository takes its old name.
         names[1] = "org/new";
         names[2] = "org/old";
+        reusedListing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         window.Show();
         try
@@ -1766,6 +1771,14 @@ public sealed partial class DocumentSurfaceTests
                 await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == $"Add {reference} to Review");
                 KeyInput.Send(palette.Query, "<CR>");
                 await WaitFor(() => status.Text == added);
+                if (reusedListing is { } held)
+                {
+                    // The new record's listing finishes in the background, and doesn't replace the newer message.
+                    reusedListing = null;
+                    held.SetResult();
+                    await WaitFor(() => window.ReviewSummary?.Contains("in 2 repositories", StringComparison.Ordinal) == true);
+                    Assert.AreEqual(added, status.Text);
+                }
             }
 
             var saved = Saved();
@@ -1781,9 +1794,9 @@ public sealed partial class DocumentSurfaceTests
                 saved.Workspaces.Single().Items.Where(item => item.Number is not null)
                     .Select(item => (item.Kind, item.RepositoryId!.Value, item.Number!.Value)).ToArray());
 
-            await window.OpenPullRequestAsync(Listing("github.com/org/new"), new(3, "Pull request 3", "dev", false));
+            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/new"), new(3, "Pull request 3", "dev", false));
             await WaitFor(() => Viewed() == "✓ 1/1");
-            await window.OpenPullRequestAsync(Listing("github.com/org/old"), new(3, "Pull request 3", "dev", false));
+            await window.OpenPullRequestAsync(Listing(reused.Id, "github.com/org/old"), new(3, "Pull request 3", "dev", false));
             await WaitFor(() => Viewed() == "✓ 0/1");
         }
         finally
@@ -1793,7 +1806,8 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
 
-        static ReviewWorkspace Listing(string repository) => new("checkout", "origin", repository, [], []);
+        static ReviewWorkspace Listing(Guid record, string repository) =>
+            new("checkout", "origin", repository, [], []) { RecordId = record };
         string? Viewed() => window.FindControl<TextBlock>("ViewedCount")!.Text;
         WorkspaceCatalog Saved()
         {
@@ -1873,7 +1887,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 // A pull request the workspace doesn't save, opened from a link, takes the repository's listing as is.
                 await WaitFor(() => label.Text == "github.com/org/new");
-                await window.OpenItemTabAsync(new PullRequest(9, "Cached", "dev", false) { Repository = "github.com/org/new" });
+                await window.OpenItemTabAsync(new PullRequest(9, "Cached", "dev", false) { Repository = "github.com/org/new", RecordId = repository.Id });
                 await WaitFor(() => status.Text?.Contains("nothing is fetched through it", StringComparison.Ordinal) == true
                     || commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
                 Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)),
@@ -1985,7 +1999,7 @@ public sealed partial class DocumentSurfaceTests
                 // The cached pull request is opened while the repository's listing is still loading.
                 var label = window.FindControl<TextBlock>("RepositoryLabel")!;
                 await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
-                await window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+                await window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main", RecordId = main.Id });
             }
             else
             {
@@ -2054,7 +2068,7 @@ public sealed partial class DocumentSurfaceTests
             var label = window.FindControl<TextBlock>("RepositoryLabel")!;
             var hint = window.FindControl<TextBlock>("DiffHint")!;
             await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
-            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main", RecordId = main.Id });
             lookup.SetResult();
             await opening;
             await WaitFor(() => pullRequest.Commands.Any(command => command.StartsWith(
@@ -2070,7 +2084,7 @@ public sealed partial class DocumentSurfaceTests
             }
 
             // Pinning reloads an open item whose checkout has changed, which the pull request's hasn't.
-            await window.TogglePinnedAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/renamed" });
+            await window.TogglePinnedAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/renamed", RecordId = main.Id });
             await Task.Delay(300);
             Assert.IsFalse(hint.IsVisible, $"The pull request stays open: {hint.Text}");
             Assert.IsFalse(pullRequest.Commands.Any(command => command.StartsWith("gh pr view 42 --repo github.com/org/main", StringComparison.Ordinal)),
@@ -2120,7 +2134,7 @@ public sealed partial class DocumentSurfaceTests
             var label = window.FindControl<TextBlock>("RepositoryLabel")!;
             var status = window.FindControl<TextBlock>("Status")!;
             await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
-            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main", RecordId = main.Id });
             lookup.SetResult();
             await opening;
             await WaitFor(() => status.Text?.Contains("Saved checkout is no longer registered", StringComparison.Ordinal) == true);
@@ -2226,7 +2240,7 @@ public sealed partial class DocumentSurfaceTests
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             var label = window.FindControl<TextBlock>("RepositoryLabel")!;
             await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
-            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            var opening = window.OpenItemTabAsync(new PullRequest(42, "Iterate", "author", false) { Repository = "github.com/org/main", RecordId = main.Id });
             lookup.SetResult();
             await opening;
             await WaitFor(() => state.Load(RepositoryKey("github.com/org/main"), 42).SeenHead == new string('3', 40));
@@ -2342,7 +2356,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => label.Text == "github.com/org/main · no local checkout");
             Task opening = Task.CompletedTask;
             if (!pinned)
-                opening = window.OpenIssueAsync(new Issue(7, "Rendering bug", "tester", []) { Repository = "github.com/org/main" });
+                opening = window.OpenIssueAsync(new Issue(7, "Rendering bug", "tester", []) { Repository = "github.com/org/main", RecordId = main.Id });
             await Task.Delay(100);
             lookup.SetResult();
             await opening;
@@ -2574,7 +2588,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await WaitFor(() => commands.Any(command => command.StartsWith("gh issue list --repo github.com/org/main ", StringComparison.Ordinal)));
             await Task.Delay(100);
-            var opening = window.OpenIssueAsync(new Issue(7,  "Rendering bug", "tester", []) { Repository = "github.com/org/main" });
+            var opening = window.OpenIssueAsync(new Issue(7,  "Rendering bug", "tester", []) { Repository = "github.com/org/main", RecordId = first.Id });
             await Task.Delay(100);
             lookup.SetResult();
             await opening;
@@ -4440,7 +4454,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("github.com/org/docs", window.FindControl<ReviewOverviewView>("ReviewOverview")!
                 .FindControl<SelectableTextBlock>("RepositoryText")!.Text, "The pull request opens against its own repository.");
 
-            var available = new PullRequest(9, "Docs open", "c", false) { Repository = "github.com/org/docs" };
+            var available = new PullRequest(9, "Docs open", "c", false) { Repository = "github.com/org/docs", RecordId = docs.Id };
             var nine = window.DescribeItem(available)!;
             Assert.AreEqual(docs.Id, nine.Repository);
             await window.TogglePinnedAsync(available);
@@ -4710,7 +4724,7 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
             CollectionAssert.AreEqual(new[] { 4 }, requests.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
 
-            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false) { Repository = "github.com/org/main" });
+            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false) { Repository = "github.com/org/main", RecordId = main.Id });
             CollectionAssert.AreEqual(new[] { 5, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
             Assert.AreEqual("Pinned pull request #2 to Main.", window.FindControl<TextBlock>("Status")!.Text);
 
@@ -4737,7 +4751,7 @@ public sealed partial class DocumentSurfaceTests
                 "Right-clicking a row builds its menu from the row's item.");
             row.ContextMenu.Close();
 
-            var one = window.DescribeItem(new PullRequest(1, "One", "a", false) { Repository = "github.com/org/main" })!;
+            var one = window.DescribeItem(new PullRequest(1, "One", "a", false) { Repository = "github.com/org/main", RecordId = main.Id })!;
             var menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
             CollectionAssert.AreEqual(new[] { "Pin to workspace", "Add to workspace" }, menu.Select(item => item.Header).ToArray());
             CollectionAssert.AreEqual(new[] { "New workspace from this item…" },
@@ -4757,7 +4771,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Also in New workspace", menu[^1].Header);
             Assert.IsTrue(menu[1].Items.OfType<MenuItem>().First().IsChecked);
 
-            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", []) { Repository = "github.com/org/main" }));
+            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", []) { Repository = "github.com/org/main", RecordId = main.Id }));
             Assert.AreEqual("Three", ((WorkspaceEntry)rail.SelectedItem!).Name);
 
             await window.CreateWorkspaceAsync(null);

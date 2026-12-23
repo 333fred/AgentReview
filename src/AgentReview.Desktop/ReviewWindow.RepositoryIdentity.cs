@@ -120,97 +120,85 @@ public sealed partial class ReviewWindow
             var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
             SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
             _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
-            if (record.Slug is { } old && !string.Equals(old, identity.Repository, StringComparison.OrdinalIgnoreCase))
-                RebindRenamed(updated, old);
+            if (!string.Equals(record.Slug, identity.Repository, StringComparison.OrdinalIgnoreCase))
+                ReloadRenamed(updated);
         }, quiet: true, wait: true);
         return applied;
     }
 
     /// <summary>
-    /// Moves what's loaded for a renamed repository to its new name, so nothing is found, or fetched for it, by a name
-    /// another repository may take.
+    /// Lists and opens again what was loaded for a renamed repository. What's loaded keeps the record's id, so it can't
+    /// be taken for the repository that has the old name now; whatever was fetched under the old name is replaced.
     /// </summary>
-    private void RebindRenamed(RepositoryRecord record, string old)
+    private void ReloadRenamed(RepositoryRecord record)
     {
-        var name = record.Slug!;
-        foreach (var (id, review) in _otherReviews.ToArray())
-        {
-            if (id == record.Id)
-                _otherReviews[id] = Renamed(review);
-        }
+        foreach (var (directory, _) in _reviewCache.Where(entry => entry.Value.Workspace.RecordId == record.Id).ToArray())
+            _reviewCache.Remove(directory);
 
         foreach (var (pin, details) in _pinnedDetails.ToArray())
         {
             if (pin.Repository == record.Id)
-                _pinnedDetails[pin] = (WithRepository(details.Item), details.NeedsRefresh);
+                _pinnedDetails[pin] = (details.Item, true);
         }
 
-        // An open document is the record's if it was opened under its id, or under its old name while no other record
-        // has that name.
-        var onlyOwner = !_catalog.Repositories.Any(other => other.Id != record.Id
-            && string.Equals(other.Slug, old, StringComparison.OrdinalIgnoreCase));
-        bool Owns(string? repository, GitHubRepositoryKey? key) => key is { } id ? id == record.GitHubKey
-            : onlyOwner && string.Equals(repository, old, StringComparison.OrdinalIgnoreCase);
-        if (_shownReview is { Workspace: { } document } shownReview && Owns(document.Repository, shownReview.StateKey))
-        {
-            shownReview.Workspace = Renamed(document);
-            shownReview.Request = shownReview.Request with { Repository = name };
-        }
-        if (_shownIssue is { } issue && Owns(issue.Repository, null))
-        {
-            // Its comment and reaction actions are bound to the name it loaded under, so it loads again.
-            _shownIssue = issue with { Repository = name };
-            _ = ShowIssueAsync(_shownIssue, refresh: true, activate: false);
-        }
+        if (_otherSources.ContainsKey(record.Id) || _otherLoading.Contains(record.Id))
+            RelistOther(record.Id);
 
-        if (_workspace is { } primary && _activeWorkspace?.Repository?.Id == record.Id)
-            DisplayReview(Renamed(primary));
+        if (OpenReview() is { Request.RecordId: { } reviewRecord } review && reviewRecord == record.Id
+            && ReviewFor(record.Id) is { } source)
+            _ = OpenPullRequestAsync(source, review.Request, activate: DocumentShown);
+        if (_shownIssue is { RecordId: { } issueRecord } issue && issueRecord == record.Id)
+            _ = ShowIssueAsync(issue, refresh: false, activate: _showingIssue);
+
+        if (_activeWorkspace is { Repository.Id: var primary } active && primary == record.Id && _workspace is not null)
+            _ = RefreshPrimaryAsync(active.Directory, token => OpenPrimaryAsync(active, token), "earlier");
         else
             DisplayItemTabs();
+    }
 
-        // Workspaces shown earlier are restored as they were, so they're listed again instead.
-        foreach (var (directory, snapshot) in _reviewCache.ToArray())
+    /// <summary>The record an item or listing was loaded for.</summary>
+    private RepositoryRecord? RecordOf(Guid? id) => id is { } known ? _catalog.FindRepository(known) : null;
+
+    /// <summary>
+    /// Whether a result fetched from GitHub under <paramref name="name"/> is the record's: it isn't once the record's
+    /// repository has been renamed, since another repository may have that name now. Such results are fetched again.
+    /// </summary>
+    private bool FetchedUnderCurrentName(RepositoryRecord? record, string? name) =>
+        CurrentRecord(record)?.Slug is not { } current || string.Equals(current, name, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The listing, and its items, marked as the record's, with GitHub's id on its pull requests when the record's name
+    /// has been checked, which their heads are recorded under.
+    /// </summary>
+    private ReviewWorkspace Stamp(ReviewWorkspace listing, RepositoryRecord? record)
+    {
+        if (CurrentRecord(record) is not { } current)
+            return listing;
+        var key = ConfirmedKey(current);
+        return listing with
         {
-            if (record.Checkouts.Contains(directory, WorkspaceStore.PathComparer)
-                || string.Equals(snapshot.Workspace.Repository, old, StringComparison.OrdinalIgnoreCase))
-                _reviewCache.Remove(directory);
-        }
-
-        ReviewWorkspace Renamed(ReviewWorkspace review) => WithCurrentName(review, record);
-
-        object WithRepository(object item) => item switch
-        {
-            PullRequest request => request with { Repository = name },
-            Issue issue => issue with { Repository = name },
-            _ => item,
+            RecordId = current.Id, RepositoryKey = current.GitHubKey,
+            PullRequests = [.. listing.PullRequests.Select(request => request with { RecordId = current.Id, RepositoryKey = key })],
+            Issues = [.. listing.Issues.Select(issue => issue with { RecordId = current.Id })],
         };
     }
 
-    /// <summary>A listing of the record's repository under the name the record has now, which it may have been saved before.</summary>
-    private static ReviewWorkspace WithCurrentName(ReviewWorkspace review, RepositoryRecord? record) =>
-        record?.Slug is not { } name || string.Equals(name, review.Repository, StringComparison.Ordinal)
-            ? review with { RepositoryKey = record?.GitHubKey ?? review.RepositoryKey }
-            : review with
-            {
-                Repository = name, RepositoryKey = record.GitHubKey,
-                PullRequests = [.. review.PullRequests.Select(request => request with { Repository = name })],
-                Issues = [.. review.Issues.Select(issue => issue with { Repository = name })],
-            };
+    /// <summary>An item marked as the record's, as <see cref="Stamp(ReviewWorkspace, RepositoryRecord?)"/> marks a listing's.</summary>
+    private T Stamp<T>(T item, RepositoryRecord? record) where T : class => CurrentRecord(record) is not { } current ? item
+        : item switch
+        {
+            PullRequest request => (T)(object)(request with { RecordId = current.Id, RepositoryKey = ConfirmedKey(current) }),
+            Issue issue => (T)(object)(issue with { RecordId = current.Id }),
+            _ => item,
+        };
 
     /// <summary>
-    /// The cataloged repository listed under this <c>host/owner/name</c>, preferring one whose name was checked against
-    /// GitHub this run over one that may still have a name from before a rename.
+    /// A cataloged repository with this <c>host/owner/name</c>, for names that come without GitHub's id, such as a
+    /// Copilot session's repository. Review state is never found this way.
     /// </summary>
-    private RepositoryRecord? KnownRepository(string? repository) => repository is null ? null
+    private RepositoryRecord? RepositoryNamed(string? repository) => repository is null ? null
         : _catalog.Repositories.Where(record => string.Equals(record.Slug, repository, StringComparison.OrdinalIgnoreCase))
             .OrderBy(record => _checkedRepositories.Contains(record.Id) ? 0 : 1).FirstOrDefault();
-
-    /// <summary>
-    /// GitHub's id for the repository listed under this name, which review state and cached details use. None while the
-    /// record's name couldn't be checked, so items listed under a name another repository may have taken aren't
-    /// attributed to it.
-    /// </summary>
-    private GitHubRepositoryKey? RepositoryKey(string? repository) => ConfirmedKey(KnownRepository(repository));
 
     /// <summary>The record's GitHub id, unless its name couldn't be checked.</summary>
     private GitHubRepositoryKey? ConfirmedKey(RepositoryRecord? record) =>

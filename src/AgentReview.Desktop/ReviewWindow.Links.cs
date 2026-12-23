@@ -21,8 +21,8 @@ public sealed partial class ReviewWindow
         LinkedSessions(request, _listedSessions.Where(session => session.Branch == request.HeadBranch));
 
     private CopilotSession[] LinkedSessions(PullRequest request, IEnumerable<CopilotSession> candidates) =>
-        [.. candidates.Where(session => request.IsWorkedOnBy(session) && ListingFor(SessionRepository(session)) is { } listing
-            && string.Equals(listing.Repository, request.Repository, StringComparison.OrdinalIgnoreCase))];
+        [.. candidates.Where(session => request.IsWorkedOnBy(session) && SessionRepository(session) is { } repository
+            && repository == request.RecordId && ListingFor(repository) is not null)];
 
     private IReadOnlyList<PullRequest> WithSessionCounts(IReadOnlyList<PullRequest> requests)
     {

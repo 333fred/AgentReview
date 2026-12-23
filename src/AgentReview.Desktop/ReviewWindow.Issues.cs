@@ -58,30 +58,30 @@ public sealed partial class ReviewWindow
                 SelectItemTab(issue);
             InvalidateCheckoutSearch();
 
-            // A listing shown before its repository's name was checked may have a name another repository has taken
-            // since, so the issue is loaded under the name its record has once that's checked.
+            // The issue is its record's, which is checked first; it's loaded under the name the record has then.
             var navigation = _navigation;
-            var record = IssueRecord(issue);
-            if (record is not null)
+            if (RecordOf(issue.RecordId) is { } record)
             {
                 await CheckRepositoryNamesAsync(record);
                 if (_navigation != navigation || !ReferenceEquals(_shownIssue, issue))
                     return;
-                if (_catalog.FindRepository(record.Id) is { Slug: { } current } checkedRecord)
-                {
-                    MarkListedLive(checkedRecord.Id);
-                    if (!string.Equals(current, repository, StringComparison.OrdinalIgnoreCase))
-                    {
-                        repository = current;
-                        _shownIssue = issue = issue with { Repository = current };
-                    }
-                }
+                MarkListedLive(record.Id);
             }
+        }
+
+        // A refresh, too, loads under the record's name now; a rename found later loads the issue again.
+        var issueRecord = CurrentRecord(RecordOf(issue.RecordId));
+        if (issueRecord?.Slug is { } named && !string.Equals(named, repository, StringComparison.OrdinalIgnoreCase))
+        {
+            repository = named;
+            issue = issue with { Repository = named };
+            if (_shownIssue?.RecordId == issue.RecordId && _shownIssue?.Number == issue.Number)
+                _shownIssue = issue;
         }
 
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
-            : ReviewFor(repository)?.Directory ?? KnownRepository(repository)?.LocalPath ?? Path.GetTempPath();
+            : ReviewFor(issue.RecordId)?.Directory ?? Path.GetTempPath();
         await LoadAsync(loading, async token =>
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
@@ -89,7 +89,8 @@ public sealed partial class ReviewWindow
                 [details.Id, .. (details.Comments ?? []).Select(comment => comment.Id)], token));
         }, view =>
             {
-                if (_shownIssue?.Number != issue.Number || _shownIssue.Repository != repository)
+                if (_shownIssue?.Number != issue.Number || _shownIssue.RecordId != issue.RecordId
+                    || _shownIssue.Repository != repository || !FetchedUnderCurrentName(issueRecord, repository))
                     return;
 
                 var details = view.Details;
@@ -141,7 +142,8 @@ public sealed partial class ReviewWindow
                 var refreshIssue = () =>
                 {
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
-                    if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository
+                    if (_shownIssue?.Number == issue.Number && _shownIssue.RecordId == issue.RecordId
+                        && _shownIssue.Repository == repository && FetchedUnderCurrentName(issueRecord, repository)
                         && UsesSameCheckout(issue, checkout, checkoutDirectory))
                         return ShowIssueAsync(issue, refresh: true);
                     _issueNotice = null;
@@ -294,8 +296,21 @@ public sealed partial class ReviewWindow
 
     private Func<Task>? IssueLink(string href, string repository) =>
         TryIssueReference(href, repository, out var target, out var number)
-            ? () => OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target })
+            ? async () => await OpenIssueAsync(new Issue(number, "Issue", "", [])
+                { Repository = target, RecordId = (await RecordNamedAsync(target))?.Id })
             : null;
+
+    /// <summary>
+    /// The record of the repository GitHub has under this name now, for a name that comes from GitHub's content, such as
+    /// a link. Records with the name are checked first, so one whose repository was renamed away from it isn't chosen; one
+    /// that couldn't be checked is, after any that could, as its listing would be.
+    /// </summary>
+    private async Task<RepositoryRecord?> RecordNamedAsync(string repository)
+    {
+        await CheckRepositoryNamesAsync(_catalog.Repositories
+            .Where(record => string.Equals(record.Slug, repository, StringComparison.OrdinalIgnoreCase)).ToArray());
+        return RepositoryNamed(repository);
+    }
 
     internal static bool TryIssueReference(string? href, string context, out string repository, out int number)
     {

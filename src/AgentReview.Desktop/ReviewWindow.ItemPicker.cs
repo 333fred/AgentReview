@@ -50,8 +50,7 @@ public sealed partial class ReviewWindow
         if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
             && catalog.FindRepository(prRepository) is { } knownRepository)
         {
-            var key = ConfirmedKey(knownRepository)
-                ?? (_activeWorkspace?.Repository?.Id == prRepository ? RepositoryKey(_workspace?.Repository) : null);
+            var key = ConfirmedKey(knownRepository);
             await _backgroundWrites;
             var remembered = await Task.Run(() => RememberedCheckout(key, prNumber));
             if (remembered is not null && Path.IsPathFullyQualified(remembered) && knownRepository.HasCheckout(remembered))
@@ -158,7 +157,7 @@ public sealed partial class ReviewWindow
             reportError: unassignedItem is null ? null : error => failure = error.Message))
             throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {failure ?? SettingsStatus.Text}");
 
-        if (isPr && (ConfirmedKey(_catalog.FindRepository(id)) ?? RepositoryKey(source.Repository)) is { } key)
+        if (isPr && ConfirmedKey(_catalog.FindRepository(id)) is { } key)
             QueueReviewStateWrite(store => store.SetCheckout(key, number, path));
         if (_activeWorkspace?.Id == workspaceId)
             await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
@@ -300,8 +299,9 @@ public sealed partial class ReviewWindow
                     candidates = [.. sessions.Select(session =>
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
+                        // A chat records only its repository's name, which picks the record holding it for display.
                         if (sessionRepository is null && session.Repository is { } name)
-                            sessionRepository = KnownRepository("github.com/" + name)?.Id;
+                            sessionRepository = RepositoryNamed("github.com/" + name)?.Id;
                         return new PickerRow(session.Directory,
                             new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
                     })];
@@ -323,7 +323,11 @@ public sealed partial class ReviewWindow
                             ? _reviews.OpenAsync(local, current.Slug, current.GitHubKey, load.Token)
                             : _reviews.OpenRemoteAsync(current.Slug!, load.Token), load.Token)
                             with { RepositoryKey = current.GitHubKey };
+                        // Items listed under a name the repository has lost since may be another repository's.
+                        if (!FetchedUnderCurrentName(_catalog.FindRepository(selected.Id), current.Slug))
+                            throw new IOException("The repository was renamed while its items loaded. Choose it again.");
                         MarkListedLive(selected.Id);
+                        listing = Stamp(listing, current);
                     }
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest

@@ -36,18 +36,18 @@ public sealed partial class ReviewWindow
         WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
             request => WithPushNotice(request with { IsPinned = true }),
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RecordId = repository },
             number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RecordId = repository },
             (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token)));
 
     private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, Guid? repository) =>
         ComposePinned(workspace, repository, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
             issue => issue with { IsPinned = true },
             number => new Issue(number, $"Loading issue #{number}...", "…", [])
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RecordId = repository },
             number => new Issue(number, $"Couldn't load issue #{number}", "…", [])
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RecordId = repository },
             (review, number, token) => _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token));
 
     /// <summary>Resolves a repository's pinned items without showing unrelated listings.</summary>
@@ -118,7 +118,7 @@ public sealed partial class ReviewWindow
         {
             var key = (repository, kind, number);
             if (IsCurrent(number))
-                _pinnedDetails.TryAdd(key, (item, false));
+                _pinnedDetails.TryAdd(key, (Stamp(item, record), false));
         }
 
         if (cached.Count > 0)
@@ -148,8 +148,26 @@ public sealed partial class ReviewWindow
         })).ToArray();
 
         var fetchedItems = (await Task.WhenAll(fetches)).Where(result => IsCurrent(result.number)).ToArray();
+        // Items fetched under a name the repository has lost since may be another repository's, so they're fetched again.
+        if (!FetchedUnderCurrentName(record, workspace.Repository))
+        {
+            foreach (var (number, _, _) in fetchedItems)
+            {
+                var key = (repository, kind, number);
+                _pinnedLoading.Remove(key);
+                if (_pinnedDetails.TryGetValue(key, out var previous))
+                    _pinnedDetails[key] = (previous.Item, true);
+            }
+
+            ShowPinned(repository);
+            return;
+        }
+
+        // Marked live first, so heads fetched under a name that couldn't be checked aren't recorded as the record's.
+        if (fetchedItems.Any(result => result.Fetched))
+            MarkListedLive(repository);
         var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
-                .Select(result => result.Item).OfType<PullRequest>())
+                .Select(result => result.Item).OfType<PullRequest>().Select(request => Stamp(request, record)))
             .ToDictionary(request => request.Number);
         var saved = new List<object>();
         foreach (var (number, item, fetched) in fetchedItems)
@@ -157,7 +175,7 @@ public sealed partial class ReviewWindow
             var key = (repository, kind, number);
             _pinnedLoading.Remove(key);
             var hasDetails = _pinnedDetails.TryGetValue(key, out var previous);
-            object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
+            object current = fetched && observed.TryGetValue(number, out var request) ? request : Stamp(item, record);
             if (fetched && hasDetails && IsFinished(item) != IsFinished(previous.Item)
                 && StateObservation(item) < StateObservation(previous.Item))
             {
@@ -171,10 +189,7 @@ public sealed partial class ReviewWindow
         }
 
         if (saved.Count > 0)
-        {
-            MarkListedLive(repository);
             CachePinnedDetails(_catalog.FindRepository(repository), saved);
-        }
 
         ShowPinned(repository);
 
@@ -306,9 +321,9 @@ public sealed partial class ReviewWindow
     private bool MatchesTab(object? row, WorkspaceItem? item) => (row, item) switch
     {
         (PullRequest request, { Kind: WorkspaceItemKind.PullRequest }) =>
-            request.Number == item.Number && RepositoryIdFor(request.Repository) == item.RepositoryId,
+            request.Number == item.Number && request.RecordId == item.RepositoryId,
         (Issue issue, { Kind: WorkspaceItemKind.Issue }) =>
-            issue.Number == item.Number && RepositoryIdFor(issue.Repository) == item.RepositoryId,
+            issue.Number == item.Number && issue.RecordId == item.RepositoryId,
         (CopilotSession session, { Kind: WorkspaceItemKind.Session }) => session.Id == item.SessionId,
         _ => false,
     };
@@ -333,7 +348,7 @@ public sealed partial class ReviewWindow
 
     internal Task OpenItemTabAsync(object? item) => item switch
     {
-        PullRequest request when ReviewFor(request.Repository) is { } workspace => OpenPullRequestAsync(workspace, request),
+        PullRequest request when ReviewFor(request.RecordId) is { } workspace => OpenPullRequestAsync(workspace, request),
         Issue issue => OpenIssueAsync(issue),
         CopilotSession session => OpenSessionAsync(session),
         _ => Task.CompletedTask,
@@ -354,9 +369,9 @@ public sealed partial class ReviewWindow
     {
         return item switch
         {
-            PullRequest request when RepositoryIdFor(request.Repository) is { } id => new(
+            PullRequest { RecordId: { } id } request => new(
                 WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
-            Issue issue when RepositoryIdFor(issue.Repository) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
+            Issue { RecordId: { } id } issue => new(WorkspaceItem.ForIssue(id, issue.Number), id,
                 $"issue #{issue.Number}", issue.Title),
             CopilotSession session when SessionRepository(session) is var repository => new(
                 WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),

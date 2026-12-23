@@ -50,7 +50,11 @@ public sealed partial class ReviewWindow
             foreach (var stale in named.Where(repository => identity is not null && repository.GitHubKey is { } key && key != identity.Key))
                 ForgetRepositoryCheck(stale.Id);
             await CheckRepositoryNamesAsync(named);
-            known = identity is not null ? _catalog.FindRepository(identity.Key) : KnownRepository(resolved.Repository);
+            known = identity is not null ? _catalog.FindRepository(identity.Key) : UnidentifiedRepository(resolved.Repository);
+            // Without GitHub's id the name may be another repository's than a record with an id that holds it.
+            if (identity is null && _catalog.Repositories.Any(repository => repository.GitHubKey is not null
+                && string.Equals(repository.Slug, resolved.Repository, StringComparison.OrdinalIgnoreCase)))
+                return (false, $"Couldn't add {reference.Display}: GitHub didn't confirm which repository {resolved.Repository} is.");
             if (known is not null && identity is not null
                 && !string.Equals(known.Slug, identity.Repository, StringComparison.Ordinal))
             {
@@ -87,10 +91,16 @@ public sealed partial class ReviewWindow
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         var added = saved is not null
             && (known is not null ? _catalog.FindRepository(known.Id)
-                : identity is not null ? _catalog.FindRepository(identity.Key) : KnownRepository(name)) is { } kept
+                : identity is not null ? _catalog.FindRepository(identity.Key) : UnidentifiedRepository(name)) is { } kept
             && Contains(saved, item with { RepositoryId = kept.Id });
         return (added, message ?? Status.Text ?? "");
     }
+
+    /// <summary>
+    /// A record GitHub hasn't identified yet with this name, which has nothing but the name to be found by.
+    /// </summary>
+    private RepositoryRecord? UnidentifiedRepository(string repository) => _catalog.Repositories.FirstOrDefault(record =>
+        record.GitHubKey is null && string.Equals(record.Slug, repository, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Whether the user has already chosen to work with this host: GitHub.com, the host gh is set up for, or one a

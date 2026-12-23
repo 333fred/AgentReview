@@ -14,6 +14,15 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>The <c>host/owner/name</c> repository the pull request belongs to.</summary>
     public string? Repository { get; init; }
 
+    /// <summary>The cataloged repository the pull request was listed for, which a rename doesn't change.</summary>
+    public Guid? RecordId { get; init; }
+
+    /// <summary>
+    /// GitHub's id for the repository the pull request was loaded from, when its name had been checked against it.
+    /// Heads are only attributed to a repository through this, since a name can pass to another repository.
+    /// </summary>
+    public GitHubRepositoryKey? RepositoryKey { get; init; }
+
     /// <summary>The branch the pull request merges from.</summary>
     public string? HeadBranch { get; init; }
 
@@ -65,6 +74,9 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
     /// <summary>The <c>host/owner/name</c> repository the issue belongs to.</summary>
     public string? Repository { get; init; }
 
+    /// <summary>The cataloged repository the issue was listed for, which a rename doesn't change.</summary>
+    public Guid? RecordId { get; init; }
+
     public string Summary => (Labels.Count == 0
         ? $"#{Number} · {Author}"
         : $"#{Number} · {Author} · {string.Join(", ", Labels)}") + PullRequest.StateSuffix(State);
@@ -87,6 +99,9 @@ public sealed record ReviewWorkspace(
     /// before anything is fetched through it.
     /// </summary>
     public GitHubRepositoryKey? RepositoryKey { get; init; }
+
+    /// <summary>The cataloged repository listed, which a rename doesn't change.</summary>
+    public Guid? RecordId { get; init; }
 }
 
 /// <param name="Head">The pull request commit that review comments anchor to.</param>

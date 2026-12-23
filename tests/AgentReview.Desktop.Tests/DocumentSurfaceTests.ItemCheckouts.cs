@@ -200,8 +200,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => status.Text?.Contains(missingListing ? "GitHub is unavailable" : "1 open pull requests",
                 StringComparison.Ordinal) == true);
             object row = item.Kind == WorkspaceItemKind.PullRequest
-                ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
-                : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
+                ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug, RecordId = repository.Id }
+                : new Issue(7, "Rendering bug", "dev", []) { Repository = slug, RecordId = repository.Id };
             if (refreshBehindPicker || failingLoad || resumedDiff || reloadFails)
             {
                 const string takenReason = "The worktree destination already exists";
@@ -797,7 +797,7 @@ public sealed partial class DocumentSurfaceTests
             ChooseCheckout(window, issue, shared);
             await WaitFor(() => StatusOf(window).StartsWith("Item checkout:", StringComparison.Ordinal));
             await window.SetWorkspaceItemAsync(workspace.Id, window.DescribeItem(new PullRequest(42, "Fix rendering", "dev", false)
-                { Repository = slug })!, include: true);
+                { Repository = slug, RecordId = repository.Id })!, include: true);
         }
         finally
         {
@@ -1117,7 +1117,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitFor(() => commands.Contains((docs, "list")));
-            var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug };
+            var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug, RecordId = docsRepository.Id };
             if (searchesFiles)
             {
                 // An issue's file from its own checkout, then a pull request without one: searching must not stay in the issue's.

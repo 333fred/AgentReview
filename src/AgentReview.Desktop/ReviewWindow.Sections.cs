@@ -72,6 +72,7 @@ public sealed partial class ReviewWindow
     private async Task LoadOtherRepositoryAsync(RepositoryRecord repository, CancellationToken token)
     {
         var directory = OtherRepositoryDirectory(repository);
+        var statusAtStart = Status.Text;
         bool IsCurrent() => OtherRepositories().Contains(repository)
             && WorkspaceStore.PathComparer.Equals(directory, OtherRepositoryDirectory(repository));
 
@@ -79,9 +80,10 @@ public sealed partial class ReviewWindow
         string? failure = null;
         if (await ReadCacheAsync(directory, directory is null ? repository.GitHubKey : null) is { } cached
             && !token.IsCancellationRequested
-            && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
+            && IsCurrent() && !_otherReviews.ContainsKey(repository.Id)
+            && FetchedUnderCurrentName(repository, cached.Workspace.Repository))
         {
-            _otherReviews[repository.Id] = WithCurrentName(cached.Workspace, CurrentRecord(repository));
+            _otherReviews[repository.Id] = Stamp(cached.Workspace, repository);
             // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
             _otherSources[repository.Id] = (repository, directory);
             DisplayItemTabs();
@@ -123,6 +125,12 @@ public sealed partial class ReviewWindow
 
         _otherLoading.Remove(repository.Id);
         var again = _otherRefreshAgain.Remove(repository.Id);
+        if (review is not null && !FetchedUnderCurrentName(repository, review.Repository))
+        {
+            // Renamed while it was listed, so the name may belong to another repository now.
+            review = null;
+            again = true;
+        }
         if (!IsCurrent())
         {
             // The repository left the workspace or changed while it was listed.
@@ -135,19 +143,20 @@ public sealed partial class ReviewWindow
         if (review is not null)
         {
             MarkListedLive(repository.Id);
-            review = Observe(review);
+            review = Observe(Stamp(review, repository));
             _otherReviews[repository.Id] = review;
             ClearAuthExpired(review.Repository);
             CacheListing(directory, review);
         }
         DisplayItemTabs();
+        // The listing runs in the background, so a message shown since it started, such as an item change's, stays.
         if (!ShowingDocumentStatus)
         {
-            if (failure is not null)
+            if (failure is not null && (Status.Text == statusAtStart || Status.Text == _reviewSummary))
                 Status.Text = WithCheckoutNotice($"Couldn't refresh {repository.Slug ?? repository.LocalPath}: {failure}",
                     RepositoryCheckoutNotices());
-            else
-                UpdateReviewStatus();
+            else if (failure is null)
+                UpdateReviewStatus(keepNewer: Status.Text != statusAtStart);
         }
 
         // The listing started before the refresh, so it may be from before a rename the refresh checks for.
@@ -155,88 +164,43 @@ public sealed partial class ReviewWindow
             _ = LoadOtherRepositoryAsync(refreshed, token);
     }
 
-    /// <summary>The cataloged repository a listing came from, which a rename since doesn't change.</summary>
-    private RepositoryRecord? ListingRepository(ReviewWorkspace workspace)
-    {
-        if (ReferenceEquals(workspace, _workspace) && _activeWorkspace?.Repository is { } primary)
-            return primary;
-        foreach (var (id, review) in _otherReviews)
-        {
-            if (ReferenceEquals(review, workspace))
-                return _catalog.FindRepository(id);
-        }
-
-        return KnownRepository(workspace.Repository);
-    }
-
     /// <summary>
-    /// The cataloged repository whose listing or pinned items have the issue, which a name alone can't tell apart from
-    /// another repository that has taken the name.
+    /// The listing of the record's items, under the name the record has now, which GitHub and Git calls for its items use.
+    /// A listing from before a rename has no checked remote under the new name, so its remote is checked again.
     /// </summary>
-    private RepositoryRecord? IssueRecord(Issue issue)
+    private ReviewWorkspace? ReviewFor(Guid? id)
     {
-        bool Same(Issue? other) => other is not null && other.Number == issue.Number
-            && string.Equals(other.Repository, issue.Repository, StringComparison.OrdinalIgnoreCase);
-
-        if (_workspace is { } primary && primary.Issues.Any(Same) && _activeWorkspace?.Repository is { } active)
-            return _catalog.FindRepository(active.Id) ?? active;
-        foreach (var (id, review) in _otherReviews)
-        {
-            if (review.Issues.Any(Same))
-                return _catalog.FindRepository(id);
-        }
-
-        foreach (var (key, details) in _pinnedDetails)
-        {
-            if (key.Kind == WorkspaceItemKind.Issue && Same(details.Item as Issue))
-                return _catalog.FindRepository(key.Repository);
-        }
-
-        return RepositoryIdFor(issue.Repository) is { } listed ? _catalog.FindRepository(listed) : null;
-    }
-
-    /// <summary>The review that lists a repository's items, by its <c>host/owner/name</c>.</summary>
-    private ReviewWorkspace? ReviewFor(string? repository)
-    {
-        if (_workspace is { } primary
-            && (repository is null || string.Equals(primary.Repository, repository, StringComparison.OrdinalIgnoreCase)))
-        {
-            return primary;
-        }
-
-        return _otherReviews.Values.FirstOrDefault(review =>
-            string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
-            ?? ItemSource(repository is null ? _activeWorkspace?.Repository : KnownRepository(repository));
+        if (RecordOf(id) is not { } record || (ListingFor(record.Id) ?? ItemSource(record)) is not { } listing)
+            return null;
+        return record.Slug is { } name && !string.Equals(name, listing.Repository, StringComparison.OrdinalIgnoreCase)
+            ? listing with { Repository = name, Remote = "", RepositoryKey = record.GitHubKey, RecordId = record.Id }
+            : listing;
     }
 
     /// <summary>A repository's items before its listing loads, in the checkout its repository item uses.</summary>
     private ReviewWorkspace? ItemSource(RepositoryRecord? repository) =>
         repository?.Slug is { } slug
             ? OtherRepositoryDirectory(repository) is { } directory
-                ? new(directory, "", slug, [], [], true) { RepositoryKey = repository.GitHubKey }
-                : new(Path.GetTempPath(), "", slug, [], [], false) { RepositoryKey = repository.GitHubKey }
+                ? new(directory, "", slug, [], [], true) { RepositoryKey = repository.GitHubKey, RecordId = repository.Id }
+                : new(Path.GetTempPath(), "", slug, [], [], false) { RepositoryKey = repository.GitHubKey, RecordId = repository.Id }
             : null;
 
-    /// <summary>The catalog repository an item listed from <paramref name="repository"/> belongs to.</summary>
-    private Guid? RepositoryIdFor(string? repository)
+    /// <summary>The record an item or listing was loaded for.</summary>
+    private static Guid? RecordIdOf(object? item) => item switch
     {
-        if (repository is not null)
-        {
-            foreach (var (id, review) in _otherReviews)
-            {
-                if (string.Equals(review.Repository, repository, StringComparison.OrdinalIgnoreCase))
-                {
-                    return id;
-                }
-            }
+        PullRequest request => request.RecordId,
+        Issue issue => issue.RecordId,
+        ReviewWorkspace review => review.RecordId,
+        _ => null,
+    };
 
-            if (KnownRepository(repository) is { } known)
-                return known.Id;
-            if (!string.Equals(_workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase))
-                return null;
-        }
-
-        return _activeWorkspace?.Repository?.Id;
+    /// <summary>Lists one of the workspace's other repositories again, after any listing of it that's running.</summary>
+    private void RelistOther(Guid id)
+    {
+        if (_otherLoading.Contains(id))
+            _otherRefreshAgain.Add(id);
+        else if (_catalog.FindRepository(id) is { } repository && _otherLoading.Add(id))
+            _ = LoadOtherRepositoryAsync(repository, (_otherLoad ??= new()).Token);
     }
 
     /// <summary>The checkouts whose sessions the shown workspace lists.</summary>

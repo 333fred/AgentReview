@@ -15,10 +15,11 @@ public sealed partial class ReviewWindow
     private readonly ReviewStateStore _reviewState;
     private Dictionary<(GitHubRepositoryKey Repository, int Number), string> _seenHeads = [];
     // When each head visited this session was observed, so an older reload shown later doesn't replace it.
-    private readonly Dictionary<(string Repository, int Number), long> _seenObservations = [];
+    private readonly Dictionary<(GitHubRepositoryKey Repository, int Number), long> _seenObservations = [];
     // The newest head seen this session for each pull request, from listings, pinned details, or visits, so no copy of an
-    // item can show a head older than one already observed.
-    private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
+    // item can show a head older than one already observed. Only heads loaded under a checked name are kept, by id, since
+    // another repository may take a name.
+    private readonly Dictionary<(GitHubRepositoryKey Repository, int Number), (string Head, long Observation)> _latestHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
 
     private async Task LoadSeenHeadsAsync()
@@ -39,7 +40,7 @@ public sealed partial class ReviewWindow
     private PullRequest WithPushNotice(PullRequest request)
     {
         request = WithLatestHead(request);
-        var changed = RepositoryKey(request.Repository) is { } key && request.HeadCommit is { Length: > 0 } head
+        var changed = request.RepositoryKey is { } key && request.HeadCommit is { Length: > 0 } head
             && _seenHeads.TryGetValue((key, request.Number), out var seen)
             && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
         return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
@@ -48,8 +49,8 @@ public sealed partial class ReviewWindow
     /// <summary>The request with the newest head observed for it; cached heads are never newer than an observed one.</summary>
     private PullRequest WithLatestHead(PullRequest request)
     {
-        if (request.Repository is { } repository
-            && _latestHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var latest)
+        if (request.RepositoryKey is { } repository
+            && _latestHeads.TryGetValue((repository, request.Number), out var latest)
             && (request.HeadIsCached || latest.Observation > request.HeadObservation))
             return request with { HeadCommit = latest.Head, HeadObservation = latest.Observation, HeadIsCached = false };
 
@@ -58,28 +59,33 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Records fetched pull requests' heads, returning them with the newest head observed for each, and updates every
-    /// cached copy of the heads that changed.
+    /// cached copy of the heads that changed. Heads are recorded only for pull requests stamped with GitHub's id for their
+    /// repository, which they aren't when it was listed under a name that couldn't be checked.
     /// </summary>
     private PullRequest[] Observe(string repository, IEnumerable<PullRequest> requests)
     {
-        var changed = new List<(int Number, string Head)>();
+        var changed = new Dictionary<GitHubRepositoryKey, List<(int Number, string Head)>>();
         var observed = requests.Select(request =>
         {
-            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, Repository: { } name }
-                && ObserveHead(name, request.Number, head, request.HeadObservation))
-                changed.Add((request.Number, head));
+            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, RepositoryKey: { } key }
+                && ObserveHead(key, request.Number, head, request.HeadObservation))
+            {
+                if (!changed.TryGetValue(key, out var heads))
+                    changed[key] = heads = [];
+                heads.Add((request.Number, head));
+            }
             return WithLatestHead(request);
         }).ToArray();
-        QueueLatestHeads(repository, changed);
+        foreach (var (key, heads) in changed)
+            QueueLatestHeads(repository, key, heads);
         return observed;
     }
 
     private ReviewWorkspace Observe(ReviewWorkspace fresh) =>
         fresh with { PullRequests = Observe(fresh.Repository, fresh.PullRequests) };
-
-    private bool ObserveHead(string repository, int number, string head, long observation)
+    private bool ObserveHead(GitHubRepositoryKey repository, int number, string head, long observation)
     {
-        var identity = (repository.ToLowerInvariant(), number);
+        var identity = (repository, number);
         if (_latestHeads.TryGetValue(identity, out var latest) && latest.Observation >= observation)
             return false;
 
@@ -87,11 +93,10 @@ public sealed partial class ReviewWindow
         return latest.Head != head;
     }
 
-    private void QueueLatestHeads(string repository, List<(int Number, string Head)> heads)
+    private void QueueLatestHeads(string repository, GitHubRepositoryKey? key, List<(int Number, string Head)> heads)
     {
-        if (heads.Count > 0)
+        if (heads.Count > 0 && key is not null)
         {
-            var key = RepositoryKey(repository);
             QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, key, heads), "Couldn't update the metadata cache");
         }
     }
@@ -217,10 +222,11 @@ public sealed partial class ReviewWindow
     {
         var head = document.Details.Head;
         document.VisitedHead = head;
-        var identity = (repository.ToLowerInvariant(), document.Request.Number);
-        if (RepositoryKey(repository) is { } key)
+        if (StateKey(document) is { } key)
+        {
             _seenHeads[(key, document.Request.Number)] = head;
-        _seenObservations[identity] = document.Details.HeadObservation;
+            _seenObservations[(key, document.Request.Number)] = document.Details.HeadObservation;
+        }
         ObserveDocumentHead(document, repository, visitChanged: true);
     }
 
@@ -229,9 +235,9 @@ public sealed partial class ReviewWindow
     {
         var number = document.Request.Number;
         var head = document.Details.Head;
-        var headChanged = ObserveHead(repository, number, head, document.Details.HeadObservation);
+        var headChanged = StateKey(document) is { } key && ObserveHead(key, number, head, document.Details.HeadObservation);
         if (headChanged)
-            QueueLatestHeads(repository, [(number, head)]);
+            QueueLatestHeads(repository, StateKey(document), [(number, head)]);
         if (headChanged || visitChanged)
             DisplayItemTabs();
     }
@@ -262,7 +268,7 @@ public sealed partial class ReviewWindow
         }
 
         // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
-        if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
+        if (StateKey(document) is { } key && _seenObservations.TryGetValue((key, document.Request.Number), out var seen)
             && seen > document.Details.HeadObservation)
         {
             document.VisitedHead = head;
@@ -271,10 +277,10 @@ public sealed partial class ReviewWindow
 
         RecordVisitHead(document, repository);
         // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
-        if (document.StateRead && StateKey(document) is { } key)
+        if (document.StateRead && StateKey(document) is { } stateKey)
         {
             var number = document.Request.Number;
-            QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
+            QueueReviewStateWrite(store => store.SetSeenHead(stateKey, number, head));
         }
     }
     private static bool IsViewed(ReviewDocument document, string path) =>
