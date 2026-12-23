@@ -580,6 +580,61 @@ public sealed partial class DocumentSurfaceTests
         return (database, main);
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task APullRequestPinnedBeforeItsNameIsCheckedLinksItsOwnIssues(bool confirmed) => s_session.Dispatch<bool>(async () =>
+    {
+        // org/old was renamed to org/new, and another repository took org/old, with a pull request of the same number.
+        var names = new ConcurrentDictionary<long, string> { [1] = "org/new", [3] = "org/old", [7] = "org/docs" };
+        var check = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lookups = 0;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) => confirmed
+                ? Interlocked.Increment(ref lookups) == 1
+                    ? check.Task.ContinueWith(_ => FindRepository("repos/org/old", names), TaskScheduler.Default).Unwrap()
+                    : FindRepository("repos/org/old", names)
+                : Task.FromException<string>(new CommandException("API rate limit exceeded")),
+            ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "9", "--repo", "github.com/org/new", "--json", "closingIssuesReferences"]) => Task.FromResult(
+                """{"closingIssuesReferences":[{"url":"https://github.com/org/new/issues/10"}]}"""),
+            ("gh", ["pr", "view", "9", "--repo", "github.com/org/old", "--json", "closingIssuesReferences"]) => Task.FromResult(
+                """{"closingIssuesReferences":[{"url":"https://github.com/org/docs/issues/70"}]}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var (database, old) = SeedOld(cached: true);
+        var workspace = Saved(database).Workspaces.Single();
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            // The cached listing shows while its name is checked, and its pull request is pinned from it.
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/old · no local checkout"
+                && (!confirmed || lookups == 1));
+            var pin = window.SetWorkspaceItemAsync(workspace.Id, new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(old.Id, 9),
+                old.Id, "pull request org/old#9", "Review"), include: true, wait: true);
+            check.SetResult();
+            var message = await pin;
+
+            var items = Saved(database).Workspaces.Single().Items;
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 9 }));
+            var issues = items.Where(item => item.Kind == WorkspaceItemKind.Issue).ToArray();
+            Assert.IsFalse(issues.Any(item => item.Number == 70), "The other repository's pull request's links aren't added.");
+            if (confirmed)
+                Assert.AreEqual((old.Id, 10), (issues.Single().RepositoryId, issues.Single().Number));
+            else
+                StringAssert.Contains(message, "Couldn't add linked issues: GitHub didn't confirm which repository github.com/org/old is.");
+        }
+        finally
+        {
+            check.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
     /// <summary>
     /// GitHub with repository 1 and pull request 5 in it, whose description is "Alpha body", and another repository's
     /// pull request 5 under any other name, whose description is "Beta body".

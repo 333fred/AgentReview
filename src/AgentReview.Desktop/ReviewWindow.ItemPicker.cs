@@ -63,6 +63,12 @@ public sealed partial class ReviewWindow
             || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
             return (catalog, null);
 
+        // The pull request is looked up by its repository's name, which may be another repository's by now unless it
+        // was checked; callers check it before the change starts. A repository added just now was looked up by id.
+        if (target.NewRepository is null && catalog.FindRepository(id) is { GitHubKey: not null } pullRequestRepository
+            && !_checkedRepositories.Contains(pullRequestRepository.Id))
+            return (catalog, $" Couldn't add linked issues: GitHub didn't confirm which repository {repository} is.");
+
         try
         {
             var linked = _shownReview is { } review && review.Request.Number == number && review.Request.RecordId == id
@@ -125,6 +131,14 @@ public sealed partial class ReviewWindow
         }
     }
 
+    /// <summary>
+    /// Checks the name of the repository a pull request's linked issues are looked up in, which can't be done once the
+    /// settings change that adds them has started, since a rename it finds is saved as a settings change too.
+    /// </summary>
+    private Task CheckLinkSourceAsync(ItemTarget? target) =>
+        target?.Item is { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id } ? CheckRepositoryNamesAsync(RecordOf(id))
+            : Task.CompletedTask;
+
     /// <summary>GitHub's identity for a linked issue's repository, or null when GitHub can't say.</summary>
     private async Task<GitHubRepositoryIdentity?> LinkedRepositoryAsync(string repository, CancellationToken cancellationToken)
     {
@@ -168,6 +182,7 @@ public sealed partial class ReviewWindow
 
         if (unassignedItem is not null)
             CurrentItem(CurrentWorkspace());
+        await CheckLinkSourceAsync(target);
         var isPr = target.Item.Kind == WorkspaceItemKind.PullRequest;
         await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
         string? linkWarning = null;

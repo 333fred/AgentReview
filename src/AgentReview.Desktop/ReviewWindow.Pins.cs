@@ -485,6 +485,8 @@ public sealed partial class ReviewWindow
         var changed = false;
         string? linkWarning = null;
         WorkspaceEntry? previouslyShown = null;
+        if (include)
+            await CheckLinkSourceAsync(target);
 
         // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
         if (!await RunSettingsChangeAsync(async () =>
@@ -650,6 +652,7 @@ public sealed partial class ReviewWindow
     internal async Task CreateWorkspaceAsync(ItemTarget? target)
     {
         Guid? created = null;
+        await CheckLinkSourceAsync(target);
         if (!await RunSettingsChangeAsync(async () =>
             {
                 var name = UniqueWorkspaceName(target?.WorkspaceName is { Length: > 0 } title
