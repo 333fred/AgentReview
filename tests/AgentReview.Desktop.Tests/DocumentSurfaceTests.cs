@@ -1693,11 +1693,15 @@ public sealed partial class DocumentSurfaceTests
     public Task ARenamedRepositoryAndOneReusingItsNameKeepTheirOwnItemsAndReviewState() => s_session.Dispatch<bool>(async () =>
     {
         var head = new string('2', 40);
+        var reusedHead = new string('9', 40);
         var names = new System.Collections.Concurrent.ConcurrentDictionary<long, string> { [1] = "org/old" };
         // Holds the listing of the repository that takes the old name, so it finishes after the item's message.
         TaskCompletionSource? reusedListing = null;
+        var lookupsFail = false;
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
+            ("gh", ["api", "--hostname", "github.com", _, "--jq", ".id,.full_name"]) when lookupsFail =>
+                Task.FromException<string>(new CommandException("API rate limit exceeded")),
             ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
             ("gh", ["pr" or "issue", "list", ..]) when reusedListing is { } held && args.Contains("github.com/org/old") =>
                 held.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
@@ -1709,10 +1713,10 @@ public sealed partial class DocumentSurfaceTests
                 {"number":7,"title":"Renamed","html_url":"https://github.com/org/new/issues/7"}
                 """),
             ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
-            ("gh", ["pr", "view", var number, ..]) => Task.FromResult($$"""
+            ("gh", ["pr", "view", var number, "--repo", var repository, ..]) => Task.FromResult($$"""
                 {"number":{{number}},"title":"Pull request {{number}}","author":{"login":"dev"},"isDraft":false,
-                 "baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{head}}","baseRefName":"main","headRefName":"topic",
-                 "state":"OPEN","body":"","commits":[{"oid":"{{head}}","messageHeadline":"Pull request {{number}}"}]}
+                 "baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{HeadOf(repository)}}","baseRefName":"main","headRefName":"topic",
+                 "state":"OPEN","body":"","commits":[{"oid":"{{HeadOf(repository)}}","messageHeadline":"Pull request {{number}}"}]}
                 """),
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
                 """{"number":7,"title":"Renamed","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
@@ -1749,9 +1753,29 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
 
-        // GitHub renames the repository, and a new repository takes its old name.
+        // GitHub renames the repository, and a new repository takes its old name, while names can't be checked.
         names[1] = "org/new";
         names[2] = "org/old";
+        lookupsFail = true;
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        window.Show();
+        try
+        {
+            // The pull request fetched under the old name is the other repository's, so it isn't recorded as the record's.
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/old"), new(3, "Pull request 3", "dev", false));
+            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.StartsWith("GitHub patch", StringComparison.Ordinal) == true);
+            Assert.AreEqual("", Viewed() ?? "", "Review state isn't shown for a pull request whose repository couldn't be confirmed.");
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
+            Assert.AreEqual(head, state.Load(new("github.com", 1), 3).SeenHead, "Nothing is recorded under a name that couldn't be checked.");
+
+        lookupsFail = false;
         reusedListing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
         window.Show();
@@ -1794,10 +1818,19 @@ public sealed partial class DocumentSurfaceTests
                 saved.Workspaces.Single().Items.Where(item => item.Number is not null)
                     .Select(item => (item.Kind, item.RepositoryId!.Value, item.Number!.Value)).ToArray());
 
-            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/new"), new(3, "Pull request 3", "dev", false));
-            await WaitFor(() => Viewed() == "✓ 1/1");
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await window.OpenPullRequestAsync(Listing(reused.Id, "github.com/org/old"), new(3, "Pull request 3", "dev", false));
             await WaitFor(() => Viewed() == "✓ 0/1");
+            await WaitFor(() => state.Load(new("github.com", 2), 3).SeenHead == reusedHead);
+
+            // A listing from before the rename still says org/old; its pull request's visit is the renamed repository's.
+            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/old"), new(3, "Pull request 3", "dev", false));
+            await WaitFor(() => Viewed() == "✓ 1/1");
+            await window.OpenPullRequestAsync(Listing(renamed.Id, "github.com/org/new"), new(3, "Pull request 3", "dev", false));
+            await WaitFor(() => Viewed() == "✓ 1/1");
+            Assert.AreEqual(head, state.Load(new("github.com", 1), 3).SeenHead);
+            Assert.AreEqual(reusedHead, state.Load(new("github.com", 2), 3).SeenHead,
+                "Visiting the renamed repository's pull request doesn't touch the reused name's.");
         }
         finally
         {
@@ -1809,6 +1842,7 @@ public sealed partial class DocumentSurfaceTests
         static ReviewWorkspace Listing(Guid record, string repository) =>
             new("checkout", "origin", repository, [], []) { RecordId = record };
         string? Viewed() => window.FindControl<TextBlock>("ViewedCount")!.Text;
+        string HeadOf(string repository) => names.TryGetValue(2, out var reusing) && repository == "github.com/" + reusing ? reusedHead : head;
         WorkspaceCatalog Saved()
         {
             using var store = new WorkspaceCatalogStore(database);
@@ -2632,7 +2666,7 @@ public sealed partial class DocumentSurfaceTests
         public bool HasIssue { get; init; }
 
         /// <summary>Whether looking the repository up on GitHub fails, as it does while GitHub is unreachable.</summary>
-        public bool LookupFails { get; init; }
+        public bool LookupFails { get; set; }
 
         /// <summary>The repository's name on GitHub now; GitHub redirects org/main to it after a rename.</summary>
         public string Name { get; set; } = "org/main";
@@ -2647,7 +2681,7 @@ public sealed partial class DocumentSurfaceTests
         public bool NameTaken { get; init; }
 
         /// <summary>When set, listing the repository's pull requests waits for it.</summary>
-        public Task? ListGate { get; init; }
+        public Task? ListGate { get; set; }
 
         public System.Collections.Concurrent.ConcurrentQueue<string> Commands { get; } = new();
 
