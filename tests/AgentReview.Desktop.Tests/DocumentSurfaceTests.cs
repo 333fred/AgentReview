@@ -2130,6 +2130,86 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task PullRequestFromACachedListingOpensFromGitHubWhenItsCheckoutNamesAnotherRepository(bool pinned) =>
+        s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), $"cached-checkout-{Guid.NewGuid():N}");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Repo("github.com", "org", "cached-moved", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", pinned
+            ? [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]
+            : [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(new ReviewWorkspace(Path.GetTempPath(), "", main.Id,
+                [new(42, "Cached change", "octocat", false) { Repository = main.Id }], [], HasCheckout: false)
+                { RepositoryName = "github.com/org/cached-moved" }, DateTimeOffset.UtcNow.AddHours(-3));
+        }
+
+        var head = new string('a', 40);
+        var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/cached-other.git\n"),
+            ("gh", ["pr" or "issue", "list", ..]) => listing.Task,
+            ("gh", ["pr", "view", "42", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
+                Task.FromResult($$"""{"baseRefOid":"{{head}}","headRefOid":"{{head}}","state":"OPEN","body":""}"""),
+            ("gh", ["pr", "view", "42", .., "--json", "headRefOid"]) => Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+            ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var sidebar = window.FindControl<ListBox>("ItemTabs")!;
+        var status = window.FindControl<TextBlock>("Status")!;
+        try
+        {
+            window.Show();
+            if (pinned)
+            {
+                await WaitFor(() => sidebar.ContainerFromIndex(0) is not null);
+                sidebar.SelectedIndex = 0;
+                KeyInput.Send(sidebar, "<CR>");
+            }
+            else
+            {
+                // A listed pull request that isn't in the workspace has no item checkout of its own.
+                var palette = window.FindControl<Palette.GoToPalette>("GoTo")!;
+                await WaitFor(() => window.IsActive);
+                sidebar.Focus();
+                KeyInput.Send(sidebar, "\\po");
+                await WaitFor(() => palette.Results.Items.OfType<Palette.GoToItem>().Count() == 1);
+                KeyInput.Send(palette.Query, "<CR>");
+            }
+
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            var hint = window.FindControl<TextBlock>("DiffHint")!;
+            await WaitFor(() => overview.FindControl<SelectableTextBlock>("TitleText")!.Inlines?.Text == "Cached change  #42"
+                && status.Text?.Contains("Set 'origin'", StringComparison.Ordinal) == true
+                || hint.Text == "Couldn't load the pull request.");
+            Assert.AreEqual("Cached change  #42", overview.FindControl<SelectableTextBlock>("TitleText")!.Inlines?.Text);
+            StringAssert.Contains(status.Text, "Set 'origin' to the GitHub repository github.com/org/cached-moved");
+            Assert.DoesNotContain("Couldn't", status.Text!);
+        }
+        finally
+        {
+            listing.TrySetCanceled();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("offline")]
     [DataRow("late refresh")]
     [DataRow("late visit")]

@@ -424,12 +424,15 @@ public sealed partial class ReviewWindow : Window
             {
                 // A repository that hasn't listed yet has no remote, which fetching the pull request needs.
                 null when workspace.HasCheckout && workspace.Remote.Length == 0 =>
-                    await _reviews.UseCheckoutAsync(workspace, RepositoryRecord.NormalizePath(workspace.Directory), token),
+                    await _reviews.UseCheckoutIfValidAsync(workspace, RepositoryRecord.NormalizePath(workspace.Directory), token),
                 null => workspace,
                 { Directory: null } => workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false },
                 { Directory: var directory } when !workspace.HasCheckout || workspace.Remote.Length == 0
                     || !WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(workspace.Directory), directory) =>
-                    await _reviews.UseCheckoutAsync(workspace, directory, token),
+                    // A checkout chosen for this item must be usable; one it follows from its repository falls back to
+                    // GitHub with the notice, as the listing does.
+                    checkout.IsAssigned ? await _reviews.UseCheckoutAsync(workspace, directory, token)
+                        : await _reviews.UseCheckoutIfValidAsync(workspace, directory, token),
                 _ => workspace,
             };
             var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
@@ -977,7 +980,7 @@ public sealed partial class ReviewWindow : Window
             : diff.IsLocalPatch ? $"Local checkout {diff.Head[..12]}" : "GitHub patch";
         var iterations = document.Current.Label.Length == 0 ? null : IterationsLabel(document.Current);
         var location = document.ActivePage.IsOverview ? $"{document.Files.Length:N0} changed files" : document.ActivePage.Path;
-        return string.Join(" · ", new[] { document.ItemCheckout?.Notice, origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
+        return string.Join(" · ", new[] { document.ItemCheckout?.Notice, document.Workspace?.CheckoutNotice, origin, iterations, location, document.VisitNotice, diff.Notice, document.ExpandNotice, document.HighlightNotice }
             .OfType<string>().Select(OneLine));
     }
 
