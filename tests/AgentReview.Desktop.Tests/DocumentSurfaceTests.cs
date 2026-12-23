@@ -1683,6 +1683,10 @@ public sealed partial class DocumentSurfaceTests
         public string? Worktree { get; init; }
         public bool Dirty { get; set; }
 
+        /// <summary>When set, the next worktree listing signals <see cref="WorktreesWaiting"/> and waits for it.</summary>
+        public TaskCompletionSource? WorktreeGate { get; set; }
+        public TaskCompletionSource WorktreesWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
         public TaskCompletionSource? Gate { get; set; }
         public int Diffs => Volatile.Read(ref _diffs);
@@ -1720,6 +1724,12 @@ public sealed partial class DocumentSurfaceTests
                 switch (args)
                 {
                     case ["worktree", "list", "--porcelain", "-z"]:
+                        if (WorktreeGate is { } worktreeGate)
+                        {
+                            WorktreeGate = null;
+                            WorktreesWaiting.TrySetResult();
+                            await worktreeGate.Task;
+                        }
                         return $"worktree {Worktree}\0HEAD {Sha(Head)}\0\0";
                     case ["rev-parse", "HEAD"]:
                         return Sha(Head) + "\n";
@@ -2120,9 +2130,20 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("github.com/org/cached-main", window.FindControl<TextBlock>("RepositoryLabel")!.Text,
                 "A cached listing still reviews from the repository's registered checkout.");
             Assert.AreNotEqual("GITHUB", window.FindControl<TextBlock>("RemoteBadge")!.Text);
+
+            window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+            var picker = window.WorkspaceItemPicker!;
+            picker.FindControl<ListBox>("PickerKind")!.SelectedItem = "Pull requests";
+            var pickItems = picker.FindControl<ListBox>("PickerItems")!;
+            await WaitFor(() => pickItems.ItemCount == 1);
+            pickItems.SelectedIndex = 0;
+            Assert.IsTrue(picker.FindControl<Button>("PickerWorktree")!.IsEnabled,
+                "Checking out in a worktree verifies the registered checkout itself, so it needn't wait for a listing.");
         }
         finally
         {
+            window.WorkspaceItemPicker?.Close();
             window.Close();
         }
 
@@ -2967,6 +2988,64 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(new string('4', 40), state.Load(RepoId("github.com/org/main"), 42).SeenHead,
                 "Reloading files at an unchanged head doesn't roll back the seen head.");
             Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes);
+            return true;
+        }
+        finally
+        {
+            window.Close();
+            checkout.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ChangesMadeWhileACheckoutIsUnwatchedReloadTheDocumentWhenWatchingResumes() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("unwatched-change-");
+        var root = Path.TrimEndingDirectorySeparator(checkout.FullName);
+        var pullRequest = new MovingPullRequest { Checkout = checkout.FullName, Worktree = checkout.FullName, ListedHead = '3' };
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Repo("github.com", "org", "main", checkout.FullName));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+            .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            var workspace = new ReviewWorkspace(checkout.FullName, "origin", main.Id, [], []);
+            await WaitFor(() => title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
+            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await WaitFor(() => window.FindControl<Border>("IterationBar")!.IsEnabled
+                && window.WatchedCheckouts.Contains(root, WorkspaceStore.PathComparer));
+
+            // The other workspace shows the pull request without its checkout, so nothing watches the checkout.
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins" && requests.Items.OfType<PullRequest>().Any());
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pullRequest.WorktreeGate = held;
+            var diffs = pullRequest.Diffs;
+            var opening = window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await pullRequest.WorktreesWaiting.Task.WaitAsync(TestContext.CancellationToken);
+            held.SetException(new CommandException("Worktrees are unavailable."));
+            await opening;
+            await WaitFor(() => pullRequest.Diffs > diffs && !window.WatchedCheckouts.Contains(root, WorkspaceStore.PathComparer));
+            pullRequest.Dirty = true;
+            File.WriteAllText(Path.Combine(checkout.FullName, "app.txt"), "changed\n");
+
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            bool ShowsWorkingTree() => files.Items.OfType<ReviewBrowserItem>().Any(file => file.Path == "local.txt");
+            Assert.IsFalse(ShowsWorkingTree());
+
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main" && ShowsWorkingTree());
             return true;
         }
         finally

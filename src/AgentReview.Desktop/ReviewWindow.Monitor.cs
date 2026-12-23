@@ -75,7 +75,13 @@ public sealed partial class ReviewWindow
             changes => Dispatcher.UIThread.Post(() => _ = CheckoutChangedAsync(root, changes)));
         // The checkout may have moved while it wasn't watched.
         ReconcileMonitors();
+        // Nothing reported changes made before the watcher started, so check once as on activation.
+        if (_monitors.ContainsKey(root))
+            await CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false));
     }
+
+    /// <summary>The checkouts currently watched for changes.</summary>
+    internal IReadOnlyCollection<string> WatchedCheckouts => _monitors.Keys;
 
     private static string NormalizeRoot(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
