@@ -245,6 +245,37 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow("gh: Not Found (HTTP 404)", true)]
+    [DataRow("gh: Server Error (HTTP 502)", false)]
+    public async Task OnlyAMissingRepositoryMakesACheckoutUnusable(string failure, bool unusable)
+    {
+        using var directory = new TemporaryDirectory();
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory.Root),
+            ("git", ["remote"]) => Task.FromResult("origin"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/parser.git"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/parser"]) => throw new CommandException(failure),
+            _ => throw new AssertFailedException($"Unexpected command: {tool} {args[0]}"),
+        });
+        var workspace = new ReviewWorkspace(directory.Root, "origin", "github.com/91", [], [])
+            { RepositoryName = "github.com/org/parser" };
+
+        if (unusable)
+        {
+            var result = await service.UseCheckoutIfValidAsync(workspace, directory.Root, TestContext.CancellationToken);
+            Assert.IsFalse(result.HasCheckout);
+            StringAssert.Contains(result.CheckoutNotice, "Set 'origin' to the GitHub repository github.com/org/parser");
+        }
+        else
+        {
+            var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+                service.UseCheckoutIfValidAsync(workspace, directory.Root, TestContext.CancellationToken));
+            Assert.AreEqual(failure, error.Message);
+        }
+    }
+
+    [TestMethod]
     [DataRow("org/repo#12", "github.com/org/repo", 12, null)]
     [DataRow("  github.example.com/Org/repo.js#3 ", "github.example.com/Org/repo.js", 3, null)]
     [DataRow("https://github.com/org/repo/pull/12/files?w=1#r9", "github.com/org/repo", 12, WorkspaceItemKind.PullRequest)]

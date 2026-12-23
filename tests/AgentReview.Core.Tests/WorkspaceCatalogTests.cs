@@ -123,11 +123,6 @@ public sealed class WorkspaceCatalogTests
         Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
             new RepositoryRecord("github.com/2", "example", "new", path)));
 
-        (catalog, _) = WorkspaceCatalog.Empty.AddRepository(RepositoryRecord.Local(path));
-        (catalog, _) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser"));
-        Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
-            new RepositoryRecord("github.com/1", "example", "parser", path)));
-
         Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
             new RepositoryRecord("github.com/1", "example", null, Path.GetFullPath("other"))));
         Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
@@ -257,6 +252,35 @@ public sealed class WorkspaceCatalogTests
         Assert.HasCount(1, catalog.Workspaces[0].Items);
         Assert.AreEqual("Work",
             catalog.WorkspacesContaining(WorkspaceItemKind.Session, repository.Id, session: "s1").Single().Name);
+    }
+
+    [TestMethod]
+    public void LocalRepositoryThatGainsAGitHubRemoteJoinsItsRecordWithItsItems()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "parser");
+        var tree = Path.Combine(directory.Root, "parser-tree");
+        var (catalog, local) = WorkspaceCatalog.Empty.AddRepository(RepositoryRecord.Local(path) with { OtherCheckouts = [tree] });
+        (catalog, var remote) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser"));
+        var session = WorkspaceItem.ForSession("s1", local.Id);
+        var work = new WorkspaceRecord(Guid.NewGuid(), "Work", [
+            WorkspaceItem.ForRepository(local.Id), session, WorkspaceItem.ForRepository(remote.Id), WorkspaceItem.ForPullRequest(remote.Id, 4)]);
+        catalog = catalog.AddWorkspace(work);
+
+        (catalog, var joined) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser", path));
+
+        Assert.AreEqual(remote.Id, joined.Id);
+        Assert.IsNull(catalog.FindRepository(local.Id));
+        CollectionAssert.AreEqual(new[] { path, tree }, catalog.FindRepository(remote.Id)!.Checkouts.ToArray());
+        var items = catalog.Workspaces.Single().Items;
+        CollectionAssert.AreEqual(new[] { WorkspaceItemKind.Repository, WorkspaceItemKind.Session, WorkspaceItemKind.PullRequest },
+            items.Select(item => item.Kind).ToArray());
+        Assert.IsTrue(items.All(item => item.RepositoryId == remote.Id));
+        Assert.AreEqual(session.Id, items[1].Id);
+
+        using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "catalog.db"));
+        store.Load();
+        store.Save(catalog);
     }
 
     [TestMethod]

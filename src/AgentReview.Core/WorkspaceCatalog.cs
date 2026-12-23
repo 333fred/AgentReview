@@ -126,6 +126,11 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
 
         var byPath = repository.LocalPath is { } path ? FindRepositoryByPath(path) : null;
         var byId = FindRepository(repository.Id);
+        if (byPath is { Host: null } localOnly && repository.Host is not null)
+        {
+            return IdentifyLocalRepository(localOnly, repository, byId);
+        }
+
         if (byPath is not null && byPath.Id != repository.Id
             && (byPath.Host is not null || repository.Host is not null))
         {
@@ -143,6 +148,38 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         }
 
         return (this with { Repositories = [.. Repositories, repository] }, repository);
+    }
+
+    /// <summary>
+    /// Moves a local-only repository, its checkouts and the workspace items pointing at it to the GitHub repository its
+    /// checkout now has as a remote, joining that repository's record if the catalog already has one.
+    /// </summary>
+    public (WorkspaceCatalog Catalog, RepositoryRecord Repository) IdentifyLocalRepository(
+        RepositoryRecord local, RepositoryRecord remote, RepositoryRecord? existing = null)
+    {
+        existing ??= FindRepository(remote.Id);
+        var merged = (existing ?? remote with { LocalPath = null, OtherCheckouts = [] })
+            with { Owner = remote.Owner, Name = remote.Name };
+        foreach (var checkout in local.Checkouts.Where(checkout => !merged.HasCheckout(checkout)))
+        {
+            merged = merged.LocalPath is null ? merged with { LocalPath = checkout }
+                : merged with { OtherCheckouts = [.. merged.OtherCheckouts, checkout] };
+        }
+
+        var repositories = Repositories.Where(repository => repository.Id != merged.Id)
+            .Select(repository => repository.Id == local.Id ? merged : repository);
+        var workspaces = Workspaces.Select(workspace =>
+        {
+            var items = new List<WorkspaceItem>();
+            foreach (var item in workspace.Items.Select(item => item.RepositoryId == local.Id ? item with { RepositoryId = merged.Id } : item))
+            {
+                if (item.Kind == WorkspaceItemKind.Session || !items.Any(other => SameTarget(other, item)))
+                    items.Add(item);
+            }
+
+            return workspace with { Items = [.. items] };
+        });
+        return (new([.. repositories], [.. workspaces]), merged);
     }
 
     /// <summary>

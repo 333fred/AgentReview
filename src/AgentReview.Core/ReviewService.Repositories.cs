@@ -75,19 +75,34 @@ public sealed partial class ReviewService
         ReviewWorkspace workspace, string directory, CancellationToken token)
     {
         var remote = "origin or upstream";
+        string root, slug, url;
         try
         {
-            var (root, name, slug, url) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
-            remote = name;
-            var found = await ResolveRepositoryAsync(slug, token).ConfigureAwait(false);
-            if (found.Id == workspace.Repository)
-                return (root, name, url);
-            throw new CommandException($"The '{remote}' remote identifies {found.Slug}, not {workspace.RepositoryName ?? workspace.Repository}.");
+            (root, remote, slug, url) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
         }
-        catch (Exception failure) when (failure is CommandException or JsonException)
+        catch (CommandException failure) when (failure is not GitHubAuthException)
         {
-            throw new CheckoutIdentityException($"Cannot use the checkout at {directory}: {failure.Message} "
-                + $"Set '{remote}' to the GitHub repository {workspace.RepositoryName ?? workspace.Repository}, or choose another checkout.");
+            throw IdentityFailure(workspace, directory, remote, failure.Message);
         }
+
+        RepositoryRecord found;
+        try
+        {
+            found = await ResolveRepositoryAsync(slug, token).ConfigureAwait(false);
+        }
+        catch (CommandException failure) when (failure is not GitHubAuthException
+            && failure.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
+        {
+            throw IdentityFailure(workspace, directory, remote, $"The '{remote}' remote names {slug}, which doesn't exist on GitHub.");
+        }
+
+        return found.Id == workspace.Repository
+            ? (root, remote, url)
+            : throw IdentityFailure(workspace, directory, remote,
+                $"The '{remote}' remote identifies {found.Slug}, not {workspace.RepositoryName ?? workspace.Repository}.");
     }
+
+    private static CheckoutIdentityException IdentityFailure(ReviewWorkspace workspace, string directory, string remote, string reason)
+        => new($"Cannot use the checkout at {directory}: {reason} "
+            + $"Set '{remote}' to the GitHub repository {workspace.RepositoryName ?? workspace.Repository}, or choose another checkout.");
 }

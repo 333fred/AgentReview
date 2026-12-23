@@ -60,6 +60,8 @@ public sealed partial class ReviewWindow
     internal async Task AddRepositoryAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
+        var local = _catalog.FindRepositoryByPath(repository.LocalPath!) is { Host: null } byPath && repository.Host is not null
+            ? byPath : null;
         var (catalog, added) = _catalog.AddRepository(repository);
         if (_catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing && added == existing)
         {
@@ -69,9 +71,18 @@ public sealed partial class ReviewWindow
         }
 
         await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        if (local is not null)
+            ForgetLocalRepository(local.Id);
         SelectRepository(added.Id);
-        SettingsStatus.Text = added.Id == repository.Id ? $"Added {RepositoryTitle(added)}."
+        SettingsStatus.Text = local is not null ? $"{repository.LocalPath} now reviews {RepositoryTitle(added)}."
+            : added.Id == repository.Id ? $"Added {RepositoryTitle(added)}."
             : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}.";
+    }
+
+    private void ForgetLocalRepository(string id)
+    {
+        ForgetReviewSnapshots(id);
+        ForgetListing(id);
     }
 
     private async void LocateRepository(object? sender, RoutedEventArgs args)
@@ -109,7 +120,19 @@ public sealed partial class ReviewWindow
         }
 
         if (current.Host is null && found.Host is not null)
-            throw new InvalidOperationException("This is a GitHub checkout. Register it as a GitHub repository instead.");
+        {
+            var (identified, repository) = _catalog.IdentifyLocalRepository(current with
+            {
+                LocalPath = found.LocalPath,
+                OtherCheckouts = [.. current.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
+            }, found);
+            await SaveCatalogAsync(identified, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            ForgetLocalRepository(id);
+            SelectRepository(repository.Id);
+            SettingsStatus.Text = $"{found.LocalPath} now reviews {RepositoryTitle(repository)}.";
+            return;
+        }
+
         var located = current with { Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
         located = located with
         {
