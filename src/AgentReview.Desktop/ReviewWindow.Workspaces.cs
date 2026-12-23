@@ -207,7 +207,7 @@ public sealed partial class ReviewWindow
                 directory => _catalog.FindRepositoryByPath(directory)?.Id, WorkspaceStore.PathComparer);
             var (sessions, rootRepositories) = await Task.Run(async () =>
             {
-                var roots = new Dictionary<string, Guid?>(WorkspaceStore.PathComparer);
+                var roots = new Dictionary<string, string?>(WorkspaceStore.PathComparer);
                 foreach (var directory in directories)
                 {
                     roots[directory] = repositories[directory];
@@ -290,10 +290,7 @@ public sealed partial class ReviewWindow
     {
         var repository = await IdentifyCheckoutAsync(path);
 
-        // A checkout already in the catalog keeps its record, which may be local-only if an earlier build added it.
-        var (catalog, added) = _catalog.FindRepositoryByPath(repository.LocalPath!) is { } known
-            ? (_catalog, known)
-            : _catalog.AddRepository(repository);
+        var (catalog, added) = _catalog.AddRepository(repository);
 
         // Another checkout of a repository opens a workspace that already has it.
         if ((_savedWorkspaces.FirstOrDefault(workspace => workspace.Repository?.Id == added.Id)
@@ -352,10 +349,7 @@ public sealed partial class ReviewWindow
             var catalog = _catalog.RemoveWorkspace(selected.Id);
             var next = _activeWorkspace?.Id == selected.Id ? catalog.Workspaces.FirstOrDefault()?.Id : _activeWorkspace?.Id;
             await SaveCatalogAsync(catalog, next, next);
-            if (selected.Directory is { } directory)
-            {
-                _reviewCache.Remove(directory);
-            }
+            _reviewCache.Remove(selected.Id);
 
             SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
         }))
@@ -370,23 +364,17 @@ public sealed partial class ReviewWindow
         SetWorkspaceLists(catalog, active, selected);
     }
 
-    /// <summary>
-    /// Records the remote a checkout reviews against, so repositories imported from older settings gain the identity
-    /// that pull request and issue items are keyed by.
-    /// </summary>
-    private async Task RecordRepositoryIdentityAsync(ReviewWorkspace review)
+    private async Task RecordRepositoryNameAsync(ReviewWorkspace review, CancellationToken token)
     {
-        if (_activeWorkspace is not { Repository: { Slug: null, LocalPath: { } local } repository }
-            || !WorkspaceStore.PathComparer.Equals(local, RepositoryRecord.NormalizePath(review.Directory))
-            || review.Repository.Split('/') is not [var host, var owner, var name]
-            || _catalog.FindRepositoryBySlug(review.Repository) is not null)
-        {
+        if (review.RepositoryName?.Split('/') is not [_, var owner, var name]
+            || _catalog.FindRepository(review.Repository) is not { } known || known.Slug == review.RepositoryName)
             return;
-        }
 
         await RunSettingsChangeAsync(async () =>
         {
-            var (catalog, _) = _catalog.AddRepository(repository with { Host = host, Owner = owner, Name = name });
+            if (_catalog.FindRepository(review.Repository) is not { } repository || repository.Slug == review.RepositoryName)
+                return;
+            var catalog = _catalog.ReplaceRepository(repository with { Owner = owner, Name = name });
             await Task.Run(() => _store.Save(catalog));
 
             // The user may have switched workspaces during the save, so keep whatever is selected now.
@@ -394,7 +382,7 @@ public sealed partial class ReviewWindow
             var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
             SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
             _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
-        }, quiet: true);
+        }, quiet: true, wait: true, cancellationToken: token);
     }
 
     /// <param name="wait">

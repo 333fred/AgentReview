@@ -61,7 +61,7 @@ public sealed partial class ReviewWindow
 
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
-            : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
+            : ReviewFor(repository)?.Directory ?? Path.GetTempPath();
         await LoadAsync(loading, async token =>
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
@@ -104,7 +104,7 @@ public sealed partial class ReviewWindow
                     "CLOSED" => "Closed",
                     _ => null,
                 };
-                var summary = IssueText(JoinDetails(state, repository, $"{comments.Length} {(comments.Length == 1 ? "comment" : "comments")}",
+                var summary = IssueText(JoinDetails(state, RepositoryName(repository), $"{comments.Length} {(comments.Length == 1 ? "comment" : "comments")}",
                     details.ClosedAt is { } closed ? $"Closed {closed.ToLocalTime():g}" : null));
                 summary.Bind(SelectableTextBlock.ForegroundProperty, new DynamicResourceExtension("Base04"));
                 IssueContent.Children.Add(summary);
@@ -141,7 +141,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {RepositoryName(repository) ?? repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
                     Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
@@ -264,18 +264,55 @@ public sealed partial class ReviewWindow
 
     private async void OpenIssueOnGitHub(object? sender, RoutedEventArgs args)
     {
-        if (_shownIssue is { Repository: { } repository } issue
-            && !await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{issue.Number}")))
-            Status.Text = "Couldn't open the issue in your browser.";
+        if (_shownIssue is not { Repository: { } repository } issue)
+            return;
+        try
+        {
+            var current = await _reviews.ReadRepositoryAsync(repository, _goToLifetime.Token);
+            if (!await Launcher.LaunchUriAsync(new Uri($"https://{current.Slug}/issues/{issue.Number}")))
+                Status.Text = "Couldn't open the issue in your browser.";
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException)
+        {
+            Status.Text = $"Couldn't open the issue: {OneLine(error.Message)}";
+        }
+        catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
+        {
+        }
     }
 
     private static SelectableTextBlock IssueText(string text, double size = 13) =>
         new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
 
     private Func<Task>? IssueLink(string href, string repository) =>
-        TryIssueReference(href, repository, out var target, out var number)
-            ? () => OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target })
+        RepositoryName(repository) is { } name && TryIssueReference(href, name, out var target, out var number)
+            ? href.StartsWith("issues/", StringComparison.Ordinal) || href.StartsWith("./issues/", StringComparison.Ordinal)
+                ? () => OpenIssueAsync(new(number, "", "", []) { Repository = repository })
+                : () => OpenIssueReferenceAsync(new(target, number, WorkspaceItemKind.Issue))
             : null;
+
+    private async Task OpenIssueReferenceAsync(ItemReference reference)
+    {
+        var navigation = ++_navigation;
+        var workspace = _activeWorkspace?.Id;
+        try
+        {
+            var issue = await _reviews.ResolveReferenceAsync(reference, _goToLifetime.Token);
+            if (navigation != _navigation || _activeWorkspace?.Id != workspace)
+                return;
+            if (issue.Kind != WorkspaceItemKind.Issue)
+                throw new CommandException($"{reference.Display} isn't an issue.");
+            await OpenIssueAsync(new(issue.Number, issue.Title, "", []) { Repository = issue.Repository.Id });
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException)
+        {
+            if (navigation == _navigation && _activeWorkspace?.Id == workspace)
+                Status.Text = $"Couldn't open {reference.Display}: {OneLine(error.Message)}";
+        }
+        catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
+        {
+        }
+    }
 
     internal static bool TryIssueReference(string? href, string context, out string repository, out int number)
     {
@@ -287,7 +324,7 @@ public sealed partial class ReviewWindow
             || !string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase)
             || uri.AbsolutePath.Trim('/').Split('/') is not [var owner, var name, "issues", var item]
             || !int.TryParse(item, NumberStyles.None, CultureInfo.InvariantCulture, out number) || number <= 0
-            || !new RepositoryRecord(Guid.Empty, uri.Host, owner, name).HasValidIdentity)
+            || !RepositoryRecord.IsComponent(owner) || !RepositoryRecord.IsComponent(name))
             return false;
 
         repository = $"{uri.Host}/{owner}/{name}";

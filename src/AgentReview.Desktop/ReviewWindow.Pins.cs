@@ -12,8 +12,8 @@ namespace AgentReview.Desktop;
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
-    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), List<int>> _pinnedLoading = [];
+    private readonly Dictionary<(string Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
+    private readonly Dictionary<(string Repository, WorkspaceItemKind Kind, int Number), List<int>> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
     private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
     private string? _sessionFailure;
@@ -22,7 +22,7 @@ public sealed partial class ReviewWindow
     private WorkspaceRecord? ShownWorkspaceRecord =>
         _activeWorkspace is { } shown ? _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id) : null;
 
-    private int[] PinnedNumbers(WorkspaceItemKind kind, Guid repository) =>
+    private int[] PinnedNumbers(WorkspaceItemKind kind, string repository) =>
         ShownWorkspaceRecord is { } workspace
             ? [.. workspace.Items.Where(item => item.Kind == kind && item.RepositoryId == repository)
                 .Select(item => item.Number!.Value)]
@@ -32,7 +32,7 @@ public sealed partial class ReviewWindow
         ? [.. workspace.Items.Where(item => item.Kind == WorkspaceItemKind.Session).Select(item => item.SessionId!)]
         : [];
 
-    private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
+    private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, string? repository) =>
         WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
             request => WithPushNotice(request with { IsPinned = true }),
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
@@ -41,7 +41,7 @@ public sealed partial class ReviewWindow
                 { IsPinned = true, Repository = workspace.Repository },
             (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token)));
 
-    private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, Guid? repository) =>
+    private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, string? repository) =>
         ComposePinned(workspace, repository, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
             issue => issue with { IsPinned = true },
             number => new Issue(number, $"Loading issue #{number}...", "…", [])
@@ -51,7 +51,7 @@ public sealed partial class ReviewWindow
             (review, number, token) => _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token));
 
     /// <summary>Resolves a repository's pinned items without showing unrelated listings.</summary>
-    private List<T> ComposePinned<T>(ReviewWorkspace workspace, Guid? repositoryId, IReadOnlyList<T> listed,
+    private List<T> ComposePinned<T>(ReviewWorkspace workspace, string? repositoryId, IReadOnlyList<T> listed,
         WorkspaceItemKind kind, Func<T, int> number, Func<T, T> pin, Func<int, T> loading, Func<int, T> failed,
         Func<ReviewWorkspace, int, CancellationToken, Task<T>> load) where T : class
     {
@@ -108,7 +108,7 @@ public sealed partial class ReviewWindow
     /// <summary>
     /// Fetches pinned items that aren't listed, keeping their last known details until newer ones arrive.
     /// </summary>
-    private async Task LoadPinnedAsync<T>(ReviewWorkspace workspace, Guid repository, WorkspaceItemKind kind,
+    private async Task LoadPinnedAsync<T>(ReviewWorkspace workspace, string repository, WorkspaceItemKind kind,
         List<int> numbers, Func<int, T> failed, Func<ReviewWorkspace, int, CancellationToken, Task<T>> load)
         where T : class
     {
@@ -172,7 +172,7 @@ public sealed partial class ReviewWindow
         QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, items.OfType<PullRequest>(), items.OfType<Issue>()),
             "Couldn't update the metadata cache");
 
-    private void ShowPinned(Guid repository)
+    private void ShowPinned(string repository)
     {
         if (_activeWorkspace?.Repository?.Id == repository || OtherRepositories().Any(record => record.Id == repository))
         {
@@ -195,7 +195,7 @@ public sealed partial class ReviewWindow
 
         var pins = _catalog.Workspaces.SelectMany(workspace => workspace.Items)
             .Where(item => item.RepositoryId is not null && item.Number is not null)
-            .Select(item => (item.RepositoryId!.Value, item.Kind, item.Number!.Value)).ToHashSet();
+            .Select(item => (item.RepositoryId!, item.Kind, item.Number!.Value)).ToHashSet();
         foreach (var key in _pinnedDetails.Keys.Concat(_pinnedLoading.Keys).Where(key => !pins.Contains(key)).ToArray())
         {
             _pinnedDetails.Remove(key);
@@ -206,7 +206,7 @@ public sealed partial class ReviewWindow
     private void DisplayItemTabs()
     {
         var selected = (ItemTabs.SelectedItem is { } current ? DescribeItem(current) : null)?.Item;
-        var remoteItems = new Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object>();
+        var remoteItems = new Dictionary<(string Repository, WorkspaceItemKind Kind, int Number), object>();
         if (_activeWorkspace?.Repository is { } primary && (_workspace ?? ItemSource(primary)) is { } review)
             AddRemoteItems(primary.Id, review);
         foreach (var repository in OtherRepositories())
@@ -234,7 +234,7 @@ public sealed partial class ReviewWindow
         _goTo?.Invalidate(GoToSources.Issues);
         _goTo?.Invalidate(GoToSources.Tabs);
 
-        void AddRemoteItems(Guid repository, ReviewWorkspace source)
+        void AddRemoteItems(string repository, ReviewWorkspace source)
         {
             foreach (var request in ComposeRequests(source, repository))
                 remoteItems[(repository, WorkspaceItemKind.PullRequest, request.Number)] = request;
@@ -327,12 +327,8 @@ public sealed partial class ReviewWindow
     /// <param name="NewRepository">
     /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
     /// </param>
-    /// <param name="CurrentName">
-    /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
-    /// so linked items GitHub lists under that name join the same record.
-    /// </param>
-    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null, string? CurrentName = null);
+    internal sealed record ItemTarget(WorkspaceItem Item, string? Repository, string Label, string WorkspaceName,
+        RepositoryRecord? NewRepository = null);
 
     internal ItemTarget? DescribeItem(object item)
     {

@@ -34,6 +34,7 @@ public sealed partial class ReviewWindow
         var notices = OtherRepositories().Prepend(_activeWorkspace?.Repository).OfType<RepositoryRecord>()
             .Select(repository => RepositoryCheckoutNotice(repository) is { } notice
                 ? $"{RepositoryTitle(repository)}: {notice}" : null)
+            .Concat(_otherReviews.Values.Select(review => review.CheckoutNotice).Append(_workspace?.CheckoutNotice))
             .OfType<string>().ToArray();
         return notices.Length == 0 ? null : string.Join(" · ", notices);
     }
@@ -184,7 +185,7 @@ public sealed partial class ReviewWindow
     private string? CheckoutDirectory(object row, ItemCheckout? checkout) => checkout is not null ? checkout.Directory
         : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
             ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
-                : _catalog.FindRepositoryBySlug(slug)?.LocalPath
+                : _catalog.FindRepository(slug)?.LocalPath
             : null;
 
     /// <summary>

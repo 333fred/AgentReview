@@ -21,7 +21,7 @@ public sealed partial class ReviewWindow
             await Task.Run(() =>
             {
                 using var cache = new MetadataCacheStore(_metadataCache.FilePath);
-                using var catalog = new WorkspaceCatalogStore(_store.FilePath, _store.LegacyFilePath);
+                using var catalog = new WorkspaceCatalogStore(_store.FilePath);
                 cache.Prune(catalog.Load);
             });
         }
@@ -31,16 +31,11 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async Task<CachedReview?> ReadCacheAsync(string? checkout, string? repository)
+    private async Task<CachedReview?> ReadCacheAsync(string repository)
     {
-        if (checkout is null && repository is null)
-        {
-            return null;
-        }
-
         try
         {
-            return await Task.Run(() => _metadataCache.Load(checkout, repository)) is { } cached
+            return await Task.Run(() => _metadataCache.Load(repository)) is { } cached
                 ? cached with { Workspace = cached.Workspace with { PullRequests = cached.Workspace.PullRequests
                     .Select(Cached).ToArray() } }
                 : null;
@@ -69,13 +64,13 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void ForgetListing(string? checkout, string? repository) =>
-        QueueBackgroundWrite(() => _metadataCache.Forget(checkout, repository), "Couldn't update the metadata cache");
+    private void ForgetListing(string repository) =>
+        QueueBackgroundWrite(() => _metadataCache.Forget(repository), "Couldn't update the metadata cache");
 
-    private void CacheListing(string? checkout, ReviewWorkspace workspace)
+    private void CacheListing(ReviewWorkspace workspace)
     {
         var fetched = DateTimeOffset.UtcNow;
-        QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache");
+        QueueBackgroundWrite(() => _metadataCache.Save(workspace, fetched), "Couldn't update the metadata cache");
     }
 
     private static string Age(DateTimeOffset fetched, DateTimeOffset now)
@@ -96,8 +91,7 @@ public sealed partial class ReviewWindow
         ResetReview();
         var generation = _primaryGeneration;
         var directory = target.Directory;
-        var slug = target.Repository?.Slug;
-        if (directory is null && slug is null)
+        if (target.Repository is not { Host: not null } repository)
         {
             LoadOtherRepositories();
             DisplayItemTabs();
@@ -105,9 +99,9 @@ public sealed partial class ReviewWindow
         }
 
         Task<ReviewWorkspace> Open(CancellationToken token) =>
-            directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
+            _reviews.OpenAsync(repository, directory, token);
 
-        var cached = await ReadCacheAsync(directory, slug);
+        var cached = await ReadCacheAsync(repository.Id);
         if (generation != _primaryGeneration)
         {
             return;
@@ -120,13 +114,13 @@ public sealed partial class ReviewWindow
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 
-        await RefreshPrimaryAsync(directory, Open, age);
+        await RefreshPrimaryAsync(Open, age);
     }
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
-    private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
+    private async Task RefreshPrimaryAsync(Func<CancellationToken, Task<ReviewWorkspace>> open,
         string? age)
     {
         _primaryRefresh?.Cancel();
@@ -143,9 +137,12 @@ public sealed partial class ReviewWindow
             var fresh = await Task.Run(() => open(load.Token), load.Token);
             if (_primaryRefresh == load)
             {
+                await RecordRepositoryNameAsync(fresh, load.Token);
+                if (_primaryRefresh != load)
+                    return;
                 fresh = Observe(fresh);
                 DisplayReview(fresh);
-                CacheListing(directory, fresh);
+                CacheListing(fresh);
             }
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)

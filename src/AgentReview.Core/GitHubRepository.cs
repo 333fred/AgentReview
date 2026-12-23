@@ -2,6 +2,9 @@ namespace AgentReview.Core;
 
 internal static class GitHubRepository
 {
+    internal static bool IsHost(string host) =>
+        System.Text.Ascii.IsValid(host) && Uri.CheckHostName(host) == UriHostNameType.Dns;
+
     public static string ParseRemote(string remote, string url)
     {
         string host;
@@ -70,6 +73,6 @@ internal static class GitHubRepository
         return true;
     }
 
-    private static CommandException Unsupported(string remote) =>
+    private static NoReviewRemoteException Unsupported(string remote) =>
         new($"The '{remote}' remote doesn't identify a GitHub repository. Use a URL with a GitHub host, owner, and repository.");
 }

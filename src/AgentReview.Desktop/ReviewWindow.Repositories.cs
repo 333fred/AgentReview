@@ -7,7 +7,7 @@ namespace AgentReview.Desktop;
 
 public sealed partial class ReviewWindow
 {
-    private Guid? _confirmingRemoval;
+    private string? _confirmingRemoval;
 
     private void SetRepositoryList(WorkspaceCatalog catalog)
     {
@@ -27,9 +27,9 @@ public sealed partial class ReviewWindow
         {
             repository = await _reviews.IdentifyRepositoryAsync(root, CancellationToken.None);
         }
-        catch (Exception error) when (error is CommandException or FormatException)
+        catch (NoReviewRemoteException)
         {
-            repository = new RepositoryRecord(Guid.NewGuid(), LocalPath: root);
+            repository = RepositoryRecord.Local(root);
         }
 
         return repository with { LocalPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repository.LocalPath!)) };
@@ -60,14 +60,14 @@ public sealed partial class ReviewWindow
     internal async Task AddRepositoryAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
-        if (_catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing)
+        var (catalog, added) = _catalog.AddRepository(repository);
+        if (_catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing && added == existing)
         {
             SelectRepository(existing.Id);
             SettingsStatus.Text = $"{RepositoryTitle(existing)} is already in the app.";
             return;
         }
 
-        var (catalog, added) = _catalog.AddRepository(repository);
         await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         SelectRepository(added.Id);
         SettingsStatus.Text = added.Id == repository.Id ? $"Added {RepositoryTitle(added)}."
@@ -93,7 +93,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    internal async Task LocateRepositoryAsync(Guid id, string path)
+    internal async Task LocateRepositoryAsync(string id, string path)
     {
         var current = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
         var found = await IdentifyCheckoutAsync(path);
@@ -102,25 +102,25 @@ public sealed partial class ReviewWindow
             throw new InvalidOperationException($"{found.LocalPath} is already the checkout for {RepositoryTitle(owner)}.");
         }
 
-        if (current.Slug is { } slug && !string.Equals(found.Slug, slug, StringComparison.OrdinalIgnoreCase))
+        if (current.Slug is { } slug && found.Id != id)
         {
-            throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {slug}.");
+            throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {slug}. "
+                + $"Correct its remote to {slug} or choose another checkout.");
         }
 
-        // An identity another repository already has stays with it, so this one remains local-only.
-        var located = current.Slug is not null || found.Slug is null || _catalog.FindRepositoryBySlug(found.Slug) is not null
-            ? current with { LocalPath = found.LocalPath }
-            : current with { Host = found.Host, Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
+        if (current.Host is null && found.Host is not null)
+            throw new InvalidOperationException("This is a GitHub checkout. Register it as a GitHub repository instead.");
+        var located = current with { Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
         located = located with
         {
             OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
         };
         await SaveCatalogAsync(_catalog.ReplaceRepository(located), _activeWorkspace?.Id,
             (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        if (current.LocalPath is { } previous)
+        if (current.LocalPath is not null)
         {
-            _reviewCache.Remove(previous);
-            ForgetListing(previous, null);
+            ForgetReviewSnapshots(id);
+            ForgetListing(id);
         }
 
         SelectRepository(id);
@@ -146,12 +146,9 @@ public sealed partial class ReviewWindow
         {
             var catalog = _catalog.RemoveRepository(selected.Id);
             await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            if (selected.Repository.LocalPath is { } directory)
-            {
-                _reviewCache.Remove(directory);
-            }
+            ForgetReviewSnapshots(selected.Id);
 
-            ForgetListing(selected.Repository.LocalPath, selected.Repository.Slug);
+            ForgetListing(selected.Id);
 
             SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
         }))
@@ -205,17 +202,14 @@ public sealed partial class ReviewWindow
         }
     }
 
-    internal async Task ChangeCheckoutAsync(Guid id, string checkout, bool primary)
+    internal async Task ChangeCheckoutAsync(string id, string checkout, bool primary)
     {
         if (await RunSettingsChangeAsync(async () =>
         {
             var current = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
             var catalog = primary ? _catalog.SetPrimaryCheckout(id, checkout) : _catalog.RemoveCheckout(id, checkout);
             await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            if (current.LocalPath is { } previous)
-            {
-                _reviewCache.Remove(previous);
-            }
+            ForgetReviewSnapshots(id);
 
             SelectRepository(id);
             SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
@@ -226,7 +220,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void SelectRepository(Guid id) =>
+    private void SelectRepository(string id) =>
         RepositoryList.SelectedItem = RepositoryList.Items.OfType<RepositoryEntry>().FirstOrDefault(entry => entry.Id == id);
 
     private static string RepositoryTitle(RepositoryRecord repository) => new RepositoryEntry(repository, []).Title;

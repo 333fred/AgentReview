@@ -9,9 +9,13 @@ public enum WorkspaceItemKind
     Session = 3,
 }
 
-public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owner = null, string? Name = null,
+public sealed record RepositoryRecord(string Id, string? Owner = null, string? Name = null,
     string? LocalPath = null)
 {
+    public static RepositoryRecord Local(string path) => new($"local/{Guid.NewGuid():N}", LocalPath: path);
+
+    public string? Host => Id.StartsWith("local/", StringComparison.Ordinal) ? null : Id.Split('/')[0];
+
     /// <summary>
     /// Other checkouts of the repository, such as worktrees, after <see cref="LocalPath"/>, which reviews run in.
     /// Sessions are listed from every checkout.
@@ -35,18 +39,23 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
         return Checkouts.Any(checkout => WorkspaceStore.PathComparer.Equals(checkout, normalized));
     }
 
-    internal bool HasValidIdentity =>
-        Host is null && Owner is null && Name is null ||
-        Slug is not null && System.Text.Ascii.IsValid(Host) && Uri.CheckHostName(Host) == UriHostNameType.Dns &&
-        IsComponent(Owner!) && IsComponent(Name!);
+    internal bool HasValidIdentity => Id.Split('/') switch
+    {
+        ["local", var id] => Guid.TryParseExact(id, "N", out _) && Owner is null && Name is null,
+        [var host, var id] => GitHubRepository.IsHost(host) && host == host.ToLowerInvariant()
+            && long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out var number) && number > 0 && id[0] != '0'
+            && Owner is not null && Name is not null && IsComponent(Owner) && IsComponent(Name),
+        _ => false,
+    };
 
     internal static string NormalizePath(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    private static bool IsComponent(string value) => value.Length > 0 && value is not ("." or "..") &&
+    internal static bool IsComponent(string value) => value.Length > 0 && value is not ("." or "..") &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 }
 
-public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? RepositoryId = null,
+public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, string? RepositoryId = null,
     int? Number = null, string? SessionId = null)
 {
     public string? Checkout { get; init; }
@@ -57,16 +66,16 @@ public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? Reposi
     internal string? ResolveCheckout(RepositoryRecord repository) =>
         CheckoutMissingFrom(repository) ? repository.LocalPath : Checkout ?? repository.LocalPath;
 
-    public static WorkspaceItem ForRepository(Guid repository) =>
+    public static WorkspaceItem ForRepository(string repository) =>
         new(Guid.NewGuid(), WorkspaceItemKind.Repository, repository);
 
-    public static WorkspaceItem ForPullRequest(Guid repository, int number) =>
+    public static WorkspaceItem ForPullRequest(string repository, int number) =>
         new(Guid.NewGuid(), WorkspaceItemKind.PullRequest, repository, number);
 
-    public static WorkspaceItem ForIssue(Guid repository, int number) =>
+    public static WorkspaceItem ForIssue(string repository, int number) =>
         new(Guid.NewGuid(), WorkspaceItemKind.Issue, repository, number);
 
-    public static WorkspaceItem ForSession(string sessionId, Guid? repository = null) =>
+    public static WorkspaceItem ForSession(string sessionId, string? repository = null) =>
         new(Guid.NewGuid(), WorkspaceItemKind.Session, repository, SessionId: sessionId);
 }
 
@@ -83,22 +92,19 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog Copy() => new([.. Repositories],
         [.. Workspaces.Select(workspace => workspace with { Items = [.. workspace.Items] })]);
 
-    public RepositoryRecord? FindRepository(Guid id) => Repositories.FirstOrDefault(repository => repository.Id == id);
+    public RepositoryRecord? FindRepository(string id) => Repositories.FirstOrDefault(repository => repository.Id == id);
 
     /// <summary>The repository a workspace opens by default: its first repository item with a checkout, else its first.</summary>
     public RepositoryRecord? PrimaryRepository(WorkspaceRecord workspace)
     {
         var repositories = workspace.Items.Where(item => item.Kind == WorkspaceItemKind.Repository)
-            .Select(item => FindRepository(item.RepositoryId!.Value)).OfType<RepositoryRecord>().ToArray();
+            .Select(item => FindRepository(item.RepositoryId!)).OfType<RepositoryRecord>().ToArray();
         return repositories.FirstOrDefault(repository => repository.LocalPath is not null) ?? repositories.FirstOrDefault();
     }
 
     /// <summary>The repository with the path as any of its checkouts.</summary>
     public RepositoryRecord? FindRepositoryByPath(string path) =>
         Repositories.FirstOrDefault(repository => repository.HasCheckout(path));
-
-    public RepositoryRecord? FindRepositoryBySlug(string slug) => Repositories.FirstOrDefault(repository =>
-        string.Equals(repository.Slug, slug, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Adds a repository, or returns the existing record with the same checkout or remote identity. Another checkout of
@@ -119,20 +125,17 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         }
 
         var byPath = repository.LocalPath is { } path ? FindRepositoryByPath(path) : null;
-        var bySlug = repository.Slug is { } slug ? FindRepositoryBySlug(slug) : null;
-        if (byPath is not null && bySlug is not null && byPath.Id != bySlug.Id ||
-            byPath?.Slug is { } known && repository.Slug is { } incoming &&
-            !string.Equals(known, incoming, StringComparison.OrdinalIgnoreCase))
+        var byId = FindRepository(repository.Id);
+        if (byPath is not null && byPath.Id != repository.Id
+            && (byPath.Host is not null || repository.Host is not null))
         {
             throw new InvalidOperationException(
                 $"{repository.LocalPath ?? repository.Slug} conflicts with a repository already in the catalog.");
         }
 
-        if ((byPath ?? bySlug) is { } existing)
+        if ((byPath ?? byId) is { } existing)
         {
-            var merged = existing.Slug is null && repository.Slug is not null
-                ? existing with { Host = repository.Host, Owner = repository.Owner, Name = repository.Name }
-                : existing;
+            var merged = existing with { Owner = repository.Owner, Name = repository.Name };
             merged = repository.LocalPath is not { } added || merged.HasCheckout(added) ? merged
                 : merged.LocalPath is null ? merged with { LocalPath = added }
                 : merged with { OtherCheckouts = [.. merged.OtherCheckouts, added] };
@@ -146,7 +149,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     /// Forgets one of a repository's checkouts. Forgetting the checkout reviews run in moves them to the next one, or
     /// leaves the repository remote-only.
     /// </summary>
-    public WorkspaceCatalog RemoveCheckout(Guid id, string path)
+    public WorkspaceCatalog RemoveCheckout(string id, string path)
     {
         var repository = FindRepository(id) ?? throw new ArgumentException("The repository isn't in the catalog.", nameof(id));
         var remaining = repository.Checkouts.Where(checkout => !WorkspaceStore.PathComparer.Equals(checkout,
@@ -165,7 +168,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     }
 
     /// <summary>Makes one of a repository's checkouts the one reviews run in.</summary>
-    public WorkspaceCatalog SetPrimaryCheckout(Guid id, string path)
+    public WorkspaceCatalog SetPrimaryCheckout(string id, string path)
     {
         var repository = FindRepository(id) ?? throw new ArgumentException("The repository isn't in the catalog.", nameof(id));
         var primary = repository.Checkouts.FirstOrDefault(checkout => WorkspaceStore.PathComparer.Equals(checkout,
@@ -188,7 +191,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     /// Removes a repository and the repository, pull request, and issue items that point at it. Sessions stay, since
     /// the repository is only their context.
     /// </summary>
-    public WorkspaceCatalog RemoveRepository(Guid id) => new(
+    public WorkspaceCatalog RemoveRepository(string id) => new(
         [.. Repositories.Where(repository => repository.Id != id)],
         [.. Workspaces.Select(workspace => workspace with
         {
@@ -198,7 +201,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         })]);
 
     /// <summary>Workspaces with any item that points at the repository.</summary>
-    public IEnumerable<WorkspaceRecord> WorkspacesUsing(Guid repository) =>
+    public IEnumerable<WorkspaceRecord> WorkspacesUsing(string repository) =>
         Workspaces.Where(workspace => workspace.Items.Any(item => item.RepositoryId == repository));
 
     public WorkspaceCatalog UpdateWorkspace(Guid id, Func<WorkspaceRecord, WorkspaceRecord> update) =>
@@ -267,7 +270,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog RemoveWorkspace(Guid id) =>
         this with { Workspaces = [.. Workspaces.Where(workspace => workspace.Id != id)] };
 
-    public IEnumerable<WorkspaceRecord> WorkspacesContaining(WorkspaceItemKind kind, Guid? repository,
+    public IEnumerable<WorkspaceRecord> WorkspacesContaining(WorkspaceItemKind kind, string? repository,
         int? number = null, string? session = null) =>
         Workspaces.Where(workspace => workspace.Items.Any(item => SameTarget(item,
             new WorkspaceItem(Guid.Empty, kind, repository, number, session))));
@@ -286,10 +289,10 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
             throw Invalid("missing entries");
         }
 
-        var ids = new HashSet<Guid>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var repository in Repositories)
         {
-            if (repository.Id == Guid.Empty || !ids.Add(repository.Id))
+            if (string.IsNullOrEmpty(repository.Id) || !ids.Add(repository.Id))
             {
                 throw Invalid("duplicate repository id");
             }
@@ -304,9 +307,7 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         }
 
         var checkouts = Repositories.SelectMany(r => r.Checkouts).ToArray();
-        if (checkouts.Distinct(WorkspaceStore.PathComparer).Count() != checkouts.Length ||
-            Repositories.Where(r => r.Slug is not null).Select(r => r.Slug!).Distinct(StringComparer.OrdinalIgnoreCase)
-                .Count() != Repositories.Count(r => r.Slug is not null))
+        if (checkouts.Distinct(WorkspaceStore.PathComparer).Count() != checkouts.Length)
         {
             throw Invalid("duplicate repository");
         }

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 
 namespace AgentReview.Core;
 
@@ -57,12 +58,17 @@ internal static class CommandRunner
             }
         }
 
-        foreach (var argument in arguments)
+        var output = OutputChannels.Shared.Get(ChannelName(executable));
+        var git = ChannelName(executable) == "Git";
+        var fetch = git && arguments.Count > 0 && arguments[0] == "fetch";
+        var remoteUrl = git && arguments is ["remote", "get-url", ..];
+        var description = Describe(executable, arguments, redactFetchUrl: fetch);
+        for (var index = 0; index < arguments.Count; index++)
         {
-            startInfo.ArgumentList.Add(argument);
+            startInfo.ArgumentList.Add(fetch && index > 0 && arguments[index - 1] == "--"
+                ? UseVerifiedFetchUrl(startInfo, arguments[index]) : arguments[index]);
         }
 
-        var output = OutputChannels.Shared.Get(ChannelName(executable));
         var started = Stopwatch.GetTimestamp();
         using var process = new Process { StartInfo = startInfo };
         try
@@ -71,7 +77,7 @@ internal static class CommandRunner
         }
         catch (Win32Exception error)
         {
-            output.Write($"> {Describe(executable, arguments)} in {directory}{Environment.NewLine}Couldn't start: {error.Message}");
+            output.Write($"> {description} in {directory}{Environment.NewLine}Couldn't start: {error.Message}");
             throw new CommandException($"Couldn't start {executable} in {directory}: {error.Message}", error);
         }
 
@@ -96,12 +102,14 @@ internal static class CommandRunner
             }
 
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            output.Write($"> {Describe(executable, arguments)} canceled after {Elapsed(started)}");
+            output.Write($"> {description} canceled after {Elapsed(started)}");
             throw;
         }
 
         var errors = (await stderr.ConfigureAwait(false)).Trim();
-        output.Write($"> {Describe(executable, arguments)} [{Elapsed(started)}, exit {process.ExitCode}]"
+        if (fetch || remoteUrl)
+            errors = "";
+        output.Write($"> {description} [{Elapsed(started)}, exit {process.ExitCode}]"
             + (errors.Length == 0 ? "" : Environment.NewLine + errors));
         if (process.ExitCode != 0)
         {
@@ -123,10 +131,28 @@ internal static class CommandRunner
         var name => name,
     };
 
+    private static string UseVerifiedFetchUrl(ProcessStartInfo startInfo, string url)
+    {
+        var index = 0;
+        if (startInfo.Environment.TryGetValue("GIT_CONFIG_COUNT", out var rawCount)
+            && (!int.TryParse(rawCount, NumberStyles.None, CultureInfo.InvariantCulture, out index) || index == int.MaxValue))
+            throw new CommandException("Git cannot use the verified remote: GIT_CONFIG_COUNT is invalid.");
+
+        // Git applies just one URL rewrite. Rewrite a private alias to the checked URL so existing rules aren't applied again.
+        var alias = $"agent-review:{Guid.NewGuid():N}";
+        var suffix = index.ToString(CultureInfo.InvariantCulture);
+        startInfo.Environment[$"GIT_CONFIG_KEY_{suffix}"] = $"url.{url}.insteadOf";
+        startInfo.Environment[$"GIT_CONFIG_VALUE_{suffix}"] = alias;
+        startInfo.Environment["GIT_CONFIG_COUNT"] = (index + 1).ToString(CultureInfo.InvariantCulture);
+        return alias;
+    }
+
     /// <summary>A command line for the log, with long arguments, such as comment bodies, shortened.</summary>
-    private static string Describe(string executable, IReadOnlyList<string> arguments) =>
-        string.Join(' ', arguments.Select(argument =>
+    private static string Describe(string executable, IReadOnlyList<string> arguments, bool redactFetchUrl) =>
+        string.Join(' ', arguments.Select((argument, index) =>
         {
+            if (redactFetchUrl && index > 0 && arguments[index - 1] == "--")
+                return "<remote URL>";
             var shown = argument.Length > 120 ? argument[..117] + "..." : argument;
             shown = shown.ReplaceLineEndings("⏎");
             return shown.Length == 0 || shown.Any(char.IsWhiteSpace) ? $"\"{shown}\"" : shown;

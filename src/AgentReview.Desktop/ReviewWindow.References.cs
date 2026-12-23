@@ -37,23 +37,9 @@ public sealed partial class ReviewWindow
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
-        var parts = resolved.Repository.Split('/');
-        RepositoryRecord? known;
-        try
-        {
-            known = _catalog.FindRepositoryBySlug(resolved.Repository)
-                ?? await FindRenamedRepositoryAsync(resolved.Repository, cancellationToken);
-        }
-        catch (Exception failure) when (failure is CommandException or IOException)
-        {
-            if (failure is GitHubAuthException auth)
-                ShowAuthExpired(auth.Host);
-            return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
-        }
-
         // Closing the dialog cancels a slow lookup, which mustn't then add the item anyway.
         cancellationToken.ThrowIfCancellationRequested();
-        var repository = known ?? new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]);
+        var repository = resolved.Repository;
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
             : WorkspaceItem.ForIssue(repository.Id, resolved.Number);
@@ -63,15 +49,17 @@ public sealed partial class ReviewWindow
         if (workspace is null)
             return (false, "The workspace was removed.");
         if (Contains(workspace, item))
+        {
+            await RecordRepositoryNameAsync(new ReviewWorkspace(Path.GetTempPath(), "", repository.Id, [], [], false)
+                { RepositoryName = repository.Slug }, cancellationToken);
             return (false, $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
+        }
 
         var message = await SetWorkspaceItemAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
-            known is null ? repository : null, resolved.Repository), include: true, cancellationToken: cancellationToken,
+            repository), include: true, cancellationToken: cancellationToken,
             wait: true);
         var saved = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
-        var added = saved is not null
-            && (known is not null ? _catalog.FindRepository(known.Id) : _catalog.FindRepositoryBySlug(resolved.Repository)) is { } kept
-            && Contains(saved, item with { RepositoryId = kept.Id });
+        var added = saved is not null && Contains(saved, item);
         return (added, message ?? Status.Text ?? "");
     }
 
@@ -83,43 +71,6 @@ public sealed partial class ReviewWindow
         string.Equals(host, ItemReference.DefaultHost, StringComparison.OrdinalIgnoreCase)
         || string.Equals(host, Environment.GetEnvironmentVariable("GH_HOST"), StringComparison.OrdinalIgnoreCase)
         || _catalog.Repositories.Any(repository => string.Equals(repository.Host, host, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>
-    /// Cataloged repositories by the name GitHub knows them by now, for those found under a name from before a rename.
-    /// </summary>
-    private readonly Dictionary<string, Guid> _renamedRepositories = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>
-    /// The cataloged repository GitHub now knows by this name, which the catalog may still call by its name before a
-    /// rename. That name keeps working, since GitHub redirects it, and review state is kept under it, so the record
-    /// keeps it too. A repository an item was transferred from doesn't match.
-    /// </summary>
-    private async Task<RepositoryRecord?> FindRenamedRepositoryAsync(string repository, CancellationToken cancellationToken)
-    {
-        // A remembered match is checked again, since the repository may have been renamed once more and its former name
-        // taken by another; checking one repository is still cheaper than checking them all.
-        if (_renamedRepositories.TryGetValue(repository, out var id))
-        {
-            _renamedRepositories.Remove(repository);
-            if (_catalog.FindRepository(id) is { Slug: { } slug }
-                && await Task.Run(() => _reviews.FindRenamedFromAsync([slug], repository, cancellationToken), cancellationToken) is not null)
-            {
-                _renamedRepositories[repository] = id;
-                return _catalog.FindRepository(id);
-            }
-        }
-
-        // Only matches are remembered, since a repository can be renamed to this name at any time.
-        var host = repository[..repository.IndexOf('/')];
-        var candidates = _catalog.Repositories.Where(candidate => candidate.Slug is not null
-            && string.Equals(candidate.Host, host, StringComparison.OrdinalIgnoreCase)).ToArray();
-        var renamed = await Task.Run(() => _reviews.FindRenamedFromAsync(
-            [.. candidates.Select(candidate => candidate.Slug!)], repository, cancellationToken), cancellationToken);
-        if (Array.Find(candidates, candidate => candidate.Slug == renamed) is not { } match)
-            return null;
-        _renamedRepositories[repository] = match.Id;
-        return _catalog.FindRepository(match.Id);
-    }
 
     /// <summary>A reference typed into the palette, with why it can't be added when it can't.</summary>
     private sealed record GoToReference(string Text, ItemReference? Reference, string? Error);

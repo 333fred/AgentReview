@@ -10,7 +10,11 @@ Use **+** above Settings in the workspace rail to create a workspace. **Add item
 
 PRs marked **New pushes** have a different head than when you last viewed them. The mark clears when the review is shown, not while it refreshes behind Settings or another pane. Cached listings can show the mark before GitHub refreshes.
 
+GitHub repositories are tracked by ID. A rename updates the displayed name without moving pins or review state, and a different repository using the old name keeps separate state. The upgrade discards catalogs, caches, and review state saved by builds that tracked repositories by name.
+
 Use **Item checkout** in the item's actions (or `,C` on the item in the sidebar or its repository in Settings) to choose a registered checkout. Items can share a checkout. Without an assignment, repository and issue items use the primary checkout, and PR reviews can discover local Git worktrees. A newly added PR starts with its last reviewed checkout if it's registered. If an assigned checkout is forgotten, the item falls back to the primary and the status bar explains why.
+
+If a checkout's `upstream` (or `origin` if there is no `upstream`) points to a different repository, AgentReview shows which remote to fix. It does not fetch through that remote.
 
 Use **Check out** (`,c` on the item in the sidebar) to create and assign a worktree to an unassigned pull request or issue. An open review or issue switches to the new checkout in place.
 

@@ -6,7 +6,7 @@ namespace AgentReview.Desktop;
 /// <summary>A catalog repository as listed in settings, with the workspaces that use it.</summary>
 public sealed record RepositoryEntry(RepositoryRecord Repository, string[] Workspaces)
 {
-    public Guid Id => Repository.Id;
+    public string Id => Repository.Id;
 
     public string Title => Repository is { Owner: { } owner, Name: { } name } ? $"{owner}/{name}"
         : Path.GetFileName(Repository.LocalPath) is { Length: > 0 } folder ? folder

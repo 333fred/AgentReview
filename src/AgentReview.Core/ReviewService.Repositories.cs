@@ -1,0 +1,93 @@
+using System.Globalization;
+using System.Text.Json;
+
+namespace AgentReview.Core;
+
+internal sealed class NoReviewRemoteException(string message) : CommandException(message);
+internal sealed class CheckoutIdentityException(string message) : CommandException(message);
+
+public sealed partial class ReviewService
+{
+    internal Task<RepositoryRecord> ResolveRepositoryAsync(string slug, CancellationToken token)
+    {
+        var (host, name) = SplitRepository(slug);
+        return ReadRepositoryAsync(host, $"repos/{name}", token);
+    }
+
+    internal async Task<RepositoryRecord> ReadRepositoryAsync(string id, CancellationToken token)
+    {
+        var (host, number) = SplitRepository(id);
+        var repository = await ReadRepositoryAsync(host, $"repositories/{number}", token).ConfigureAwait(false);
+        return repository.Id == id ? repository : throw new JsonException($"GitHub returned a different repository for {id}.");
+    }
+
+    private async Task<RepositoryRecord> ReadRepositoryAsync(string host, string endpoint, CancellationToken token)
+    {
+        var json = await RunGitHubRawAsync(Path.GetTempPath(), host, ["api", "--hostname", host, endpoint], token)
+            .ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out var id)
+            && id.TryGetInt64(out var number) && root.TryGetProperty("full_name", out var name)
+            && name.ValueKind == JsonValueKind.String && name.GetString()!.Split('/') is [var owner, var repository])
+        {
+            var record = new RepositoryRecord($"{host.ToLowerInvariant()}/{number.ToString(CultureInfo.InvariantCulture)}",
+                owner, repository);
+            if (record.HasValidIdentity)
+                return record;
+        }
+
+        throw new JsonException("GitHub did not return a valid repository ID and name.");
+    }
+
+    private static (string Host, string Path) SplitRepository(string value)
+    {
+        var slash = value.IndexOf('/');
+        return (value[..slash], value[(slash + 1)..]);
+    }
+
+    private async Task<string> RepositoryNodeAsync(string id, CancellationToken token)
+    {
+        var (host, number) = SplitRepository(id);
+        var node = (await RunGitHubRawAsync(Path.GetTempPath(), host,
+            ["api", "--hostname", host, $"repositories/{number}", "--jq", ".node_id"], token)
+            .ConfigureAwait(false)).Trim();
+        return node is "" or "null" ? throw new JsonException($"GitHub did not return a node ID for {id}.") : node;
+    }
+
+    internal async Task FetchAsync(ReviewWorkspace workspace, IReadOnlyList<string> refspecs, CancellationToken token, bool quiet = true)
+    {
+        var (root, remote, url) = await VerifyCheckoutAsync(workspace, workspace.Directory, token).ConfigureAwait(false);
+        try
+        {
+            // Use the URL we checked, not a second lookup of the local remote's configuration.
+            await run(root, "git", ["fetch", .. (quiet ? new[] { "--quiet", "--no-tags" } : []), "--", url, .. refspecs],
+                token).ConfigureAwait(false);
+        }
+        catch (CommandException)
+        {
+            // Git can include a remote URL in diagnostics.
+            throw new CommandException($"Couldn't fetch from '{remote}' in {root}. Check the remote and Git authentication.");
+        }
+    }
+
+    private async Task<(string Root, string Remote, string Url)> VerifyCheckoutAsync(
+        ReviewWorkspace workspace, string directory, CancellationToken token)
+    {
+        var remote = "origin or upstream";
+        try
+        {
+            var (root, name, slug, url) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
+            remote = name;
+            var found = await ResolveRepositoryAsync(slug, token).ConfigureAwait(false);
+            if (found.Id == workspace.Repository)
+                return (root, name, url);
+            throw new CommandException($"The '{remote}' remote identifies {found.Slug}, not {workspace.RepositoryName ?? workspace.Repository}.");
+        }
+        catch (Exception failure) when (failure is CommandException or JsonException)
+        {
+            throw new CheckoutIdentityException($"Cannot use the checkout at {directory}: {failure.Message} "
+                + $"Set '{remote}' to the GitHub repository {workspace.RepositoryName ?? workspace.Repository}, or choose another checkout.");
+        }
+    }
+}

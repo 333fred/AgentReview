@@ -9,20 +9,23 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     /// <summary>The listing of a workspace repository, by its catalog id.</summary>
-    private ReviewWorkspace? ListingFor(Guid? repository) =>
+    private ReviewWorkspace? ListingFor(string? repository) =>
         repository is not { } id ? null
         : id == _activeWorkspace?.Repository?.Id ? _workspace
         : _otherReviews.GetValueOrDefault(id);
 
     private PullRequest? LinkedPullRequest(CopilotSession session) =>
-        ListingFor(SessionRepository(session))?.PullRequests.FirstOrDefault(request => request.IsWorkedOnBy(session));
+        SessionRepository(session) is { } repository
+            ? ListingFor(repository)?.PullRequests.FirstOrDefault(request => request.IsWorkedOnBy(session, repository))
+                ?? _otherReviews.Values.Prepend(_workspace).OfType<ReviewWorkspace>()
+                    .SelectMany(review => review.PullRequests).FirstOrDefault(request => request.IsWorkedOnBy(session, repository))
+            : null;
 
     private CopilotSession[] LinkedSessions(PullRequest request) =>
         LinkedSessions(request, _listedSessions.Where(session => session.Branch == request.HeadBranch));
 
     private CopilotSession[] LinkedSessions(PullRequest request, IEnumerable<CopilotSession> candidates) =>
-        [.. candidates.Where(session => request.IsWorkedOnBy(session) && ListingFor(SessionRepository(session)) is { } listing
-            && string.Equals(listing.Repository, request.Repository, StringComparison.OrdinalIgnoreCase))];
+        [.. candidates.Where(session => request.IsWorkedOnBy(session, SessionRepository(session)))];
 
     private IReadOnlyList<PullRequest> WithSessionCounts(IReadOnlyList<PullRequest> requests)
     {
@@ -38,7 +41,6 @@ public sealed partial class ReviewWindow
                 ? request with { SessionCount = sessions.Length } : request)];
     }
 
-    /// <summary>Shows links in both lists once sessions or a repository's pull requests have loaded.</summary>
     /// <summary>Menu entries that open the pull request or sessions linked to an item.</summary>
     private IEnumerable<Control> LinkMenuEntries(object? item)
     {

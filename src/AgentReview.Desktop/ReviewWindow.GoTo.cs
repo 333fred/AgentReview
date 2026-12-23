@@ -103,13 +103,13 @@ public sealed partial class ReviewWindow
             var label = selectedRepository.Name ?? Path.GetFileName(selected);
             var repositoryDirectory = OtherRepositoryDirectory(selectedRepository);
             if (!WorkspaceStore.PathComparer.Equals(selected, repositoryDirectory) && seen.Add(selected))
-                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.Slug));
+                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.Id));
         }
 
         foreach (var repository in (RepositoryRecord?[])[_activeWorkspace?.Repository, .. OtherRepositories()])
         {
             if (repository is not null && OtherRepositoryDirectory(repository) is { } root && seen.Add(root))
-                roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.Slug));
+                roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.Id));
         }
 
         return roots;
@@ -327,7 +327,7 @@ public sealed partial class ReviewWindow
             }, Geometry: "PullRequestIcon"));
     }
 
-    private static GoToItem IssueItem(Issue issue, GoToSources source) => new(source,
+    private GoToItem IssueItem(Issue issue, GoToSources source) => new(source,
         $"#{issue.Number} {issue.Title}", ShortRepository(issue.Repository), issue,
         new GoToIcon(issue.State == "CLOSED" ? "GitHubDone" : "GitHubOpen", Geometry: "IssueIcon"));
 
@@ -340,8 +340,8 @@ public sealed partial class ReviewWindow
         _ => null,
     };
 
-    private static string ShortRepository(string? repository) =>
-        repository is null ? "" : repository.Count(c => c == '/') >= 2 ? repository[(repository.IndexOf('/') + 1)..] : repository;
+    private string ShortRepository(string? repository) =>
+        RepositoryName(repository) is { } name ? ItemReference.ShortRepository(name) : repository ?? "";
 
     private string? GoToStatus(GoToSources source, GoToProvider provider)
     {

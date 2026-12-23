@@ -123,7 +123,7 @@ public sealed partial class ReviewService
             {
                 await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
             }
-            catch (CommandException) when (!token.IsCancellationRequested)
+            catch (CommandException error) when (error is not CheckoutIdentityException && !token.IsCancellationRequested)
             {
             }
 
@@ -178,8 +178,7 @@ public sealed partial class ReviewService
         if (!await HasCommitAsync(worktree, details.Base, token).ConfigureAwait(false) && details.BaseBranch is { Length: > 0 } branch)
         {
             // The base branch usually moved on since the last fetch; GitHub reports its current tip.
-            await run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
-                $"+refs/heads/{branch}:refs/agent-review/base/{branch}"], token).ConfigureAwait(false);
+            await FetchAsync(workspace, [$"+refs/heads/{branch}:refs/agent-review/base/{branch}"], token).ConfigureAwait(false);
         }
 
         var mergeBase = (await run(worktree, "git", ["merge-base", details.Base, details.Head], token).ConfigureAwait(false))
@@ -188,8 +187,7 @@ public sealed partial class ReviewService
     }
 
     private Task FetchPullRequestAsync(ReviewWorkspace workspace, int number, CancellationToken token) =>
-        run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
-            $"+refs/pull/{number.ToString(CultureInfo.InvariantCulture)}/head:{PullRequestReference(number)}"], token);
+        FetchAsync(workspace, [$"+refs/pull/{number.ToString(CultureInfo.InvariantCulture)}/head:{PullRequestReference(number)}"], token);
 
     internal static string PullRequestReference(int number) =>
         $"refs/agent-review/pull/{number.ToString(CultureInfo.InvariantCulture)}";

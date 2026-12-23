@@ -119,10 +119,10 @@ public sealed partial class ReviewService
     internal async Task<PendingReview?> LoadPendingReviewAsync(string directory, string repository, int number,
         CancellationToken cancellationToken)
     {
-        var parts = repository.Split('/');
+        var node = await RepositoryNodeAsync(repository, cancellationToken).ConfigureAwait(false);
         var json = await GraphQLAsync(directory, repository,
-            "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviews(states: PENDING, first: 20) { nodes { id viewerDidAuthor comments { totalCount } } } } } }",
-            [("-f", $"owner={parts[1]}"), ("-f", $"name={parts[2]}"), ("-F", $"number={number.ToString(CultureInfo.InvariantCulture)}")],
+            "query($id: ID!, $number: Int!) { repository: node(id: $id) { ... on Repository { pullRequest(number: $number) { reviews(states: PENDING, first: 20) { nodes { id viewerDidAuthor comments { totalCount } } } } } } }",
+            [("-f", $"id={node}"), ("-F", $"number={number.ToString(CultureInfo.InvariantCulture)}")],
             cancellationToken).ConfigureAwait(false);
         var reviews = JsonSerializer.Deserialize(json, GitHubActionJsonContext.Default.PendingResponse)
             ?.Data?.Repository?.PullRequest?.Reviews?.Nodes

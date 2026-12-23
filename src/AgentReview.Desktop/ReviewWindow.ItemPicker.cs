@@ -50,9 +50,8 @@ public sealed partial class ReviewWindow
         if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
             && catalog.FindRepository(prRepository) is { } knownRepository)
         {
-            var slug = knownRepository.Slug ?? (_activeWorkspace?.Repository?.Id == prRepository ? _workspace?.Repository : null);
             await _backgroundWrites;
-            var remembered = await Task.Run(() => RememberedCheckout(slug, prNumber));
+            var remembered = await Task.Run(() => RememberedCheckout(prRepository, prNumber));
             if (remembered is not null && Path.IsPathFullyQualified(remembered) && knownRepository.HasCheckout(remembered))
                 item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
         }
@@ -60,36 +59,30 @@ public sealed partial class ReviewWindow
         catalog = catalog.AddItem(workspaceId, item);
 
         if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id, Number: { } number }
-            || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
+            || catalog.FindRepository(id) is not { Host: { } host } source)
             return (catalog, null);
 
         try
         {
             var linked = _shownReview is { } review && review.Request.Number == number
-                && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
+                && review.Workspace?.Repository == id
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
-                    catalog.FindRepository(id) is { } source ? item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
-                    repository, number, cancellationToken), cancellationToken);
-            foreach (var reference in linked)
+                    item.ResolveCheckout(source) ?? Path.GetTempPath(), id, number, cancellationToken), cancellationToken);
+            foreach (var group in linked.Where(reference => reference.Number > 0)
+                .GroupBy(reference => reference.RepositoryId(host)))
             {
-                if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
+                if (group.Key is not { } linkedId)
                     continue;
 
-                Guid issueRepository;
-                if (string.Equals(slug, target.CurrentName, StringComparison.OrdinalIgnoreCase))
-                {
-                    issueRepository = id;
-                }
-                else
-                {
-                    var parts = slug.Split('/');
-                    (catalog, var record) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]));
-                    issueRepository = record.Id;
-                }
-                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository))
-                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, issue));
+                var resolved = linkedId == id ? source : await Task.Run(
+                    () => _reviews.ReadRepositoryAsync(linkedId, cancellationToken), cancellationToken);
+                (catalog, var record) = catalog.AddRepository(resolved);
+                var issueRepository = record.Id;
+                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository));
+                foreach (var reference in group)
+                    catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, reference.Number));
             }
             return (catalog, null);
         }
@@ -221,7 +214,7 @@ public sealed partial class ReviewWindow
         RepositoryRecord? SelectedRepository() => repository.SelectedIndex is var index && index >= 0 && index < repositories.Length
             ? repositories[index].Repository : null;
 
-        void SetRepositories(Guid? selected)
+        void SetRepositories(string? selected)
         {
             repositories = RepositoryEntry.From(_catalog);
             repository.ItemsSource = repositories.Select(RepositoryLabel).ToArray();
@@ -299,8 +292,6 @@ public sealed partial class ReviewWindow
                     candidates = [.. sessions.Select(session =>
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
-                        if (sessionRepository is null && session.Repository is { } name)
-                            sessionRepository = _catalog.FindRepositoryBySlug("github.com/" + name)?.Id;
                         return new PickerRow(session.Directory,
                             new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
                     })];
@@ -312,9 +303,10 @@ public sealed partial class ReviewWindow
                 }
                 else if (selected is not null)
                 {
-                    var listing = ListingFor(selected.Id) ?? await Task.Run(() => selected.LocalPath is { } local
-                        ? _reviews.OpenAsync(local, load.Token)
-                        : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
+                    if (selected.Host is null)
+                        throw new CommandException("This checkout does not have a GitHub remote.");
+                    var listing = ListingFor(selected.Id) ?? await Task.Run(() =>
+                        _reviews.OpenAsync(selected, selected.LocalPath, load.Token), load.Token);
                     load.Token.ThrowIfCancellationRequested();
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(
@@ -470,7 +462,7 @@ public sealed partial class ReviewWindow
             var id = Guid.NewGuid().ToString();
             StartCopilotChat(directory, id);
             _startingChats.Add(id, new CopilotSession(id, "New chat", directory, null, DateTimeOffset.UtcNow, true));
-            Guid? repositoryId = _catalog.FindRepositoryByPath(directory)?.Id;
+            string? repositoryId = _catalog.FindRepositoryByPath(directory)?.Id;
             var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat");
             await SetWorkspaceItemAsync(workspaceId, target, include: true);
             hint.Text = Contains(Current(), target.Item)

@@ -34,15 +34,15 @@ public sealed record ReviewThread(string Id, string Path, bool IsResolved, bool 
 public static class ReviewThreads
 {
     private const string Query = """
-        query($owner: String!, $name: String!, $number: Int!, $after: String) {
-          repository(owner: $owner, name: $name) {
-            pullRequest(number: $number) {
+        query($id: ID!, $number: Int!, $after: String) {
+          repository: node(id: $id) {
+            ... on Repository { pullRequest(number: $number) {
               reviewThreads(first: 100, after: $after) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   id path isResolved isOutdated subjectType diffSide startLine line originalLine viewerCanReply viewerCanResolve viewerCanUnresolve
                   comments(first: 100) { nodes { id databaseId author { login } body createdAt viewerDidAuthor state diffHunk pullRequestReview { id } } }
-                }
+                } }
               }
             }
           }
@@ -50,15 +50,14 @@ public static class ReviewThreads
         """;
 
     internal static async Task<IReadOnlyList<ReviewThread>> LoadAsync(
-        Func<IReadOnlyList<string>, Task<string>> runGitHub, string repository, int number)
+        Func<IReadOnlyList<string>, Task<string>> runGitHub, string host, string node, int number)
     {
-        var parts = repository.Split('/');
         var threads = new List<ReviewThread>();
         string? after = null;
         do
         {
-            List<string> arguments = ["api", "graphql", "--hostname", parts[0], "-F", $"owner={parts[1]}",
-                "-F", $"name={parts[2]}", "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}",
+            List<string> arguments = ["api", "graphql", "--hostname", host, "-f", $"id={node}",
+                "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}",
                 "-f", $"query={Query}"];
             if (after is not null)
             {

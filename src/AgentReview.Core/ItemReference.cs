@@ -110,7 +110,7 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
     private static ItemReference? Create(string host, string owner, string name, string number, WorkspaceItemKind? kind,
         out string error)
     {
-        if (!new RepositoryRecord(Guid.Empty, host, owner, name).HasValidIdentity)
+        if (!RepositoryRecord.IsComponent(owner) || !RepositoryRecord.IsComponent(name))
         {
             error = $"'{owner}/{name}' isn't a valid GitHub repository name.";
             return null;
@@ -133,5 +133,4 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
 }
 
 /// <summary>A referenced pull request or issue as GitHub knows it.</summary>
-/// <param name="Repository">The repository's current <c>host/owner/name</c>, which may differ from the reference's.</param>
-public sealed record ResolvedItem(string Repository, int Number, WorkspaceItemKind Kind, string Title);
+public sealed record ResolvedItem(RepositoryRecord Repository, int Number, WorkspaceItemKind Kind, string Title);

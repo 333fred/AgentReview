@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 [assembly: Parallelize(Scope = ExecutionScope.MethodLevel)]
@@ -7,23 +10,100 @@ namespace AgentReview.Core.Tests;
 [TestClass]
 public sealed class ReviewServiceTests
 {
+    private static readonly ConcurrentDictionary<string, long> s_ids = new(StringComparer.OrdinalIgnoreCase);
+    private static long s_nextId;
+
+    private static RepositoryRecord Repo(string slug)
+    {
+        var parts = slug.Split('/');
+        var id = s_ids.GetOrAdd(slug, _ => Interlocked.Increment(ref s_nextId));
+        return new($"{parts[0]}/{id.ToString(CultureInfo.InvariantCulture)}", parts[1], parts[2]);
+    }
+
+    private static ReviewService FixtureService(RunCommand run) => new(async (directory, tool, args, token) =>
+    {
+        if (tool == "gh" && args is ["api", "--hostname", var host, ..])
+        {
+            if (args is ["api", "--hostname", _, "graphql", "-f", _, "-f", var node, "--jq", var projection]
+                && node.StartsWith("id=node-", StringComparison.Ordinal))
+            {
+                var nodeNumber = long.Parse(node["id=node-".Length..], CultureInfo.InvariantCulture);
+                var slug = s_ids.Single(pair => pair.Value == nodeNumber).Key;
+                var pr = projection == ".data.node.pullRequests.nodes";
+                return await run(directory, tool, [pr ? "pr" : "issue", "list", "--repo", slug, "--state", "open",
+                    "--limit", "100", "--json", pr
+                        ? "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"
+                        : "number,title,author,labels"], token);
+            }
+            if (args is ["api", "--hostname", _, "graphql", "-f", var query, "-f", var itemNode, "-F", var itemNumber, "--jq", var itemProjection]
+                && itemNode.StartsWith("id=node-", StringComparison.Ordinal))
+            {
+                var nodeNumber = long.Parse(itemNode["id=node-".Length..], CultureInfo.InvariantCulture);
+                var slug = s_ids.Single(pair => pair.Value == nodeNumber).Key;
+                var pr = itemProjection.StartsWith(".data.node.pullRequest", StringComparison.Ordinal);
+                var fields = query.Contains("{ body }", StringComparison.Ordinal) ? "body"
+                    : query.Contains("{ headRefOid }", StringComparison.Ordinal) ? "headRefOid"
+                    : query.Contains("baseRefOid", StringComparison.Ordinal)
+                        ? "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"
+                    : query.Contains("closingIssuesReferences", StringComparison.Ordinal) ? "closingIssuesReferences"
+                    : query.Contains("stateReason", StringComparison.Ordinal)
+                        ? "id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"
+                    : pr ? "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"
+                    : "number,title,author,labels,state";
+                return await run(directory, tool, [pr ? "pr" : "issue", "view", itemNumber["number=".Length..],
+                    "--repo", slug, "--json", fields], token);
+            }
+            for (var index = 3; index < args.Count; index++)
+            {
+                var endpoint = args[index];
+                RepositoryRecord? repo = null;
+                if (endpoint.StartsWith("repos/", StringComparison.Ordinal) && endpoint.Count(c => c == '/') == 2)
+                    repo = Repo($"{host}/{endpoint["repos/".Length..]}");
+                else if (endpoint.StartsWith("repositories/", StringComparison.Ordinal))
+                {
+                    var parts = endpoint["repositories/".Length..].Split('/', 2);
+                    var number = long.Parse(parts[0], CultureInfo.InvariantCulture);
+                    repo = Repo(s_ids.Single(pair => pair.Value == number).Key);
+                    if (parts.Length == 2)
+                    {
+                        if (args is ["api", "--hostname", _, "-H", "Accept: application/vnd.github.diff", _]
+                            && parts[1].Split('/') is ["pulls", var diffNumber])
+                            return await run(directory, tool, ["pr", "diff", diffNumber, "--repo", repo.Slug!, "--color", "never"], token);
+                        var rewritten = args.ToArray();
+                        rewritten[index] = $"repos/{repo.Owner}/{repo.Name}/{parts[1]}";
+                        args = rewritten;
+                        break;
+                    }
+                    if (index + 1 < args.Count && args[index + 1] == "--jq")
+                        return $"node-{number}";
+                }
+
+                if (repo is not null)
+                    return $"{{\"id\":{repo.Id[(host.Length + 1)..]},\"full_name\":{JsonSerializer.Serialize($"{repo.Owner}/{repo.Name}")}}}";
+            }
+        }
+
+        return await run(directory, tool, args, token);
+    });
+
     [TestMethod]
     public void PullRequestsLinkSessionsOnTheirHeadBranch()
     {
         static CopilotSession Session(string? branch, string? repository) =>
             new("id", "Session", "/repo", branch, DateTimeOffset.UnixEpoch, false) { Repository = repository };
 
-        var local = new PullRequest(4, "Spans", "octocat", false) { Repository = "github.com/example/parser", HeadBranch = "spans" };
-        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", "Example/Parser")));
-        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", null)), "Sessions without a recorded repository match by branch.");
-        Assert.IsFalse(local.IsWorkedOnBy(Session("spans", "example/other")));
-        Assert.IsFalse(local.IsWorkedOnBy(Session("Spans", "example/parser")));
-        Assert.IsFalse((local with { HeadBranch = null }).IsWorkedOnBy(Session("spans", "example/parser")));
+        const string main = "github.com/1";
+        const string forkId = "github.com/2";
+        var local = new PullRequest(4, "Spans", "octocat", false) { Repository = main, HeadBranch = "spans" };
+        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", "old/name"), main));
+        Assert.IsFalse(local.IsWorkedOnBy(Session("spans", "example/parser"), forkId));
+        Assert.IsFalse(local.IsWorkedOnBy(Session("Spans", "example/parser"), main));
+        Assert.IsFalse((local with { HeadBranch = null }).IsWorkedOnBy(Session("spans", "example/parser"), main));
 
-        var fork = local with { HeadOwner = "hubot" };
-        Assert.IsTrue(fork.IsWorkedOnBy(Session("spans", "hubot/parser")));
-        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", "example/parser")), "A fork's branch isn't the upstream branch.");
-        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", null)));
+        var fork = local with { HeadOwner = "hubot", HeadRepository = forkId };
+        Assert.IsTrue(fork.IsWorkedOnBy(Session("spans", "hubot/parser"), forkId));
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", "example/parser"), main), "A fork's branch isn't the upstream branch.");
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", null), null));
 
         Assert.AreEqual("#4 · octocat · 2 sessions", (local with { SessionCount = 2 }).Summary);
     }
@@ -35,11 +115,12 @@ public sealed class ReviewServiceTests
     [DataRow("origin\n", "origin", "ssh://git@github.example.com/core/main.git", "github.example.com/core/main")]
     public async Task ListAndDiffUseTheSameRemote(string remotes, string remote, string url, string repository)
     {
-        var service = new ReviewService((directory, program, args, _) =>
+        var service = FixtureService((directory, program, args, _) =>
         {
             return (directory, program, args) switch
             {
                 ("checkout/subfolder", "git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout\n"),
+                ("checkout", "git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout\n"),
                 ("checkout", "git", ["remote"]) => Task.FromResult(remotes),
                 ("checkout", "git", ["remote", "get-url", var name]) when name == remote => Task.FromResult(url + "\n"),
                 ("checkout", "gh", ["pr", "list", "--repo", var name, ..]) when name == repository =>
@@ -55,9 +136,9 @@ public sealed class ReviewServiceTests
         var token = TestContext.CancellationToken;
         var workspace = await service.OpenAsync("checkout/subfolder", token);
         Assert.AreEqual(remote, workspace.Remote);
-        Assert.AreEqual(repository, workspace.Repository);
+        Assert.AreEqual(Repo(repository).Id, workspace.Repository);
         var request = workspace.PullRequests.Single();
-        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true) { Repository = repository },
+        Assert.AreEqual(new PullRequest(42, "Fix a regression", "dev", true) { Repository = Repo(repository).Id },
             request with { StateObservation = 0 });
         var issue = workspace.Issues.Single();
         Assert.AreEqual("#7 · [deleted] · bug, P1", issue.Summary);
@@ -77,7 +158,7 @@ public sealed class ReviewServiceTests
     public async Task RepositoryWithoutACheckoutIsReviewedEntirelyThroughGitHub()
     {
         var head = new string('b', 40);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", "--repo", "github.com/org/docs", ..]) =>
                 Task.FromResult("""[{"number":9,"title":"Typo","author":{"login":"dev"},"isDraft":false}]"""),
@@ -90,9 +171,9 @@ public sealed class ReviewServiceTests
         });
 
         var token = TestContext.CancellationToken;
-        var workspace = await service.OpenRemoteAsync("github.com/org/docs", token);
+        var workspace = await service.OpenRemoteAsync(Repo("github.com/org/docs").Id, token);
         Assert.IsFalse(workspace.HasCheckout);
-        Assert.AreEqual("github.com/org/docs", workspace.PullRequests.Single().Repository);
+        Assert.AreEqual(Repo("github.com/org/docs").Id, workspace.PullRequests.Single().Repository);
 
         var details = new PullRequestDetails(new string('a', 40), head, "main", "fix", "OPEN", "", null, null, null, null,
             null, null);
@@ -104,7 +185,7 @@ public sealed class ReviewServiceTests
     [TestMethod]
     public async Task InvalidUpstreamDoesNotSilentlyShowTheFork()
     {
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
             (program, args) switch
             {
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout"),
@@ -113,7 +194,7 @@ public sealed class ReviewServiceTests
                 _ => throw new AssertFailedException("An invalid upstream must not trigger a fallback."),
             });
 
-        var error = await Assert.ThrowsExactlyAsync<CommandException>(
+        var error = await Assert.ThrowsExactlyAsync<NoReviewRemoteException>(
             () => service.OpenAsync("checkout", TestContext.CancellationToken));
         StringAssert.Contains(error.Message, "'upstream'");
     }
@@ -122,7 +203,7 @@ public sealed class ReviewServiceTests
     public async Task RepositoryIdentityComesFromTheReviewRemote()
     {
         var root = Path.GetFullPath("checkout");
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
             (program, args) switch
             {
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(root + "\n"),
@@ -135,6 +216,32 @@ public sealed class ReviewServiceTests
 
         Assert.AreEqual(("github.com", "dotnet", "roslyn", root),
             (repository.Host, repository.Owner, repository.Name, repository.LocalPath));
+    }
+
+    [TestMethod]
+    public async Task WorktreeCreationDoesNotFetchThroughARemoteWhoseNameWasReused()
+    {
+        using var directory = new TemporaryDirectory();
+        var fetches = 0;
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory.Root),
+            ("git", ["remote"]) => Task.FromResult("origin"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://user:test-secret@github.com/org/old.git"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old"]) =>
+                Task.FromResult("""{"id":92,"full_name":"org/old"}"""),
+            ("git", ["fetch", ..]) => Task.FromResult((++fetches).ToString(CultureInfo.InvariantCulture)),
+            ("git", ["worktree", "add", ..]) => Task.FromResult(""),
+            _ => throw new AssertFailedException($"Unexpected command: {tool} {args[0]}"),
+        });
+        var workspace = new ReviewWorkspace(directory.Root, "origin", "github.com/91", [], [])
+            { RepositoryName = "github.com/org/renamed" };
+        var error = await Assert.ThrowsExactlyAsync<CheckoutIdentityException>(() =>
+            service.CreateWorktreeAsync(workspace, Path.Combine(directory.Root, "pr-1"), 1, true, TestContext.CancellationToken));
+
+        Assert.AreEqual(0, fetches);
+        StringAssert.Contains(error.Message, "Set 'origin' to the GitHub repository github.com/org/renamed");
+        Assert.DoesNotContain("test-secret", error.Message);
     }
 
     [TestMethod]
@@ -185,35 +292,38 @@ public sealed class ReviewServiceTests
     {
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
-            ("gh", ["api", "--hostname", "github.com", "repos/org/old/issues/12"]) => Task.FromResult("""
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old" or "repos/org/new"]) =>
+                Task.FromResult("""{"id":11,"full_name":"org/new"}"""),
+            ("gh", ["api", "--hostname", "github.example.com", "repos/core/main"]) =>
+                Task.FromResult("""{"id":11,"full_name":"core/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/source"]) =>
+                Task.FromResult("""{"id":12,"full_name":"org/source"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repositories/13"]) =>
+                Task.FromResult("""{"id":13,"full_name":"org/destination"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repositories/11/issues/12"]) => Task.FromResult("""
                 {"number":12,"title":"Fix parser","html_url":"https://github.com/org/new/pull/12","pull_request":{"url":"x"}}
                 """),
-            ("gh", ["api", "--hostname", "github.example.com", "repos/core/main/issues/7"]) => Task.FromResult("""
+            ("gh", ["api", "--hostname", "github.example.com", "repositories/11/issues/7"]) => Task.FromResult("""
                 {"number":7,"title":"Crash","html_url":"https://github.example.com/core/main/issues/7","pull_request":null}
                 """),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/new/issues/99"]) =>
+            ("gh", ["api", "--hostname", "github.com", "repositories/11/issues/99"]) =>
                 Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".full_name"]) => Task.FromResult("org/New\n"),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/gone", "--jq", ".full_name"]) =>
-                Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/source/issues/12"]) => Task.FromResult("""
-                {"number":34,"title":"Moved","html_url":"https://github.com/org/destination/issues/34"}
+            ("gh", ["api", "--hostname", "github.com", "repositories/12/issues/12"]) => Task.FromResult("""
+                {"number":12,"title":"Moved","node_id":"transferred-issue","html_url":"https://github.com/org/destination/issues/12"}
                 """),
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", "id=transferred-issue",
+                "--jq", ".data.node.repository.fullDatabaseId"]) => Task.FromResult("13"),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
         });
         var token = TestContext.CancellationToken;
 
-        Assert.AreEqual(new ResolvedItem("github.com/org/new", 12, WorkspaceItemKind.PullRequest, "Fix parser"),
+        Assert.AreEqual(new ResolvedItem(new("github.com/11", "org", "new"), 12, WorkspaceItemKind.PullRequest, "Fix parser"),
             await service.ResolveReferenceAsync(new("github.com/org/old", 12, null), token),
             "A renamed repository resolves to its current name.");
-        Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
+        Assert.AreEqual(new ResolvedItem(new("github.com/13", "org", "destination"), 12, WorkspaceItemKind.Issue, "Moved"),
             await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
             "A transferred issue resolves to where it is now.");
-        Assert.AreEqual("github.com/org/old",
-            await service.FindRenamedFromAsync(["github.com/org/gone", "github.com/org/old"], "github.com/org/new", token),
-            "A repository GitHub now knows by the name is the one renamed; a missing one isn't.");
-        Assert.IsNull(await service.FindRenamedFromAsync(["github.com/org/old"], "github.com/org/other", token));
-        Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
+        Assert.AreEqual(new ResolvedItem(new("github.example.com/11", "core", "main"), 7, WorkspaceItemKind.Issue, "Crash"),
             await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
             "GitHub's answer decides the kind, whatever the URL said.");
         var missing = await Assert.ThrowsExactlyAsync<CommandException>(
@@ -222,46 +332,11 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
-    public async Task RenameLookupsRunAFewAtATimeAndSayWhenTheyFail()
-    {
-        var active = 0;
-        var most = 0;
-        var gate = new Lock();
-        var service = new ReviewService(async (_, _, args, cancellationToken) =>
-        {
-            var repository = args[3];
-            if (repository == "repos/org/limited")
-                throw new CommandException("gh: API rate limit exceeded (HTTP 403)");
-            if (repository == "repos/sso/private")
-                throw new CommandException("gh: Resource protected by organization SAML enforcement. (HTTP 403)");
-            lock (gate)
-                most = Math.Max(most, ++active);
-            await Task.Delay(20, cancellationToken);
-            lock (gate)
-                active--;
-            return repository["repos/".Length..];
-        });
-        var token = TestContext.CancellationToken;
-        string[] repositories = [.. Enumerable.Range(0, 12).Select(i => $"github.com/org/r{i}")];
-
-        Assert.IsNull(await service.FindRenamedFromAsync(repositories, "github.com/org/new", token));
-        Assert.AreEqual(4, most, "Lookups wait for a free slot rather than all starting at once.");
-
-        var failure = await Assert.ThrowsExactlyAsync<CommandException>(() =>
-            service.FindRenamedFromAsync(["github.com/org/limited"], "github.com/org/new", token));
-        Assert.AreEqual("Couldn't check whether org/limited is a renamed repository: gh: API rate limit exceeded (HTTP 403)",
-            failure.Message, "A failed lookup isn't taken to mean the repository wasn't renamed.");
-        Assert.AreEqual("github.com/org/new",
-            await service.FindRenamedFromAsync(["github.com/sso/private", "github.com/org/new"], "github.com/org/new", token),
-            "A repository GitHub won't show can't be the one it resolved, so it doesn't stop the lookup.");
-    }
-
-    [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
         string Sha(char c) => new(c, 40);
         var commands = new List<string>();
-        var service = new ReviewService((directory, program, args, _) =>
+        var service = FixtureService((directory, program, args, _) =>
         {
             commands.Add(string.Join(' ', args));
             return (program, args) switch
@@ -280,7 +355,7 @@ public sealed class ReviewServiceTests
                 _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
             };
         });
-        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var workspace = new ReviewWorkspace("checkout", "origin", Repo("github.com/org/main").Id, [], []);
 
         var details = await service.LoadPullRequestDetailsAsync(workspace, 7, TestContext.CancellationToken);
         var iterations = PullRequestIterations.FromDetails(details);
@@ -304,7 +379,7 @@ public sealed class ReviewServiceTests
     public async Task ReviewThreadsFollowPagesAndKeepFileLevelAndOutdatedAnchors()
     {
         var calls = new List<IReadOnlyList<string>>();
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             calls.Add(args);
             var second = args.Contains("after=cursor1");
@@ -322,7 +397,7 @@ public sealed class ReviewServiceTests
                   """);
         });
 
-        var threads = await service.LoadReviewThreadsAsync(new("checkout", "origin", "github.com/org/main", [], []), 9,
+        var threads = await service.LoadReviewThreadsAsync(new("checkout", "origin", Repo("github.com/org/main").Id, [], []), 9,
             TestContext.CancellationToken);
 
         Assert.HasCount(2, calls);
@@ -339,7 +414,7 @@ public sealed class ReviewServiceTests
     {
         string? body = null;
         IReadOnlyList<string>? arguments = null;
-        var service = new ReviewService((_, _, args, _) =>
+        var service = FixtureService((_, _, args, _) =>
         {
             arguments = args;
             var file = args[args.ToList().FindIndex(arg => arg.StartsWith("body=@", StringComparison.Ordinal))]["body=@".Length..];
@@ -365,7 +440,7 @@ public sealed class ReviewServiceTests
     public async Task RepliesJoinThePendingReviewAndReactionsKeepViewerState()
     {
         var queries = new List<IReadOnlyList<string>>();
-        var service = new ReviewService((_, _, args, _) =>
+        var service = FixtureService((_, _, args, _) =>
         {
             queries.Add(args);
             var query = args.Single(arg => arg.StartsWith("query=", StringComparison.Ordinal));
@@ -380,17 +455,18 @@ public sealed class ReviewServiceTests
         });
         var token = TestContext.CancellationToken;
 
-        Assert.AreEqual(new PendingReview("PRR_mine", 2), await service.LoadPendingReviewAsync("checkout", "github.com/org/main", 5, token));
-        await service.ReplyAsync("checkout", "github.com/org/main", "PRRT_1", "PRR_mine", "Agreed.", token);
-        await service.ReplyAsync("checkout", "github.com/org/main", "PRRT_1", null, "Agreed.", token);
-        var reactions = await service.LoadReactionsAsync("checkout", "github.com/org/main", ["IC_1", "IC_1", "IC_2"], token);
+        var repository = Repo("github.com/org/main").Id;
+        Assert.AreEqual(new PendingReview("PRR_mine", 2), await service.LoadPendingReviewAsync("checkout", repository, 5, token));
+        await service.ReplyAsync("checkout", repository, "PRRT_1", "PRR_mine", "Agreed.", token);
+        await service.ReplyAsync("checkout", repository, "PRRT_1", null, "Agreed.", token);
+        var reactions = await service.LoadReactionsAsync("checkout", repository, ["IC_1", "IC_1", "IC_2"], token);
 
         CollectionAssert.Contains(queries[1].ToArray(), "review=PRR_mine");
         Assert.IsFalse(queries[2].Any(arg => arg.StartsWith("review=", StringComparison.Ordinal)));
         CollectionAssert.AreEqual(new[] { "ids[]=IC_1", "ids[]=IC_2" }, queries[3].Where(arg => arg.StartsWith("ids[]=", StringComparison.Ordinal)).ToArray());
         Assert.AreEqual(new ReactionState("HEART", 3, true), reactions["IC_1"].Single());
         await Assert.ThrowsExactlyAsync<ArgumentException>(() =>
-            service.SetReactionAsync("checkout", "github.com/org/main", "IC_1", "BOGUS", true, token));
+            service.SetReactionAsync("checkout", repository, "IC_1", "BOGUS", true, token));
     }
 
     [TestMethod]
@@ -406,8 +482,8 @@ public sealed class ReviewServiceTests
     [TestMethod]
     public async Task EmptyDiffHasNoRows()
     {
-        var service = new ReviewService((_, _, _, _) => Task.FromResult(""));
-        var rows = await service.LoadDiffAsync(new("checkout", "origin", "github.com/org/main", [], []),
+        var service = FixtureService((_, _, _, _) => Task.FromResult(""));
+        var rows = await service.LoadDiffAsync(new("checkout", "origin", Repo("github.com/org/main").Id, [], []),
             42, TestContext.CancellationToken);
         Assert.IsEmpty(rows);
     }
@@ -416,7 +492,7 @@ public sealed class ReviewServiceTests
     public async Task PatchesGitHubRefusesAsTooLargeComeFromComparingBaseAndHead()
     {
         var calls = new List<string>();
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             calls.Add(string.Join(' ', args));
             return args switch
@@ -432,7 +508,7 @@ public sealed class ReviewServiceTests
             };
         });
 
-        var rows = await service.LoadDiffAsync(new("checkout", "origin", "github.com/org/main", [], []), 42, TestContext.CancellationToken);
+        var rows = await service.LoadDiffAsync(new("checkout", "origin", Repo("github.com/org/main").Id, [], []), 42, TestContext.CancellationToken);
         CollectionAssert.AreEqual(new[] { DiffKind.Header, DiffKind.Header, DiffKind.Header, DiffKind.Header, DiffKind.Removed, DiffKind.Added },
             rows.Select(row => row.Kind).ToArray());
         Assert.HasCount(3, calls);
@@ -447,7 +523,7 @@ public sealed class ReviewServiceTests
         var labelled = new string('a', 40);
         var pushed = new string('c', 40);
         var head = labelled;
-        var service = new ReviewService((_, program, args, _) => args switch
+        var service = FixtureService((_, program, args, _) => args switch
         {
             ["pr", "view", "42", "--repo", "github.com/org/main", "--json", "headRefOid"] =>
                 Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
@@ -467,7 +543,7 @@ public sealed class ReviewServiceTests
             return Task.FromResult("@@ -0,0 +1 @@\n+pushed\n");
         }
 
-        var workspace = new ReviewWorkspace("remote", "", "github.com/org/main", [], [], HasCheckout: false);
+        var workspace = new ReviewWorkspace("remote", "", Repo("github.com/org/main").Id, [], [], HasCheckout: false);
         var details = await service.LoadPullRequestDetailsAsync(workspace, 42, TestContext.CancellationToken);
         if (labelledHeadAvailable)
         {
@@ -493,7 +569,7 @@ public sealed class ReviewServiceTests
         var target = new string('b', 40);
         var mergeBase = new string('c', 40);
         const string worktree = "linked\ncheckout";
-        var service = new ReviewService((directory, program, args, _) =>
+        var service = FixtureService((directory, program, args, _) =>
             (directory, program, args) switch
             {
                 ("checkout", "gh", ["pr", "view", "42", "--repo", "github.com/org/main", "--json", var fields])
@@ -517,7 +593,7 @@ public sealed class ReviewServiceTests
                 _ => throw new AssertFailedException($"Unexpected command in {directory}: {program} {string.Join(' ', args)}"),
             });
 
-        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var workspace = new ReviewWorkspace("checkout", "origin", Repo("github.com/org/main").Id, [], []);
         var details = await service.LoadPullRequestDetailsAsync(workspace, 42, TestContext.CancellationToken);
         var result = await service.LoadPullRequestDiffAsync(workspace, 42, details, TestContext.CancellationToken);
 
@@ -612,7 +688,7 @@ public sealed class ReviewServiceTests
     public async Task RepositoryFilesFallBackToTheGitHubTreeWithoutLocalObjects()
     {
         const string head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["ls-tree", "-r", "--name-only", "-z", head]) => throw new CommandException("fatal: not a tree object"),
             ("gh", ["api", "--hostname", "github.com", $"repos/org/main/git/trees/{head}?recursive=1"]) => Task.FromResult(
@@ -620,7 +696,7 @@ public sealed class ReviewServiceTests
             _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
         });
 
-        var (files, truncated) = await service.ListPullRequestFilesAsync(new("checkout", "origin", "github.com/org/main", [], []),
+        var (files, truncated) = await service.ListPullRequestFilesAsync(new("checkout", "origin", Repo("github.com/org/main").Id, [], []),
             new([], head, null, false, null), TestContext.CancellationToken);
         CollectionAssert.AreEqual(new[] { "src/a.cs" }, files.ToArray());
         Assert.IsTrue(truncated);
@@ -649,7 +725,7 @@ public sealed class ReviewServiceTests
             var baseCommit = await Commit("one\ntwo\n");
             var head = await Commit("one\nTWO\n");
             var service = new ReviewService();
-            var workspace = new ReviewWorkspace(root, "origin", "github.com/org/main", [], []);
+            var workspace = new ReviewWorkspace(root, "origin", Repo("github.com/org/main").Id, [], []);
             var details = new PullRequestDetails(baseCommit, head, "main", "f", "OPEN", "", null, null, null, null, null, null);
 
             var clean = await service.LoadPullRequestDiffAsync(workspace, 1, details, token);
@@ -711,6 +787,7 @@ public sealed class ReviewServiceTests
             var first = await Commit(origin, "a.txt", "one\ntwo\n");
             await Git(root, "clone", "-q", "-c", "core.autocrlf=false", "-b", "main", origin, local);
             await Git(local, "worktree", "add", "-q", "--detach", worktree, first);
+            await Git(local, "config", "--local", $"url.{Path.Combine(root, "wrong-repository")}.insteadOf", origin);
 
             // The pull request moved on and its base branch did too, neither of which this clone has fetched.
             var head = await Commit(origin, "a.txt", "one\ntwo\nthree\n");
@@ -718,10 +795,13 @@ public sealed class ReviewServiceTests
             await Git(origin, "checkout", "-q", "main");
             var baseTip = await Commit(origin, "b.txt", "base\n");
 
-            var service = new ReviewService((directory, program, args, cancellationToken) => program == "gh"
+            var service = FixtureService((directory, program, args, cancellationToken) => program == "gh"
                 ? Task.FromResult(args is ["pr", "view", .., "headRefOid"] ? $$"""{"headRefOid":"{{head}}"}""" : "@@ -0,0 +1 @@\n+remote\n")
+                : args is ["remote", "get-url", "origin"] ? Task.FromResult("https://github.com/org/main.git")
+                : args is ["fetch", "--quiet", "--no-tags", "--", "https://github.com/org/main.git", var refspec]
+                    ? CommandRunner.RunAsync(directory, program, ["fetch", "--quiet", "--no-tags", "--", origin, refspec], cancellationToken)
                 : CommandRunner.RunAsync(directory, program, args, cancellationToken));
-            var workspace = new ReviewWorkspace(local, "origin", "github.com/org/main", [], []);
+            var workspace = new ReviewWorkspace(local, "origin", Repo("github.com/org/main").Id, [], []);
             var details = new PullRequestDetails(baseTip, head, "main", "feature", "OPEN", "", null, null, null, null, null, null);
 
             var behind = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);

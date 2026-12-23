@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow
         var threads = document.Conversation?.Threads is { } loaded
             ? new OverviewThreads(loaded, thread => _ = OpenThreadInDiffAsync(document, thread))
             : null;
-        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads);
+        ReviewOverview.Display(document.Request, document.Details, RepositoryName(repository) ?? repository, surface, actions, threads);
     }
 
     /// <summary>Shows a thread open in its file's diff, as the overview's links to it ask.</summary>
@@ -91,12 +91,19 @@ public sealed partial class ReviewWindow
         var workspace = document.Workspace ?? _workspace;
         var repository = workspace?.Repository;
         Func<string, Func<Task>?> links = href => repository is null ? null : IssueLink(href, repository);
-        if (workspace is null || document.Conversation is null)
-            return new(message => Status.Text = message, _drafts) { ResolveLink = links };
-
-        return Comments(workspace.Directory, workspace.Repository, () => _shownReview == document
+        var surface = workspace is null || document.Conversation is null
+            ? new CommentSurface(message => Status.Text = message, _drafts) { ResolveLink = links }
+            : Comments(workspace.Directory, workspace.Repository, () => _shownReview == document
                 ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
-            links, null);
+                links, null);
+        if (repository is not null)
+        {
+            var host = repository[..repository.IndexOf('/')];
+            surface.ResolveLinkedIssue = reference => reference.RepositoryId(host) is { } id && reference.Number > 0
+                ? () => OpenIssueAsync(new(reference.Number, "", "", []) { Repository = id })
+                : null;
+        }
+        return surface;
     }
 
     private async Task SubmitReviewAsync(ReviewDocument document, ReviewEvent kind, string text)
@@ -451,8 +458,14 @@ public sealed partial class ReviewWindow
             return new Border { Classes = { "composer-card" }, Child = unknown };
         }
 
-        var reference = target.InDiff ? null : target.Reference(workspace.Repository, head);
-        string Body(string text) => reference is null ? text : $"{reference}\n\n{text}";
+        async Task<string> BodyAsync(string text, string repository, CancellationToken token)
+        {
+            if (target.InDiff || target.Line is null)
+                return text;
+            var current = await _reviews.ReadRepositoryAsync(repository, token);
+            var reference = target.Reference(current.Slug!, head);
+            return reference is null ? text : $"{reference}\n\n{text}";
+        }
         var key = DraftKey(document, comment);
         List<ComposerAction> actions = [];
         if (conversation.Pending is { } pending)
@@ -474,7 +487,8 @@ public sealed partial class ReviewWindow
             }, Accent: true, Tip: "Start a pending review with this comment; nothing is published until you submit (Ctrl+Enter)"));
             actions.Add(new("Comment now", text => WriteAsync(document, async (directory, repository, token) =>
             {
-                await _reviews.CommentNowAsync(directory, repository, document.Details.Id!, head, target.Anchor, Body(text), token);
+                var body = await BodyAsync(text, repository, token);
+                await _reviews.CommentNowAsync(directory, repository, document.Details.Id!, head, target.Anchor, body, token);
                 Finish();
             }), Tip: "Publish this comment immediately"));
         }
@@ -511,7 +525,8 @@ public sealed partial class ReviewWindow
 
         Task AddThreadAsync(string review, string text) => WriteAsync(document, async (directory, repository, token) =>
         {
-            await _reviews.AddReviewThreadAsync(directory, repository, review, target.Anchor, Body(text), token);
+            var body = await BodyAsync(text, repository, token);
+            await _reviews.AddReviewThreadAsync(directory, repository, review, target.Anchor, body, token);
             Finish();
         });
     }

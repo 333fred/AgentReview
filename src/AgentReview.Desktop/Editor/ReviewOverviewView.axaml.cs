@@ -54,7 +54,7 @@ public sealed partial class ReviewOverviewView : UserControl
         OpenOnGitHub.Tag = details.Url ?? (repository.Count(c => c == '/') == 2 ? $"https://{repository}/pull/{request.Number}" : null);
         OpenOnGitHub.IsVisible = OpenOnGitHub.Tag is not null;
 
-        ShowSidebar(details, repository, resolveLink);
+        ShowSidebar(details, repository, surface.ResolveLinkedIssue);
 
         TimelineItems.Children.Clear();
         TimelineItems.Children.Add(surface.Card(new CommentCardModel(
@@ -290,7 +290,7 @@ public sealed partial class ReviewOverviewView : UserControl
         };
     }
 
-    private void ShowSidebar(PullRequestDetails details, string repository, Func<string, Func<Task>?>? resolveLink)
+    private void ShowSidebar(PullRequestDetails details, string repository, Func<GitHubIssueReference, Func<Task>?>? resolveLinkedIssue)
     {
         ReviewerItems.Children.Clear();
         var latestReviews = (details.LatestReviews ?? [])
@@ -335,13 +335,13 @@ public sealed partial class ReviewOverviewView : UserControl
         DevelopmentItems.Children.Clear();
         foreach (var reference in details.LinkedIssues ?? [])
         {
-            if (reference.Url is { } href && resolveLink?.Invoke(href) is { } open
-                && ReviewWindow.TryIssueReference(href, repository, out var issueRepository, out var number))
+            if (resolveLinkedIssue?.Invoke(reference) is { } open
+                && ReviewWindow.TryIssueReference(reference.Url, repository, out var issueRepository, out _))
             {
                 var button = new Button
                 {
                     Classes = { "link" },
-                    Content = new TextBlock { Text = $"{issueRepository[(issueRepository.IndexOf('/') + 1)..]} #{number}", Foreground = Brush.Parse("#8FA1B3") },
+                    Content = new TextBlock { Text = $"{issueRepository[(issueRepository.IndexOf('/') + 1)..]} #{reference.Number}", Foreground = Brush.Parse("#8FA1B3") },
                     HorizontalAlignment = HorizontalAlignment.Left,
                 };
                 ToolTip.SetTip(button, "Open the issue this pull request closes");

@@ -11,8 +11,10 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>Whether the shown workspace pins this pull request rather than listing it as an open suggestion.</summary>
     public bool IsPinned { get; init; }
 
-    /// <summary>The <c>host/owner/name</c> repository the pull request belongs to.</summary>
+    /// <summary>The <c>host/repository-ID</c> repository the pull request belongs to.</summary>
     public string? Repository { get; init; }
+
+    public string? HeadRepository { get; init; }
 
     /// <summary>The branch the pull request merges from.</summary>
     public string? HeadBranch { get; init; }
@@ -45,12 +47,9 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// Whether a session ran on this pull request's head branch. A fork's branch only matches sessions whose
     /// repository is that fork, so a fork's <c>main</c> doesn't claim every session on the upstream's <c>main</c>.
     /// </summary>
-    public bool IsWorkedOnBy(CopilotSession session) =>
+    public bool IsWorkedOnBy(CopilotSession session, string? repositoryId) =>
         HeadBranch is { Length: > 0 } branch && string.Equals(session.Branch, branch, StringComparison.Ordinal)
-        && (HeadOwner is null
-            ? session.Repository is null || Repository is null
-                || Repository.EndsWith("/" + session.Repository, StringComparison.OrdinalIgnoreCase)
-            : session.Repository?.StartsWith(HeadOwner + "/", StringComparison.OrdinalIgnoreCase) == true);
+        && (HeadRepository ?? (HeadOwner is null ? Repository : null)) is { } head && head == repositoryId;
 
     internal static string StateSuffix(string? state) => state is null or "" or "OPEN" ? ""
         : $" · {char.ToUpperInvariant(state[0])}{state[1..].ToLowerInvariant()}";
@@ -62,7 +61,7 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
 
     internal long StateObservation { get; init; }
 
-    /// <summary>The <c>host/owner/name</c> repository the issue belongs to.</summary>
+    /// <summary>The <c>host/repository-ID</c> repository the issue belongs to.</summary>
     public string? Repository { get; init; }
 
     public string Summary => (Labels.Count == 0
@@ -74,7 +73,11 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
 /// <param name="HasCheckout">False for a repository reviewed only through GitHub.</param>
 public sealed record ReviewWorkspace(
     string Directory, string Remote, string Repository,
-    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true);
+    IReadOnlyList<PullRequest> PullRequests, IReadOnlyList<Issue> Issues, bool HasCheckout = true)
+{
+    public string? RepositoryName { get; init; }
+    public string? CheckoutNotice { get; init; }
+}
 
 /// <param name="Head">The pull request commit that review comments anchor to.</param>
 public sealed record PullRequestDiff(
@@ -139,40 +142,54 @@ public sealed partial class ReviewService(RunCommand run)
 
     public async Task<ReviewWorkspace> OpenAsync(string directory, CancellationToken cancellationToken)
     {
-        var (root, remote, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        var pullRequests = ListPullRequestsAsync(root, repository, cancellationToken);
-        var issues = ListIssuesAsync(root, repository, cancellationToken);
-        await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
-        return new(root, remote, repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false));
+        var repository = await IdentifyRepositoryAsync(directory, cancellationToken).ConfigureAwait(false);
+        return await OpenAsync(repository, directory, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Lists a repository that has no checkout. Reviews of it come entirely from GitHub.</summary>
-    public async Task<ReviewWorkspace> OpenRemoteAsync(string repository, CancellationToken cancellationToken)
+    public Task<ReviewWorkspace> OpenRemoteAsync(string repository, CancellationToken cancellationToken) =>
+        OpenAsync(new RepositoryRecord(repository), null, cancellationToken);
+
+    internal async Task<ReviewWorkspace> OpenAsync(RepositoryRecord repository, string? checkout, CancellationToken cancellationToken)
     {
-        var directory = Path.GetTempPath();
-        var pullRequests = ListPullRequestsAsync(directory, repository, cancellationToken);
-        var issues = ListIssuesAsync(directory, repository, cancellationToken);
+        var current = await ReadRepositoryAsync(repository.Id, cancellationToken).ConfigureAwait(false);
+        var workspace = new ReviewWorkspace(Path.GetTempPath(), "", current.Id, [], [], HasCheckout: false)
+            { RepositoryName = current.Slug };
+        workspace = await UseCheckoutIfValidAsync(workspace, checkout, cancellationToken).ConfigureAwait(false);
+        var pullRequests = ListPullRequestsAsync(workspace.Directory, current.Id, cancellationToken);
+        var issues = ListIssuesAsync(workspace.Directory, current.Id, cancellationToken);
         await Task.WhenAll(pullRequests, issues).ConfigureAwait(false);
-        return new(directory, "", repository, await pullRequests.ConfigureAwait(false), await issues.ConfigureAwait(false),
-            HasCheckout: false);
+        return workspace with { PullRequests = await pullRequests.ConfigureAwait(false), Issues = await issues.ConfigureAwait(false) };
     }
 
     public async Task<RepositoryRecord> IdentifyRepositoryAsync(string directory, CancellationToken cancellationToken)
     {
-        var (root, _, repository) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
-        var parts = repository.Split('/');
-        return new(Guid.NewGuid(), parts[0], parts[1], parts[2], Path.GetFullPath(root));
+        var (root, _, slug, _) = await ResolveRemoteAsync(directory, cancellationToken).ConfigureAwait(false);
+        return (await ResolveRepositoryAsync(slug, cancellationToken).ConfigureAwait(false)) with { LocalPath = Path.GetFullPath(root) };
     }
 
     internal async Task<ReviewWorkspace> UseCheckoutAsync(ReviewWorkspace workspace, string directory, CancellationToken token)
     {
-        var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
-        if (!string.Equals(repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
-            throw new CommandException($"{directory} reviews {repository}, not {workspace.Repository}.");
-        return workspace with { Directory = root, Remote = remote, HasCheckout = true };
+        var (root, remote, _) = await VerifyCheckoutAsync(workspace, directory, token).ConfigureAwait(false);
+        return workspace with { Directory = root, Remote = remote, HasCheckout = true, CheckoutNotice = null };
     }
 
-    private async Task<(string Root, string Remote, string Repository)> ResolveRemoteAsync(
+    internal async Task<ReviewWorkspace> UseCheckoutIfValidAsync(ReviewWorkspace workspace, string? directory, CancellationToken token)
+    {
+        workspace = workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false, CheckoutNotice = null };
+        if (directory is null)
+            return workspace;
+        try
+        {
+            return await UseCheckoutAsync(workspace, directory, token).ConfigureAwait(false);
+        }
+        catch (CheckoutIdentityException error)
+        {
+            return workspace with { CheckoutNotice = error.Message };
+        }
+    }
+
+    private async Task<(string Root, string Remote, string Repository, string Url)> ResolveRemoteAsync(
         string directory, CancellationToken cancellationToken)
     {
         var root = await FindCheckoutAsync(directory, cancellationToken).ConfigureAwait(false);
@@ -180,19 +197,19 @@ public sealed partial class ReviewService(RunCommand run)
         var names = remotes.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var remote = names.Contains("upstream", StringComparer.Ordinal) ? "upstream"
             : names.Contains("origin", StringComparer.Ordinal) ? "origin"
-            : throw new CommandException("This checkout has neither an 'upstream' nor an 'origin' remote.");
+            : throw new NoReviewRemoteException("This checkout has neither an 'upstream' nor an 'origin' remote.");
         var url = (await run(root, "git", ["remote", "get-url", remote], cancellationToken)
             .ConfigureAwait(false)).TrimEnd('\r', '\n');
-        return (root, remote, GitHubRepository.ParseRemote(remote, url));
+        return (root, remote, GitHubRepository.ParseRemote(remote, url), url);
     }
 
     public async Task<IReadOnlyList<PullRequest>> ListPullRequestsAsync(
         string directory, string repository, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        var json = await RunGitHubAsync(directory, repository,
-            ["pr", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,isDraft,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
-            cancellationToken).ConfigureAwait(false);
+        var json = await ListRepositoryItemsAsync(directory, repository, "pullRequests",
+            "number title author { login } isDraft headRefName isCrossRepository headRepositoryOwner { login } headRepository { fullDatabaseId } headRefOid",
+            ".data.node.pullRequests.nodes", cancellationToken).ConfigureAwait(false);
         var requests = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequestArray)
             ?? throw new JsonException("GitHub CLI returned no pull request list.");
         return requests.Select(pr => pr.ToPullRequest(repository, observation) with { StateObservation = observation }).ToArray();
@@ -202,9 +219,9 @@ public sealed partial class ReviewService(RunCommand run)
         string directory, string repository, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        var json = await RunGitHubAsync(directory, repository,
-            ["issue", "list", "--repo", repository, "--state", "open", "--limit", "100", "--json", "number,title,author,labels"],
-            cancellationToken).ConfigureAwait(false);
+        var json = await ListRepositoryItemsAsync(directory, repository, "issues",
+            "number title author { login } labels(first: 100) { nodes { name } }",
+            ".data.node.issues.nodes | map(.labels = (.labels.nodes // []))", cancellationToken).ConfigureAwait(false);
         var issues = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueArray)
             ?? throw new JsonException("GitHub CLI returned no issue list.");
         return issues.Select(issue => new Issue(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
@@ -212,15 +229,24 @@ public sealed partial class ReviewService(RunCommand run)
             { Repository = repository, StateObservation = observation }).ToArray();
     }
 
+    private async Task<string> ListRepositoryItemsAsync(string directory, string repository, string connection,
+        string fields, string projection, CancellationToken token)
+    {
+        var (host, _) = SplitRepository(repository);
+        var node = await RepositoryNodeAsync(repository, token).ConfigureAwait(false);
+        return await RunGitHubRawAsync(directory, host, ["api", "--hostname", host, "graphql", "-f",
+            $"query=query($id: ID!) {{ node(id: $id) {{ ... on Repository {{ {connection}(first: 100, states: OPEN, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {fields} }} }} }} }} }}",
+            "-f", $"id={node}", "--jq", projection], token).ConfigureAwait(false);
+    }
+
     /// <summary>Loads one pull request in any state, for pinned items that the open list doesn't include.</summary>
     public async Task<PullRequest> LoadPullRequestAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        var json = await RunGitHubAsync(directory, repository,
-            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,isDraft,state,headRefName,isCrossRepository,headRepositoryOwner,headRefOid"],
-            cancellationToken).ConfigureAwait(false);
+        var json = await ReadRepositoryItemAsync(directory, repository, true, number,
+            "number title author { login } isDraft state headRefName isCrossRepository headRepositoryOwner { login } headRepository { fullDatabaseId } headRefOid",
+            "", cancellationToken).ConfigureAwait(false);
         var pr = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubPullRequest)
             ?? throw new JsonException("GitHub CLI returned no pull request.");
         return pr.ToPullRequest(repository, observation) with { StateObservation = observation };
@@ -230,9 +256,7 @@ public sealed partial class ReviewService(RunCommand run)
     public async Task<string> LoadBodyAsync(
         string directory, string repository, bool pullRequest, int number, CancellationToken cancellationToken)
     {
-        var json = await RunGitHubAsync(directory, repository,
-            [pullRequest ? "pr" : "issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository,
-                "--json", "body"],
+        var json = await ReadRepositoryItemAsync(directory, repository, pullRequest, number, "body", "",
             cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         return document.RootElement.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
@@ -245,15 +269,26 @@ public sealed partial class ReviewService(RunCommand run)
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        var json = await RunGitHubAsync(directory, repository,
-            ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "number,title,author,labels,state"],
-            cancellationToken).ConfigureAwait(false);
+        var json = await ReadRepositoryItemAsync(directory, repository, false, number,
+            "number title author { login } labels(first: 100) { nodes { name } } state",
+            " | .labels = (.labels.nodes // [])", cancellationToken).ConfigureAwait(false);
         var issue = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
         return new(issue.Number, issue.Title, issue.Author?.Login ?? "[deleted]",
             issue.Labels?.Select(label => label.Name).ToArray() ?? [], issue.State)
             { Repository = repository, StateObservation = observation };
+    }
+
+    private async Task<string> ReadRepositoryItemAsync(string directory, string repository, bool pullRequest, int number,
+        string fields, string projection, CancellationToken token)
+    {
+        var (host, _) = SplitRepository(repository);
+        var node = await RepositoryNodeAsync(repository, token).ConfigureAwait(false);
+        var field = pullRequest ? "pullRequest" : "issue";
+        return await RunGitHubRawAsync(directory, host, ["api", "--hostname", host, "graphql", "-f",
+            $"query=query($id: ID!, $number: Int!) {{ node(id: $id) {{ ... on Repository {{ {field}(number: $number) {{ {fields} }} }} }} }}",
+            "-f", $"id={node}", "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}", "--jq",
+            $".data.node.{field}{projection}"], token).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -262,20 +297,20 @@ public sealed partial class ReviewService(RunCommand run)
     /// </summary>
     public async Task<ResolvedItem> ResolveReferenceAsync(ItemReference reference, CancellationToken cancellationToken)
     {
-        var parts = reference.Repository.Split('/');
+        var repository = await ResolveRepositoryAsync(reference.Repository, cancellationToken).ConfigureAwait(false);
+        var (host, id) = SplitRepository(repository.Id);
         string json;
         try
         {
-            json = await RunGitHubAsync(Path.GetTempPath(), reference.Repository,
-                ["api", "--hostname", parts[0],
-                    $"repos/{parts[1]}/{parts[2]}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
+            json = await RunGitHubRawAsync(Path.GetTempPath(), host,
+                ["api", "--hostname", host, $"repositories/{id}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
                 cancellationToken).ConfigureAwait(false);
         }
         catch (CommandException error) when (error is not GitHubAuthException
             && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
         {
             throw new CommandException(
-                $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
+                $"{reference.Display} doesn't exist on {host}, or you don't have access to it.", error);
         }
 
         using var document = JsonDocument.Parse(json);
@@ -287,74 +322,34 @@ public sealed partial class ReviewService(RunCommand run)
         var kind = root.TryGetProperty("pull_request", out var pull) && pull.ValueKind == JsonValueKind.Object
             ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue;
         var title = root.TryGetProperty("title", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
-        var repository = root.TryGetProperty("html_url", out var url) && url.ValueKind == JsonValueKind.String
-            && ItemReference.TryParse(url.GetString(), out var canonical, out _)
-            && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
-                ? canonical.Repository : reference.Repository;
+        if (kind == WorkspaceItemKind.Issue && root.TryGetProperty("html_url", out var url)
+            && url.ValueKind == JsonValueKind.String && ItemReference.TryParse(url.GetString(), out var moved, out _)
+            && (found != reference.Number || !string.Equals(moved.Repository, repository.Slug, StringComparison.OrdinalIgnoreCase)))
+        {
+            if (!root.TryGetProperty("node_id", out var node) || node.ValueKind != JsonValueKind.String)
+                throw new JsonException("GitHub did not return an ID for the moved issue.");
+            var destination = await RunGitHubRawAsync(Path.GetTempPath(), host,
+                ["api", "--hostname", host, "graphql", "-f",
+                    "query=query($id: ID!) { node(id: $id) { ... on Issue { repository { fullDatabaseId } } } }",
+                    "-f", $"id={node.GetString()}", "--jq", ".data.node.repository.fullDatabaseId"],
+                cancellationToken).ConfigureAwait(false);
+            if (!long.TryParse(destination.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var destinationId)
+                || destinationId <= 0)
+                throw new JsonException("GitHub did not return the moved issue's repository ID.");
+            repository = await ReadRepositoryAsync($"{host}/{destinationId.ToString(CultureInfo.InvariantCulture)}",
+                cancellationToken).ConfigureAwait(false);
+        }
         return new(repository, found, kind, title);
-    }
-
-    /// <summary>How many repositories <see cref="FindRenamedFromAsync"/> asks GitHub about at once.</summary>
-    internal const int RenameLookupLimit = 4;
-
-    /// <summary>
-    /// Which of these repositories GitHub now knows by <paramref name="repository"/>'s name, as it does after a rename,
-    /// or null if none. A repository an item was transferred from keeps its own name, so it doesn't match.
-    /// </summary>
-    /// <exception cref="CommandException">GitHub couldn't say what one of them is called now.</exception>
-    public async Task<string?> FindRenamedFromAsync(IReadOnlyList<string> repositories, string repository,
-        CancellationToken cancellationToken)
-    {
-        var matches = new bool[repositories.Count];
-        await Parallel.ForEachAsync(Enumerable.Range(0, repositories.Count),
-            new ParallelOptions { MaxDegreeOfParallelism = RenameLookupLimit, CancellationToken = cancellationToken },
-            async (index, token) => matches[index] = string.Equals(
-                await FindCurrentNameAsync(repositories[index], token).ConfigureAwait(false), repository,
-                StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
-        var match = Array.IndexOf(matches, true);
-        return match < 0 ? null : repositories[match];
-    }
-
-    /// <summary>
-    /// The <c>host/owner/name</c> GitHub knows a repository by now, which differs after a rename, or null if GitHub
-    /// won't show it.
-    /// </summary>
-    private async Task<string?> FindCurrentNameAsync(string repository, CancellationToken cancellationToken)
-    {
-        var parts = repository.Split('/');
-        try
-        {
-            var name = (await RunGitHubAsync(Path.GetTempPath(), repository,
-                ["api", "--hostname", parts[0], $"repos/{parts[1]}/{parts[2]}", "--jq", ".full_name"],
-                cancellationToken).ConfigureAwait(false)).Trim();
-            return name.Length == 0 ? null : $"{parts[0]}/{name}";
-        }
-        // A repository GitHub won't show can't be the one it just resolved the reference to, so only failures that
-        // might hide the answer, such as rate limits, stop the add.
-        catch (CommandException error) when (error is not GitHubAuthException && IsUnreadable(error.Message))
-        {
-            return null;
-        }
-        catch (CommandException error) when (error is not GitHubAuthException)
-        {
-            throw new CommandException(
-                $"Couldn't check whether {ItemReference.ShortRepository(repository)} is a renamed repository: {error.Message}",
-                error);
-        }
-
-        static bool IsUnreadable(string message) => message.Contains("(HTTP 404)", StringComparison.Ordinal)
-            || message.Contains("(HTTP 410)", StringComparison.Ordinal)
-            || message.Contains("(HTTP 451)", StringComparison.Ordinal)
-            || (message.Contains("(HTTP 403)", StringComparison.Ordinal)
-                && !message.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
-        var json = await RunGitHubAsync(directory, repository,
-            ["issue", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"],
+        var json = await ReadRepositoryItemAsync(directory, repository, false, number, $$"""
+            id number title author { login } labels(first: 100) { nodes { name } } state stateReason body
+            {{CommentFields}} createdAt closedAt assignees(first: 100) { nodes { login } } milestone { title }
+            reactionGroups { content users { totalCount } }
+            """, " | .labels = .labels.nodes | .comments = .comments.nodes | .assignees = .assignees.nodes",
             cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssue)
             ?? throw new JsonException("GitHub CLI returned no issue.");
@@ -381,9 +376,8 @@ public sealed partial class ReviewService(RunCommand run)
     internal async Task<GitHubIssueReference[]> LoadLinkedIssuesAsync(
         string directory, string repository, int number, CancellationToken cancellationToken)
     {
-        var json = await RunGitHubAsync(directory, repository,
-            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--json",
-                "closingIssuesReferences"], cancellationToken).ConfigureAwait(false);
+        var json = await ReadRepositoryItemAsync(directory, repository, true, number, LinkedIssueFields,
+            " | .closingIssuesReferences = .closingIssuesReferences.nodes", cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubIssueReferences)?.Issues
             ?? throw new JsonException("GitHub CLI returned no linked issues field.");
     }
@@ -398,18 +392,17 @@ public sealed partial class ReviewService(RunCommand run)
         CheckDestination();
         if (pullRequest)
         {
-            if (workspace.Remote.Length == 0)
-                workspace = await UseCheckoutAsync(workspace, workspace.Directory, cancellationToken).ConfigureAwait(false);
             var reference = $"refs/agent-review/pull/{item}";
-            await run(workspace.Directory, "git",
-                ["fetch", "--", workspace.Remote, $"+refs/pull/{item}/head:{reference}"], cancellationToken).ConfigureAwait(false);
+            await FetchAsync(workspace, [$"+refs/pull/{item}/head:{reference}"], cancellationToken, quiet: false).ConfigureAwait(false);
             CheckDestination();
             await run(workspace.Directory, "git", ["worktree", "add", "--detach", "--", path, reference],
                 cancellationToken).ConfigureAwait(false);
         }
         else
         {
-            await run(workspace.Directory, "git", ["worktree", "add", "-b", $"issue-{item}", "--", path, "HEAD"],
+            var (root, _, _) = await VerifyCheckoutAsync(workspace, workspace.Directory, cancellationToken).ConfigureAwait(false);
+            CheckDestination();
+            await run(root, "git", ["worktree", "add", "-b", $"issue-{item}", "--", path, "HEAD"],
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -420,7 +413,11 @@ public sealed partial class ReviewService(RunCommand run)
         }
     }
 
-    private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
+    private Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken) =>
+        RunGitHubRawAsync(directory, SplitRepository(repository).Host, arguments, cancellationToken);
+
+    private async Task<string> RunGitHubRawAsync(string directory, string host, IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
         try
@@ -429,7 +426,7 @@ public sealed partial class ReviewService(RunCommand run)
         }
         catch (CommandException error) when (error is not GitHubAuthException && GitHubAuth.IsAuthFailure(error.Message))
         {
-            throw new GitHubAuthException(repository[..repository.IndexOf('/')], error.Message, error);
+            throw new GitHubAuthException(host, error.Message, error);
         }
     }
 
@@ -442,7 +439,7 @@ public sealed partial class ReviewService(RunCommand run)
 
     /// <param name="details">
     /// The details the patch will be shown against. When given, the patch is confirmed to be for their head, since
-    /// gh pr diff shows whatever the head is now.
+    /// GitHub's diff shows whatever the head is now.
     /// </param>
     internal async Task<IReadOnlyList<DiffRow>> LoadDiffAsync(
         ReviewWorkspace workspace, int number, PullRequestDetails? details, CancellationToken cancellationToken)
@@ -450,8 +447,10 @@ public sealed partial class ReviewService(RunCommand run)
         string diff;
         try
         {
-            diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-                ["pr", "diff", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--color", "never"],
+            var (host, id) = SplitRepository(workspace.Repository);
+            diff = await RunGitHubRawAsync(workspace.Directory, host,
+                ["api", "--hostname", host, "-H", "Accept: application/vnd.github.diff",
+                    $"repositories/{id}/pulls/{number.ToString(CultureInfo.InvariantCulture)}"],
                 cancellationToken).ConfigureAwait(false);
         }
         catch (CommandException error) when (error is not GitHubAuthException && IsTooLarge(error.Message))
@@ -489,7 +488,7 @@ public sealed partial class ReviewService(RunCommand run)
             var slash = workspace.Repository.IndexOf('/');
             return RunGitHubAsync(workspace.Directory, workspace.Repository,
                 ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
-                    $"repos/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
+                    $"repositories/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
                 cancellationToken);
         }
 
@@ -500,9 +499,8 @@ public sealed partial class ReviewService(RunCommand run)
 
     private async Task<string> LoadHeadAsync(ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
-        var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--json", "headRefOid"],
-            cancellationToken).ConfigureAwait(false);
+        var json = await ReadRepositoryItemAsync(workspace.Directory, workspace.Repository, true, number,
+            "headRefOid", "", cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         return document.RootElement.TryGetProperty("headRefOid", out var head) && head.GetString() is { } oid && IsObjectId(oid)
             ? oid
@@ -513,10 +511,29 @@ public sealed partial class ReviewService(RunCommand run)
         ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
     {
         var observation = NextHeadObservation();
-        var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
-            cancellationToken).ConfigureAwait(false);
+        const string reviewFields = "id author { login } state body submittedAt commit { oid }";
+        var json = await ReadRepositoryItemAsync(workspace.Directory, workspace.Repository, true, number, $$"""
+            id baseRefOid headRefOid baseRefName headRefName isCrossRepository state body
+            labels(first: 100) { nodes { name } } {{CommentFields}}
+            reviews(first: 100) { nodes { {{reviewFields}} } }
+            latestReviews(first: 100) { nodes { {{reviewFields}} } }
+            reviewDecision
+            checks: commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+              ... on CheckRun { name status conclusion workflowName: checkSuite { workflowRun { workflow { name } } } }
+              ... on StatusContext { context state }
+            } } } } } }
+            commits(first: 100) { nodes { commit { oid messageHeadline committedDate
+              authors(first: 100) { nodes { user { login } name } }
+            } } }
+            {{LinkedIssueFields}} createdAt url
+            """, """
+             | .labels = .labels.nodes | .comments = .comments.nodes | .reviews = .reviews.nodes
+             | .latestReviews = .latestReviews.nodes | .closingIssuesReferences = .closingIssuesReferences.nodes
+             | .statusCheckRollup = ((.checks.nodes[0].commit.statusCheckRollup.contexts.nodes // [])
+                | map(if has("workflowName") then .workflowName = .workflowName.workflowRun.workflow.name else . end))
+             | del(.checks)
+             | .commits = (.commits.nodes | map(.commit | .authors = (.authors.nodes | map({login: .user.login, name}))))
+            """, cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
         {
@@ -525,6 +542,14 @@ public sealed partial class ReviewService(RunCommand run)
 
         return details with { HeadObservation = observation };
     }
+
+    private const string CommentFields = """
+        comments(first: 100) { nodes { id author { login } body createdAt isMinimized authorAssociation
+            includesCreatedEdit reactionGroups { content users { totalCount } } viewerDidAuthor } }
+        """;
+
+    private const string LinkedIssueFields =
+        "closingIssuesReferences(first: 100) { nodes { url number repository { fullDatabaseId } } }";
 
     /// <param name="remembered">The checkout last used for this pull request, which is preferred when it still exists.</param>
     /// <param name="onlyWorkspaceCheckout">Whether to look for the pull request only in the workspace's directory.</param>
@@ -537,7 +562,7 @@ public sealed partial class ReviewService(RunCommand run)
         if (!workspace.HasCheckout)
         {
             return new(await LoadDiffAsync(workspace, number, details, cancellationToken).ConfigureAwait(false),
-                details.Head, null, false, null);
+                details.Head, null, false, workspace.CheckoutNotice);
         }
 
         PullRequestCheckout? checkout = null;
@@ -617,7 +642,7 @@ public sealed partial class ReviewService(RunCommand run)
         var encoded = string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
         return await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.raw",
-                $"repos/{workspace.Repository[(slash + 1)..]}/contents/{encoded}?ref={diff.Head}"],
+                $"repositories/{workspace.Repository[(slash + 1)..]}/contents/{encoded}?ref={diff.Head}"],
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -653,7 +678,7 @@ public sealed partial class ReviewService(RunCommand run)
         var slash = workspace.Repository.IndexOf('/');
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["api", "--hostname", workspace.Repository[..slash],
-                $"repos/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
+                $"repositories/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
             cancellationToken).ConfigureAwait(false);
         var tree = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree)
             ?? throw new JsonException("GitHub returned no file tree.");
@@ -663,10 +688,13 @@ public sealed partial class ReviewService(RunCommand run)
     private static bool IsObjectId(string? value) =>
         value is { Length: 40 or 64 } && value.All(char.IsAsciiHexDigit);
 
-    internal Task<IReadOnlyList<ReviewThread>> LoadReviewThreadsAsync(
-        ReviewWorkspace workspace, int number, CancellationToken cancellationToken) =>
-        ReviewThreads.LoadAsync(arguments => RunGitHubAsync(workspace.Directory, workspace.Repository, arguments,
-            cancellationToken), workspace.Repository, number);
+    internal async Task<IReadOnlyList<ReviewThread>> LoadReviewThreadsAsync(
+        ReviewWorkspace workspace, int number, CancellationToken cancellationToken)
+    {
+        var node = await RepositoryNodeAsync(workspace.Repository, cancellationToken).ConfigureAwait(false);
+        return await ReviewThreads.LoadAsync(arguments => RunGitHubAsync(workspace.Directory, workspace.Repository, arguments,
+            cancellationToken), SplitRepository(workspace.Repository).Host, node, number).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Diffs the commits of one contiguous run of iterations, from local objects when present and otherwise through
@@ -714,7 +742,7 @@ public sealed partial class ReviewService(RunCommand run)
         var slash = workspace.Repository.IndexOf('/');
         var diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
-                $"repos/{workspace.Repository[(slash + 1)..]}/compare/{range.From}...{range.To}"],
+                $"repositories/{workspace.Repository[(slash + 1)..]}/compare/{range.From}...{range.To}"],
             cancellationToken).ConfigureAwait(false);
         return DiffProjection.Parse(diff, cancellationToken);
     }
@@ -853,7 +881,8 @@ internal sealed record GitHubPullRequest(
     [property: JsonPropertyName("headRefName")] string? HeadRefName = null,
     [property: JsonPropertyName("isCrossRepository")] bool IsCrossRepository = false,
     [property: JsonPropertyName("headRepositoryOwner")] GitHubAuthor? HeadRepositoryOwner = null,
-    [property: JsonPropertyName("headRefOid")] string? HeadRefOid = null)
+    [property: JsonPropertyName("headRefOid")] string? HeadRefOid = null,
+    [property: JsonPropertyName("headRepository")] GitHubRepositoryNumber? HeadRepository = null)
 {
     public PullRequest ToPullRequest(string repository, long observation) =>
         new(Number, Title, Author?.Login ?? "[deleted]", IsDraft, State)
@@ -863,6 +892,7 @@ internal sealed record GitHubPullRequest(
             HeadCommit = HeadRefOid,
             HeadObservation = string.IsNullOrEmpty(HeadRefOid) ? 0 : observation,
             HeadOwner = IsCrossRepository ? HeadRepositoryOwner?.Login ?? "" : null,
+            HeadRepository = IsCrossRepository ? HeadRepository?.Identity(repository[..repository.IndexOf('/')]) : null,
         };
 }
 
@@ -890,7 +920,19 @@ internal sealed record GitHubReaction(
     [property: JsonPropertyName("users")] GitHubReactionUsers? Users);
 internal sealed record GitHubReactionUsers([property: JsonPropertyName("totalCount")] int TotalCount);
 
-internal sealed record GitHubIssueReference([property: JsonPropertyName("url")] string? Url);
+internal sealed record GitHubIssueReference(
+    [property: JsonPropertyName("url")] string? Url,
+    [property: JsonPropertyName("number")] int Number,
+    [property: JsonPropertyName("repository")] GitHubRepositoryNumber? Repository)
+{
+    public string? RepositoryId(string host) => Repository?.Identity(host);
+}
+
+internal sealed record GitHubRepositoryNumber([property: JsonPropertyName("fullDatabaseId")] string? Id)
+{
+    public string? Identity(string host) => long.TryParse(Id, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+        && number > 0 ? $"{host}/{number.ToString(CultureInfo.InvariantCulture)}" : null;
+}
 
 internal sealed record GitHubIssueReferences(
     [property: JsonPropertyName("closingIssuesReferences")] GitHubIssueReference[]? Issues);

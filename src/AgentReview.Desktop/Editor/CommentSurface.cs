@@ -61,6 +61,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
     public Func<string, string, Task>? Edit { get; init; }
     public Func<string, Task>? Delete { get; init; }
     public Func<string, Func<Task>?>? ResolveLink { get; init; }
+    public Func<GitHubIssueReference, Func<Task>?>? ResolveLinkedIssue { get; set; }
     public List<MarkdownCodeFence>? Fences { get; init; }
     public Func<Task>? Refresh { get; init; }
 
