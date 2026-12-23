@@ -18,6 +18,7 @@
 - A test earns its place by catching a regression someone could plausibly introduce: new behavior, or a bug fixed. It should fail without the change.
 - Don't write tests that only restate the implementation, check constants or defaults, or prove something is absent. Removing a feature removes its tests; it doesn't add one showing the feature is gone, since there would have been no such test had it never existed.
 - Don't suggest such tests in issues or plans either.
+- Don't wait for status text that a later event replaces. Assert the final state, or hold the operation that would replace it.
 
 ## Screenshots
 
@@ -43,6 +44,8 @@ These are the kinds of problems review keeps finding after a pull request opens.
 - **Loads replaced by newer loads.** When two loads of the same thing race, check that the older one finishing last cannot overwrite the newer result.
 - **Secrets in displayed text.** Check whether text shown to users can expose secrets, such as tokens embedded in remote URLs.
 - **Work on the UI thread.** Look for I/O or work that grows with input size added to anything that runs on each keystroke, list rebuild, or row.
+- **States the change adds.** List each new state a value can be in (unknown, pending, failed, stale, mismatched) and every place that reads that value. If a state needs handling in more than a few places, prefer a design that removes the state.
+- **Order forced, not assumed.** A test of two racing operations controls which one finishes first, in both orders. Waiting for an unrelated UI state doesn't establish order.
 
 ## Pull request feedback
 
@@ -54,3 +57,4 @@ These are the kinds of problems review keeps finding after a pull request opens.
 - Work from an issue labelled `accepted`; its **Done when** list is the bar for finishing. Issues labelled `needs design` need a decision first, so write up options rather than implementing.
 - A pull request into `main` closes completed issues with `Closes #N`. Issue PRs into `automation/<milestone-slug>-milestone` use `Relates to #N`; the milestone PR closes the completed issues when it lands on `main`.
 - Follow-ups found along the way become new issues, not edits to a checklist file.
+- Keep an issue's change to one reviewable step. If a design or the work in progress grows past about 800 non-test lines, split it into issues that each land on their own.

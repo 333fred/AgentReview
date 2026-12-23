@@ -23,10 +23,17 @@ body:
     validations:
       required: true
   - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: Related behavior this issue does not change. Follow-ups found during the work become new issues.
+    validations:
+      required: false
+  - type: textarea
     id: done
     attributes:
       label: Done when
-      description: Checkable outcomes, including the test that fails without the fix.
+      description: Checkable outcomes, not the mechanism that achieves them. Include the test that fails without the change.
       value: |
         - [ ] 
         - [ ] A test that fails without the fix:
