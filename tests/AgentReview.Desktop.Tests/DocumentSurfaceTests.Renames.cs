@@ -348,7 +348,7 @@ public sealed partial class DocumentSurfaceTests
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             var label = window.FindControl<TextBlock>("RepositoryLabel")!;
             await WaitFor(() => label.Text == "github.com/org/old · no local checkout");
-            await Preview("Alpha change", "Alpha body");
+            await PreviewDescription(window, "Alpha change", "Alpha body");
 
             // The repository is renamed, and a new one takes its old name, with a pull request of the same number.
             names[1] = "org/new";
@@ -360,7 +360,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Add org/old#5 to Review");
             KeyInput.Send(palette.Query, "<CR>");
             await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text == "Added pull request org/old#5 to Review.");
-            await Preview("Beta change", "Beta body");
+            await PreviewDescription(window, "Beta change", "Beta body");
         }
         finally
         {
@@ -368,23 +368,128 @@ public sealed partial class DocumentSurfaceTests
         }
 
         return true;
+    }, TestContext.CancellationToken);
 
-        async Task Preview(string title, string body)
+    [TestMethod]
+    public Task ADescriptionLoadedUnderANameThatCouldNotBeCheckedIsLoadedAgainAfterARename() => s_session.Dispatch<bool>(async () =>
+    {
+        // The repository was renamed, and another took its old name, but GitHub can't be asked which is which yet.
+        var names = new ConcurrentDictionary<long, string> { [1] = "org/new", [2] = "org/old" };
+        var lookupsFail = true;
+        var service = DescriptionService(names, () => lookupsFail ? "API rate limit exceeded" : null);
+        var (database, _) = SeedOld(cached: false);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
         {
-            var palette = window.FindControl<GoToPalette>("GoTo")!;
-            if (!palette.IsVisible)
-                Assert.IsTrue(window.OpenGoTo(GoToSources.PullRequests));
-            palette.Query.Text = title;
-            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Target is PullRequest { Title: var shown } && shown == title));
-            palette.Results.SelectedItem = palette.Results.Items.OfType<GoToItem>().First(item => item.Target is PullRequest { Title: var shown } && shown == title);
-            await WaitFor(() => PreviewTexts().Any(text => text.Contains("Alpha body") || text.Contains("Beta body")));
-            Assert.IsTrue(PreviewTexts().Any(text => text.Contains(body)), $"{title} shows its own description.");
-            KeyInput.Send(palette.Query, "<Esc>");
-            await WaitFor(() => !palette.IsVisible);
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            await WaitFor(() => label.Text == "github.com/org/old · no local checkout");
+            await PreviewDescription(window, "Beta change", "Beta body");
 
-            IEnumerable<string> PreviewTexts() => palette.RichPreview.GetVisualDescendants().OfType<TextBlock>()
-                .Select(block => block.Inlines?.Text ?? block.Text ?? "");
+            lookupsFail = false;
+            ClickRefresh(window);
+            await WaitFor(() => label.Text == "github.com/org/new · no local checkout");
+            await PreviewDescription(window, "Alpha change", "Alpha body");
         }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ADescriptionPreviewedFromACachedListingWaitsForItsNameToBeChecked() => s_session.Dispatch<bool>(async () =>
+    {
+        var names = new ConcurrentDictionary<long, string> { [1] = "org/new", [2] = "org/old" };
+        var check = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commands = new ConcurrentQueue<string>();
+        var service = DescriptionService(names, () => null, check.Task, commands);
+        var (database, _) = SeedOld(cached: true);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            // The listing cached before the rename shows while its name is checked.
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/old · no local checkout");
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.PullRequests));
+            palette.Query.Text = "Alpha change";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Target is PullRequest { Title: "Alpha change" }));
+            palette.Results.SelectedItem = palette.Results.Items.OfType<GoToItem>().First(item => item.Target is PullRequest { Title: "Alpha change" });
+            await Task.Delay(300);
+            Assert.IsFalse(commands.Any(command => command.StartsWith("gh pr view 5 ", StringComparison.Ordinal)),
+                "Nothing is loaded under the old name before it's checked.");
+
+            check.SetResult();
+            await WaitFor(() => commands.Any(command => command.StartsWith("gh pr view 5 --repo github.com/org/new ", StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.StartsWith("gh pr view 5 --repo github.com/org/old ", StringComparison.Ordinal)),
+                string.Join(", ", commands));
+        }
+        finally
+        {
+            check.TrySetResult();
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ALinkedIssueFromANameAnotherRepositoryTookIsntAddedToTheRenamedOne(bool confirmed) => s_session.Dispatch<bool>(async () =>
+    {
+        // org/old was renamed to org/new, and another repository took org/old; the catalog hasn't checked it since.
+        var names = new ConcurrentDictionary<long, string> { [1] = "org/new", [3] = "org/old", [5] = "org/main" };
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"]) when !confirmed =>
+                Task.FromException<string>(new CommandException("API rate limit exceeded")),
+            ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "9", .., "closingIssuesReferences"]) => Task.FromResult(
+                """{"closingIssuesReferences":[{"url":"https://github.com/org/old/issues/7"}]}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main") { GitHubId = 5 });
+        (seed, var renamed) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old") { GitHubId = 1 });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(workspace));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await WaitFor(() => window.FindControl<TextBlock>("RepositoryLabel")!.Text == "github.com/org/main · no local checkout");
+            var message = await window.SetWorkspaceItemAsync(workspace.Id, new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(main.Id, 9),
+                main.Id, "pull request org/main#9", "Main"), include: true, wait: true);
+
+            var saved = Saved(database);
+            var issues = saved.Workspaces.Single().Items.Where(item => item.Kind == WorkspaceItemKind.Issue).ToArray();
+            Assert.IsFalse(issues.Any(item => item.RepositoryId == renamed.Id), "The renamed repository doesn't get the other's issue.");
+            if (confirmed)
+            {
+                Assert.AreEqual(3, saved.FindRepository(issues.Single().RepositoryId!.Value)?.GitHubId, "The issue's repository has its own record.");
+            }
+            else
+            {
+                Assert.IsEmpty(issues);
+                StringAssert.Contains(message, "GitHub didn't confirm which repository it is.");
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
     }, TestContext.CancellationToken);
 
     [TestMethod]
@@ -473,6 +578,80 @@ public sealed partial class DocumentSurfaceTests
         }
 
         return (database, main);
+    }
+
+    /// <summary>
+    /// GitHub with repository 1 and pull request 5 in it, whose description is "Alpha body", and another repository's
+    /// pull request 5 under any other name, whose description is "Beta body".
+    /// </summary>
+    /// <param name="lookupFailure">The error looking a repository up fails with, if it does now.</param>
+    /// <param name="firstCheck">Holds the first lookup of org/old.</param>
+    private static ReviewService DescriptionService(ConcurrentDictionary<long, string> names, Func<string?> lookupFailure,
+        Task? firstCheck = null, ConcurrentQueue<string>? commands = null)
+    {
+        var held = 0;
+        return new((_, program, args, _) =>
+        {
+            commands?.Enqueue($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("gh", ["api", "--hostname", "github.com", _, "--jq", ".id,.full_name"]) when lookupFailure() is { } failure =>
+                    Task.FromException<string>(new CommandException(failure)),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/old", "--jq", ".id,.full_name"])
+                    when firstCheck is not null && Interlocked.Increment(ref held) == 1 =>
+                    firstCheck.ContinueWith(_ => FindRepository("repos/org/old", names), TaskScheduler.Default).Unwrap(),
+                ("gh", ["api", "--hostname", "github.com", var path, "--jq", ".id,.full_name"]) => FindRepository(path, names),
+                ("gh", ["pr", "list", "--repo", var repository, ..]) => Task.FromResult(repository == "github.com/" + names[1]
+                    ? """[{"number":5,"title":"Alpha change","author":{"login":"dev"}}]"""
+                    : """[{"number":5,"title":"Beta change","author":{"login":"dev"}}]"""),
+                ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+                ("gh", ["pr", "view", "5", "--repo", var repository, "--json", "body"]) => Task.FromResult(
+                    repository == "github.com/" + names[1] ? """{"body":"Alpha body"}""" : """{"body":"Beta body"}"""),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+    }
+
+    /// <summary>
+    /// A workspace of repository 1, cataloged as org/old, optionally with its listing from before it was renamed cached.
+    /// </summary>
+    private static (string Database, RepositoryRecord Old) SeedOld(bool cached)
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, old) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old") { GitHubId = 1 });
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(old.Id)])));
+        }
+
+        if (cached)
+        {
+            using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+            cache.Save(null, new GitHubRepositoryKey("github.com", 1), new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/old",
+                [new(5, "Alpha change", "dev", false) { Repository = "github.com/org/old" }], [], HasCheckout: false),
+                DateTimeOffset.UtcNow);
+        }
+
+        return (database, old);
+    }
+
+    /// <summary>Previews the pull request with the title in Go to, and checks the description it shows.</summary>
+    private static async Task PreviewDescription(ReviewWindow window, string title, string body)
+    {
+        var palette = window.FindControl<GoToPalette>("GoTo")!;
+        if (!palette.IsVisible)
+            Assert.IsTrue(window.OpenGoTo(GoToSources.PullRequests));
+        palette.Query.Text = title;
+        await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Target is PullRequest { Title: var shown } && shown == title));
+        palette.Results.SelectedItem = palette.Results.Items.OfType<GoToItem>().First(item => item.Target is PullRequest { Title: var shown } && shown == title);
+        await WaitFor(() => PreviewTexts().Any(text => text.Contains("Alpha body") || text.Contains("Beta body")));
+        Assert.IsTrue(PreviewTexts().Any(text => text.Contains(body)), $"{title} shows its own description.");
+        KeyInput.Send(palette.Query, "<Esc>");
+        await WaitFor(() => !palette.IsVisible);
+
+        IEnumerable<string> PreviewTexts() => palette.RichPreview.GetVisualDescendants().OfType<TextBlock>()
+            .Select(block => block.Inlines?.Text ?? block.Text ?? "");
     }
 
     private static void ClickRefresh(ReviewWindow window) =>

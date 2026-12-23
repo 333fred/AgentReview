@@ -65,39 +65,76 @@ public sealed partial class ReviewWindow
 
         try
         {
-            var linked = _shownReview is { } review && review.Request.Number == number
-                && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
+            var linked = _shownReview is { } review && review.Request.Number == number && review.Request.RecordId == id
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
                     catalog.FindRepository(id) is { } source ? item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, cancellationToken), cancellationToken);
+            // A link names its repository as GitHub does now, which may be the old name of a cataloged repository that
+            // hasn't been checked yet, so records are matched by GitHub's id for the name rather than by the name.
+            var identities = new Dictionary<string, GitHubRepositoryIdentity?>(StringComparer.OrdinalIgnoreCase);
+            string? unconfirmed = null;
             foreach (var reference in linked)
             {
                 if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
                     continue;
 
-                Guid issueRepository;
-                if (string.Equals(slug, target.CurrentName, StringComparison.OrdinalIgnoreCase))
+                if (!identities.TryGetValue(slug, out var identity))
+                    identities[slug] = identity = await LinkedRepositoryAsync(slug, cancellationToken);
+                var source = catalog.FindRepository(id);
+                RepositoryRecord? record;
+                if (identity is not null)
                 {
-                    issueRepository = id;
+                    record = catalog.FindRepository(identity.Key);
+                }
+                else if (source is not null && string.Equals(source.Slug, slug, StringComparison.OrdinalIgnoreCase)
+                    && _checkedRepositories.Contains(source.Id))
+                {
+                    record = source;
+                }
+                else if (catalog.Repositories.Any(existing => existing.GitHubKey is not null
+                    && string.Equals(existing.Slug, slug, StringComparison.OrdinalIgnoreCase)))
+                {
+                    unconfirmed ??= slug;
+                    continue;
                 }
                 else
                 {
-                    var parts = slug.Split('/');
-                    (catalog, var record) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]));
-                    issueRepository = record.Id;
+                    record = null;
                 }
-                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository))
-                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, issue));
+
+                if (record is null)
+                {
+                    var parts = (identity?.Repository ?? slug).Split('/');
+                    (catalog, record) = catalog.AddRepository(
+                        new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]) { GitHubId = identity?.Id });
+                }
+
+                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(record.Id))
+                    .AddItem(workspaceId, WorkspaceItem.ForIssue(record.Id, issue));
             }
-            return (catalog, null);
+            return (catalog, unconfirmed is null ? null
+                : $" Couldn't add issues linked from {unconfirmed}: GitHub didn't confirm which repository it is.");
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
             return (catalog, $" Couldn't add linked issues: {OneLine(error.Message)}");
+        }
+    }
+
+    /// <summary>GitHub's identity for a linked issue's repository, or null when GitHub can't say.</summary>
+    private async Task<GitHubRepositoryIdentity?> LinkedRepositoryAsync(string repository, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await Task.Run(() => _reviews.FindRepositoryAsync(repository, cancellationToken), cancellationToken);
+        }
+        catch (Exception error) when (error is CommandException and not GitHubAuthException or JsonException)
+        {
+            return null;
         }
     }
 

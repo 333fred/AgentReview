@@ -475,19 +475,31 @@ public sealed partial class ReviewWindow
         {
             var body = new StackPanel { Spacing = 8 };
             var card = PreviewCard(title, details, body);
-            if (recordId is not { } id || ReviewFor(id) is not { } review)
+            if (recordId is not { } id || RecordOf(id)?.Slug is not { } name || ReviewFor(id) is not { } review)
                 return card;
 
-            // The description is loaded under the name the record has now.
-            var name = review.Repository;
             body.Children.Add(new SelectableTextBlock { Text = "Loading description…", Foreground = ThemeBrush("Base03") });
+            // A description loaded under a name the record no longer has may be another repository's.
             if (!_goToBodies.TryGetValue((id, number), out var cached) || cached.Load.IsFaulted || cached.Load.IsCanceled
                 || !string.Equals(cached.Name, name, StringComparison.OrdinalIgnoreCase))
-                _goToBodies[(id, number)] = cached = (name, Task.Run(() =>
-                    _reviews.LoadBodyAsync(review.Directory, name, pullRequest, number, _goToLifetime.Token)));
+                _goToBodies[(id, number)] = cached = (name, LoadItemBodyAsync(id, review.Directory, pullRequest, number,
+                    _goToLifetime.Token));
             _ = ShowBodyAsync(cached.Load, body);
             return card;
         });
+    }
+
+    /// <summary>
+    /// Loads an item's description under the name its record has once that name is checked, since another repository
+    /// may have taken the name it was listed by.
+    /// </summary>
+    private async Task<string> LoadItemBodyAsync(Guid id, string directory, bool pullRequest, int number,
+        CancellationToken cancellationToken)
+    {
+        await CheckRepositoryNamesAsync(RecordOf(id));
+        var name = RecordOf(id)?.Slug ?? throw new CommandException("The repository was removed.");
+        return await Task.Run(() => _reviews.LoadBodyAsync(directory, name, pullRequest, number, cancellationToken),
+            cancellationToken);
     }
 
     private async Task ShowBodyAsync(Task<string> load, StackPanel host)
