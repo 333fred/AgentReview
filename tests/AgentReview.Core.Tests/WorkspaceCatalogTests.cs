@@ -261,7 +261,7 @@ public sealed class WorkspaceCatalogTests
         var path = Path.Combine(directory.Root, "parser");
         var tree = Path.Combine(directory.Root, "parser-tree");
         var (catalog, local) = WorkspaceCatalog.Empty.AddRepository(RepositoryRecord.Local(path) with { OtherCheckouts = [tree] });
-        (catalog, var remote) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser"));
+        (catalog, var remote) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser-renamed"));
         var session = WorkspaceItem.ForSession("s1", local.Id);
         var work = new WorkspaceRecord(Guid.NewGuid(), "Work", [
             WorkspaceItem.ForRepository(local.Id), session, WorkspaceItem.ForRepository(remote.Id), WorkspaceItem.ForPullRequest(remote.Id, 4)]);
@@ -270,6 +270,8 @@ public sealed class WorkspaceCatalogTests
         (catalog, var joined) = catalog.AddRepository(new RepositoryRecord("github.com/1", "example", "parser", path));
 
         Assert.AreEqual(remote.Id, joined.Id);
+        Assert.AreEqual("github.com/example/parser-renamed", catalog.FindRepository(remote.Id)!.Slug,
+            "The record keeps its name; the one read from the checkout may be older.");
         Assert.IsNull(catalog.FindRepository(local.Id));
         CollectionAssert.AreEqual(new[] { path, tree }, catalog.FindRepository(remote.Id)!.Checkouts.ToArray());
         var items = catalog.Workspaces.Single().Items;

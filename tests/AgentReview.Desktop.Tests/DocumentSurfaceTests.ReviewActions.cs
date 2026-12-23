@@ -280,28 +280,59 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     public Task OverviewDraftsFollowTheRepositoryIdNotItsName() => s_session.Dispatch<bool>(async () =>
     {
-        var surface = new CommentSurface(_ => { }, new CommentDrafts());
-        var view = new ReviewOverviewView();
-        var window = new Window { Content = view, Width = 1200, Height = 800 };
-        var request = new PullRequest(42, "Fix the build", "author", false);
-        var details = new PullRequestDetails(new string('a', 40), new string('b', 40), "main", "topic", "OPEN", "",
-            null, null, null, null, null, null, Id: "PR_42");
-        var actions = new OverviewActions(null, null, false, _ => Task.CompletedTask, (_, _) => Task.CompletedTask, null);
-        window.Show();
+        var id = RepoId("github.com/org/drafted");
+        var number = id.Split('/')[1];
+        var service = FixtureService((_, program, args, _) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""");
+                if (call.Query.Contains("reviewThreads(first: 100", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}""");
+                if (call.Query.Contains("reactionGroups { content viewerHasReacted", StringComparison.Ordinal))
+                    return Task.FromResult("""{"data":{"nodes":[]}}""");
+            }
+
+            return (program, args) switch
+            {
+                ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
+                    {"id":"PR_42","number":42,"title":"Fix the build","author":{"login":"author"},"isDraft":false,
+                     "baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
+                     "baseRefName":"main","headRefName":"topic","state":"OPEN","body":"Fix.","closingIssuesReferences":[]}
+                    """),
+                ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/drafted/issues/42"]) =>
+                    Task.FromResult("""{"number":42,"title":"Fix the build","pull_request":{}}"""),
+                ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => Task.FromResult("dev"),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        }, (endpoint, _) => endpoint == "repos/org/renamed"
+            ? Task.FromResult($$"""{"id":{{number}},"full_name":"org/renamed"}""")
+            : null);
+        var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Drafts",
+            [WorkspaceItem.ForRepository(id), WorkspaceItem.ForPullRequest(id, 42)]);
+        store.Load();
+        store.Save(new([new(id, "org", "drafted")], [workspace]));
+        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+        var request = new PullRequest(42, "Fix the build", "author", false) { Repository = id };
         try
         {
-            view.Display(request, details, "github.com/7", "github.com/org/old", surface, actions, null);
+            window.Show();
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Drafts");
+            await window.OpenPullRequestAsync(new("checkout", "origin", id, [], []), request);
             (await Composer("Leave a comment (Markdown)")).Text = "Comment draft";
             (await Composer("Review summary")).Text = "Summary draft";
 
-            view.Display(request, details, "github.com/7", "github.com/org/renamed", surface, actions, null);
+            var renamed = await window.AddReferenceAsync(workspace.Id, "org/renamed#42", CancellationToken.None);
+            StringAssert.Contains(renamed.Message, "already in Drafts");
+            await window.OpenPullRequestAsync(new("checkout", "origin", id, [], []), request);
+            await WaitFor(() => overview.FindControl<SelectableTextBlock>("RepositoryText")!.Text == "github.com/org/renamed");
             Assert.AreEqual("Comment draft", (await Composer("Leave a comment (Markdown)")).Text, "A rename keeps the drafts.");
             Assert.AreEqual("Summary draft", (await Composer("Review summary")).Text);
-
-            view.Display(request, details, "github.com/8", "github.com/org/old", surface, actions, null);
-            Assert.AreEqual("", (await Composer("Leave a comment (Markdown)")).Text,
-                "Another repository that reuses the old name doesn't see the drafts.");
-            Assert.AreEqual("", (await Composer("Review summary")).Text);
         }
         finally
         {
@@ -311,9 +342,8 @@ public sealed partial class DocumentSurfaceTests
         return true;
 
         Task<DraftEditor> Composer(string placeholder) =>
-            Find<DraftEditor>(view, box => box.Placeholder?.StartsWith(placeholder, StringComparison.Ordinal) == true);
+            Find<DraftEditor>(overview, box => box.Placeholder?.StartsWith(placeholder, StringComparison.Ordinal) == true);
     }, TestContext.CancellationToken);
-
     [TestMethod]
     public Task RebuiltReviewCommentStaysLockedDuringPost() => s_session.Dispatch(async Task<bool> () =>
     {

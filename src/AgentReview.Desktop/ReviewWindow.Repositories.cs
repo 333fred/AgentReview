@@ -133,7 +133,8 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var located = current with { Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
+        // The record keeps its name; listing it afterwards takes any newer one in order.
+        var located = current with { LocalPath = found.LocalPath };
         located = located with
         {
             OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],

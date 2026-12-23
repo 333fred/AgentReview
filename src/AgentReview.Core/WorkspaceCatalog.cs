@@ -159,8 +159,8 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         RepositoryRecord local, RepositoryRecord remote, RepositoryRecord? existing = null)
     {
         existing ??= FindRepository(remote.Id);
-        var merged = (existing ?? remote with { LocalPath = null, OtherCheckouts = [] })
-            with { Owner = remote.Owner, Name = remote.Name };
+        // An existing record keeps its name: the one read for the checkout may be older than the one it has.
+        var merged = existing ?? remote with { LocalPath = null, OtherCheckouts = [] };
         foreach (var checkout in local.Checkouts.Where(checkout => !merged.HasCheckout(checkout)))
         {
             merged = merged.LocalPath is null ? merged with { LocalPath = checkout }

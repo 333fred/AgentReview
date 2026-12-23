@@ -181,6 +181,76 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task LocatingACheckoutDoesNotUndoANewerRename() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        const string id = "github.com/51009";
+        var checkout = Path.Combine(Path.GetTempPath(), "located-before-rename");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(new([new(id, "org", "before")], [workspace]));
+        }
+
+        var reads = 0;
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<string> Before()
+        {
+            asked.TrySetResult();
+            await answer.Task;
+            return """{"id":51009,"full_name":"org/before"}""";
+        }
+
+        Task<string> Current()
+        {
+            Interlocked.Increment(ref reads);
+            return Task.FromResult("""{"id":51009,"full_name":"org/after"}""");
+        }
+
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout),
+            ("git", ["remote"]) => Task.FromResult("origin"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/before.git"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/before"]) => Before(),
+            ("gh", ["api", "--hostname", "github.com", "repositories/51009"]) => Current(),
+            ("gh", ["api", "--hostname", "github.com", "repositories/51009", "--jq", ".node_id"]) => Task.FromResult("node-51009"),
+            ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", "id=node-51009", "--jq", _]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {tool} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        try
+        {
+            window.Show();
+            var label = window.FindControl<TextBlock>("RepositoryLabel")!;
+            await WaitFor(() => label.Text?.StartsWith("github.com/org/after", StringComparison.Ordinal) == true);
+
+            // The checkout's remote is looked up before a later listing sees the current name.
+            var locate = window.LocateRepositoryAsync(id, checkout);
+            await asked.Task;
+            var refresh = window.GetVisualDescendants().OfType<Button>()
+                .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
+            refresh.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => Volatile.Read(ref reads) >= 2);
+            answer.SetResult();
+            await locate;
+
+            using var saved = new WorkspaceCatalogStore(database);
+            var located = saved.Load().FindRepository(id)!;
+            Assert.AreEqual(checkout, located.LocalPath);
+            Assert.AreEqual("github.com/org/after", located.Slug, "The checkout's lookup is older than the listing's.");
+        }
+        finally
+        {
+            answer.TrySetResult();
+            window.Close();
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
     private static readonly ConcurrentDictionary<string, long> s_ids = new(StringComparer.OrdinalIgnoreCase);
     private static long s_nextId;
 
