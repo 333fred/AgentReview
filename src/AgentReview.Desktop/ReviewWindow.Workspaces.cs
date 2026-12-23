@@ -205,6 +205,10 @@ public sealed partial class ReviewWindow
         {
             var repositories = directories.ToDictionary(directory => directory,
                 directory => _catalog.FindRepositoryByPath(directory)?.Id, WorkspaceStore.PathComparer);
+            var pinnedRepositories = (ShownWorkspaceRecord?.Items ?? [])
+                .Where(item => item.Kind == WorkspaceItemKind.Session && item.SessionId is not null && item.RepositoryId is not null)
+                .GroupBy(item => item.SessionId!, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().RepositoryId!, StringComparer.Ordinal);
             var (sessions, rootRepositories) = await Task.Run(async () =>
             {
                 var roots = new Dictionary<string, string?>(WorkspaceStore.PathComparer);
@@ -224,35 +228,32 @@ public sealed partial class ReviewWindow
                 }
 
                 var listed = await _sessionCatalog.ListAsync([], load.Token, pinned);
-                var recorded = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                var resolved = new Dictionary<(string, string), string?>();
                 var sessions = new List<CopilotSession>(listed.Count);
                 foreach (var session in listed)
                 {
-                    // The Copilot CLI records only a name, so it's looked up on the host of the checkout's repository.
-                    if (session.Repository is { Length: > 0 } name && name.Split('/') is [var owner, var repository]
-                        && RepositoryRecord.IsComponent(owner) && RepositoryRecord.IsComponent(repository)
-                        && RootRepository(roots, session.Directory) is { } root
-                        && !root.StartsWith("local/", StringComparison.Ordinal) && root[..root.IndexOf('/')] is var host)
+                    // The repository the session ran in: its checkout's, or, once that checkout is gone, the one it
+                    // was pinned under.
+                    var repository = RootRepository(roots, session.Directory) ?? pinnedRepositories.GetValueOrDefault(session.Id);
+                    string? branches = null;
+                    if (repository is not null && !repository.StartsWith("local/", StringComparison.Ordinal))
                     {
-                        var slug = $"{host}/{name}";
-                        if (!recorded.TryGetValue(slug, out var id))
+                        // The Copilot CLI records only a name, which may be a fork of that repository.
+                        if (session.Repository is not { Length: > 0 } name)
                         {
-                            try
-                            {
-                                id = (await _reviews.ResolveRepositoryAsync(slug, load.Token)).Id;
-                            }
-                            catch (Exception error) when (error is CommandException or JsonException or ArgumentException)
-                            {
-                                id = null;
-                            }
-                            recorded[slug] = id;
+                            branches = repository;
                         }
-                        sessions.Add(session with { RecordedRepositoryId = id });
+                        else if (name.Split('/') is [var owner, var named]
+                            && RepositoryRecord.IsComponent(owner) && RepositoryRecord.IsComponent(named))
+                        {
+                            if (!resolved.TryGetValue((repository, name), out branches))
+                            {
+                                branches = await _reviews.ResolveSessionRepositoryAsync(repository, name, load.Token);
+                                resolved[(repository, name)] = branches;
+                            }
+                        }
                     }
-                    else
-                    {
-                        sessions.Add(session);
-                    }
+                    sessions.Add(session with { BranchRepositoryId = branches });
                 }
 
                 return ((IReadOnlyList<CopilotSession>)sessions, roots);

@@ -4074,14 +4074,18 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-links");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var state = Directory.CreateTempSubdirectory("session-links-").FullName;
-        foreach (var (id, branch, repository) in new[]
-            { ("topic", "topic", "org/main"), ("fork", "fork-fix", "org/main"), ("fork-mine", "fork-fix", "b/main"), ("other", "main", "org/main") })
+        foreach (var (id, branch, repository, directory) in new[]
+            { ("topic", "topic", "org/main", checkout), ("fork", "fork-fix", "org/main", checkout),
+                ("fork-mine", "fork-fix", "b/main", checkout), ("other", "main", "org/main", checkout),
+                ("fork-topic", "topic", "b/main", checkout),
+                ("unregistered", "fork-fix", "b/main", Path.Combine(Path.GetTempPath(), "unregistered-fork-checkout")) })
         {
             Directory.CreateDirectory(Path.Combine(state, id));
             File.WriteAllText(Path.Combine(state, id, "workspace.yaml"),
-                $"id: {id}\ncwd: {checkout}\nbranch: {branch}\nrepository: {repository}\nname: Session {id}\n");
+                $"id: {id}\ncwd: {directory}\nbranch: {branch}\nrepository: {repository}\nname: Session {id}\n");
         }
 
+        string Number(string slug) => RepoId(slug).Split('/')[1];
         var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
@@ -4094,7 +4098,9 @@ public sealed partial class DocumentSurfaceTests
                 """.Replace("FORK", RepoId("github.com/b/main").Split('/')[1], StringComparison.Ordinal)),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
-        });
+        }, (endpoint, _) => endpoint == "repos/b/main"
+            ? Task.FromResult($$$"""{"id":{{{Number("github.com/b/main")}}},"parent":{"id":{{{Number("github.com/org/main")}}}}}""")
+            : null);
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -4104,7 +4110,8 @@ public sealed partial class DocumentSurfaceTests
                 [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
                     WorkspaceItem.ForPullRequest(repository.Id, 2), WorkspaceItem.ForSession("topic", repository.Id),
                     WorkspaceItem.ForSession("other", repository.Id), WorkspaceItem.ForSession("fork", repository.Id),
-                    WorkspaceItem.ForSession("fork-mine", repository.Id)])));
+                    WorkspaceItem.ForSession("fork-mine", repository.Id), WorkspaceItem.ForSession("fork-topic", repository.Id),
+                    WorkspaceItem.ForSession("unregistered", repository.Id)])));
         }
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
             sessions: new SessionCatalog(state, _ => false));
@@ -4113,13 +4120,16 @@ public sealed partial class DocumentSurfaceTests
         {
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             var sessions = requests;
-            await WaitFor(() => sessions.Items.OfType<CopilotSession>().Count() == 4
+            await WaitFor(() => sessions.Items.OfType<CopilotSession>().Count() == 6
                 && requests.Items.OfType<PullRequest>().Any(pr => pr.Number == 1 && pr.SessionCount == 1));
             var topic = requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 1);
-            Assert.AreEqual(1, topic.SessionCount);
-            Assert.AreEqual(1, requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2).SessionCount,
-                "Only the session that recorded the fork works on its branch, not the upstream branch of the same name.");
+            Assert.AreEqual(1, topic.SessionCount, "A session on the fork's branch of the same name isn't on the upstream branch.");
+            Assert.IsNull(sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "fork-topic").PullRequest);
+            Assert.AreEqual(2, requests.Items.OfType<PullRequest>().Single(pr => pr.Number == 2).SessionCount,
+                "Only the sessions that recorded the fork work on its branch, not the upstream branch of the same name.");
             Assert.AreEqual(2, sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "fork-mine").PullRequest);
+            Assert.AreEqual(2, sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "unregistered").PullRequest,
+                "A pinned session whose checkout isn't registered still looks up its fork on the repository it's pinned under.");
             Assert.IsNull(sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "fork").PullRequest);
             var linked = sessions.Items.OfType<CopilotSession>().Single(session => session.Id == "topic");
             Assert.AreEqual(1, linked.PullRequest);

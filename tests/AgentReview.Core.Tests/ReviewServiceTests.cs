@@ -90,22 +90,43 @@ public sealed class ReviewServiceTests
     public void PullRequestsLinkSessionsOnTheirHeadBranch()
     {
         static CopilotSession Session(string? branch, string? repository) =>
-            new("id", "Session", "/repo", branch, DateTimeOffset.UnixEpoch, false) { Repository = repository };
+            new("id", "Session", "/repo", branch, DateTimeOffset.UnixEpoch, false) { BranchRepositoryId = repository };
 
         const string main = "github.com/1";
         const string forkId = "github.com/2";
         var local = new PullRequest(4, "Spans", "octocat", false) { Repository = main, HeadBranch = "spans" };
-        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", "old/name"), main));
-        Assert.IsFalse(local.IsWorkedOnBy(Session("spans", "example/parser"), forkId));
-        Assert.IsFalse(local.IsWorkedOnBy(Session("Spans", "example/parser"), main));
-        Assert.IsFalse((local with { HeadBranch = null }).IsWorkedOnBy(Session("spans", "example/parser"), main));
+        Assert.IsTrue(local.IsWorkedOnBy(Session("spans", main)));
+        Assert.IsFalse(local.IsWorkedOnBy(Session("spans", forkId)));
+        Assert.IsFalse(local.IsWorkedOnBy(Session("Spans", main)));
+        Assert.IsFalse((local with { HeadBranch = null }).IsWorkedOnBy(Session("spans", main)));
 
         var fork = local with { HeadOwner = "hubot", HeadRepository = forkId };
-        Assert.IsTrue(fork.IsWorkedOnBy(Session("spans", "hubot/parser"), forkId));
-        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", "example/parser"), main), "A fork's branch isn't the upstream branch.");
-        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", null), null));
+        Assert.IsTrue(fork.IsWorkedOnBy(Session("spans", forkId)));
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", main)), "A fork's branch isn't the upstream branch.");
+        Assert.IsFalse(fork.IsWorkedOnBy(Session("spans", null)));
 
         Assert.AreEqual("#4 · octocat · 2 sessions", (local with { SessionCount = 2 }).Summary);
+    }
+
+    [TestMethod]
+    [DataRow("me/fork", """{"id":2,"parent":{"id":1},"source":{"id":1}}""", null, "github.com/2")]
+    [DataRow("org/main", """{"id":1}""", null, "github.com/1")]
+    [DataRow("org/upstream", """{"id":3}""", """{"id":1,"parent":{"id":3}}""", "github.com/3")]
+    [DataRow("old/name", """{"id":9}""", """{"id":1}""", null)]
+    [DataRow("old/name", "!gh: Server Error (HTTP 502)", null, null)]
+    public async Task ASessionsRecordedNameCountsOnlyForItsCheckoutsRepositoryOrItsForks(
+        string recorded, string answer, string? checkout, string? expected)
+    {
+        var service = new ReviewService((_, tool, args, _) => (tool, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", var endpoint]) when endpoint == $"repos/{recorded}" =>
+                answer.StartsWith('!') ? throw new CommandException(answer[1..]) : Task.FromResult(answer),
+            ("gh", ["api", "--hostname", "github.com", "repositories/1"]) when checkout is not null => Task.FromResult(checkout),
+            _ => throw new AssertFailedException($"Unexpected {tool} {string.Join(' ', args)}"),
+        });
+
+        Assert.AreEqual(expected, await service.ResolveSessionRepositoryAsync("github.com/1", recorded, TestContext.CancellationToken),
+            "A name now held by an unrelated repository, or one that can't be looked up, doesn't identify the session's repository.");
     }
 
     [TestMethod]

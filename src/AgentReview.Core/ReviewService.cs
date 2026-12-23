@@ -45,14 +45,13 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
         + (SessionCount switch { 0 => "", 1 => " · 1 session", _ => $" · {SessionCount} sessions" });
 
     /// <summary>
-    /// Whether a session ran on this pull request's head branch. A fork's branch only matches sessions whose
-    /// checkout's repository, or the repository the Copilot CLI recorded for them, is that fork, so a fork's
+    /// Whether a session ran on this pull request's head branch, in the repository that branch belongs to, so a fork's
     /// <c>main</c> doesn't claim every session on the upstream's <c>main</c>.
     /// </summary>
-    public bool IsWorkedOnBy(CopilotSession session, string? repositoryId) =>
+    public bool IsWorkedOnBy(CopilotSession session) =>
         HeadBranch is { Length: > 0 } branch && string.Equals(session.Branch, branch, StringComparison.Ordinal)
         && (HeadRepository ?? (HeadOwner is null ? Repository : null)) is { } head
-        && (head == repositoryId || head == session.RecordedRepositoryId);
+        && head == session.BranchRepositoryId;
 
     internal static string StateSuffix(string? state) => state is null or "" or "OPEN" ? ""
         : $" · {char.ToUpperInvariant(state[0])}{state[1..].ToLowerInvariant()}";

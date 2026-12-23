@@ -14,10 +14,10 @@ public sealed record CopilotSession(
     public string? Repository { get; init; }
 
     /// <summary>
-    /// The <c>host/repository-ID</c> that <see cref="Repository"/> named when the session was listed. In a fork's
-    /// checkout this is the fork, while the checkout's catalog record is the upstream it reviews.
+    /// The <c>host/repository-ID</c> whose branches the session worked on, if known: its checkout's repository, or the
+    /// fork or parent of it that <see cref="Repository"/> named when the session was listed.
     /// </summary>
-    public string? RecordedRepositoryId { get; init; }
+    public string? BranchRepositoryId { get; init; }
 
     /// <summary>The open pull request whose head branch the session ran on.</summary>
     public int? PullRequest { get; init; }

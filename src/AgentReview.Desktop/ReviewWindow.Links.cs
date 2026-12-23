@@ -15,17 +15,17 @@ public sealed partial class ReviewWindow
         : _otherReviews.GetValueOrDefault(id);
 
     private PullRequest? LinkedPullRequest(CopilotSession session) =>
-        SessionRepository(session) is { } repository
-            ? ListingFor(repository)?.PullRequests.FirstOrDefault(request => request.IsWorkedOnBy(session, repository))
+        session.BranchRepositoryId is not null
+            ? ListingFor(SessionRepository(session))?.PullRequests.FirstOrDefault(request => request.IsWorkedOnBy(session))
                 ?? _otherReviews.Values.Prepend(_workspace).OfType<ReviewWorkspace>()
-                    .SelectMany(review => review.PullRequests).FirstOrDefault(request => request.IsWorkedOnBy(session, repository))
+                    .SelectMany(review => review.PullRequests).FirstOrDefault(request => request.IsWorkedOnBy(session))
             : null;
 
     private CopilotSession[] LinkedSessions(PullRequest request) =>
         LinkedSessions(request, _listedSessions.Where(session => session.Branch == request.HeadBranch));
 
-    private CopilotSession[] LinkedSessions(PullRequest request, IEnumerable<CopilotSession> candidates) =>
-        [.. candidates.Where(session => request.IsWorkedOnBy(session, SessionRepository(session)))];
+    private static CopilotSession[] LinkedSessions(PullRequest request, IEnumerable<CopilotSession> candidates) =>
+        [.. candidates.Where(request.IsWorkedOnBy)];
 
     private IReadOnlyList<PullRequest> WithSessionCounts(IReadOnlyList<PullRequest> requests)
     {

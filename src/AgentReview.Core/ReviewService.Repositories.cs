@@ -49,6 +49,43 @@ public sealed partial class ReviewService
         return (value[..slash], value[(slash + 1)..]);
     }
 
+    /// <summary>
+    /// The repository a Copilot session worked in, from the name its CLI recorded: <paramref name="checkout"/> itself,
+    /// or a fork or parent of it. A name now held by a repository unrelated to the checkout's says nothing about the
+    /// session, so it gives null, as does a lookup that couldn't tell.
+    /// </summary>
+    public async Task<string?> ResolveSessionRepositoryAsync(string checkout, string recordedName, CancellationToken token)
+    {
+        var (host, number) = SplitRepository(checkout);
+        try
+        {
+            var recorded = await ReadRepositoryFamilyAsync(host, $"repos/{recordedName}", token).ConfigureAwait(false);
+            if (recorded.Id == number || recorded.Parents.Contains(number))
+                return $"{host}/{recorded.Id}";
+            var own = await ReadRepositoryFamilyAsync(host, $"repositories/{number}", token).ConfigureAwait(false);
+            return own.Id == number && own.Parents.Contains(recorded.Id) ? $"{host}/{recorded.Id}" : null;
+        }
+        catch (Exception error) when (error is CommandException or JsonException && !token.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    private async Task<(string Id, string[] Parents)> ReadRepositoryFamilyAsync(string host, string endpoint, CancellationToken token)
+    {
+        var json = await RunGitHubRawAsync(Path.GetTempPath(), host, ["api", "--hostname", host, endpoint], token)
+            .ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        static string? Id(JsonElement element) =>
+            element.ValueKind == JsonValueKind.Object && element.TryGetProperty("id", out var id) && id.TryGetInt64(out var number)
+                ? number.ToString(CultureInfo.InvariantCulture) : null;
+        return Id(root) is { } own
+            ? (own, [.. new[] { "parent", "source" }.Select(name => root.TryGetProperty(name, out var related) ? Id(related) : null)
+                .OfType<string>()])
+            : throw new JsonException("GitHub did not return a valid repository ID.");
+    }
+
     // A repository's node ID never changes and GitHub doesn't reuse repository IDs, so a lookup holds for the session.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _repositoryNodes = new();
 
