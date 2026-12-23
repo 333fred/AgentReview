@@ -123,7 +123,9 @@ public sealed partial class ReviewService
             {
                 await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
             }
-            catch (CommandException error) when (error is not CheckoutIdentityException && !token.IsCancellationRequested)
+            // Without the head, the checkout's state can't be compared, which Elsewhere covers. Failing to check the
+            // remote's identity is different, and reaches the caller's notice.
+            catch (GitFetchException) when (!token.IsCancellationRequested)
             {
             }
 

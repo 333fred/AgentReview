@@ -6,6 +6,9 @@ namespace AgentReview.Core;
 internal sealed class NoReviewRemoteException(string message) : CommandException(message);
 internal sealed class CheckoutIdentityException(string message) : CommandException(message);
 
+/// <summary>Git couldn't fetch through a checkout's remote that was verified to be the repository's.</summary>
+internal sealed class GitFetchException(string message) : CommandException(message);
+
 public sealed partial class ReviewService
 {
     internal Task<RepositoryRecord> ResolveRepositoryAsync(string slug, CancellationToken token)
@@ -73,7 +76,7 @@ public sealed partial class ReviewService
         catch (CommandException)
         {
             // Git can include a remote URL in diagnostics.
-            throw new CommandException($"Couldn't fetch from '{remote}' in {root}. Check the remote and Git authentication.");
+            throw new GitFetchException($"Couldn't fetch from '{remote}' in {root}. Check the remote and Git authentication.");
         }
     }
 

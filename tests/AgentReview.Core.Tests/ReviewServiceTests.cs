@@ -988,5 +988,63 @@ public sealed class ReviewServiceTests
         }
     }
 
+    [TestMethod]
+    public async Task AFailedRemoteCheckDuringAFetchIsReportedRatherThanCalledElsewhere()
+    {
+        var token = TestContext.CancellationToken;
+        var root = Path.Combine(Path.GetTempPath(), "cw-lookup-" + Guid.NewGuid().ToString("N"));
+        var origin = Path.Combine(root, "origin");
+        var local = Path.Combine(root, "local");
+        var worktree = Path.Combine(root, "pr-1");
+        Directory.CreateDirectory(origin);
+        try
+        {
+            async Task<string> Git(string directory, params string[] args) => (await CommandRunner.RunAsync(directory, "git",
+                ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                    "-c", "core.autocrlf=false", .. args], token)).Trim();
+            async Task<string> Commit(string text)
+            {
+                await File.WriteAllTextAsync(Path.Combine(origin, "a.txt"), text, token);
+                await Git(origin, "add", "a.txt");
+                await Git(origin, "commit", "-q", "-m", text);
+                return await Git(origin, "rev-parse", "HEAD");
+            }
+
+            await Git(origin, "init", "-q", "-b", "main");
+            var start = await Commit("one\n");
+            await Git(root, "clone", "-q", "-c", "core.autocrlf=false", origin, local);
+            await Git(local, "worktree", "add", "-q", "--detach", worktree, start);
+            var head = await Commit("two\n");
+
+            var service = new ReviewService((directory, program, args, cancellationToken) => (program, args) switch
+            {
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                    throw new CommandException("gh: Server Error (HTTP 502)"),
+                ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.diff", "repositories/5/pulls/1"]) =>
+                    Task.FromResult("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n"),
+                ("gh", ["api", "--hostname", "github.com", "repositories/5", "--jq", ".node_id"]) => Task.FromResult("R_5\n"),
+                ("gh", ["api", "--hostname", "github.com", "graphql", ..]) => Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+                ("gh", _) => throw new AssertFailedException($"Unexpected gh {string.Join(' ', args)}"),
+                _ => CommandRunner.RunAsync(directory, program, args, cancellationToken),
+            });
+            var workspace = new ReviewWorkspace(local, "origin", "github.com/5", [], []);
+            var details = new PullRequestDetails(start, head, "main", "feature", "OPEN", "", null, null, null, null, null, null);
+
+            var diff = await service.LoadPullRequestDiffAsync(workspace, 1, details, token, remembered: worktree);
+
+            Assert.AreNotEqual(CheckoutState.Elsewhere, diff.Checkout?.State,
+                "Not being able to check the remote doesn't show the checkout holds something else.");
+            StringAssert.Contains(diff.Notice, "gh: Server Error (HTTP 502)");
+            Assert.AreEqual("+two", diff.Rows.Single(row => row.IsAdded).Text);
+        }
+        finally
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     public TestContext TestContext { get; set; } = null!;
 }
