@@ -227,13 +227,12 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 Repository = repository,
             });
 
-    /// <summary>Records the newest known heads of a repository's pull requests in every cached listing and detail.</summary>
-    /// <param name="repository">The name the repository is listed under, which only listings saved without an id match.</param>
-    /// <param name="key">
-    /// GitHub's id for the repository, if known, which its details and listings are cached under. Listings saved under
-    /// another repository's id aren't changed, even if they have the same name from before a rename.
-    /// </param>
-    public void SetLatestHeads(string repository, GitHubRepositoryKey? key, IReadOnlyCollection<(int Number, string Head)> heads)
+    /// <summary>
+    /// Records the newest known heads of a repository's pull requests in every cached listing and detail saved under
+    /// GitHub's id for it. Listings saved under another repository's id, or none, aren't changed, even if they have the
+    /// same name from before a rename.
+    /// </summary>
+    public void SetLatestHeads(GitHubRepositoryKey key, IReadOnlyCollection<(int Number, string Head)> heads)
     {
         lock (_gate)
         {
@@ -248,16 +247,13 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
                 {
                     _database.Run("""
                         UPDATE items SET head_commit = ?1
-                        WHERE source IN (SELECT id FROM sources WHERE CASE WHEN ?5 IS NULL
-                            THEN repository = ?2 COLLATE NOCASE AND repository_id IS NULL
-                            ELSE host = ?5 AND repository_id = ?6 END)
-                          AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
-                        """, head, repository, (int)WorkspaceItemKind.PullRequest, number, key?.Host, key?.Id);
-                    if (key is { } details)
-                        _database.Run("""
-                            UPDATE details SET head_commit = ?1
-                            WHERE host = ?2 AND repository_id = ?3 AND kind = ?4 AND number = ?5 AND head_commit IS NOT NULL
-                            """, head, details.Host, details.Id, (int)WorkspaceItemKind.PullRequest, number);
+                        WHERE source IN (SELECT id FROM sources WHERE host = ?2 AND repository_id = ?3)
+                          AND kind = ?4 AND number = ?5 AND head_commit IS NOT NULL
+                        """, head, key.Host, key.Id, (int)WorkspaceItemKind.PullRequest, number);
+                    _database.Run("""
+                        UPDATE details SET head_commit = ?1
+                        WHERE host = ?2 AND repository_id = ?3 AND kind = ?4 AND number = ?5 AND head_commit IS NOT NULL
+                        """, head, key.Host, key.Id, (int)WorkspaceItemKind.PullRequest, number);
                 }
 
                 _database.Exec("COMMIT");

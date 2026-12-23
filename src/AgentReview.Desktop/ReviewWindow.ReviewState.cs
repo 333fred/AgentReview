@@ -62,7 +62,7 @@ public sealed partial class ReviewWindow
     /// cached copy of the heads that changed. Heads are recorded only for pull requests stamped with GitHub's id for their
     /// repository, which they aren't when it was listed under a name that couldn't be checked.
     /// </summary>
-    private PullRequest[] Observe(string repository, IEnumerable<PullRequest> requests)
+    private PullRequest[] Observe(IEnumerable<PullRequest> requests)
     {
         var changed = new Dictionary<GitHubRepositoryKey, List<(int Number, string Head)>>();
         var observed = requests.Select(request =>
@@ -77,12 +77,12 @@ public sealed partial class ReviewWindow
             return WithLatestHead(request);
         }).ToArray();
         foreach (var (key, heads) in changed)
-            QueueLatestHeads(repository, key, heads);
+            QueueLatestHeads(key, heads);
         return observed;
     }
 
     private ReviewWorkspace Observe(ReviewWorkspace fresh) =>
-        fresh with { PullRequests = Observe(fresh.Repository, fresh.PullRequests) };
+        fresh with { PullRequests = Observe(fresh.PullRequests) };
     private bool ObserveHead(GitHubRepositoryKey repository, int number, string head, long observation)
     {
         var identity = (repository, number);
@@ -93,11 +93,11 @@ public sealed partial class ReviewWindow
         return latest.Head != head;
     }
 
-    private void QueueLatestHeads(string repository, GitHubRepositoryKey? key, List<(int Number, string Head)> heads)
+    private void QueueLatestHeads(GitHubRepositoryKey? key, List<(int Number, string Head)> heads)
     {
         if (heads.Count > 0 && key is not null)
         {
-            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, key, heads), "Couldn't update the metadata cache");
+            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(key.Value, heads), "Couldn't update the metadata cache");
         }
     }
 
@@ -218,7 +218,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void RecordVisitHead(ReviewDocument document, string repository)
+    private void RecordVisitHead(ReviewDocument document)
     {
         var head = document.Details.Head;
         document.VisitedHead = head;
@@ -227,17 +227,17 @@ public sealed partial class ReviewWindow
             _seenHeads[(key, document.Request.Number)] = head;
             _seenObservations[(key, document.Request.Number)] = document.Details.HeadObservation;
         }
-        ObserveDocumentHead(document, repository, visitChanged: true);
+        ObserveDocumentHead(document, visitChanged: true);
     }
 
     /// <summary>Records the head fetched for a pull request as its newest and refreshes the listing when needed.</summary>
-    private void ObserveDocumentHead(ReviewDocument document, string repository, bool visitChanged = false)
+    private void ObserveDocumentHead(ReviewDocument document, bool visitChanged = false)
     {
         var number = document.Request.Number;
         var head = document.Details.Head;
         var headChanged = StateKey(document) is { } key && ObserveHead(key, number, head, document.Details.HeadObservation);
         if (headChanged)
-            QueueLatestHeads(repository, StateKey(document), [(number, head)]);
+            QueueLatestHeads(StateKey(document), [(number, head)]);
         if (headChanged || visitChanged)
             DisplayItemTabs();
     }
@@ -251,19 +251,19 @@ public sealed partial class ReviewWindow
     private void RecordCurrentVisit()
     {
         if (ReviewVisible && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
-            RecordMovedHead(document, workspace.Repository);
+            RecordMovedHead(document);
     }
 
     /// <summary>
     /// Records the head a visible pull request moved to as seen. When hidden, it only observes the head; the visit
     /// waits until the review is visible again.
     /// </summary>
-    private void RecordMovedHead(ReviewDocument document, string repository)
+    private void RecordMovedHead(ReviewDocument document)
     {
         var head = document.Details.Head;
         if (document.VisitedHead == head || !ReviewVisible || _shownReview != document)
         {
-            ObserveDocumentHead(document, repository);
+            ObserveDocumentHead(document);
             return;
         }
 
@@ -275,7 +275,7 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        RecordVisitHead(document, repository);
+        RecordVisitHead(document);
         // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
         if (document.StateRead && StateKey(document) is { } stateKey)
         {

@@ -296,24 +296,28 @@ public sealed partial class ReviewWindow
         return new(source, symbol.Name, detail, new GoToSymbol(file, symbol), new GoToIcon(brush, Glyph: glyph));
     }
 
+    // Items are the same by their record, whatever name each was listed under; one without a record goes by its name.
+    private static (Guid?, string?, int) GoToIdentity(Guid? record, string? repository, int number) =>
+        (record, record is null ? repository?.ToUpperInvariant() : null, number);
+
     private IEnumerable<PullRequest> GoToPullRequests()
     {
-        var seen = new HashSet<(string?, int)>();
+        var seen = new HashSet<(Guid?, string?, int)>();
         var listed = (_workspace?.PullRequests ?? []).Concat(_otherReviews.Values.SelectMany(review => review.PullRequests));
         foreach (var request in ItemTabs.Items.OfType<PullRequest>().Concat(listed))
         {
-            if (seen.Add((request.Repository?.ToUpperInvariant(), request.Number)))
+            if (seen.Add(GoToIdentity(request.RecordId, request.Repository, request.Number)))
                 yield return request;
         }
     }
 
     private IEnumerable<Issue> GoToIssues()
     {
-        var seen = new HashSet<(string?, int)>();
+        var seen = new HashSet<(Guid?, string?, int)>();
         var listed = (_workspace?.Issues ?? []).Concat(_otherReviews.Values.SelectMany(review => review.Issues));
         foreach (var issue in ItemTabs.Items.OfType<Issue>().Concat(listed))
         {
-            if (seen.Add((issue.Repository?.ToUpperInvariant(), issue.Number)))
+            if (seen.Add(GoToIdentity(issue.RecordId, issue.Repository, issue.Number)))
                 yield return issue;
         }
     }

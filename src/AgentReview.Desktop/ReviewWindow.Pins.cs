@@ -166,7 +166,7 @@ public sealed partial class ReviewWindow
         // Marked live first, so heads fetched under a name that couldn't be checked aren't recorded as the record's.
         if (fetchedItems.Any(result => result.Fetched))
             MarkListedLive(repository);
-        var observed = Observe(workspace.Repository, fetchedItems.Where(result => result.Fetched)
+        var observed = Observe(fetchedItems.Where(result => result.Fetched)
                 .Select(result => result.Item).OfType<PullRequest>().Select(request => Stamp(request, record)))
             .ToDictionary(request => request.Number);
         var saved = new List<object>();

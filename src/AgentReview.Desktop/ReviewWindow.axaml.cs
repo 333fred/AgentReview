@@ -488,9 +488,9 @@ public sealed partial class ReviewWindow : Window
         {
             DisplayPullRequest(document);
             if (ReviewVisible)
-                RecordVisitHead(document, document.Workspace!.Repository);
+                RecordVisitHead(document);
             else
-                ObserveDocumentHead(document, document.Workspace!.Repository);
+                ObserveDocumentHead(document);
             _ = LoadReviewStateAsync(document);
             if (activate && DocumentShown)
             {

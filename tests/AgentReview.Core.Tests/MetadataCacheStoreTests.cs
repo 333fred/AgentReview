@@ -65,12 +65,11 @@ public sealed class MetadataCacheStoreTests
         store.Save(null, s_docs, Listing(Path.GetTempPath()) with { HasCheckout = false }, DateTimeOffset.UnixEpoch);
         store.Save(unidentified, null, Listing(unidentified), DateTimeOffset.UnixEpoch);
 
-        store.SetLatestHeads(name, new("GitHub.com", 12), [(5, now)]);
-        store.SetLatestHeads(name, null, [(5, newer)]);
+        store.SetLatestHeads(new("GitHub.com", 12), [(5, now)]);
 
         Assert.AreEqual(old, Head(store.Load(renamed, null)), "Another repository's push doesn't change a listing with its name.");
         Assert.AreEqual(now, Head(store.Load(null, s_docs)));
-        Assert.AreEqual(newer, Head(store.Load(unidentified, null)), "A push seen by name alone only changes unidentified listings.");
+        Assert.AreEqual(old, Head(store.Load(unidentified, null)), "Nor does it change a listing that has no id to match.");
 
         static string? Head(CachedReview? cached) => cached!.Workspace.PullRequests.Single().HeadCommit;
     }
