@@ -13,14 +13,21 @@ body:
     id: aim
     attributes:
       label: The aim
-      description: What should be true afterwards, from the user's side. Name code it could build on, if known.
+      description: What should be true afterwards, from the user's side. Name code it could build on, if known. For a change to how something is identified, stored or ordered, say where the fact is decided once.
     validations:
       required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: Related behavior this issue does not change. Follow-ups found during the work become new issues.
+    validations:
+      required: false
   - type: textarea
     id: done
     attributes:
       label: Done when
-      description: Checkable outcomes. For new behavior, name the test that would fail without it.
+      description: Checkable outcomes, not the mechanism that achieves them. Include the test that fails without the change.
       value: |
         - [ ] 
         - [ ] For new behavior, a test that would fail without it:
