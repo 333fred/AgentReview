@@ -248,10 +248,10 @@ public sealed partial class ReviewWindow : Window
                     return await _reviews.UseCheckoutIfValidAsync(workspace with { PullRequests = items, RepositoryName = repository.Slug },
                         checkout, token);
                 },
-                (workspace, refreshed) => refreshed with
-                {
-                    Issues = workspace.Issues,
-                }),
+                (workspace, refreshed) => WorkspaceStore.PathComparer.Equals(_activeWorkspace?.Directory, checkout)
+                    ? refreshed with { Issues = workspace.Issues }
+                    // The checkout changed while listing, so only the list and name apply.
+                    : workspace with { PullRequests = refreshed.PullRequests, RepositoryName = refreshed.RepositoryName }),
             RefreshListAsync(_issuesRefresh, "issues",
                 (workspace, token) => _reviews.ListIssuesAsync(Path.GetTempPath(), workspace.Repository, token),
                 (workspace, items) => workspace with { Issues = items }));
@@ -287,7 +287,8 @@ public sealed partial class ReviewWindow : Window
         try
         {
             var items = await Task.Run(() => fetch(workspace, load.Token), load.Token);
-            if (refresh.Load == load && _workspace is { } current && current.Repository == workspace.Repository)
+            if (refresh.Load == load && !load.IsCancellationRequested
+                && _workspace is { } current && current.Repository == workspace.Repository)
             {
                 _workspace = Observe(update(current, items));
                 if (_workspace.RepositoryName != current.RepositoryName)

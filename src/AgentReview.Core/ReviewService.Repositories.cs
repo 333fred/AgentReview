@@ -46,13 +46,19 @@ public sealed partial class ReviewService
         return (value[..slash], value[(slash + 1)..]);
     }
 
+    // A repository's node ID never changes and GitHub doesn't reuse repository IDs, so a lookup holds for the session.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _repositoryNodes = new();
+
     private async Task<string> RepositoryNodeAsync(string id, CancellationToken token)
     {
+        if (_repositoryNodes.TryGetValue(id, out var cached))
+            return cached;
         var (host, number) = SplitRepository(id);
         var node = (await RunGitHubRawAsync(Path.GetTempPath(), host,
             ["api", "--hostname", host, $"repositories/{number}", "--jq", ".node_id"], token)
             .ConfigureAwait(false)).Trim();
-        return node is "" or "null" ? throw new JsonException($"GitHub did not return a node ID for {id}.") : node;
+        return node is "" or "null" ? throw new JsonException($"GitHub did not return a node ID for {id}.")
+            : _repositoryNodes.GetOrAdd(id, node);
     }
 
     internal async Task FetchAsync(ReviewWorkspace workspace, IReadOnlyList<string> refspecs, CancellationToken token, bool quiet = true)

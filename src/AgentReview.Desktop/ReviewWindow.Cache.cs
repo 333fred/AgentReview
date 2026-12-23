@@ -48,6 +48,13 @@ public sealed partial class ReviewWindow
 
     private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
 
+    /// <summary>
+    /// A cached listing in the checkout it's listed from. The cache stores no checkout, and the empty remote makes opening
+    /// an item verify the checkout before using it.
+    /// </summary>
+    private static ReviewWorkspace InCheckout(ReviewWorkspace cached, string? directory) => directory is null ? cached
+        : cached with { Directory = directory, Remote = "", HasCheckout = true, CheckoutNotice = null };
+
     private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
         IReadOnlyList<int> numbers)
     {
@@ -110,7 +117,7 @@ public sealed partial class ReviewWindow
         string? age = null;
         if (cached is not null)
         {
-            DisplayReview(cached.Workspace);
+            DisplayReview(InCheckout(cached.Workspace, directory));
             age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
         }
 

@@ -77,7 +77,7 @@ public sealed partial class ReviewWindow
         if (await ReadCacheAsync(repository.Id) is { } cached && !token.IsCancellationRequested
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
-            _otherReviews[repository.Id] = cached.Workspace;
+            _otherReviews[repository.Id] = InCheckout(cached.Workspace, directory);
             // Recording its source lets a checkout change drop the cached listing before the refresh finishes.
             _otherSources[repository.Id] = directory;
             DisplayItemTabs();

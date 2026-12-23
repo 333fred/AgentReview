@@ -2090,6 +2090,46 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task CachedListingsKeepTheRepositorysCheckoutWhileGitHubIsUnreachable() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), $"cached-checkout-{Guid.NewGuid():N}");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(Repo("github.com", "org", "cached-main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            cache.Save(new ReviewWorkspace(Path.GetTempPath(), "", main.Id,
+                [new(5, "Cached guide", "octocat", false) { Repository = main.Id }], [], HasCheckout: false)
+                { RepositoryName = "github.com/org/cached-main" }, DateTimeOffset.UtcNow.AddHours(-3));
+        }
+
+        var service = FixtureService((_, program, args, _) =>
+            Task.FromException<string>(new CommandException("offline")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database));
+        var status = window.FindControl<TextBlock>("Status")!;
+        try
+        {
+            window.Show();
+            await WaitFor(() => status.Text?.Contains("Showing the lists from 3 hours ago", StringComparison.Ordinal) == true);
+            Assert.AreEqual("github.com/org/cached-main", window.FindControl<TextBlock>("RepositoryLabel")!.Text,
+                "A cached listing still reviews from the repository's registered checkout.");
+            Assert.AreNotEqual("GITHUB", window.FindControl<TextBlock>("RemoteBadge")!.Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("offline")]
     [DataRow("late refresh")]
     [DataRow("late visit")]

@@ -30,20 +30,30 @@ public sealed partial class DocumentSurfaceTests
         state.SetViewed(original, 42, [("src/a.cs", "original fingerprint")]);
 
         var repaired = 0;
+        // Holding 51005's lookups keeps the catalog calling it org/old while org/old#42 is added.
+        var renameFound = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<string> AfterRename(string output)
+        {
+            await renameFound.Task;
+            return output;
+        }
+
         var service = new ReviewService((_, tool, args, _) => (tool, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout),
             ("git", ["remote"]) => Task.FromResult("origin"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult(Volatile.Read(ref repaired) == 1
                 ? "https://github.com/org/renamed.git" : "https://user:test-secret@github.com/org/old.git"),
-            ("gh", ["api", "--hostname", "github.com", "repositories/51005" or "repos/org/renamed"]) =>
+            ("gh", ["api", "--hostname", "github.com", "repositories/51005"]) =>
+                AfterRename("""{"id":51005,"full_name":"org/renamed"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed"]) =>
                 Task.FromResult("""{"id":51005,"full_name":"org/renamed"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/old" or "repositories/51006"]) =>
                 Task.FromResult("""{"id":51006,"full_name":"org/old"}"""),
             ("gh", ["api", "--hostname", "github.com", "repositories/51006/issues/42"]) =>
                 Task.FromResult("""{"number":42,"title":"Replacement change","pull_request":{}}"""),
             ("gh", ["api", "--hostname", "github.com", "repositories/51005", "--jq", ".node_id"]) =>
-                Task.FromResult("node-51005"),
+                AfterRename("node-51005"),
             ("gh", ["api", "--hostname", "github.com", "repositories/51006", "--jq", ".node_id"]) =>
                 Task.FromResult("node-51006"),
             ("gh", ["api", "--hostname", "github.com", "graphql", "-f", _, "-f", "id=node-51005", "--jq", ".data.node.pullRequests.nodes"]) =>
@@ -62,10 +72,21 @@ public sealed partial class DocumentSurfaceTests
         {
             window.Show();
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any(pr => pr.Title == "Original change"));
+            await WaitFor(() => window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().Any());
             var result = await window.AddReferenceAsync(workspace.Id, "org/old#42", CancellationToken.None);
             Assert.IsTrue(result.Added, result.Message);
-            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any(pr => pr.Title == "Replacement change"));
+            using (var beforeRename = new WorkspaceCatalogStore(database))
+            {
+                var added = beforeRename.Load();
+                Assert.AreEqual("github.com/org/old", added.FindRepository(original)?.Slug,
+                    "The add must happen while the catalog still calls the original repository by the reused name.");
+                CollectionAssert.AreEquivalent(new[] { original, replacement }, added.Workspaces.Single().Items
+                    .Where(item => item.Kind == WorkspaceItemKind.PullRequest).Select(item => item.RepositoryId!).ToArray());
+            }
+
+            renameFound.SetResult(true);
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any(pr => pr.Title == "Original change")
+                && tabs.Items.OfType<PullRequest>().Any(pr => pr.Title == "Replacement change"));
 
             var listed = tabs.Items.OfType<PullRequest>().ToDictionary(pr => pr.Repository!);
             Assert.AreEqual("Original change", listed[original].Title);
