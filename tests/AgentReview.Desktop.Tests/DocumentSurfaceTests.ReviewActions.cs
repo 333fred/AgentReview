@@ -278,6 +278,43 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task OverviewDraftsFollowTheRepositoryIdNotItsName() => s_session.Dispatch<bool>(async () =>
+    {
+        var surface = new CommentSurface(_ => { }, new CommentDrafts());
+        var view = new ReviewOverviewView();
+        var window = new Window { Content = view, Width = 1200, Height = 800 };
+        var request = new PullRequest(42, "Fix the build", "author", false);
+        var details = new PullRequestDetails(new string('a', 40), new string('b', 40), "main", "topic", "OPEN", "",
+            null, null, null, null, null, null, Id: "PR_42");
+        var actions = new OverviewActions(null, null, false, _ => Task.CompletedTask, (_, _) => Task.CompletedTask, null);
+        window.Show();
+        try
+        {
+            view.Display(request, details, "github.com/7", "github.com/org/old", surface, actions, null);
+            (await Composer("Leave a comment (Markdown)")).Text = "Comment draft";
+            (await Composer("Review summary")).Text = "Summary draft";
+
+            view.Display(request, details, "github.com/7", "github.com/org/renamed", surface, actions, null);
+            Assert.AreEqual("Comment draft", (await Composer("Leave a comment (Markdown)")).Text, "A rename keeps the drafts.");
+            Assert.AreEqual("Summary draft", (await Composer("Review summary")).Text);
+
+            view.Display(request, details, "github.com/8", "github.com/org/old", surface, actions, null);
+            Assert.AreEqual("", (await Composer("Leave a comment (Markdown)")).Text,
+                "Another repository that reuses the old name doesn't see the drafts.");
+            Assert.AreEqual("", (await Composer("Review summary")).Text);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return true;
+
+        Task<DraftEditor> Composer(string placeholder) =>
+            Find<DraftEditor>(view, box => box.Placeholder?.StartsWith(placeholder, StringComparison.Ordinal) == true);
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RebuiltReviewCommentStaysLockedDuringPost() => s_session.Dispatch(async Task<bool> () =>
     {
         var firstPost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);

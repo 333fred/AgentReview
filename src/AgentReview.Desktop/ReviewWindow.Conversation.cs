@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow
         var threads = document.Conversation?.Threads is { } loaded
             ? new OverviewThreads(loaded, thread => _ = OpenThreadInDiffAsync(document, thread))
             : null;
-        ReviewOverview.Display(document.Request, document.Details, RepositoryName(repository) ?? repository, surface, actions, threads);
+        ReviewOverview.Display(document.Request, document.Details, repository, RepositoryName(repository) ?? repository, surface, actions, threads);
     }
 
     /// <summary>Shows a thread open in its file's diff, as the overview's links to it ask.</summary>
