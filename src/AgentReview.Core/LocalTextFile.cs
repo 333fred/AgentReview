@@ -164,7 +164,11 @@ public sealed class LocalTextFile
     /// <see cref="LocalFileChangedException"/> when the file changed on disk since it was loaded or last saved. Another
     /// process can still change the file between the final check and the replacement; nothing locks it.
     /// </summary>
-    public async Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken)
+    public Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken) =>
+        SaveAsync(text, force, maximumBytes, TimeProvider.System, cancellationToken);
+
+    internal async Task SaveAsync(string text, bool force, int maximumBytes, TimeProvider timeProvider,
+        CancellationToken cancellationToken)
     {
         for (var retries = 0; ; retries++)
         {
@@ -176,7 +180,7 @@ public sealed class LocalTextFile
             catch (IOException error) when (OperatingSystem.IsWindows() && error.HResult == WindowsSharingViolation && retries < 3)
             {
                 // Retry the whole attempt so a file changed while blocked is checked again.
-                await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(50), timeProvider, cancellationToken).ConfigureAwait(false);
             }
         }
     }
