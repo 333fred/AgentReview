@@ -1660,6 +1660,8 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
 
+        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
+        await IdleAsync(window);
         head = '3';
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         browser = window.FindControl<ListBox>("ReviewFiles")!;
@@ -2147,6 +2149,8 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
 
+        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
+        await IdleAsync(window);
         online = true;
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         requests = window.FindControl<ListBox>("ItemTabs")!;
