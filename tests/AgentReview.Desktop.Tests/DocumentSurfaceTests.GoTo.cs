@@ -212,4 +212,50 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task GoToPaletteShowsAFailedListingWithoutRetryingIt() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("goto-list-fails").FullName;
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var listings = 0;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["ls-files", ..]) => Task.FromException<string>(new CommandException(
+                $"Listing failed ({Interlocked.Increment(ref listings)})")),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await IdleAsync(window);
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            await IdleAsync(window);
+            Assert.AreEqual(1, Volatile.Read(ref listings), "Showing a failed listing's error doesn't list again.");
+            await WaitFor(() => palette.EmptyText == $"Couldn't list files in {checkout}: Listing failed (1)", window);
+        }
+        finally
+        {
+            await CloseAsync(window);
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
 }

@@ -128,7 +128,8 @@ public sealed partial class ReviewWindow
         var index = IndexFor(root);
         if (index.Listing is { } listing)
             return listing;
-        if (index.Paths is not null && DateTime.UtcNow - index.ListedAt < s_fileListAge)
+        // A failed listing waits as long as a successful one before trying again, so redrawing its error doesn't relist.
+        if (index.ListedAt != default && DateTime.UtcNow - index.ListedAt < s_fileListAge)
             return Task.CompletedTask;
 
         return index.Listing = ListAsync();
@@ -147,6 +148,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
             {
+                index.ListedAt = DateTime.UtcNow;
                 index.ListError = $"Couldn't list files in {root}: {OneLine(error.Message)}";
             }
             finally
@@ -161,7 +163,7 @@ public sealed partial class ReviewWindow
     private void IndexGoToSymbols(string root)
     {
         var index = IndexFor(root);
-        if (index.Indexing is not null || index.Symbols is not null && DateTime.UtcNow - index.IndexedAt < s_symbolIndexAge)
+        if (index.Indexing is not null || index.IndexedAt != default && DateTime.UtcNow - index.IndexedAt < s_symbolIndexAge)
             return;
 
         Track(index.Indexing = IndexAsync());
@@ -202,6 +204,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
             {
+                index.IndexedAt = DateTime.UtcNow;
                 index.IndexError = $"Couldn't index symbols: {OneLine(error.Message)}";
             }
             finally
