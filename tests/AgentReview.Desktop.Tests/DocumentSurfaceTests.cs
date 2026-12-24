@@ -740,7 +740,7 @@ public sealed partial class DocumentSurfaceTests
                 "repos/org/main/contents/src/app.txt?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) => "one\nnew\nthree\n",
             _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
         }));
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
@@ -871,7 +871,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 900, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 900, Height = 800 };
         window.Show();
         try
         {
@@ -979,7 +979,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1061,7 +1061,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1146,7 +1146,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1224,7 +1224,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1298,7 +1298,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1368,7 +1368,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1442,7 +1442,7 @@ public sealed partial class DocumentSurfaceTests
         using var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1529,7 +1529,7 @@ public sealed partial class DocumentSurfaceTests
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         try
@@ -1633,7 +1633,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
         }
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         var count = window.FindControl<TextBlock>("ViewedCount")!;
         window.Show();
@@ -1661,7 +1661,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         head = '3';
-        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         browser = window.FindControl<ListBox>("ReviewFiles")!;
         count = window.FindControl<TextBlock>("ViewedCount")!;
         window.Show();
@@ -1863,8 +1863,10 @@ public sealed partial class DocumentSurfaceTests
         {
             StackPanel Overview() => window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             // A composer stays read-only until its previous post's refresh finishes, and ignores posts until then.
-            (await Find<DraftEditor>(Overview(), box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = text;
-            DocumentSurfaceTests.Click(await FindButton(Overview(), "Comment"));
+            // A reload an earlier post started may still be waiting on a gate the test holds.
+            var waiting = _held.Any(gate => !gate.Task.IsCompleted);
+            (await (waiting ? FindWhileHeld<DraftEditor>(Overview(), Composer) : Find<DraftEditor>(Overview(), Composer))).Text = text;
+            DocumentSurfaceTests.Click(await (waiting ? FindButtonWhileHeld(Overview(), "Comment") : FindButton(Overview(), "Comment")));
             if (Holding)
             {
                 // The reload the post starts is held, so only the post itself can finish.
@@ -1874,6 +1876,8 @@ public sealed partial class DocumentSurfaceTests
 
             await IdleAsync(window);
             Assert.IsTrue(Posted());
+
+            static bool Composer(DraftEditor box) => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly;
 
             bool Posted() => Overview().GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == text)
                 && Overview().GetVisualDescendants().OfType<DraftEditor>()
@@ -1908,7 +1912,7 @@ public sealed partial class DocumentSurfaceTests
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, pullRequest.Service(), store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -1942,7 +1946,7 @@ public sealed partial class DocumentSurfaceTests
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, pullRequest.Service(), store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
         var since = window.FindControl<Button>("SinceReviewButton")!;
@@ -2009,7 +2013,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -2052,7 +2056,7 @@ public sealed partial class DocumentSurfaceTests
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Load();
         store.Save(WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, pullRequest.Service(), store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         var all = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!;
         try
@@ -2123,7 +2127,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException("offline")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         var requests = window.FindControl<ListBox>("ItemTabs")!;
         var status = window.FindControl<TextBlock>("Status")!;
         try
@@ -2144,7 +2148,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         online = true;
-        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         requests = window.FindControl<ListBox>("ItemTabs")!;
         try
         {
@@ -2228,7 +2232,7 @@ public sealed partial class DocumentSurfaceTests
             cache.Save(null, new(Path.GetTempPath(), "", repository, requests, [], HasCheckout: false), DateTimeOffset.UtcNow);
         }
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var sidebar = window.FindControl<ListBox>("ItemTabs")!;
         window.Show();
         try
@@ -2379,7 +2383,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException("offline")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var sidebar = window.FindControl<ListBox>("ItemTabs")!;
         var rail = window.FindControl<ListBox>("WorkspaceRail")!;
         window.Show();
@@ -2494,7 +2498,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException("offline")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var sidebar = window.FindControl<ListBox>("ItemTabs")!;
         window.Show();
         try
@@ -2619,7 +2623,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         var service = new ReviewService((_, _, _, _) => Task.FromException<string>(new CommandException("offline")));
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
             window.Show();
@@ -2653,7 +2657,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -2703,7 +2707,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -2770,7 +2774,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -2839,7 +2843,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         window.Show();
         try
@@ -2958,7 +2962,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -3024,7 +3028,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -3112,7 +3116,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -3209,7 +3213,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException("offline")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var sidebar = window.FindControl<ListBox>("ItemTabs")!;
         window.Show();
         try
@@ -3386,7 +3390,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", _) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -3462,7 +3466,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", _) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(second, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(second, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -3501,7 +3505,7 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
 
-        window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -3548,7 +3552,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", _) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -3640,7 +3644,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -3934,7 +3938,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "view", "1" or "2", ..]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -4166,7 +4170,7 @@ public sealed partial class DocumentSurfaceTests
                 """),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
         {
@@ -4327,7 +4331,7 @@ public sealed partial class DocumentSurfaceTests
                 """{"number":7,"title":"Rendering bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }; });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -4535,7 +4539,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["api", "--hostname", "github.com", var slug, "--jq", ".full_name"]) => Task.FromResult(slug["repos/".Length..] + "\n"),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -4613,7 +4617,7 @@ public sealed partial class DocumentSurfaceTests
                 """{"number":4,"title":"Second","html_url":"https://github.com/org/main/issues/4"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -4715,7 +4719,7 @@ public sealed partial class DocumentSurfaceTests
             return links.Task;
         }
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -4831,7 +4835,7 @@ public sealed partial class DocumentSurfaceTests
             return links.Task;
         }
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {

@@ -943,7 +943,7 @@ public sealed partial class DocumentSurfaceTests
 
         ReviewWindow ShowWorkspace()
         {
-            var view = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            var view = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
             view.Show();
             return view;
         }
@@ -1016,7 +1016,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
@@ -1170,7 +1170,7 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {

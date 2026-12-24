@@ -130,7 +130,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         return (window, checkout, database, workspace);
     }

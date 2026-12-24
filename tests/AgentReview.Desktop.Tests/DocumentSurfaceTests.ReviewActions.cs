@@ -83,7 +83,7 @@ public sealed partial class DocumentSurfaceTests
 
             return Task.FromResult("""{"data":{"closeIssue":{"issue":{"id":"I_7"}}}}""");
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
             await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", []) { Repository = "github.com/org/docs" });
@@ -229,7 +229,7 @@ public sealed partial class DocumentSurfaceTests
                 _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
             };
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), watchers: Watches.Service, time: Time);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
             await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
@@ -337,10 +337,9 @@ public sealed partial class DocumentSurfaceTests
         });
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Save(store.Load().AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         var diff = window.FindControl<DocumentSurface>("Diff")!;
-        Task<DraftEditor> Composer() => Find<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
         void OpenFile(string path)
         {
             browser.SelectedItem = browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == path);
@@ -360,23 +359,24 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(diff.Blocks.SingleOrDefault() is DiffBlock);
             KeyInput.Route(window, diff, "\\ca");
-            var original = await Composer();
+            var original = await Find<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
             original.Text = "Why?";
             Click(await FindButton(diff, "Comment now"));
+            // The first post is held, so its handler is still running.
             await WaitFor(() => posts == 1, window);
 
             OpenFile("other.txt");
             Assert.AreEqual("other.txt", diff.Blocks.Single().Title);
             OpenFile("app.txt");
-            var rebuilt = await Composer();
+            var rebuilt = await FindWhileHeld<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
             Assert.AreNotSame(original, rebuilt);
             Assert.AreEqual("Why?", rebuilt.Text);
             Assert.IsTrue(rebuilt.IsReadOnly, "The rebuilt draft must stay read-only during its write.");
             Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.IsVisible && text.Text == "Posting…"));
-            var send = await Find<Button>(diff, button => Equals(button.Content, "Comment now"));
+            var send = await FindWhileHeld<Button>(diff, button => Equals(button.Content, "Comment now"));
             Assert.IsFalse(send.IsEnabled);
-            Assert.IsFalse((await Find<Button>(diff, button => Equals(button.Content, "Cancel"))).IsEnabled);
+            Assert.IsFalse((await FindWhileHeld<Button>(diff, button => Equals(button.Content, "Cancel"))).IsEnabled);
             Click(send);
             KeyInput.Send(rebuilt, "<C-CR>");
             Assert.AreEqual(1, posts);
@@ -491,9 +491,27 @@ public sealed partial class DocumentSurfaceTests
     private static void Click(Control control) => control.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
     private static Task<Button> FindButton(Control root, string label) =>
-        Find<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled);
+        Find<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled, $"the enabled button {label}");
 
+    private static Task<Button> FindButtonWhileHeld(Control root, string label) =>
+        FindWhileHeld<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled, $"the enabled button {label}");
+
+    /// <summary>Waits for the window's work to finish, then returns the control that must be showing.</summary>
     private static async Task<T> Find<T>(Control root, Func<T, bool> match,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(match))] string matchCondition = "") where T : Control
+    {
+        // Some tests never show their window, so it isn't the control's top level.
+        var window = root.GetVisualAncestors().OfType<ReviewWindow>().FirstOrDefault()
+            ?? Avalonia.LogicalTree.LogicalExtensions.FindLogicalAncestorOfType<ReviewWindow>(root)
+            ?? throw new InvalidOperationException("Only controls in a review window can wait for its work.");
+        await IdleAsync(window);
+        var found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match);
+        Assert.IsNotNull(found, $"Expected a {typeof(T).Name} matching {matchCondition}.");
+        return found;
+    }
+
+    /// <summary>Polls for a control while the test holds a request the window's work is waiting on.</summary>
+    private static async Task<T> FindWhileHeld<T>(Control root, Func<T, bool> match,
         [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(match))] string matchCondition = "") where T : Control
     {
         T? found = null;

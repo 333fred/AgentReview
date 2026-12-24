@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using AgentReview.Core;
 using AgentReview.Core.FileWatching;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -166,6 +167,9 @@ public sealed partial class DocumentSurfaceTests
 
     /// <summary>The watchers this test's windows follow checkouts with.</summary>
     private FakeWatches Watches { get; } = new();
+
+    /// <summary>An empty session folder, so no test lists the machine's own Copilot sessions.</summary>
+    private SessionCatalog Sessions { get; } = new(Path.Combine(Path.GetTempPath(), $"sessions-{Guid.NewGuid():N}"), _ => false);
 
     [ClassInitialize]
     public static void Initialize(TestContext _)
