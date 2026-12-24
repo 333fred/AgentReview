@@ -270,7 +270,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
         {
             if (key is "<C-CR>" or "<C-s>" && actions.Count > 0)
             {
-                _ = Submit(actions[0]);
+                Start(Submit(actions[0]));
                 return true;
             }
 
@@ -298,7 +298,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
                     Report("A comment can't be written to a file. Use :w alone to send it.");
                     return true;
                 case "write" or "wq" or "xit" when actions.Count > 0:
-                    _ = Submit(actions[0]);
+                    Start(Submit(actions[0]));
                     return true;
                 case "quit" when !command.Bang && !string.IsNullOrWhiteSpace(box.Text):
                     Report("The draft has text. Use :q! to discard it, or :w to send it.");
@@ -369,6 +369,14 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
             // Leave the caret on the suggested lines' first line, ready to edit them.
             box.Insert(caret, block, caret + before.Length + "```suggestion\n".Length);
             box.Focus();
+        }
+
+        void Start(Task submit)
+        {
+            if (work is null)
+                _ = submit;
+            else
+                work.Track(submit);
         }
 
         async Task Submit(ComposerAction action)

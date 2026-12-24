@@ -1675,11 +1675,14 @@ public sealed partial class ReviewWindow
             return;
         var key = DocumentSurface.DecorationKey(block);
         var text = ShownText(block);
-        Track(Task.Run(() => CodeOutlines.Analyze(path, text, CancellationToken.None)).ContinueWith(task =>
+        Track(OutlineAsync());
+
+        async Task OutlineAsync()
         {
-            if (task.IsCompletedSuccessfully && surface.Blocks is [{ } shown] && ReferenceEquals(DocumentSurface.DecorationKey(shown), key))
-                surface.SetScopes(key, [.. task.Result.Scopes.Select(scope => new StickyScope(scope.Start, scope.End))]);
-        }, TaskScheduler.FromCurrentSynchronizationContext()));
+            var outline = await Task.Run(() => CodeOutlines.Analyze(path, text, CancellationToken.None));
+            if (surface.Blocks is [{ } shown] && ReferenceEquals(DocumentSurface.DecorationKey(shown), key))
+                surface.SetScopes(key, [.. outline.Scopes.Select(scope => new StickyScope(scope.Start, scope.End))]);
+        }
     }
 
     // ---- Diagnostics ----

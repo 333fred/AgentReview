@@ -164,7 +164,7 @@ public sealed partial class ReviewWindow
         if (index.Indexing is not null || index.Symbols is not null && DateTime.UtcNow - index.IndexedAt < s_symbolIndexAge)
             return;
 
-        index.Indexing = IndexAsync();
+        Track(index.Indexing = IndexAsync());
 
         async Task IndexAsync()
         {
