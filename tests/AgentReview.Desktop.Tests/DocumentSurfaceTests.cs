@@ -3509,6 +3509,8 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
 
+        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
+        await IdleAsync(window);
         window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
