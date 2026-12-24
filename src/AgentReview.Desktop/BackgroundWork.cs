@@ -7,15 +7,17 @@ namespace AgentReview.Desktop;
 /// callbacks posted to the UI thread. Production never waits on it; tests wait until it's all done before asserting,
 /// rather than polling for its effects.
 /// </summary>
-internal sealed class BackgroundWork
+internal sealed class BackgroundWork(Action<Action>? enqueue = null)
 {
     private const int MaximumRounds = 100;
 
+    private readonly Action<Action> _enqueue = enqueue ?? (action => Dispatcher.UIThread.Post(action));
     private readonly Lock _gate = new();
     private readonly HashSet<Task> _pending = [];
     private int _handlers;
     private TaskCompletionSource? _handlersDone;
     private int _posted;
+    private TaskCompletionSource? _postedDone;
     private long _generation;
     private Exception? _firstFault;
     private int _otherFaults;
@@ -89,18 +91,44 @@ internal sealed class BackgroundWork
             _posted++;
         }
 
-        Dispatcher.UIThread.Post(() =>
+        var ended = 0;
+        void Finish()
         {
-            try
+            if (Interlocked.Exchange(ref ended, 1) == 0)
+                EndPost();
+        }
+
+        try
+        {
+            _enqueue(() =>
             {
-                action();
-            }
-            finally
-            {
-                lock (_gate)
-                    _posted--;
-            }
-        });
+                try
+                {
+                    action();
+                }
+                finally
+                {
+                    Finish();
+                }
+            });
+        }
+        catch
+        {
+            Finish();
+            throw;
+        }
+    }
+
+    private void EndPost()
+    {
+        TaskCompletionSource? done = null;
+        lock (_gate)
+        {
+            if (--_posted == 0)
+                (done, _postedDone) = (_postedDone, null);
+        }
+
+        done?.TrySetResult();
     }
 
     /// <summary>
@@ -113,6 +141,7 @@ internal sealed class BackgroundWork
         {
             Task[] pending;
             Task handlers;
+            Task posted;
             long generation;
             lock (_gate)
             {
@@ -122,10 +151,11 @@ internal sealed class BackgroundWork
                         + $"{_handlers} handlers, and {_posted} posted callbacks are still pending.");
                 pending = [.. _pending];
                 handlers = _handlers == 0 ? Task.CompletedTask : (_handlersDone ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                posted = _posted == 0 ? Task.CompletedTask : (_postedDone ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 generation = _generation;
             }
 
-            await Task.WhenAll([.. pending, handlers])
+            await Task.WhenAll([.. pending, handlers, posted])
                 .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
             await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
 

@@ -1,9 +1,114 @@
+using Avalonia.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AgentReview.Desktop.Tests;
 
 public sealed partial class DocumentSurfaceTests
 {
+    [TestMethod]
+    public Task BackgroundWorkWaitsForPostPausedBeforeDispatcherEnqueue() => s_session.Dispatch<bool>(async () =>
+    {
+        var enteredEnqueue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEnqueue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = new BackgroundWork(callback =>
+        {
+            enteredEnqueue.TrySetResult();
+            releaseEnqueue.Task.GetAwaiter().GetResult();
+            Dispatcher.UIThread.Post(callback);
+        });
+
+        var ran = false;
+        var followUpRan = false;
+        var poster = Task.Run(() => work.Post(() =>
+        {
+            ran = true;
+            Dispatcher.UIThread.Post(() => followUpRan = true, DispatcherPriority.Background);
+        }), TestContext.CancellationToken);
+        try
+        {
+            await WaitForSignal(enteredEnqueue.Task);
+
+            var idle = work.IdleAsync();
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            Assert.IsFalse(idle.IsCompleted, "IdleAsync must wait for the pending post instead of completing or spinning out.");
+
+            releaseEnqueue.TrySetResult();
+            await WaitForSignal(poster);
+            await WaitForSignal(idle);
+            Assert.IsTrue(ran);
+            Assert.IsTrue(followUpRan);
+        }
+        finally
+        {
+            releaseEnqueue.TrySetResult();
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task BackgroundWorkCleansUpFailedAndCanceledPosts() => s_session.Dispatch<bool>(async () =>
+    {
+        // Enqueue canceled while IdleAsync is already waiting on the registration/enqueue gap.
+        var enteredEnqueue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseEnqueue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = new BackgroundWork(_ =>
+        {
+            enteredEnqueue.TrySetResult();
+            releaseEnqueue.Task.GetAwaiter().GetResult();
+            throw new OperationCanceledException("enqueue canceled");
+        });
+        var poster = Task.Run(() => work.Post(() => { }), TestContext.CancellationToken);
+        try
+        {
+            await WaitForSignal(enteredEnqueue.Task);
+            var idle = work.IdleAsync();
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            Assert.IsFalse(idle.IsCompleted);
+
+            releaseEnqueue.TrySetResult();
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => WaitForSignal(poster));
+            await WaitForSignal(idle);
+        }
+        finally
+        {
+            releaseEnqueue.TrySetResult();
+        }
+
+        // Synchronous enqueue where the callback throws must only decrement once.
+        var syncWork = new BackgroundWork(callback => callback());
+        Assert.ThrowsExactly<InvalidOperationException>(() => syncWork.Post(() => throw new InvalidOperationException("sync boom")));
+        await WaitForSignal(syncWork.IdleAsync());
+
+        // Callback throwing on the dispatcher still propagates to the dispatcher and releases IdleAsync.
+        InvalidOperationException? dispatched = null;
+        var failingCallbackWork = new BackgroundWork(callback => Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                callback();
+            }
+            catch (InvalidOperationException error)
+            {
+                dispatched = error;
+            }
+        }));
+        failingCallbackWork.Post(() => throw new InvalidOperationException("callback boom"));
+        await WaitForSignal(failingCallbackWork.IdleAsync());
+        Assert.AreEqual("callback boom", dispatched?.Message);
+
+        // Posted callbacks starting canceled vs faulted tracked work preserve cancellation/fault reporting.
+        var trackedWork = new BackgroundWork();
+        trackedWork.Post(() => trackedWork.Track(Task.FromCanceled(new CancellationToken(canceled: true))));
+        await WaitForSignal(trackedWork.IdleAsync());
+
+        trackedWork.Post(() => trackedWork.Track(Task.FromException(new InvalidOperationException("tracked boom"))));
+        var fault = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => WaitForSignal(trackedWork.IdleAsync()));
+        Assert.AreEqual("tracked boom", fault.InnerException?.Message);
+        await WaitForSignal(trackedWork.IdleAsync());
+        return true;
+    }, TestContext.CancellationToken);
+
     [TestMethod]
     public Task DebounceIgnoresACallbackFromBeforeItsRestart() => s_session.Dispatch<bool>(async () =>
     {
