@@ -131,22 +131,25 @@ internal static partial class SyntaxHighlighting
         try
         {
             await File.WriteAllTextAsync(file, text, cancellationToken).ConfigureAwait(false);
-            string? missingGrammar = null;
-            Task<string> Highlight(IReadOnlyList<string> options)
+            if (run is not null && run != s_processRun)
             {
-                string[] arguments = ["highlight", "--html", .. options, "--", file];
-                // A missing grammar shows only on standard error, which only a process run can watch.
-                return run is not null && run != s_processRun
-                    ? run(temp.FullName, "tree-sitter", arguments, cancellationToken)
-                    : CommandRunner.RunAsync(temp.FullName, "tree-sitter", arguments,
-                        line =>
-                        {
-                            if (line.Contains("No language found for path", StringComparison.Ordinal))
-                            {
-                                missingGrammar = $"No Tree-sitter grammar is configured for {Path.GetFileName(path)}.";
-                            }
-                        }, useStoredGitHubCredentials: false, cancellationToken);
+                // Process-global CLI capability probing belongs only to the real tree-sitter binary.
+                var markup = await run(temp.FullName, "tree-sitter",
+                    ["highlight", "--html", "--layout", "fragment", "--style", "minimal", "--", file],
+                    cancellationToken).ConfigureAwait(false);
+                return ParseTreeSitterMarkup(markup, text);
             }
+
+            string? missingGrammar = null;
+            Task<string> Highlight(IReadOnlyList<string> options) => CommandRunner.RunAsync(temp.FullName, "tree-sitter",
+                ["highlight", "--html", .. options, "--", file],
+                line =>
+                {
+                    if (line.Contains("No language found for path", StringComparison.Ordinal))
+                    {
+                        missingGrammar = $"No Tree-sitter grammar is configured for {Path.GetFileName(path)}.";
+                    }
+                }, useStoredGitHubCredentials: false, cancellationToken);
 
             if (!s_legacyHtml)
             {

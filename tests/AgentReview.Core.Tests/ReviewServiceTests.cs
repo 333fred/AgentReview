@@ -586,6 +586,30 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task InjectedTreeSitterRunnerDoesNotTriggerLegacyFallback()
+    {
+        var failedCalls = 0;
+        await Assert.ThrowsExactlyAsync<CommandException>(() => SyntaxHighlighting.TreeSitterAsync(
+            "app.txt", "new\n", CancellationToken.None, (_, program, args, _) =>
+            {
+                failedCalls++;
+                return Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}"));
+            }));
+        Assert.AreEqual(1, failedCalls, "An injected runner failing with --layout must not retry with --css-classes.");
+
+        IReadOnlyList<string>? seenArgs = null;
+        var spans = await SyntaxHighlighting.TreeSitterAsync(
+            "app.txt", "new\n", CancellationToken.None, (_, _, args, _) =>
+            {
+                seenArgs = args;
+                Assert.IsTrue(args.Contains("--layout"), $"Expected modern --layout options, got: {string.Join(' ', args)}");
+                return Task.FromResult("<code><span class='keyword'>new</span></code>");
+            });
+        Assert.IsNotNull(seenArgs);
+        CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 3, SyntaxKind.Keyword) }, spans[0]);
+    }
+
+    [TestMethod]
     public void TreeSitterBefore027WritesATableRowPerLine()
     {
         // Tree-sitter 0.26's document: a non-XML head, and each line's markup with its line break in a row.
