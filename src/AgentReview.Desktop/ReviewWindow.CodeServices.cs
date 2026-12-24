@@ -314,7 +314,7 @@ public sealed partial class ReviewWindow
         var workspace = session.Workspace;
         if (_boundWorkspaces.Add(workspace))
         {
-            workspace.ApplyEdit = changes => Dispatcher.UIThread.InvokeAsync(() => ApplyChangesAsync(changes, session));
+            workspace.ApplyEdit = changes => Dispatcher.UIThread.InvokeAsync(() => Tracked(ApplyChangesAsync(changes, session)));
             workspace.Notification += (method, parameters) =>
             {
                 if (method == "workspace/inlayHint/refresh")
