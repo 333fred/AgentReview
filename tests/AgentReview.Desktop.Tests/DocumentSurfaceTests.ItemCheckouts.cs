@@ -230,7 +230,7 @@ public sealed partial class DocumentSurfaceTests
                     await IdleAsync(window);
                     Assert.IsTrue(title.Text == "Other");
                     rail.SelectedIndex = 0;
-                    await WaitFor(() => title.Text == "Review" && status.Text == "Highlighting diff...", window);
+                    await Expect(() => title.Text == "Review" && status.Text == "Highlighting diff...");
                     resumeExpansion.TrySetResult();
                     await IdleAsync(window);
                     Assert.IsTrue(status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
@@ -280,10 +280,10 @@ public sealed partial class DocumentSurfaceTests
                 Volatile.Write(ref holdReviews, hold);
                 var loads = Volatile.Read(ref reviewLoads);
                 KeyInput.Send(tabs, "<CR>");
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads, window);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
                 File.WriteAllText(created, "Not a worktree");
                 CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true, window);
+                await Expect(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                 Volatile.Write(ref holdReviews, null);
                 if (pressAfterFailure)
                 {
@@ -323,7 +323,7 @@ public sealed partial class DocumentSurfaceTests
                     KeyInput.Send(tabs, "<CR>");
                 var openStatus = initialDiff ? "Loading pull request" : fetchFails || refreshDiff ? "GitHub patch"
                     : item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
-                await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true, window);
+                await Expect(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
 
                 if (fetchFails)
                 {
@@ -394,9 +394,9 @@ public sealed partial class DocumentSurfaceTests
                         else if (changedAssignment)
                         {
                             ChooseCheckout(remembered);
-                            await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true, window);
+                            await Expect(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
                             ChooseCheckout(null);
-                            await WaitFor(() => status.Text == "Item checkout assignment cleared.", window);
+                            await Expect(() => status.Text == "Item checkout assignment cleared.");
                         }
                         else if (diffFinishesFirst)
                         {
@@ -406,7 +406,7 @@ public sealed partial class DocumentSurfaceTests
                             resumeDiff.TrySetResult();
                             resumeExpansion.TrySetResult();
                             var refinement = initialDiff ? "Local checkout" : "shows changed lines only";
-                            await WaitFor(() => status.Text?.Contains(refinement, StringComparison.Ordinal) == true, window);
+                            await Expect(() => status.Text?.Contains(refinement, StringComparison.Ordinal) == true);
                         }
                     }
                     finally
@@ -428,7 +428,7 @@ public sealed partial class DocumentSurfaceTests
                 {
                     var reason = existingBranch ? "a branch named 'issue-7' already exists"
                         : fetchFails ? fetchError : "The worktree destination already exists";
-                    await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true, window);
+                    await Expect(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     if (fetchFails)
                     {
                         resumeDiff.TrySetResult();
@@ -436,8 +436,8 @@ public sealed partial class DocumentSurfaceTests
                         resumeList.TrySetResult();
                         await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
                         if (!diffFinishesFirst && !initialDiff)
-                            await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
-                                .Any(file => file.Path == "readme.md"), window);
+                            await Expect(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                                .Any(file => file.Path == "readme.md"));
                         if (loadingUnchangedFile)
                         {
                             resumeFile.TrySetResult();
@@ -549,8 +549,8 @@ public sealed partial class DocumentSurfaceTests
                     .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                     .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), remembered))
                     .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads, window);
-                await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true, window);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
+                await Expect(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
                 hold.SetResult();
                 await IdleAsync(window);
                 Assert.IsTrue(Volatile.Read(ref diffLoads) > diffs);
@@ -566,7 +566,7 @@ public sealed partial class DocumentSurfaceTests
                     Volatile.Write(ref failListing, 1);
                     status.Text = "";
                     refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await WaitFor(() => status.Text?.Contains(refreshError, StringComparison.Ordinal) == true, window);
+                    await Expect(() => status.Text?.Contains(refreshError, StringComparison.Ordinal) == true);
                     Volatile.Write(ref failListing, 0);
                 }
 
@@ -594,7 +594,7 @@ public sealed partial class DocumentSurfaceTests
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref holdReviews, hold);
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads, window);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
                 if (behindChat || behindIssue)
                 {
                     StringAssert.StartsWith(status.Text, "Added", "Behind another pane the change's message shows without waiting for the reload.");
@@ -654,11 +654,31 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual(!usesCreated, add.IsEnabled);
                 Assert.IsTrue(action.IsEnabled);
                 action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                await WaitFor(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled, window);
+                await Expect(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
                 var hint = picker.FindControl<TextBlock>("PickerHint")!.Text;
                 picker.Close();
-                await WaitFor(() => window.WorkspaceItemPicker is null, window);
+                await Expect(() => window.WorkspaceItemPicker is null);
                 return hint;
+            }
+
+            // Whether a request the scenario holds may still be unanswered, so the window can't finish its work yet.
+            bool Held() => holdReviews is { Task.IsCompleted: false }
+                || (lateCollision || changedAssignment || fetchFails) && !resumeFetch.Task.IsCompleted
+                || gitHubPatch && !resumeExpansion.Task.IsCompleted
+                || fetchFails && !resumeList.Task.IsCompleted
+                || (initialDiff || refreshDiff) && !resumeDiff.Task.IsCompleted
+                || loadingUnchangedFile && !resumeFile.Task.IsCompleted;
+
+            async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+            {
+                if (Held())
+                {
+                    await WaitFor(done, window, condition: condition);
+                    return;
+                }
+
+                await IdleAsync(window);
+                Assert.IsTrue(done(), condition);
             }
         }
         finally
@@ -838,6 +858,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(commands.Contains((primary, "diff")), "Another worktree at the head must not take over a pinned review.");
             Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
             var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await IdleAsync(window);
             await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"), window);
             KeyInput.Send(palette.Query, "<Esc>");
             await OpenAsync(window, row => row is Issue, "issue", shared);
@@ -1166,15 +1187,18 @@ public sealed partial class DocumentSurfaceTests
                 var palette = window.FindControl<GoToPalette>("GoTo")!;
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 palette.Query.Text = "SharedOnly";
+                await IdleAsync(window);
                 await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "SharedOnly.txt", window);
                 KeyInput.Send(palette.Query, "<CR>");
                 var status = window.FindControl<TextBlock>("Status")!;
-                await WaitFor(() => status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true, window);
+                await IdleAsync(window);
+                Assert.IsTrue(status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true);
 
                 await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
                 await Expect(() => commands.Any(command => command.Command is "diff" or "remote diff"));
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 palette.Query.Text = "";
+                await IdleAsync(window);
                 await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Docs.txt")
                     && palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Main.txt"), window);
                 Assert.IsFalse(palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"),

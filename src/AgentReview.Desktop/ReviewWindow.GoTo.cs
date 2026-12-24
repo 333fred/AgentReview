@@ -26,6 +26,7 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<(string Repository, int Number), Task<string>> _goToBodies = [];
     private readonly CancellationTokenSource _goToLifetime = new();
     private GoToProvider? _goTo;
+    private Debounce? _symbolSearchDelay;
     private CodeBlock? _shownCheckoutBlock;
     private GoToFile? _shownCheckoutFile;
     private (string Path, int Line)? _pendingReveal;
@@ -742,6 +743,15 @@ public sealed partial class ReviewWindow
                 return;
             _symbolQuery = query;
             _symbolSearch?.Cancel();
+            _symbolSearch = null;
+            // Typing pauses before the servers are asked, so each keystroke doesn't start a search.
+            (window._symbolSearchDelay ??= window.Debounced(150, () => window._goTo?.SearchSymbols())).Restart();
+        }
+
+        private void SearchSymbols()
+        {
+            if (_symbolQuery is not { } query || _symbolSearch is not null)
+                return;
             var search = _symbolSearch = CancellationTokenSource.CreateLinkedTokenSource(window._goToLifetime.Token);
             window.Track(SearchAsync());
 
@@ -750,8 +760,6 @@ public sealed partial class ReviewWindow
                 IReadOnlyList<GoToItem> found;
                 try
                 {
-                    // Typing pauses before the servers are asked, so each keystroke doesn't start a search.
-                    await Task.Delay(150, search.Token);
                     found = await window.ServerSymbolsAsync(query, search.Token);
                 }
                 catch (OperationCanceledException)
@@ -786,10 +794,11 @@ public sealed partial class ReviewWindow
             Changed?.Invoke(source);
         }
 
+        // The palette doesn't keep these tasks, so the window tracks the work they start.
         public Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken) =>
-            window.GoToPreviewAsync(item, cancellationToken);
+            window.Tracked(window.GoToPreviewAsync(item, cancellationToken));
 
-        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.OpenGoToItemAsync(item, placement);
+        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.Tracked(window.OpenGoToItemAsync(item, placement));
 
         public IReadOnlyList<GoToItem> DocumentSymbols()
         {

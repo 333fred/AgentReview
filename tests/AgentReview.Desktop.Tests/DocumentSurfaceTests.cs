@@ -1734,6 +1734,10 @@ public sealed partial class DocumentSurfaceTests
         public TaskCompletionSource DetailsWaiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
+        private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
+
+        /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
+        public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
 
         public ReviewService Service() => new((_, program, args, _) => Run(program, args));
 
@@ -1793,6 +1797,7 @@ public sealed partial class DocumentSurfaceTests
                     if (DetailsGate is { } detailsGate)
                     {
                         DetailsGate = null;
+                        _held.Enqueue(detailsGate);
                         DetailsWaiting.TrySetResult();
                         await detailsGate.Task;
                     }
@@ -1813,6 +1818,7 @@ public sealed partial class DocumentSurfaceTests
                     if (Gate is { } gate)
                     {
                         Gate = null;
+                        _held.Enqueue(gate);
                         await gate.Task;
                     }
 
@@ -1853,15 +1859,25 @@ public sealed partial class DocumentSurfaceTests
         }
 
         /// <summary>Posts an overview comment, which reloads the details, and waits for the overview to show it.</summary>
-        public static async Task CommentAsync(ReviewWindow window, string text)
+        public async Task CommentAsync(ReviewWindow window, string text)
         {
             StackPanel Overview() => window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             // A composer stays read-only until its previous post's refresh finishes, and ignores posts until then.
             (await Find<DraftEditor>(Overview(), box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = text;
             DocumentSurfaceTests.Click(await FindButton(Overview(), "Comment"));
-            await WaitFor(() => Overview().GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == text)
+            if (Holding)
+            {
+                // The reload the post starts is held, so only the post itself can finish.
+                await WaitFor(Posted, window);
+                return;
+            }
+
+            await IdleAsync(window);
+            Assert.IsTrue(Posted());
+
+            bool Posted() => Overview().GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == text)
                 && Overview().GetVisualDescendants().OfType<DraftEditor>()
-                    .Any(box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly), window);
+                    .Any(box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly);
         }
 
         /// <summary>Waits for the files of iterations 1 and 3 after a push of iteration 4, with only 4 marked new.</summary>
@@ -1902,13 +1918,13 @@ public sealed partial class DocumentSurfaceTests
                 new(42, "Iterate", "author", false));
             await MovingPullRequest.SelectFirstAndThirdAsync(window);
 
-            await MovingPullRequest.CommentAsync(window, "No push");
+            await pullRequest.CommentAsync(window, "No push");
             Assert.AreEqual(1, pullRequest.Diffs, "Without a push the files aren't reloaded.");
             CollectionAssert.AreEqual(new[] { true, false, true }, MovingPullRequest.Checked(window));
             CollectionAssert.AreEqual(new[] { "Overview", "23.txt", "a1.txt" }, MovingPullRequest.Files(window));
 
             pullRequest.Head = '4';
-            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await pullRequest.CommentAsync(window, "Pushed");
             await MovingPullRequest.AssertKeptAfterPushAsync(window);
             Assert.AreEqual(2, pullRequest.Diffs);
             return true;
@@ -1940,7 +1956,7 @@ public sealed partial class DocumentSurfaceTests
 
             // Commit 3 is replaced by 4: the selection keeps commit 1, and the replacement still needs review.
             pullRequest.History = "124";
-            await MovingPullRequest.CommentAsync(window, "Replaced the last commit");
+            await pullRequest.CommentAsync(window, "Replaced the last commit");
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<Border>("IterationBar")!.IsEnabled
                 && MovingPullRequest.Files(window).SequenceEqual(["Overview", "a1.txt"]));
@@ -1955,7 +1971,7 @@ public sealed partial class DocumentSurfaceTests
 
             // Commit 4 moves to the front and its old neighbours are gone.
             pullRequest.History = "43";
-            await MovingPullRequest.CommentAsync(window, "Reordered");
+            await pullRequest.CommentAsync(window, "Reordered");
             await IdleAsync(window);
             Assert.IsTrue(MovingPullRequest.IterationButtons(window).Length == 2
                 && window.FindControl<Border>("IterationBar")!.IsEnabled
@@ -1965,7 +1981,7 @@ public sealed partial class DocumentSurfaceTests
 
             // No selected commit survives, so the whole pull request is shown.
             pullRequest.History = "56";
-            await MovingPullRequest.CommentAsync(window, "Rewrote everything");
+            await pullRequest.CommentAsync(window, "Rewrote everything");
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
                 && MovingPullRequest.Files(window).SequenceEqual(["Overview", "app.txt"]));
@@ -2009,7 +2025,7 @@ public sealed partial class DocumentSurfaceTests
             var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             pullRequest.Gate = gate;
             pullRequest.Head = '4';
-            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await pullRequest.CommentAsync(window, "Pushed");
             await WaitFor(() => pullRequest.Diffs == 2, window);
 
             rail.SelectedIndex = 1;
@@ -2052,7 +2068,7 @@ public sealed partial class DocumentSurfaceTests
 
             pullRequest.Head = '3';
             pullRequest.Dirty = false;
-            await MovingPullRequest.CommentAsync(window, "Pushed and committed");
+            await pullRequest.CommentAsync(window, "Pushed and committed");
             await IdleAsync(window);
             Assert.IsTrue(MovingPullRequest.IterationButtons(window).Select(button => button.Content).SequenceEqual(["1", "2", "3"])
                 && window.FindControl<Border>("IterationBar")!.IsEnabled && all.IsChecked == true
@@ -2217,7 +2233,9 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await WaitFor(() => sidebar.ContainerFromIndex(0) is not null, window);
+            // The pinned PR shows as loading until the cache is read, so wait for the cached listing itself.
+            await Expect(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Revise the guide"
+                && sidebar.ContainerFromIndex(0) is not null);
             Assert.IsTrue(VisibleMark(), "The pinned PR marks the cached head before any successful refresh.");
 
             var palette = window.FindControl<Palette.GoToPalette>("GoTo")!;
@@ -2241,16 +2259,17 @@ public sealed partial class DocumentSurfaceTests
                 visit.SetResult(details);
             }
 
-            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
-                && sidebar.ContainerFromIndex(0) is not null, window);
+            await Expect(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
+                && sidebar.ContainerFromIndex(0) is not null);
             Assert.IsFalse(VisibleMark(), "Visiting clears the mark even when the cached listing is behind the visit.");
 
             if (scenario == "stale list")
             {
                 // The PR list request started before the visit, so its older head must not restore the mark.
                 list.SetResult(refreshedList);
-                await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
-                    && sidebar.ContainerFromIndex(0) is not null, window);
+                await IdleAsync(window);
+                Assert.IsTrue(sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
+                    && sidebar.ContainerFromIndex(0) is not null);
                 Assert.IsFalse(VisibleMark(), "A list response that started before the visit must not restore the mark.");
             }
 
@@ -2270,7 +2289,8 @@ public sealed partial class DocumentSurfaceTests
             }
 
             using var persisted = new ReviewStateStore(statePath);
-            await WaitFor(() => persisted.Load(repository, 42).SeenHead == expectedHead, window);
+            await IdleAsync(window);
+            Assert.IsTrue(persisted.Load(repository, 42).SeenHead == expectedHead);
         }
         finally
         {
@@ -2285,8 +2305,29 @@ public sealed partial class DocumentSurfaceTests
         async Task ReleaseRefreshAsync()
         {
             issues.SetResult("[]");
-            await WaitFor(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
-                && sidebar.ContainerFromIndex(0) is not null, window);
+            await Expect(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Refreshed title"
+                && sidebar.ContainerFromIndex(0) is not null);
+        }
+
+        // Whether a request the scenario holds is still unanswered, so the window can't finish its work yet.
+        bool Held() => scenario switch
+        {
+            "stale list" => !list.Task.IsCompleted,
+            "late refresh" => !issues.Task.IsCompleted,
+            "late visit" => !issues.Task.IsCompleted || !visit.Task.IsCompleted,
+            _ => false,
+        };
+
+        async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+        {
+            if (Held())
+            {
+                await WaitFor(done, window, condition: condition);
+                return;
+            }
+
+            await IdleAsync(window);
+            Assert.IsTrue(done(), condition);
         }
 
         static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
@@ -2465,7 +2506,8 @@ public sealed partial class DocumentSurfaceTests
             }
             else
             {
-                await WaitFor(() => Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null, window);
+                await IdleAsync(window);
+                Assert.IsTrue(Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null);
             }
 
             sidebar.SelectedIndex = 0;
@@ -2480,14 +2522,15 @@ public sealed partial class DocumentSurfaceTests
             listTitle = "Manual title";
             window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => Listed()?.HeadCommit == newHead && sidebar.ContainerFromIndex(0) is not null, window);
-            await WaitFor(() => CachedHead() == newHead, window);
+            await Expect(() => Listed()?.HeadCommit == newHead && sidebar.ContainerFromIndex(0) is not null);
+            await Expect(() => CachedHead() == newHead);
             Assert.IsTrue(VisibleMark());
 
             if (scenario == "startup refresh")
             {
                 startupIssues.SetResult("[]");
-                await WaitFor(() => Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null, window);
+                await IdleAsync(window);
+                Assert.IsTrue(Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null);
             }
             else
             {
@@ -2495,7 +2538,8 @@ public sealed partial class DocumentSurfaceTests
                 await SeenHeadIs(visitHead);
             }
 
-            await WaitFor(() => window.IsVisible && sidebar.ContainerFromIndex(0) is not null, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.IsVisible && sidebar.ContainerFromIndex(0) is not null);
             Assert.AreEqual(newHead, Listed()?.HeadCommit, "An older response must not replace the newer listed head.");
             Assert.IsTrue(VisibleMark(), "The push listed after the visit stays marked.");
         }
@@ -2518,7 +2562,22 @@ public sealed partial class DocumentSurfaceTests
         async Task SeenHeadIs(string head)
         {
             using var persisted = new ReviewStateStore(statePath);
-            await WaitFor(() => persisted.Load(repository, 42).SeenHead == head, window);
+            await Expect(() => persisted.Load(repository, 42).SeenHead == head);
+        }
+
+        // Whether a request the scenario holds is still unanswered, so the window can't finish its work yet.
+        bool Held() => scenario == "startup refresh" ? !startupIssues.Task.IsCompleted : !visit.Task.IsCompleted;
+
+        async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+        {
+            if (Held())
+            {
+                await WaitFor(done, window, condition: condition);
+                return;
+            }
+
+            await IdleAsync(window);
+            Assert.IsTrue(done(), condition);
         }
 
         static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
@@ -2610,7 +2669,7 @@ public sealed partial class DocumentSurfaceTests
             // Posting reloads the open pull request, which moves it to the new push.
             pullRequest.Head = '4';
             pullRequest.ListedHead = '4';
-            await MovingPullRequest.CommentAsync(window, "Pushed");
+            await pullRequest.CommentAsync(window, "Pushed");
             await IdleAsync(window);
             Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
 
@@ -2739,7 +2798,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true, window);
             var loads = pullRequest.ThreadLoads;
             gate.SetResult();
-            await WaitFor(() => pullRequest.ThreadLoads > loads, window);
+            await IdleAsync(window);
+            Assert.IsTrue(pullRequest.ThreadLoads > loads);
 
             await IdleAsync(window);
             Assert.IsTrue(requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40) && Marked());
@@ -2816,7 +2876,7 @@ public sealed partial class DocumentSurfaceTests
             pullRequest.DetailsGate = gate;
             var diffs = pullRequest.Diffs;
             var reload = scenario == "settings reopen"
-                ? window.OpenPullRequestAsync(workspace, Listed()) : MovingPullRequest.CommentAsync(window, "Refresh");
+                ? window.OpenPullRequestAsync(workspace, Listed()) : pullRequest.CommentAsync(window, "Refresh");
             await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
 
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
@@ -2991,7 +3051,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => title.Text == "Pins", window);
             var loads = pullRequest.ThreadLoads;
             gate.SetResult();
-            await WaitFor(() => pullRequest.ThreadLoads > loads, window);
+            await IdleAsync(window);
+            Assert.IsTrue(pullRequest.ThreadLoads > loads);
 
             // Then 5 is pushed and listed, and maybe visited, from the other workspace.
             pullRequest.Head = '5';
@@ -3158,46 +3219,55 @@ public sealed partial class DocumentSurfaceTests
                 case "late pin":
                     // The pinned fetch starts before the visit and answers after it.
                     await pinWaiting.Task.WaitAsync(TestContext.CancellationToken);
-                    await WaitFor(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null, window);
+                    await Expect(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null);
                     sidebar.SelectedIndex = 0;
                     KeyInput.Send(sidebar, "<CR>");
                     await SeenHeadIs(Sha('c'));
-                    await WaitFor(() => Listed()?.HeadCommit == Sha('c') && sidebar.ContainerFromIndex(0) is not null, window);
+                    await Expect(() => Listed()?.HeadCommit == Sha('c') && sidebar.ContainerFromIndex(0) is not null);
                     pin.SetResult(Pin('b'));
-                    await WaitFor(() => Listed()?.Title == "Fetched pin" && sidebar.ContainerFromIndex(0) is not null, window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(Listed()?.Title == "Fetched pin" && sidebar.ContainerFromIndex(0) is not null);
                     Assert.AreEqual(Sha('c'), Listed()!.HeadCommit);
                     Assert.IsFalse(VisibleMark(), "A pinned response older than the visit must not restore the mark.");
-                    await WaitFor(() => CachedPin() == Sha('c'), window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(CachedPin() == Sha('c'));
                     break;
 
                 case "pin after listing":
                     // The pinned fetch starts before a refresh lists the newer push, and answers after it.
                     await pinWaiting.Task.WaitAsync(TestContext.CancellationToken);
-                    await WaitFor(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null, window);
+                    await Expect(() => Listed()?.Title == "Cached pin" && sidebar.ContainerFromIndex(0) is not null);
+                    // The refresh must be the second listing, after startup's own has been shown.
+                    await Expect(() => Volatile.Read(ref listCalls) == 1
+                        && window.FindControl<TextBlock>("Status")!.Text?.Contains("open pull requests", StringComparison.Ordinal) == true);
                     await RefreshAsync(() => Listed()?.HeadCommit == Sha('d'));
                     Assert.IsTrue(VisibleMark());
                     pin.SetResult(Pin('b'));
-                    await WaitFor(() => CachedTitle() == "Fetched pin", window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(CachedTitle() == "Fetched pin");
 
                     // The pull request leaves the open listing and its fetch fails, so the cached pin shows.
                     await RefreshAsync(() => Listed()?.Title == "Fetched pin");
                     Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
                     Assert.IsTrue(VisibleMark(), "The cached pin keeps the push the listing saw.");
-                    await WaitFor(() => CachedPin() == Sha('d'), window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(CachedPin() == Sha('d'));
                     break;
 
                 case "startup listing":
                     // Startup lists the pull request at an older head while its issues are still loading.
                     await startupWaiting.Task.WaitAsync(TestContext.CancellationToken);
-                    await WaitFor(() => Listed()?.HeadCommit == Sha('b') && sidebar.ContainerFromIndex(0) is not null, window);
+                    await Expect(() => Listed()?.HeadCommit == Sha('b') && sidebar.ContainerFromIndex(0) is not null);
                     pinHead = 'd';
                     await RefreshAsync(() => Listed()?.HeadCommit == Sha('d'));
                     Assert.IsTrue(VisibleMark());
                     startupIssues.SetResult("[]");
-                    await WaitFor(() => Listed()?.Title == "Startup listing" && sidebar.ContainerFromIndex(0) is not null, window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(Listed()?.Title == "Startup listing" && sidebar.ContainerFromIndex(0) is not null);
                     Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
                     Assert.IsTrue(VisibleMark(), "A delayed startup listing must not hide the pinned push.");
-                    await WaitFor(() => CachedListing() == Sha('d'), window);
+                    await IdleAsync(window);
+                    Assert.IsTrue(CachedListing() == Sha('d'));
                     break;
             }
         }
@@ -3241,14 +3311,29 @@ public sealed partial class DocumentSurfaceTests
         async Task SeenHeadIs(string head)
         {
             using var persisted = new ReviewStateStore(statePath);
-            await WaitFor(() => persisted.Load(repository, 42).SeenHead == head, window);
+            await Expect(() => persisted.Load(repository, 42).SeenHead == head);
         }
 
         async Task RefreshAsync(Func<bool> done)
         {
             window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => done() && sidebar.ContainerFromIndex(0) is not null, window);
+            await Expect(() => done() && sidebar.ContainerFromIndex(0) is not null);
+        }
+
+        // Whether a request the scenario holds is still unanswered, so the window can't finish its work yet.
+        bool Held() => scenario == "startup listing" ? !startupIssues.Task.IsCompleted : !pin.Task.IsCompleted;
+
+        async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+        {
+            if (Held())
+            {
+                await WaitFor(done, window, condition: condition);
+                return;
+            }
+
+            await IdleAsync(window);
+            Assert.IsTrue(done(), condition);
         }
 
         static Task<string> Hold(TaskCompletionSource waiting, TaskCompletionSource<string> response, CancellationToken token)
@@ -4288,20 +4373,20 @@ public sealed partial class DocumentSurfaceTests
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/main#x";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow() is { Text: "Can't add org/main#x", Detail: "'x' isn't a pull request or issue number." }, window);
             var status = window.FindControl<TextBlock>("Status")!;
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "'x' isn't a pull request or issue number.", window);
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "'x' isn't a pull request or issue number.", "Nothing replaces the palette's status once its work finishes.");
+            Assert.IsTrue(status.Text == "'x' isn't a pull request or issue number.");
             await AssertFocusReturned();
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "https://github.com/org/main/pull/2";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/main#2 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Added pull request org/main#2 to Main.", window);
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Added pull request org/main#2 to Main.", "Nothing replaces the palette's status once its work finishes.");
+            Assert.IsTrue(status.Text == "Added pull request org/main#2 to Main.");
             await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
             {
@@ -4313,6 +4398,7 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/main#12";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/main#12 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
             // Loading the new repository's listing replaces the status line with its summary, so wait for the save.
@@ -4329,11 +4415,11 @@ public sealed partial class DocumentSurfaceTests
             mainName = "org/renamed";
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/renamed#11";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Added issue org/main#11 to Main.", window);
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Added issue org/main#11 to Main.", "Nothing replaces the palette's status once its work finishes.");
+            Assert.IsTrue(status.Text == "Added issue org/main#11 to Main.");
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
@@ -4345,17 +4431,18 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/main#11";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
-            await WaitFor(() => status.Text == "Issue org/main#11 is already in Main.", window);
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Issue org/main#11 is already in Main.", "Nothing replaces the palette's status once its work finishes.");
+            Assert.IsTrue(status.Text == "Issue org/main#11 is already in Main.");
             await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/renamed#13";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/renamed#13 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
@@ -4373,6 +4460,7 @@ public sealed partial class DocumentSurfaceTests
             mainName = "org/third";
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/renamed#15";
+            await IdleAsync(window);
             await WaitFor(() => FirstRow()?.Text == "Add org/renamed#15 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
@@ -4392,7 +4480,8 @@ public sealed partial class DocumentSurfaceTests
             // Adding opens nothing, so focus has to land back on something visible rather than the closed palette.
             async Task AssertFocusReturned()
             {
-                await WaitFor(() => !palette.IsVisible, window);
+                await IdleAsync(window);
+                Assert.IsTrue(!palette.IsVisible);
                 Assert.IsTrue(window.FocusManager?.GetFocusedElement() is Control { IsEffectivelyVisible: true } focused
                     && TopLevel.GetTopLevel(focused) == window, "Focus returns to the window after a reference is chosen.");
             }
@@ -4477,7 +4566,8 @@ public sealed partial class DocumentSurfaceTests
             listing.SetResult("""[{"number":8,"title":"Listed","author":{"login":"dev"},"labels":[]}]""");
             // Discovery lists its rows right after it tries to write its hint, so the row shows that attempt was made.
             var rows = Find<ListBox>("PickerItems");
-            await WaitFor(() => rows.ItemCount == 1, window);
+            await IdleAsync(window);
+            Assert.IsTrue(rows.ItemCount == 1);
             Assert.AreEqual("Added issue org/docs#7 to Main.", hint.Text, "Discovery finishing later keeps the add's result.");
 
             reference.Text = "org/main#4";
@@ -4485,7 +4575,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => !add.IsEnabled, window);
             reference.Text = "org/main#5";
             lookup.SetResult(Issue(4));
-            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main.", window);
+            await IdleAsync(window);
+            Assert.IsTrue(hint.Text == "Added issue org/main#4 to Main.");
             Assert.AreEqual("org/main#5", reference.Text, "A reference pasted during the lookup isn't cleared.");
         }
         finally
@@ -4526,11 +4617,14 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
-            await WaitFor(() => addItems.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(addItems.IsEnabled);
             addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.WorkspaceItemPicker is { IsVisible: true });
             var picker = window.WorkspaceItemPicker!;
             T Find<T>(string name) where T : Control =>
                 picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
@@ -4625,11 +4719,14 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
-            await WaitFor(() => addItems.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(addItems.IsEnabled);
             addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.WorkspaceItemPicker is { IsVisible: true });
             var picker = window.WorkspaceItemPicker!;
             T Find<T>(string name) where T : Control =>
                 picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
@@ -4637,12 +4734,14 @@ public sealed partial class DocumentSurfaceTests
             var add = Find<Button>("PickerReferenceAdd");
             var done = Find<Button>("PickerDone");
             var hint = Find<SelectableTextBlock>("PickerHint");
-            await WaitFor(() => hint.Text == "No items found.", window);
+            await IdleAsync(window);
+            Assert.IsTrue(hint.Text == "No items found.");
 
             reference.Text = "org/docs#7";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => hint.Text == "Couldn't add org/docs#7: Couldn't check whether org/main is a renamed repository: "
-                + "gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(hint.Text == "Couldn't add org/docs#7: Couldn't check whether org/main is a renamed repository: "
+                + "gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled);
             AssertNotAdded("A failed rename check doesn't guess that the repository is new.");
 
             limited = false;
@@ -4650,12 +4749,14 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => held.Task.IsCompleted && !add.IsEnabled, window);
             Assert.IsTrue(done.IsEnabled, "A slow lookup can be abandoned.");
             done.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => window.WorkspaceItemPicker is null, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.WorkspaceItemPicker is null);
             Assert.IsTrue((await held.Task).IsCancellationRequested, "Closing the dialog cancels the lookup.");
 
             // A pull request's linked issues load after the lookup; closing then cancels that too, and saves nothing.
             addItems.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.WorkspaceItemPicker is { IsVisible: true });
             picker = window.WorkspaceItemPicker!;
             reference = Find<TextBox>("PickerReference");
             reference.Text = "org/main#2";
@@ -4667,7 +4768,8 @@ public sealed partial class DocumentSurfaceTests
             var rail = window.FindControl<Control>("WorkspaceRail")!;
             Assert.IsFalse(rail.IsEnabled, "The add is still waiting for its linked issues.");
             links.SetResult("""{"closingIssuesReferences":[]}""");
-            await WaitFor(() => rail.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(rail.IsEnabled);
             AssertNotAdded("An add abandoned while loading linked issues isn't saved when they arrive.");
         }
         finally
@@ -4733,8 +4835,10 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible, window);
-            await WaitFor(() => window.FindControl<Control>("WorkspaceRail")!.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Control>("WorkspaceRail")!.IsEnabled);
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             var status = window.FindControl<TextBlock>("Status")!;
             await Add("org/main#2");
@@ -4747,7 +4851,8 @@ public sealed partial class DocumentSurfaceTests
             await Add("org/main#3");
             await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
             links.SetResult("""{"closingIssuesReferences":[]}""");
-            await WaitFor(() => status.Text == "Added issue org/main#3 to Main.", window);
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text == "Added issue org/main#3 to Main.");
             using var store = new WorkspaceCatalogStore(database);
             var items = store.Load().Workspaces.Single().Items;
             Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 }));
@@ -4773,7 +4878,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(links.Task.IsCompleted, "The abandoned add ends while the change it waited for still runs.");
             var rail = window.FindControl<Control>("WorkspaceRail")!;
             links.SetResult("""{"closingIssuesReferences":[]}""");
-            await WaitFor(() => rail.IsEnabled, window);
+            await IdleAsync(window);
+            Assert.IsTrue(rail.IsEnabled);
             await Task.Yield();
             Assert.AreEqual(0, started, "The abandoned add never takes the settings lock.");
             Assert.IsFalse(store.Load().Workspaces.Single().Items.Any(item => item.Number == 4), "Nothing is saved for it.");

@@ -185,27 +185,31 @@ internal sealed class BackgroundWork
 /// </summary>
 internal sealed class Debounce : IDisposable
 {
+    private readonly TimeProvider _time;
     private readonly BackgroundWork _work;
     private readonly TimeSpan _delay;
     private readonly Action _tick;
-    private readonly ITimer _timer;
+    private ITimer? _timer;
     private int _version;
     private bool _disposed;
 
     public Debounce(TimeProvider time, BackgroundWork work, TimeSpan delay, Action tick)
     {
+        _time = time;
         _work = work;
         _delay = delay;
         _tick = tick;
-        _timer = time.CreateTimer(_ => Fire(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
 
     public void Restart()
     {
         if (_disposed)
             return;
-        _version++;
-        _timer.Change(_delay, Timeout.InfiniteTimeSpan);
+        _timer?.Dispose();
+        // Each start gets its own timer and version, so a callback from an earlier start that's already running on the
+        // timer thread can't take this start's version and tick early.
+        var version = ++_version;
+        _timer = _time.CreateTimer(_ => Fire(version), null, _delay, Timeout.InfiniteTimeSpan);
     }
 
     public void Stop()
@@ -213,23 +217,20 @@ internal sealed class Debounce : IDisposable
         if (_disposed)
             return;
         _version++;
-        _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _timer?.Dispose();
+        _timer = null;
     }
 
-    private void Fire()
+    private void Fire(int version) => _work.Post(() =>
     {
-        var version = Volatile.Read(ref _version);
-        _work.Post(() =>
-        {
-            // A restart or stop after the timer fired, or closing the window, supersedes this tick.
-            if (!_disposed && version == _version)
-                _tick();
-        });
-    }
+        // A restart or stop after the timer fired, or closing the window, supersedes this tick.
+        if (!_disposed && version == _version)
+            _tick();
+    });
 
     public void Dispose()
     {
         _disposed = true;
-        _timer.Dispose();
+        _timer?.Dispose();
     }
 }

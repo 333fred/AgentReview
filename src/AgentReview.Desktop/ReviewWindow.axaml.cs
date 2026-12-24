@@ -17,6 +17,7 @@ public sealed partial class ReviewWindow : Window
     private readonly TimeProvider _time;
     private readonly BackgroundWork _work = new();
     private readonly List<Debounce> _debounces = [];
+    private bool _debouncesDisposed;
     private ReviewWorkspace? _workspace;
     private CancellationTokenSource? _load;
     private ReviewDocument? _shownReview;
@@ -93,6 +94,7 @@ public sealed partial class ReviewWindow : Window
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
             CancelTranscript();
+            _debouncesDisposed = true;
             foreach (var debounce in _debounces)
                 debounce.Dispose();
             Track(Task.Run(_store.Dispose));
@@ -115,11 +117,21 @@ public sealed partial class ReviewWindow : Window
 
     private void Track(Task task) => _work.Track(task);
 
+    private T Tracked<T>(T task) where T : Task
+    {
+        _work.Track(task);
+        return task;
+    }
+
     /// <summary>A debounce the window disposes when it closes.</summary>
     private Debounce Debounced(int milliseconds, Action tick)
     {
         var debounce = new Debounce(_time, _work, TimeSpan.FromMilliseconds(milliseconds), tick);
-        _debounces.Add(debounce);
+        // Debounces created lazily after the window closed are never armed.
+        if (_debouncesDisposed)
+            debounce.Dispose();
+        else
+            _debounces.Add(debounce);
         return debounce;
     }
 

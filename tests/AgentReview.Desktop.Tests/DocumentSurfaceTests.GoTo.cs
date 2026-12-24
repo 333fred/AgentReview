@@ -60,6 +60,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(palette.Query.IsFocused, "Typing goes straight to the query.");
             KeyInput.Send(palette.Query, "<C-h>");
             Assert.IsTrue(palette.IsOpen && palette.Query.IsFocused, "Window keys don't reach behind the palette.");
+            await IdleAsync(window);
             await WaitFor(() => Texts(palette).Count == 2, window);
 
             palette.Query.Text = "parcs";
@@ -70,11 +71,13 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(palette.Query, "<M-p>");
             Assert.AreEqual(GoToSources.Files | GoToSources.PullRequests, palette.Sources);
             palette.Query.Text = "parser cleanup";
+            await IdleAsync(window);
             await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"], window);
             await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")), window);
             Assert.AreEqual("org/main pull request #1", palette.PreviewTitle);
 
             palette.Query.Text = "zzz";
+            await IdleAsync(window);
             await WaitFor(() => palette.EmptyText == "No matches.", window);
 
             KeyInput.Send(palette.Query, "<Esc>");
@@ -84,6 +87,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(start, ",,");
             Assert.AreEqual(GoToSources.All, palette.Sources);
             palette.Query.Text = "parser";
+            await IdleAsync(window);
             await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs", window);
             // Enter on a new query as an older rank finishes, before its results can consume the pending open.
             palette.ResultsShown += OpenReadme;
@@ -95,8 +99,9 @@ public sealed partial class DocumentSurfaceTests
                 KeyInput.Send(palette.Query, "<CR>");
             }
             var diff = window.FindControl<DocumentSurface>("Diff")!;
+            // The open starts once the palette's background rank shows its results.
+            await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }], window);
             await IdleAsync(window);
-            Assert.IsTrue(diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
             Assert.IsFalse(palette.IsOpen);
             Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
             KeyInput.Send(diff, "j");
@@ -194,6 +199,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => palette.EmptyText == "No issues in this workspace.", window);
 
             issues.SetResult("""[{"number":3,"title":"Crash on empty input","author":{"login":"c"},"labels":[]}]""");
+            await IdleAsync(window);
             await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]), window);
         }
         finally

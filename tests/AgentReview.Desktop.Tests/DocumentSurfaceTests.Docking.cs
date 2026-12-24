@@ -152,7 +152,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(diff.Blocks is [CodeBlock], status.Text);
             var buffer = (CodeBlock)diff.Blocks[0];
             listing.SetResult("[]");
-            await WaitFor(() => remote.Text == "ORIGIN", window);
+            await IdleAsync(window);
+            Assert.IsTrue(remote.Text == "ORIGIN");
             Assert.AreEqual(Path.Combine(checkout, "notes.txt"), status.Text);
 
             // :vsplit opens the file again to the right, sharing its buffer, with its own caret.
@@ -190,7 +191,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("zero one!", buffer.GetRow(0));
             // Closing it takes it out of the layout; the buffer and its edits stay.
             KeyInput.Send(side, ":q<CR>");
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Document, window);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.FocusedPane == ReviewWindow.Panes.Document);
             Assert.IsFalse(dock.Panes.Contains(pane));
             Assert.IsNull(dock.Layout.GroupOf(pane));
             Assert.IsTrue(buffer.IsDirty);
