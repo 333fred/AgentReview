@@ -225,7 +225,7 @@ public sealed partial class DocumentSurfaceTests
                     var rail = window.FindControl<ListBox>("WorkspaceRail")!;
                     var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
                     _ = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
-                    await expansionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(expansionStarted.Task);
                     rail.SelectedIndex = 1;
                     await IdleAsync(window);
                     Assert.IsTrue(title.Text == "Other");
@@ -327,25 +327,24 @@ public sealed partial class DocumentSurfaceTests
 
                 if (fetchFails)
                 {
-                    await (initialDiff ? diffStarted.Task : expansionStarted.Task)
-                        .WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(initialDiff ? diffStarted.Task : expansionStarted.Task);
                     if (!diffFinishesFirst && !initialDiff)
                     {
                         var allFiles = window.FindControl<ToggleButton>("AllFilesToggle")!;
                         allFiles.IsChecked = true;
                         allFiles.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(listStarted.Task);
                         if (loadingUnchangedFile)
                         {
                             resumeExpansion.TrySetResult();
                             resumeList.TrySetResult();
-                            await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                            await WaitForSignal(opening);
                             var files = window.FindControl<ListBox>("ReviewFiles")!;
                             await IdleAsync(window);
                             Assert.IsTrue(files.Items.OfType<ReviewBrowserItem>().Any(file => file.Path == "readme.md"));
                             files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(file => file.Path == "readme.md");
                             KeyInput.Send(files, "<CR>");
-                            await fileStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                            await WaitForSignal(fileStarted.Task);
                         }
                     }
                 }
@@ -357,7 +356,7 @@ public sealed partial class DocumentSurfaceTests
                     var update = window.FindControl<Button>("UpdateCheckoutButton")!;
                     Assert.IsTrue(update.IsVisible);
                     update.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await diffStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(diffStarted.Task);
                 }
                 var target = window.DescribeItem(row)!;
                 var checkout = window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
@@ -388,7 +387,7 @@ public sealed partial class DocumentSurfaceTests
                 {
                     try
                     {
-                        await fetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(fetchStarted.Task);
                         if (lateCollision)
                             Directory.CreateDirectory(created);
                         else if (changedAssignment)
@@ -434,7 +433,7 @@ public sealed partial class DocumentSurfaceTests
                         resumeDiff.TrySetResult();
                         resumeExpansion.TrySetResult();
                         resumeList.TrySetResult();
-                        await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(opening);
                         if (!diffFinishesFirst && !initialDiff)
                             await Expect(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                                 .Any(file => file.Path == "readme.md"));
@@ -456,7 +455,7 @@ public sealed partial class DocumentSurfaceTests
                 }
                 else
                 {
-                    Assert.AreEqual(created, await reopenedOnWorktree.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken),
+                    Assert.AreEqual(created, await WaitForSignal(reopenedOnWorktree.Task),
                         "The open item must reload on the new worktree without another open action.");
                     await IdleAsync(window);
                     Assert.IsTrue(status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
@@ -511,7 +510,7 @@ public sealed partial class DocumentSurfaceTests
 
             var opened = item.Kind == WorkspaceItemKind.PullRequest ? diffDirectory : issueDirectory;
             Assert.AreEqual(usesCreated ? created : remembered,
-                await opened.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+                await WaitForSignal(opened.Task));
             await IdleAsync(window);
             Assert.IsTrue(status.Text?.Contains(
                 item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
@@ -871,9 +870,9 @@ public sealed partial class DocumentSurfaceTests
             Volatile.Write(ref pauseSharedReview, 1);
             tabs.SelectedItem = request;
             KeyInput.Send(tabs, "<CR>");
-            await reviewStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            await WaitForSignal(reviewStarted.Task);
             ChooseCheckout(window, request, primary);
-            await reviewCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            await WaitForSignal(reviewCanceled.Task);
             await IdleAsync(window);
             Assert.IsTrue(commands.Contains((primary, "diff")));
         }

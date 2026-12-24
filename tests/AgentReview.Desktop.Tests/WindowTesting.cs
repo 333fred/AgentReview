@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using AgentReview.Core;
 using AgentReview.Core.FileWatching;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -212,6 +213,44 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
+    /// <summary>
+    /// Waits for a step the test's own fakes signal, or a task the test started, failing with what it waited for if it
+    /// hangs. The bound is only a hang guard, so it's the same as <see cref="IdleAsync"/>'s.
+    /// </summary>
+    private async Task WaitForSignal(Task signal, [CallerArgumentExpression(nameof(signal))] string what = "")
+    {
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            await signal.WaitAsync(s_waitLimit, TestContext.CancellationToken);
+        }
+        catch (TimeoutException) when (!signal.IsCompleted)
+        {
+            await FailWaiting(what, elapsed);
+        }
+    }
+
+    /// <inheritdoc cref="WaitForSignal(Task, string)"/>
+    private async Task<T> WaitForSignal<T>(Task<T> signal, [CallerArgumentExpression(nameof(signal))] string what = "")
+    {
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            return await signal.WaitAsync(s_waitLimit, TestContext.CancellationToken);
+        }
+        catch (TimeoutException) when (!signal.IsCompleted)
+        {
+            await FailWaiting(what, elapsed);
+            throw;
+        }
+    }
+
+    private static async Task FailWaiting(string what, Stopwatch elapsed)
+    {
+        // Fakes wait off the UI thread, where the window's status can't be read directly.
+        var status = Dispatcher.UIThread.CheckAccess() ? StatusOf(null) : await Dispatcher.UIThread.InvokeAsync(() => StatusOf(null));
+        Assert.Fail($"Timed out after {elapsed.Elapsed.TotalSeconds:0.0} s waiting for {what}. {status}");
+    }
     /// <summary>Closes the window, discarding unsaved edits, then waits for the work closing it started, such as disposing its stores.</summary>
     private static async Task CloseAsync(ReviewWindow window)
     {

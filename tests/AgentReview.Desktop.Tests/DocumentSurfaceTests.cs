@@ -4854,7 +4854,7 @@ public sealed partial class DocumentSurfaceTests
             var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             window.SettingsChangeBusy += () => busy.TrySetResult();
             await Add("org/main#3");
-            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            await WaitForSignal(busy.Task);
             links.SetResult("""{"closingIssuesReferences":[]}""");
             await IdleAsync(window);
             Assert.IsTrue(status.Text == "Added issue org/main#3 to Main.");
@@ -4876,10 +4876,10 @@ public sealed partial class DocumentSurfaceTests
             using var abandon = new CancellationTokenSource();
             var workspaceId = store.Load().Workspaces.Single().Id;
             var abandoned = window.AddReferenceAsync(workspaceId, "org/main#4", abandon.Token);
-            await busy.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            await WaitForSignal(busy.Task);
             abandon.Cancel();
             await Assert.ThrowsAsync<OperationCanceledException>(
-                () => abandoned.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
+                () => WaitForSignal(abandoned));
             Assert.IsFalse(links.Task.IsCompleted, "The abandoned add ends while the change it waited for still runs.");
             var rail = window.FindControl<Control>("WorkspaceRail")!;
             links.SetResult("""{"closingIssuesReferences":[]}""");

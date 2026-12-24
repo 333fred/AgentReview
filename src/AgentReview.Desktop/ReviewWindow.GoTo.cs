@@ -177,7 +177,7 @@ public sealed partial class ReviewWindow
             try
             {
                 await ListGoToFiles(root);
-                await foreach (var batch in CodeSymbols.ForFilesAsync(root, index.Paths ?? [], _goToLifetime.Token))
+                await foreach (var batch in CodeSymbols.ForFilesAsync(root, index.Paths ?? [], _goToLifetime.Token, _reviews.Run))
                 {
                     found.AddRange(batch.Symbols);
                     skipped += batch.Skipped;
