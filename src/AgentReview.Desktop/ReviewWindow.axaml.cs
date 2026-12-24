@@ -86,6 +86,7 @@ public sealed partial class ReviewWindow : Window
         UpdatePullRequestView();
         Closed += (_, _) =>
         {
+            Prompt.Shutdown();
             CancelLoad();
             CancelIssueLoad();
             _viewerReviewLoad?.Cancel();

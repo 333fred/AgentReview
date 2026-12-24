@@ -268,4 +268,36 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ClosingWindowWithOpenSelectionPromptCompletesShutdown() => s_session.Dispatch<bool>(async () =>
+    {
+        var (window, checkout, _, _) = DockWindow();
+        try
+        {
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var diff = window.FindControl<Control>("Diff")!;
+            var prompt = window.FindControl<Palette.SelectPrompt>("Prompt")!;
+            await IdleAsync(window);
+            Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Output));
+
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            KeyInput.Send(diff, ",wo");
+            Assert.IsTrue(prompt.IsOpen, "Reopen pane should open the selection prompt.");
+
+            await CloseAsync(window);
+            Assert.IsFalse(prompt.IsOpen);
+            Assert.IsNull(await prompt.SelectAsync("After shutdown", ["One"], null));
+            Assert.IsFalse(prompt.IsOpen);
+        }
+        finally
+        {
+            if (window.IsVisible)
+                await CloseAsync(window);
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
 }
