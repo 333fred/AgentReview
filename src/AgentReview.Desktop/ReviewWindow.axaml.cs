@@ -68,7 +68,7 @@ public sealed partial class ReviewWindow : Window
 
         Deactivated += (_, _) => EndItemDrag();
 
-        Diff.HighlightRun = Chat.HighlightRun = OutputView.HighlightRun = _reviews.Run;
+        Diff.HighlightRun = Chat.HighlightRun = OutputView.HighlightRun = GoTo.CodePreview.HighlightRun = _reviews.Run;
         Diff.StatusChanged += message => Status.Text = message;
         Diff.MarkActivated += ThreadMarkActivated;
         Diff.GotFocus += (_, args) =>
