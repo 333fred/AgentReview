@@ -273,9 +273,10 @@ public sealed partial class ReviewWindow
     private static SelectableTextBlock IssueText(string text, double size = 13) =>
         new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
 
+    // Links are clicked in controls outside the window, which don't count the work they start.
     private Func<Task>? IssueLink(string href, string repository) =>
         TryIssueReference(href, repository, out var target, out var number)
-            ? () => OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target })
+            ? () => Tracked(OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target }))
             : null;
 
     internal static bool TryIssueReference(string? href, string context, out string repository, out int number)
