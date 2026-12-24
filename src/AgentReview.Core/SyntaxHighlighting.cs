@@ -116,13 +116,15 @@ internal static partial class SyntaxHighlighting
 
     /// <summary>Highlights C# and Visual Basic with Roslyn, and everything else with Tree-sitter.</summary>
     public static Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> HighlightAsync(
-        string path, string text, CancellationToken cancellationToken) =>
+        string path, string text, CancellationToken cancellationToken, RunCommand? run = null) =>
         RoslynHighlighting.Supports(path)
             ? Task.FromResult(RoslynHighlighting.Highlight(path, text, cancellationToken))
-            : TreeSitterAsync(path, text, cancellationToken);
+            : TreeSitterAsync(path, text, cancellationToken, run);
+
+    private static readonly RunCommand s_processRun = CommandRunner.RunAsync;
 
     public static async Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> TreeSitterAsync(
-        string path, string text, CancellationToken cancellationToken)
+        string path, string text, CancellationToken cancellationToken, RunCommand? run = null)
     {
         var temp = Directory.CreateTempSubdirectory("agent-review-highlight-");
         var file = Path.Combine(temp.FullName, TreeSitterFileName(path));
@@ -130,15 +132,21 @@ internal static partial class SyntaxHighlighting
         {
             await File.WriteAllTextAsync(file, text, cancellationToken).ConfigureAwait(false);
             string? missingGrammar = null;
-            Task<string> Highlight(IReadOnlyList<string> options) => CommandRunner.RunAsync(temp.FullName, "tree-sitter",
-                ["highlight", "--html", .. options, "--", file],
-                line =>
-                {
-                    if (line.Contains("No language found for path", StringComparison.Ordinal))
-                    {
-                        missingGrammar = $"No Tree-sitter grammar is configured for {Path.GetFileName(path)}.";
-                    }
-                }, useStoredGitHubCredentials: false, cancellationToken);
+            Task<string> Highlight(IReadOnlyList<string> options)
+            {
+                string[] arguments = ["highlight", "--html", .. options, "--", file];
+                // A missing grammar shows only on standard error, which only a process run can watch.
+                return run is not null && run != s_processRun
+                    ? run(temp.FullName, "tree-sitter", arguments, cancellationToken)
+                    : CommandRunner.RunAsync(temp.FullName, "tree-sitter", arguments,
+                        line =>
+                        {
+                            if (line.Contains("No language found for path", StringComparison.Ordinal))
+                            {
+                                missingGrammar = $"No Tree-sitter grammar is configured for {Path.GetFileName(path)}.";
+                            }
+                        }, useStoredGitHubCredentials: false, cancellationToken);
+            }
 
             if (!s_legacyHtml)
             {

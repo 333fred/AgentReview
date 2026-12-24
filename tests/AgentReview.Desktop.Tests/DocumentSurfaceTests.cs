@@ -738,6 +738,11 @@ public sealed partial class DocumentSurfaceTests
                 throw new CommandException("Not a local object."),
             ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw",
                 "repos/org/main/contents/src/app.txt?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]) => "one\nnew\nthree\n",
+            ("gh", ["api", "graphql", ..]) => """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}""",
+            // Colors every line as a keyword, so the diff's colors show they came through this runner.
+            ("tree-sitter", ["highlight", "--html", "--layout", "fragment", "--style", "minimal", "--", var file]) =>
+                "<code>" + string.Join('\n', File.ReadAllText(file).Split('\n').Select(line => line.Length == 0 ? ""
+                    : $"<span class='keyword'>{System.Security.SecurityElement.Escape(line)}</span>")) + "</code>",
             _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
         }));
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
@@ -793,6 +798,9 @@ public sealed partial class DocumentSurfaceTests
             Open(6);
             var file = (DiffBlock)surface.Blocks.Single();
             Assert.IsTrue(file.IsWholeFile);
+            await IdleAsync(window);
+            var newRow = file.SourceLines.Select((line, index) => (line, index)).Single(row => row.line.Right == "new").index;
+            CollectionAssert.AreEqual(new[] { new SyntaxSpan(0, 3, SyntaxKind.Keyword) }, file.Highlight!.Right[newRow]);
             CollectionAssert.AreEqual(new (string, int?, string, int?)[] { ("one", 1, "one", 1), ("old", 2, "new", 2), ("three", 3, "three", 3) },
                 file.Lines.Select(line => (line.Left, line.LeftNumber, line.Right, line.RightNumber)).ToArray());
             var viewBar = window.FindControl<StackPanel>("DiffViewBar")!;

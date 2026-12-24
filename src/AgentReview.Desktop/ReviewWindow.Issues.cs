@@ -153,7 +153,7 @@ public sealed partial class ReviewWindow
                 IssueContent.Children.Add(IssueText(_shownIssueStatus ?? "Couldn't load the issue."));
             }, async (_, token) =>
             {
-                var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
+                var notice = await MarkdownCodeFence.HighlightAsync(fences, token, _reviews.Run);
                 if (!token.IsCancellationRequested && notice is not null)
                     SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
