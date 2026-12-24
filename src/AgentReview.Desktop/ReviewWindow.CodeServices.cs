@@ -339,16 +339,28 @@ public sealed partial class ReviewWindow
                     });
             };
             if (!session.Loose && !workspace.Ready.IsCompleted)
-                Track(workspace.Ready.ContinueWith(_ => Dispatcher.UIThread.Post(() =>
-                {
-                    foreach (var buffer in ShownBuffers())
-                        _diagnosticsDue.Add(buffer);
-                    PullDueDiagnostics();
-                    AnnotateShown();
-                }), CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default));
+                Track(RefreshWhenLoadedAsync(workspace));
         }
 
         return session;
+    }
+
+    private async Task RefreshWhenLoadedAsync(LanguageWorkspace workspace)
+    {
+        try
+        {
+            await workspace.Ready;
+        }
+        // Closing the window stops its servers before they finish loading; any other disconnect is a failure.
+        catch (EndOfStreamException) when (_closed)
+        {
+            return;
+        }
+
+        foreach (var buffer in ShownBuffers())
+            _diagnosticsDue.Add(buffer);
+        PullDueDiagnostics();
+        AnnotateShown();
     }
 
     private async Task<bool> ConfirmTrustAsync(string root)

@@ -326,7 +326,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
         panel.Children.Add(error);
         panel.Children.Add(buttons);
         if (drafts.PendingWrite(key) is { } write)
-            _ = ObserveWriteAsync(write);
+            Start(ObserveWriteAsync(write));
         return panel;
 
         string DraftText() => drafts.Text.GetValueOrDefault(key, "");
@@ -393,7 +393,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
             }
 
             string? message = null;
-            _ = ObserveWriteAsync(drafts.BeginWrite(key));
+            Start(ObserveWriteAsync(drafts.BeginWrite(key)));
             try
             {
                 try
