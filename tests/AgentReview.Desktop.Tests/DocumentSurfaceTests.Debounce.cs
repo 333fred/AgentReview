@@ -29,8 +29,10 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(enteredEnqueue.Task);
 
             var idle = work.IdleAsync();
-            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
-            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            // Hold the gap past BackgroundWork's 100-round cap so polling SystemIdle without awaiting _postedDone fails deterministically.
+            for (var round = 0; round <= 105; round++)
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            Assert.IsFalse(idle.IsFaulted, $"IdleAsync faulted while post was pending: {idle.Exception}");
             Assert.IsFalse(idle.IsCompleted, "IdleAsync must wait for the pending post instead of completing or spinning out.");
 
             releaseEnqueue.TrySetResult();
@@ -63,7 +65,9 @@ public sealed partial class DocumentSurfaceTests
         {
             await WaitForSignal(enteredEnqueue.Task);
             var idle = work.IdleAsync();
-            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            for (var round = 0; round <= 105; round++)
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+            Assert.IsFalse(idle.IsFaulted, $"IdleAsync faulted while post was pending: {idle.Exception}");
             Assert.IsFalse(idle.IsCompleted);
 
             releaseEnqueue.TrySetResult();
