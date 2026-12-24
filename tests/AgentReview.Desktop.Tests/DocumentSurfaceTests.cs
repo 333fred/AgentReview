@@ -1796,8 +1796,9 @@ public sealed partial class DocumentSurfaceTests
                         .Select(c => $$"""{"oid":"{{Sha(c)}}","messageHeadline":"Commit {{c}}"}""").ToArray();
                     if (DetailsGate is { } detailsGate)
                     {
-                        DetailsGate = null;
+                        // Enqueue first, so Holding never misses a gate a request is about to wait on.
                         _held.Enqueue(detailsGate);
+                        DetailsGate = null;
                         DetailsWaiting.TrySetResult();
                         await detailsGate.Task;
                     }
@@ -1817,8 +1818,8 @@ public sealed partial class DocumentSurfaceTests
                     Interlocked.Increment(ref _diffs);
                     if (Gate is { } gate)
                     {
-                        Gate = null;
                         _held.Enqueue(gate);
+                        Gate = null;
                         await gate.Task;
                     }
 
