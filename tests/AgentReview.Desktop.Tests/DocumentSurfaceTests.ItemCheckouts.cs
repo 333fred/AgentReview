@@ -845,7 +845,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         window = ShowWorkspace();
@@ -879,7 +879,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         commands.Clear();
@@ -1068,7 +1068,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(root, recursive: true); }
             catch (IOException) { }
         }

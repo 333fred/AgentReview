@@ -928,7 +928,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1019,7 +1019,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1102,7 +1102,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1190,7 +1190,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1258,7 +1258,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1336,7 +1336,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1406,7 +1406,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1484,7 +1484,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             window.Close();
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
 
@@ -1657,11 +1657,9 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
-        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
-        await IdleAsync(window);
         head = '3';
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         browser = window.FindControl<ListBox>("ReviewFiles")!;
@@ -2092,7 +2090,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
     }, TestContext.CancellationToken);
@@ -2146,11 +2144,9 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
-        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
-        await IdleAsync(window);
         online = true;
         window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         requests = window.FindControl<ListBox>("ItemTabs")!;
@@ -2164,7 +2160,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         using var refreshed = new MetadataCacheStore(cachePath);
@@ -2302,7 +2298,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         using var refreshed = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
@@ -2432,7 +2428,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
@@ -2553,7 +2549,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         Assert.AreEqual(newHead, CachedHead(), "Restarting offline must keep the push listed after the visit.");
@@ -2637,7 +2633,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         using var pruned = new MetadataCacheStore(cachePath);
@@ -3009,7 +3005,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             checkout.Delete(recursive: true);
         }
     }, TestContext.CancellationToken);
@@ -3506,11 +3502,9 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
-        // Closing disposes the window's stores and finishes their writes in the background; the next window opens the same files.
-        await IdleAsync(window);
         window = new ReviewWindow(legacy, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
         try
@@ -3846,7 +3840,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             updatedDetail.TrySetCanceled();
-            window.Close();
+            await CloseAsync(window);
         }
 
         window = CreateWindow();
@@ -4133,7 +4127,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             Directory.Delete(state, recursive: true);
         }
 

@@ -150,7 +150,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(checkout, recursive: true); }
             catch (IOException) { }
         }
@@ -205,7 +205,7 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             issues.TrySetCanceled();
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(checkout, recursive: true); }
             catch (IOException) { }
         }

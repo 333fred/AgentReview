@@ -212,6 +212,13 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
+    /// <summary>Closes the window, then waits for the work closing it started, such as disposing its stores.</summary>
+    private static async Task CloseAsync(ReviewWindow window)
+    {
+        window.Close();
+        await IdleAsync(window);
+    }
+
     /// <summary>Waits until the window is idle and no timer it started is due.</summary>
     private async Task SettleAsync(ReviewWindow window)
     {
