@@ -476,7 +476,7 @@ public sealed partial class ReviewWindow
                 var catalog = _catalog;
                 if (include == (existing is not null))
                     return;
-                status = ReserveItemChange();
+                status = ReserveItemChange(navigationAtStart, statusNavigation);
                 if (include && existing is null)
                 {
                     (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
@@ -625,6 +625,13 @@ public sealed partial class ReviewWindow
     {
         using var request = _itemChangeStatus.Begin();
         return _itemChangeStatus.Capture();
+    }
+
+    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp navigation, LatestOnly.Stamp statusNavigation)
+    {
+        if (!navigation.IsCurrent || !statusNavigation.IsCurrent)
+            return null;
+        return ReserveItemChange();
     }
 
     /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>

@@ -1502,4 +1502,150 @@ public sealed partial class DocumentSurfaceTests
         }
         return true;
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("checkout", false)]
+    [DataRow("checkout", true)]
+    [DataRow("pin", false)]
+    [DataRow("pin", true)]
+    public Task QueuedItemChangeDoesNotInvalidateNewerWorkspaceListing(string change, bool listingFinishesFirst) =>
+        s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("queued-item-listing-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: primary)
+            { OtherCheckouts = [shared] });
+        (catalog, var otherRecord) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "other", other));
+        var primaryWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(record.Id), WorkspaceItem.ForPullRequest(record.Id, 42)]);
+        var otherWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(otherRecord.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(primaryWorkspace).AddWorkspace(otherWorkspace));
+        }
+
+        var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var itemWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseItem = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listingWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult(directory == other
+                ? "https://github.com/org/other.git\n" : "https://github.com/org/main.git\n"),
+            ("gh", ["pr", "list", ..]) when directory == other => ListOtherPullRequestsAsync(),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "43", .., "closingIssuesReferences"]) => LoadLinkedIssuesAsync(),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time)
+        {
+            BeforeRepositoryIdentitySave = async () =>
+            {
+                quietWaiting.TrySetResult();
+                await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
+            },
+            BeforeItemCheckoutSave = async () =>
+            {
+                itemWaiting.TrySetResult();
+                await releaseItem.Task.WaitAsync(TestContext.CancellationToken);
+            },
+        };
+        window.Show();
+        try
+        {
+            await WaitForSignal(quietWaiting.Task);
+            Task? itemChange = null;
+            if (change == "pin")
+            {
+                var target = window.DescribeItem(new PullRequest(43, "Queued", "dev", false)
+                    { Repository = repository })!;
+                itemChange = window.SetWorkspaceItemAsync(primaryWorkspace.Id, target, include: true, pin: true, wait: true);
+            }
+            else
+            {
+                itemChange = window.ChangeItemCheckoutAsync(primaryWorkspace.Id,
+                    primaryWorkspace.Items.Single(item => item.Kind == WorkspaceItemKind.PullRequest).Id, shared);
+            }
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(item => item.Id == otherWorkspace.Id);
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            await WaitFor(() => title.Text == "Other", window);
+            await WaitForSignal(listingWaiting.Task);
+            var listing = window.PrimaryListingTask!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text == "Loading pull requests and issues...", window);
+
+            releaseQuiet.SetResult();
+            await WaitForSignal(itemWaiting.Task);
+            if (listingFinishesFirst)
+            {
+                releaseListing.SetResult();
+                await WaitForSignal(listing);
+                Assert.AreEqual("0 open pull requests · 0 open issues", status.Text);
+                releaseItem.SetResult();
+                await WaitForSignal(itemChange);
+            }
+            else
+            {
+                releaseItem.SetResult();
+                await WaitForSignal(itemChange);
+                Assert.AreEqual("Loading pull requests and issues...", status.Text,
+                    "The queued item change must leave the newer workspace's in-flight listing authoritative.");
+                releaseListing.SetResult();
+                await WaitForSignal(listing);
+            }
+
+            await IdleAsync(window);
+            Assert.AreEqual("Other", title.Text);
+            Assert.AreEqual("0 open pull requests · 0 open issues", status.Text);
+            using var saved = new WorkspaceCatalogStore(database);
+            var savedWorkspace = saved.Load().Workspaces.Single(workspace => workspace.Id == primaryWorkspace.Id);
+            if (change == "pin")
+            {
+                Assert.IsTrue(savedWorkspace.Items.Any(item =>
+                    item.Kind == WorkspaceItemKind.PullRequest && item.Number == 43));
+            }
+            else
+            {
+                Assert.AreEqual(shared, savedWorkspace.Items.Single(item =>
+                    item.Kind == WorkspaceItemKind.PullRequest && item.Number == 42).Checkout);
+            }
+        }
+        finally
+        {
+            releaseQuiet.TrySetResult();
+            releaseItem.TrySetResult();
+            releaseListing.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+
+        return true;
+
+        async Task<string> ListOtherPullRequestsAsync()
+        {
+            listingWaiting.TrySetResult();
+            await releaseListing.Task.WaitAsync(TestContext.CancellationToken);
+            return "[]";
+        }
+
+        async Task<string> LoadLinkedIssuesAsync()
+        {
+            itemWaiting.TrySetResult();
+            await releaseItem.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"closingIssuesReferences":[]}""";
+        }
+    }, TestContext.CancellationToken);
 }

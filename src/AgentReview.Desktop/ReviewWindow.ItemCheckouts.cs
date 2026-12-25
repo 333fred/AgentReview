@@ -240,7 +240,7 @@ public sealed partial class ReviewWindow
 
     internal Func<Task>? BeforeItemCheckoutSave { get; set; }
 
-    private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
+    internal async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
         var statusNavigation = _statusNavigation.Capture();
@@ -256,7 +256,7 @@ public sealed partial class ReviewWindow
             {
                 throw new InvalidOperationException(error.Message, error);
             }
-            status = ReserveItemChange();
+            status = ReserveItemChange(navigationAtStart, statusNavigation);
             if (BeforeItemCheckoutSave is { } beforeSave)
                 await beforeSave();
             await Task.Run(() => _store.Save(updated));
