@@ -1609,11 +1609,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("stale", "pin")]
-    [DataRow("stale", "navigation")]
-    [DataRow("iteration", "pin")]
-    [DataRow("iteration", "navigation")]
-    public Task ResumedCachedReloadDoesNotReplaceNewerStatus(string resumeKind, string newerStatus) => s_session.Dispatch<bool>(async () =>
+    [DataRow("stale", "pin", "success")]
+    [DataRow("stale", "navigation", "success")]
+    [DataRow("iteration", "pin", "success")]
+    [DataRow("iteration", "navigation", "success")]
+    [DataRow("stale", "pin", "failure")]
+    [DataRow("stale", "navigation", "failure")]
+    [DataRow("iteration", "pin", "failure")]
+    [DataRow("iteration", "navigation", "failure")]
+    public Task ResumedCachedReloadDoesNotReplaceNewerStatus(string resumeKind, string newerStatus, string outcome) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-resume-status-{Guid.NewGuid():N}")).FullName;
@@ -1674,9 +1678,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(notice, status.Text);
 
             if (resumeKind == "stale")
-                review.HoldNextPullRequestDiff(resumedGateWaiting, releaseResumedGate);
+                review.HoldNextPullRequestDiff(resumedGateWaiting, releaseResumedGate,
+                    outcome == "failure" ? new IOException("Gated diff failed") : null);
             else
-                review.HoldNextIterationDiff(resumedGateWaiting, releaseResumedGate);
+                review.HoldNextIterationDiff(resumedGateWaiting, releaseResumedGate,
+                    outcome == "failure" ? new IOException("Gated diff failed") : null);
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main", window);
             await WaitForSignal(resumedGateWaiting.Task);

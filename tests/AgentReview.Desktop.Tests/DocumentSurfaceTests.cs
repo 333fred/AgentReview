@@ -1743,9 +1743,9 @@ public sealed partial class DocumentSurfaceTests
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
-        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _pullRequestDiffGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestDiffGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
-        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _iterationGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _iterationGates = [];
 
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
@@ -1755,11 +1755,11 @@ public sealed partial class DocumentSurfaceTests
         public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
             _highlightGates.Enqueue((waiting, release));
 
-        public void HoldNextPullRequestDiff(TaskCompletionSource waiting, TaskCompletionSource release) =>
-            _pullRequestDiffGates.Enqueue((waiting, release));
+        public void HoldNextPullRequestDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _pullRequestDiffGates.Enqueue((waiting, release, error));
 
-        public void HoldNextIterationDiff(TaskCompletionSource waiting, TaskCompletionSource release) =>
-            _iterationGates.Enqueue((waiting, release));
+        public void HoldNextIterationDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _iterationGates.Enqueue((waiting, release, error));
 
         private async Task<string> Run(string program, IReadOnlyList<string> args)
         {
@@ -1772,6 +1772,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 iterationGate.Waiting.TrySetResult();
                 await iterationGate.Release.Task;
+                if (iterationGate.Error is { } iterationError)
+                    throw iterationError;
                 return Patch("app.txt", "iteration");
             }
 
@@ -1859,6 +1861,8 @@ public sealed partial class DocumentSurfaceTests
                         _held.Enqueue(diffGate.Release);
                         diffGate.Waiting.TrySetResult();
                         await diffGate.Release.Task;
+                        if (diffGate.Error is { } diffError)
+                            throw diffError;
                         return Patch("app.txt", $"{Head}");
                     }
 
