@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
 
     private async Task OpenSessionAsync(CopilotSession session)
     {
+        ReserveNavigation();
         CancelTranscript();
         using var load = new CancellationTokenSource();
         _transcriptLoad = load;

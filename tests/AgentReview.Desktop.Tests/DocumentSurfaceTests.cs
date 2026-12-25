@@ -2543,7 +2543,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 startupIssues.SetResult("[]");
                 await IdleAsync(window);
-                Assert.IsTrue(Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null);
+                Assert.IsTrue(Listed()?.Title == "Manual title" && sidebar.ContainerFromIndex(0) is not null);
             }
             else
             {
@@ -3276,11 +3276,12 @@ public sealed partial class DocumentSurfaceTests
                     Assert.IsTrue(VisibleMark());
                     startupIssues.SetResult("[]");
                     await IdleAsync(window);
-                    Assert.IsTrue(Listed()?.Title == "Startup listing" && sidebar.ContainerFromIndex(0) is not null);
+                    Assert.IsTrue(Listed()?.Title == "Fetched pin" && sidebar.ContainerFromIndex(0) is not null);
                     Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
                     Assert.IsTrue(VisibleMark(), "A delayed startup listing must not hide the pinned push.");
                     await IdleAsync(window);
-                    Assert.IsTrue(CachedListing() == Sha('d'));
+                    Assert.IsNull(CachedListing(), "The older startup list must not repopulate the newer empty listing.");
+                    Assert.AreEqual(Sha('d'), CachedPin());
                     break;
             }
         }

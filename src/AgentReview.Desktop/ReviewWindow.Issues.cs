@@ -26,7 +26,7 @@ public sealed partial class ReviewWindow
 
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true)
+    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true)
     {
         if (issue.Repository is not { } repository)
             return;
@@ -39,8 +39,8 @@ public sealed partial class ReviewWindow
         var offset = IssuePane.Offset;
         if (!refresh)
         {
-            // Opening an issue supersedes slower opens started before it, without cancelling the pull request's load.
-            _navigation++;
+            if (foreground)
+                ReserveNavigation();
             if (activate)
             {
                 _showingChat = false;
@@ -62,12 +62,14 @@ public sealed partial class ReviewWindow
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
             : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
-        await LoadAsync(loading, async token =>
+        async Task<IssueView> Fetch(CancellationToken token)
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
             return new IssueView(details, await TryLoadReactionsAsync(directory, repository,
                 [details.Id, .. (details.Comments ?? []).Select(comment => comment.Id)], token));
-        }, view =>
+        }
+
+        Action<IssueView> display = view =>
             {
                 if (_shownIssue?.Number != issue.Number || _shownIssue.Repository != repository)
                     return;
@@ -144,18 +146,30 @@ public sealed partial class ReviewWindow
                 SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
                 _issueNotice = null;
                 if (refresh)
-                    Dispatcher.UIThread.Post(() => IssuePane.Offset = offset, DispatcherPriority.Background);
-            }, () =>
+                {
+                    var authority = _issueLoad.Capture();
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (authority.IsCurrent)
+                            IssuePane.Offset = offset;
+                    }, DispatcherPriority.Background);
+                }
+            };
+
+        await RunLoadAsync(loading, async (load, authority) =>
+        {
+            var (applied, _) = await FetchAsync(load, Fetch, display);
+            if (!applied || !authority.IsCurrent)
+                return;
+            var notice = await MarkdownCodeFence.HighlightAsync(fences, load.Token, _reviews.Run);
+            if (!load.Token.IsCancellationRequested && authority.IsCurrent && notice is not null)
+                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
+        }, onFailure: () =>
             {
                 if (refresh || _shownIssue?.Number != issue.Number)
                     return;
                 IssueContent.Children.Clear();
                 IssueContent.Children.Add(IssueText(_shownIssueStatus ?? "Couldn't load the issue."));
-            }, async (_, token) =>
-            {
-                var notice = await MarkdownCodeFence.HighlightAsync(fences, token, _reviews.Run);
-                if (!token.IsCancellationRequested && notice is not null)
-                    SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
             {
                 _shownIssueFailed = true;

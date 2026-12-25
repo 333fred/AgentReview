@@ -581,6 +581,7 @@ public sealed partial class ReviewWindow
 
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
+        var navigation = ReserveNavigation();
         if (file.Root is null)
         {
             OpenReviewFile(file, line);
@@ -594,7 +595,8 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var navigation = _navigation;
+        CancelLoad();
+        SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         SurfaceBlock block;
         string? notice = null;
         try
@@ -607,7 +609,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (navigation == _navigation)
+            if (navigation.IsCurrent)
             {
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
@@ -616,11 +618,9 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (navigation != _navigation)
+        if (!navigation.IsCurrent)
             return;
 
-        CancelLoad();
-        SetLoading(_primaryRefresh is not null || _issueLoad is not null);
         ClearPullRequest();
         _showDiffHint = false;
         _activeItemTab = null;

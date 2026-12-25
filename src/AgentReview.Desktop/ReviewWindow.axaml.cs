@@ -19,11 +19,9 @@ public sealed partial class ReviewWindow : Window
     private readonly List<Debounce> _debounces = [];
     private bool _debouncesDisposed;
     private ReviewWorkspace? _workspace;
-    private CancellationTokenSource? _load;
+    private readonly LatestOnly _load = new();
     private ReviewDocument? _shownReview;
     private readonly Dictionary<string, ReviewSnapshot> _reviewCache = new(WorkspaceStore.PathComparer);
-    private readonly ListRefresh _requestsRefresh = new();
-    private readonly ListRefresh _issuesRefresh = new();
     private long _accessOrder;
     private bool _showDiffHint = true;
 
@@ -91,8 +89,9 @@ public sealed partial class ReviewWindow : Window
             CancelIssueLoad();
             _viewerReviewLoad?.Cancel();
             _conversationLoad?.Cancel();
-            CancelListRefreshes();
             CancelPrimaryRefresh();
+            _navigation.Invalidate();
+            _itemChangeStatus.Invalidate();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
             CancelTranscript();
@@ -157,8 +156,9 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        ReserveNavigation();
         // A cached listing that is still refreshing isn't kept, so returning lists the repository again.
-        if (_workspace is not null && _primaryRefresh is null && _activeWorkspace is { Directory: { } currentDirectory } &&
+        if (_workspace is not null && !_primary.IsRunning && _activeWorkspace is { Directory: { } currentDirectory } &&
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
@@ -219,7 +219,7 @@ public sealed partial class ReviewWindow : Window
             }
 
             Track(LoadSessionsAsync(SessionRoots()));
-            await LoadPrimaryAsync(target);
+            await StartPrimaryAsync(target);
             return;
         }
 
@@ -242,8 +242,8 @@ public sealed partial class ReviewWindow : Window
                 }
                 else if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
-                    await LoadAsync("Highlighting diff...", _ => Task.FromResult(document), _ => { },
-                        afterDisplay: (document, token) => FinishFileSetAsync(document, document.Current, token));
+                    await RunLoadAsync("Highlighting diff...", (load, authority) =>
+                        FinishFileSetAsync(document, document.Current, load.Token, authority));
                 }
                 else if (!document.Current.Loaded && document.Diff is not null)
                 {
@@ -253,7 +253,7 @@ public sealed partial class ReviewWindow : Window
         }
         else
         {
-            await LoadPrimaryAsync(target);
+            await StartPrimaryAsync(target);
         }
     }
 
@@ -264,7 +264,9 @@ public sealed partial class ReviewWindow : Window
             await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
     }
 
-    private async Task RefreshRepositoryItemsAsync()
+    private Task RefreshRepositoryItemsAsync() => PrimaryListingTask = RefreshRepositoryItemsCoreAsync();
+
+    private async Task RefreshRepositoryItemsCoreAsync()
     {
         MarkPinnedDetailsForRefresh();
         RefreshOtherRepositories();
@@ -275,13 +277,22 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        await Task.WhenAll(
-            RefreshListAsync(_requestsRefresh, "pull requests",
-                (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
-                (workspace, items) => workspace with { PullRequests = items }),
-            RefreshListAsync(_issuesRefresh, "issues",
-                (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
-                (workspace, items) => workspace with { Issues = items }));
+        using var load = _primary.Begin();
+        var navigation = _navigation.Capture();
+        try
+        {
+            await Task.WhenAll(
+                RefreshListAsync(load, navigation, "pull requests",
+                    (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
+                    (workspace, items) => workspace with { PullRequests = items }),
+                RefreshListAsync(load, navigation, "issues",
+                    (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
+                    (workspace, items) => workspace with { Issues = items }));
+        }
+        finally
+        {
+            load.TryApply(() => SetLoading(_load.IsRunning || _issueLoad.IsRunning));
+        }
     }
 
     /// <summary>Lists the other repositories again. Their current items stay visible until the new lists arrive.</summary>
@@ -299,7 +310,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
-    private async Task RefreshListAsync<T>(ListRefresh refresh, string noun,
+    private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, string noun,
         Func<ReviewWorkspace, CancellationToken, Task<T>> fetch,
         Func<ReviewWorkspace, T, ReviewWorkspace> update)
     {
@@ -308,61 +319,50 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        refresh.Load?.Cancel();
-        using var load = new CancellationTokenSource();
-        refresh.Load = load;
         try
         {
             var items = await Task.Run(() => fetch(workspace, load.Token), load.Token);
-            if (refresh.Load == load && _workspace is { } current
-                && WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory)
-                && string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+            load.TryApply(() =>
             {
+                if (_workspace is not { } current
+                    || !WorkspaceStore.PathComparer.Equals(current.Directory, workspace.Directory)
+                    || !string.Equals(current.Repository, workspace.Repository, StringComparison.OrdinalIgnoreCase))
+                    return;
+                var authority = _primary.Capture();
                 _workspace = Observe(update(current, items));
                 DisplayItemTabs();
-                CacheListing(_activeWorkspace?.Directory, _workspace);
-                if (!ShowingDocumentStatus)
+                if (!authority.IsCurrent)
+                    return;
+                CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent);
+                if (navigation.IsCurrent && !ShowingDocumentStatus)
                     UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
-            }
+            });
         }
-        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        catch (OperationCanceledException) when (load.Token.IsCancellationRequested)
         {
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (refresh.Load == load)
+            load.TryApply(() =>
             {
                 var message = error is GitHubAuthException
                     ? $"Couldn't refresh {noun}: GitHub sign-in expired."
                     : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
                 var notice = _showingIssue ? _shownIssueCheckout?.Notice
                     : DocumentShown ? (_openingReview?.Checkout ?? _shownReview?.ItemCheckout)?.Notice : null;
-                Status.Text = WithCheckoutNotice(message, notice);
+                if (navigation.IsCurrent)
+                    Status.Text = WithCheckoutNotice(message, notice);
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);
                 }
-            }
+            });
         }
-        finally
-        {
-            if (refresh.Load == load)
-            {
-                refresh.Load = null;
-            }
-        }
-    }
-
-    private void CancelListRefreshes()
-    {
-        _requestsRefresh.Load?.Cancel();
-        _issuesRefresh.Load?.Cancel();
     }
 
     private void ResetReview()
     {
-        CancelListRefreshes();
         CancelPrimaryRefresh();
         ResetOtherRepositories();
         _workspace = null;
@@ -375,7 +375,7 @@ public sealed partial class ReviewWindow : Window
         DiffHint.IsVisible = true;
     }
 
-    private void DisplayReview(ReviewWorkspace workspace)
+    private void DisplayReview(ReviewWorkspace workspace, bool updateStatus = true)
     {
         _workspace = workspace;
         DisplayItemTabs();
@@ -383,7 +383,7 @@ public sealed partial class ReviewWindow : Window
             ? $"{workspace.Repository} and {others.Length} more"
             : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
         RemoteBadge.Text = workspace.HasCheckout ? workspace.Remote.ToUpperInvariant() : "GITHUB";
-        if (!ShowingDocumentStatus)
+        if (updateStatus && !ShowingDocumentStatus)
             UpdateReviewStatus();
         ClearAuthExpired(workspace.Repository);
         LoadOtherRepositories();
@@ -413,8 +413,11 @@ public sealed partial class ReviewWindow : Window
     private OpeningReview? _openingReview;
     private string? _reviewLoadStatus;
 
-    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true)
+    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true,
+        bool foreground = true)
     {
+        if (foreground)
+            ReserveNavigation();
         var checkout = ResolveItemCheckout(request);
         var checkoutDirectory = CheckoutDirectory(request, checkout);
         var title = $"#{request.Number} {request.Title}";
@@ -433,35 +436,39 @@ public sealed partial class ReviewWindow : Window
             SelectItemTab(request);
             Diff.Focus();
         }
-        await LoadAsync(loading, async token =>
+        await RunLoadAsync(loading, async (load, authority) =>
         {
-            var source = checkout switch
+            var (applied, document) = await FetchAsync(load, async token =>
             {
-                // A repository that hasn't listed yet has no remote, which fetching the pull request needs.
-                null when workspace.HasCheckout && workspace.Remote.Length == 0 =>
-                    await WithRemoteAsync(workspace, token),
-                null => workspace,
-                { Directory: null } => workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false },
-                { Directory: var directory } when !workspace.HasCheckout || workspace.Remote.Length == 0
-                    || !WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(workspace.Directory), directory) =>
-                    await _reviews.UseCheckoutAsync(workspace, directory, token),
-                _ => workspace,
-            };
-            var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
-            return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
-        }, document =>
-        {
-            DisplayPullRequest(document);
-            if (ReviewVisible)
-                RecordVisitHead(document, document.Workspace!.Repository);
-            else
-                ObserveDocumentHead(document, document.Workspace!.Repository);
-            Track(LoadReviewStateAsync(document));
-            if (activate && DocumentShown)
+                var source = checkout switch
+                {
+                    // A repository that hasn't listed yet has no remote, which fetching the pull request needs.
+                    null when workspace.HasCheckout && workspace.Remote.Length == 0 =>
+                        await WithRemoteAsync(workspace, token),
+                    null => workspace,
+                    { Directory: null } => workspace with { Directory = Path.GetTempPath(), Remote = "", HasCheckout = false },
+                    { Directory: var directory } when !workspace.HasCheckout || workspace.Remote.Length == 0
+                        || !WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(workspace.Directory), directory) =>
+                        await _reviews.UseCheckoutAsync(workspace, directory, token),
+                    _ => workspace,
+                };
+                var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
+                return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
+            }, document =>
             {
-                FocusList(ReviewFiles);
-            }
-        }, () =>
+                DisplayPullRequest(document);
+                if (ReviewVisible)
+                    RecordVisitHead(document, document.Workspace!.Repository);
+                else
+                    ObserveDocumentHead(document, document.Workspace!.Repository);
+                Track(LoadReviewStateAsync(document));
+                if (activate && DocumentShown)
+                    FocusList(ReviewFiles);
+            });
+            if (applied && authority.IsCurrent)
+                await Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, load.Token, authority),
+                    LoadViewerReviewAsync(document.Workspace!, document, load.Token, authority));
+        }, onFailure: () =>
         {
             if (_shownReview is null)
             {
@@ -469,11 +476,10 @@ public sealed partial class ReviewWindow : Window
             }
             else if (_shownReview.Diff is null)
             {
-                _shownReview.FileSets[""].Failed = true;
+                _shownReview.FileSets[""].State = FileSetState.Failed;
                 UpdateReviewFiles();
             }
-        }, (document, token) => Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, token),
-            LoadViewerReviewAsync(document.Workspace!, document)), checkoutNotice: checkout?.Notice,
+        }, checkoutNotice: checkout?.Notice,
             showStatus: () => DocumentShown, onErrorStatus: failure => _reviewLoadStatus = failure);
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
@@ -494,11 +500,12 @@ public sealed partial class ReviewWindow : Window
     }
 
     private async Task LoadReviewFilesAsync(
-        ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token,
+        ReviewWorkspace workspace, int number, ReviewDocument document, CancellationToken token, LatestOnly.Stamp authority,
         (string? Path, bool Reopen) reopen = default)
     {
         var key = StateKey(document) ?? workspace.Repository;
         var details = document.Details;
+        var whole = document.FileSets[""];
         var (diff, files, fingerprints, remembered) = await Task.Run(async () =>
         {
             var remembered = RememberedCheckout(key, number);
@@ -516,6 +523,9 @@ public sealed partial class ReviewWindow : Window
             return (diff, files, Fingerprints(reviewed), remembered);
         }, token);
         token.ThrowIfCancellationRequested();
+        if (!authority.IsCurrent || _shownReview != document || !ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole)
+            || details.Head != document.Details.Head || details.Base != document.Details.Base)
+            return;
         // Review state is shared by every workspace, so it only remembers a checkout that automatic discovery would accept.
         if (diff.Checkout is { State: not CheckoutState.Elsewhere } found && found.FollowsPullRequest(details) && key is not null
             && !string.Equals(found.Path, remembered, StringComparison.OrdinalIgnoreCase))
@@ -525,10 +535,9 @@ public sealed partial class ReviewWindow : Window
         document.Fingerprints = fingerprints;
         if (_shownReview == document)
             ReconcileMonitors();
-        var whole = document.FileSets[""];
         whole.Files = files;
         whole.Runs = [(diff, files.Select(file => file.Block).OfType<DiffBlock>().ToArray())];
-        whole.Loaded = true;
+        whole.State = FileSetState.Ready;
         // The head may have moved again while this loaded, and then another reload is due.
         if (details.Head == document.Details.Head && details.Base == document.Details.Base)
             document.FilesStale = false;
@@ -554,31 +563,38 @@ public sealed partial class ReviewWindow : Window
             UpdateDiffStatus(document);
         }
 
-        await FinishFileSetAsync(document, whole, token);
+        await FinishFileSetAsync(document, whole, token, authority);
     }
 
     /// <summary>Expands and then highlights a file set's diffs, resuming whichever step an earlier load didn't finish.</summary>
-    private async Task FinishFileSetAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token)
+    private async Task FinishFileSetAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token,
+        LatestOnly.Stamp authority)
     {
-        if (!set.Loaded)
+        if (!set.Loaded || !CurrentFileSet(document, set, authority))
         {
             return;
         }
 
+        var details = document.Details;
         if (!set.Expanded && document.Workspace is { } workspace)
         {
-            await ExpandReviewFilesAsync(workspace, document, set, token);
+            await ExpandReviewFilesAsync(workspace, document, set, token, authority);
         }
 
-        if (!set.Highlighted)
+        if (!set.Highlighted && CurrentFileSet(document, set, authority)
+            && details.Head == document.Details.Head && details.Base == document.Details.Base)
         {
-            await HighlightDiffAsync(document, set, token);
+            await HighlightDiffAsync(document, set, token, authority);
         }
     }
 
+    private bool CurrentFileSet(ReviewDocument document, ReviewFileSet set, LatestOnly.Stamp authority) =>
+        authority.IsCurrent && _shownReview == document && ReferenceEquals(document.FileSets.GetValueOrDefault(set.Label), set);
+
     private async Task ExpandReviewFilesAsync(
-        ReviewWorkspace workspace, ReviewDocument document, ReviewFileSet set, CancellationToken token)
+        ReviewWorkspace workspace, ReviewDocument document, ReviewFileSet set, CancellationToken token, LatestOnly.Stamp authority)
     {
+        var details = document.Details;
         var blocks = set.Runs.SelectMany(run => run.Blocks.Where(block => block.SourceLines.Count > 0)
             .Select(block => (Block: block, run.Diff))).ToArray();
         var expanded = new System.Collections.Concurrent.ConcurrentDictionary<DiffBlock, IReadOnlyList<ProjectedDiffLine>>();
@@ -625,6 +641,9 @@ public sealed partial class ReviewWindow : Window
                 }
             }), token);
         token.ThrowIfCancellationRequested();
+        if (!CurrentFileSet(document, set, authority)
+            || details.Head != document.Details.Head || details.Base != document.Details.Base)
+            return;
         foreach (var (block, lines) in expanded)
         {
             block.ShowWholeFile(lines);
@@ -949,8 +968,10 @@ public sealed partial class ReviewWindow : Window
         UpdateIterationBar();
     }
 
-    private async Task HighlightDiffAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token)
+    private async Task HighlightDiffAsync(ReviewDocument document, ReviewFileSet set, CancellationToken token,
+        LatestOnly.Stamp authority)
     {
+        var details = document.Details;
         string? notice = null;
         foreach (var (diff, blocks) in set.Runs)
         {
@@ -958,6 +979,9 @@ public sealed partial class ReviewWindow : Window
             var highlight = await Task.Run(() => ReviewDiffHighlighting.HighlightAsync(
                 _reviews, diff, blocks, null, token), token);
             token.ThrowIfCancellationRequested();
+            if (!CurrentFileSet(document, set, authority)
+                || details.Head != document.Details.Head || details.Base != document.Details.Base)
+                return;
             foreach (var (block, spans) in highlight.Files)
             {
                 // Spans index rows, so a file edited while it was highlighted keeps its own spans.
@@ -1013,41 +1037,26 @@ public sealed partial class ReviewWindow : Window
     /// Loads an item in the background and displays it unless something newer replaced the load. Issues load in their
     /// own slot, since their pane can sit beside the pull request's, so neither cancels the other.
     /// </summary>
-    private async Task LoadAsync<T>(string message, Func<CancellationToken, Task<T>> work, Action<T> display,
-        Action? onFailure = null, Func<T, CancellationToken, Task>? afterDisplay = null, bool issueSlot = false,
+    private async Task RunLoadAsync(string message, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
+        Action? onFailure = null, bool issueSlot = false,
         string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null)
     {
-        if (issueSlot)
-            CancelIssueLoad();
-        else
-            CancelLoad();
-        using var load = new CancellationTokenSource();
-        if (issueSlot)
-            _issueLoad = load;
-        else
-            _load = load;
-        bool Current() => (issueSlot ? _issueLoad : _load) == load;
+        var slot = issueSlot ? _issueLoad : _load;
+        using var load = slot.Begin();
+        var authority = slot.Capture();
         if (showStatus?.Invoke() != false)
             Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
         try
         {
-            var result = await Task.Run(() => work(load.Token), load.Token);
-            if (Current())
-            {
-                display(result);
-                if (afterDisplay is not null)
-                {
-                    await afterDisplay(result, load.Token);
-                }
-            }
+            await run(load, authority);
         }
-        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        catch (OperationCanceledException) when (load.Token.IsCancellationRequested)
         {
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (Current())
+            load.TryApply(() =>
             {
                 var failure = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
                     checkoutNotice);
@@ -1059,19 +1068,19 @@ public sealed partial class ReviewWindow : Window
                 {
                     ShowAuthExpired(auth.Host);
                 }
-            }
+            });
         }
         finally
         {
-            if (Current())
-            {
-                if (issueSlot)
-                    _issueLoad = null;
-                else
-                    _load = null;
-                SetLoading(_primaryRefresh is not null || _load is not null || _issueLoad is not null);
-            }
+            load.TryApply(() => SetLoading(_primary.IsRunning || (issueSlot ? _load.IsRunning : _issueLoad.IsRunning)));
         }
+    }
+
+    private static async Task<(bool Applied, T Result)> FetchAsync<T>(LatestOnly.Lease load,
+        Func<CancellationToken, Task<T>> work, Action<T> display)
+    {
+        var result = await Task.Run(() => work(load.Token), load.Token);
+        return (load.TryApply(() => display(result)), result);
     }
 
     private void SetLoading(bool loading)
@@ -1080,28 +1089,30 @@ public sealed partial class ReviewWindow : Window
         Loading.IsIndeterminate = loading;
     }
 
-    // Bumped whenever the shown item changes, so slower opens started earlier can tell they've been superseded.
-    private int _navigation;
+    private readonly LatestOnly _navigation = new();
+
+    private LatestOnly.Stamp ReserveNavigation()
+    {
+        using var request = _navigation.Begin();
+        return _navigation.Capture();
+    }
 
     private void CancelLoad()
     {
-        _navigation++;
-        var previous = _load;
-        _load = null;
-        previous?.Cancel();
+        _load.Invalidate();
     }
 
-    private CancellationTokenSource? _issueLoad;
+    private readonly LatestOnly _issueLoad = new();
 
     private void CancelIssueLoad()
     {
-        var previous = _issueLoad;
-        _issueLoad = null;
-        previous?.Cancel();
+        _issueLoad.Invalidate();
     }
 
-    private sealed record ReviewDocument(string Title, PullRequest Request, PullRequestDetails Details)
+    private sealed class ReviewDocument(string title, PullRequest request, PullRequestDetails details)
     {
+        public string Title { get; } = title;
+        public PullRequest Request { get; } = request;
         /// <summary>The latest details; replaced when a write refreshes the conversation.</summary>
         public PullRequestDetails Details
         {
@@ -1116,7 +1127,7 @@ public sealed partial class ReviewWindow : Window
             }
         }
 
-        private PullRequestDetails _details = Details;
+        private PullRequestDetails _details = details;
 
         /// <summary>
         /// Renumbers iteration state by commit after the details change, dropping iterations that no longer exist and
@@ -1186,10 +1197,7 @@ public sealed partial class ReviewWindow : Window
 
         /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
-        public bool StateLoaded { get; set; }
-
-        /// <summary>Whether the saved state has been read, so a visit's head can be saved without hiding the last one's.</summary>
-        public bool StateRead { get; set; }
+        public ReviewStateRead StateRead { get; set; }
 
         /// <summary>The head last recorded as visited from this document.</summary>
         public string? VisitedHead { get; set; }
@@ -1258,6 +1266,9 @@ public sealed partial class ReviewWindow : Window
         }
     }
 
+    private enum ReviewStateRead { NotStarted, Reading, Settled }
+    private enum FileSetState { Pending, Ready, Failed }
+
     /// <summary>The changed files of one iteration selection, each run diffed against its own revisions.</summary>
     private sealed class ReviewFileSet(string label, IReadOnlyList<IterationRange> ranges)
     {
@@ -1267,8 +1278,9 @@ public sealed partial class ReviewWindow : Window
         public ReviewBrowserItem[] Files { get; set; } = [];
         public IReadOnlyList<(PullRequestDiff Diff, IReadOnlyList<DiffBlock> Blocks)> Runs { get; set; } = [];
         public ReviewBrowserItem[]? AllFiles { get; set; }
-        public bool Loaded { get; set; }
-        public bool Failed { get; set; }
+        public FileSetState State { get; set; }
+        public bool Loaded => State == FileSetState.Ready;
+        public bool Failed => State == FileSetState.Failed;
         public bool Expanded { get; set; }
 
         /// <summary>Whether each block that shows uncommitted changes knows how its lines map to the pull request head.</summary>
@@ -1281,8 +1293,4 @@ public sealed partial class ReviewWindow : Window
     private sealed record ReviewSnapshot(ReviewWorkspace Workspace, int? RequestNumber, ReviewDocument? Document,
         (int Block, int Row) Cursor, long AccessOrder);
 
-    private sealed class ListRefresh
-    {
-        public CancellationTokenSource? Load { get; set; }
-    }
 }

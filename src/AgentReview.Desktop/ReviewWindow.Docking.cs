@@ -194,6 +194,7 @@ public sealed partial class ReviewWindow
     {
         if (chat == _showingChat && issue == _showingIssue)
             return;
+        ReserveNavigation();
         _showingChat = chat;
         _showingIssue = issue;
         UpdateDocumentPane(activate: false);
@@ -438,6 +439,7 @@ public sealed partial class ReviewWindow
     /// </summary>
     private bool RevealDocument()
     {
+        ReserveNavigation();
         SetCurrentItem(chat: false, issue: false);
         if (Dock.IsShown(Panes.Document))
             return false;

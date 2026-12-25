@@ -156,12 +156,12 @@ public sealed partial class ReviewWindow
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
     private async Task LoadReviewStateAsync(ReviewDocument document)
     {
-        if (document.StateLoaded || StateKey(document) is not { } key)
+        if (document.StateRead != ReviewStateRead.NotStarted || StateKey(document) is not { } key)
         {
             return;
         }
 
-        document.StateLoaded = true;
+        document.StateRead = ReviewStateRead.Reading;
         PullRequestReviewState state;
         try
         {
@@ -170,8 +170,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            document.StateRead = true;
-            if (_shownReview == document)
+            document.StateRead = ReviewStateRead.Settled;
+            if (ReviewVisible && _shownReview == document)
             {
                 Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
             }
@@ -179,7 +179,7 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        document.StateRead = true;
+        document.StateRead = ReviewStateRead.Settled;
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
         // gh lists at most 100 commits, so the head comes from the pull request itself.
         var head = document.Details.Head;
@@ -195,7 +195,10 @@ public sealed partial class ReviewWindow
         if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
             && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
         {
-            QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
+            if (ReviewVisible && _shownReview == document)
+                QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
+            else
+                document.VisitedHead = null;
         }
 
         if (_shownReview == document)
@@ -266,7 +269,7 @@ public sealed partial class ReviewWindow
 
         RecordVisitHead(document, repository);
         // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
-        if (document.StateRead && StateKey(document) is { } key)
+        if (document.StateRead == ReviewStateRead.Settled && StateKey(document) is { } key)
         {
             var number = document.Request.Number;
             QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
@@ -288,7 +291,7 @@ public sealed partial class ReviewWindow
         }
 
         var changed = document.Files.Where(file => document.Fingerprints.ContainsKey(file.Path)).ToArray();
-        ViewedCount.Text = changed.Length == 0 || !document.StateLoaded ? ""
+        ViewedCount.Text = changed.Length == 0 || document.StateRead == ReviewStateRead.NotStarted ? ""
             : $"✓ {changed.Count(file => IsViewed(document, file.Path))}/{changed.Length}";
     }
 
@@ -351,7 +354,7 @@ public sealed partial class ReviewWindow
         QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
 
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueBackgroundWrite(Action write, string failure)
+    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
@@ -363,7 +366,11 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Dispatcher.UIThread.Post(() => Status.Text = $"{failure}: {OneLine(error.Message)}");
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                        Status.Text = $"{failure}: {OneLine(error.Message)}";
+                });
             }
         }));
     }

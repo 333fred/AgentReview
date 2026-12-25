@@ -240,6 +240,8 @@ public sealed partial class ReviewWindow
 
     private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
+        LatestOnly.Stamp? status = null;
+        LatestOnly.Stamp navigationAtStart = default;
         if (!await RunSettingsChangeAsync(async () =>
         {
             WorkspaceCatalog updated;
@@ -251,34 +253,38 @@ public sealed partial class ReviewWindow
             {
                 throw new InvalidOperationException(error.Message, error);
             }
+            status = ReserveItemChange();
+            navigationAtStart = _navigation.Capture();
             await Task.Run(() => _store.Save(updated));
             SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         }))
         {
-            Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
+            if (status is null || status.Value.IsCurrent)
+                Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
             return;
         }
 
-        if (_activeWorkspace?.Id != workspaceId || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
+        if (status is not { IsCurrent: true } currentStatus || !navigationAtStart.IsCurrent || _activeWorkspace?.Id != workspaceId
+            || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
             return;
 
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
-        SettingsStatus.Text = message;
-        var version = ++_itemChangeVersion;
+        if (currentStatus.IsCurrent)
+            SettingsStatus.Text = message;
         var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
         var switching = SwitchWorkspaceAsync(workspace);
-        var navigation = _navigation;
+        var navigation = _navigation.Capture();
         if (!frontReloads)
         {
             // Nothing in front reports a reload's progress, so the message shows now and anything written later wins.
-            ShowItemChange(message, version, workspaceId, switching.IsCompleted ? null : switching);
+            ShowItemChange(message, currentStatus, navigation, workspaceId, switching.IsCompleted ? null : switching);
             await switching;
             return;
         }
 
         await switching;
-        if (_activeWorkspace?.Id == workspaceId && navigation == _navigation && FrontPaneShowsItsOwnStatus())
-            ShowItemChange(message, version, workspaceId, null);
+        if (_activeWorkspace?.Id == workspaceId && navigation.IsCurrent && FrontPaneShowsItsOwnStatus())
+            ShowItemChange(message, currentStatus, navigation, workspaceId, null);
     }
 
     /// <summary>Whether the open review and issue would now open in a different checkout than they show.</summary>
@@ -295,7 +301,7 @@ public sealed partial class ReviewWindow
     /// <summary>Whether the pane in front settled and still shows its own status, so nothing newer has replaced it.</summary>
     private bool FrontPaneShowsItsOwnStatus() => DocumentShown
         ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
-        : _showingIssue && _issueLoad is null && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
+        : _showingIssue && !_issueLoad.IsRunning && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
 
     private Task ReloadChangedItemCheckoutAsync() => ReloadChangedItemCheckouts().Reload;
 
@@ -320,12 +326,12 @@ public sealed partial class ReviewWindow
             DiffHint.IsVisible = true;
             UpdateHeaderControls();
             UpdateItemMenuButton();
-            SetLoading(_primaryRefresh is not null || _issueLoad is not null);
+            SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         }
 
         return (Task.WhenAll(
-            reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown) : Task.CompletedTask,
-            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue) : Task.CompletedTask), frontReloads);
+            reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown, foreground: false) : Task.CompletedTask,
+            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue, foreground: false) : Task.CompletedTask), frontReloads);
     }
 
     private void InvalidateCheckoutSearch()
