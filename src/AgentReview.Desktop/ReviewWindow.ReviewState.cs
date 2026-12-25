@@ -163,7 +163,10 @@ public sealed partial class ReviewWindow
         }
 
         document.StateRead = ReviewStateRead.Reading;
+        // A stale state read must not regain authority when its parent load returns to the pane.
+        status = status.Fork();
         document.StateReadStatus = status;
+        document.StateReadRestorable = status.IsCurrent;
         PullRequestReviewState state;
         try
         {

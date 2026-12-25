@@ -249,7 +249,8 @@ public sealed partial class ReviewWindow : Window
                 RecordCurrentVisit();
                 if (publishStatus && ReviewVisible)
                 {
-                    RestoreStatusAuthority(document.StateReadStatus, preserveItemChangeNotice: preserveNotice);
+                    RestoreStatusAuthority(document.StateReadRestorable ? document.StateReadStatus : null,
+                        preserveItemChangeNotice: preserveNotice);
                     if (document.StateRead == ReviewStateRead.Settled && _reviewStatusAuthority.IsCurrent)
                         UpdateDiffStatus(document);
                 }
@@ -1095,7 +1096,10 @@ public sealed partial class ReviewWindow : Window
         var authority = slot.Capture();
         var status = statusAuthority ?? CaptureStatus();
         if (!issueSlot)
+        {
             _reviewStatusAuthority = status;
+            _reviewStatusRestorable = status.IsCurrent;
+        }
         else
         {
             _issueStatusAuthority = status;
@@ -1150,6 +1154,7 @@ public sealed partial class ReviewWindow : Window
     private readonly LatestOnly _statusNavigation = new();
     private readonly LatestOnly _statusVersion = new();
     private StatusAuthority _reviewStatusAuthority = new(default, default, default);
+    private bool _reviewStatusRestorable;
     private StatusAuthority? _issueStatusAuthority;
     private bool _issueStatusRestorable;
 
@@ -1167,6 +1172,7 @@ public sealed partial class ReviewWindow : Window
         public void RestoreNavigation(LatestOnly.Stamp navigation) => Navigation = navigation;
         public void RestoreItemChange(LatestOnly.Stamp itemChange) => ItemChange = itemChange;
         public void RestoreStatusVersion(LatestOnly.Stamp statusVersion) => StatusVersion = statusVersion;
+        public StatusAuthority Fork() => new(Navigation, ItemChange, StatusVersion, canPublish);
     }
 
     private StatusAuthority CaptureStatus(Func<bool>? canPublish = null) =>
@@ -1186,6 +1192,8 @@ public sealed partial class ReviewWindow : Window
             authority?.RestoreStatusVersion(_statusVersion.Capture());
         other?.RestoreNavigation(navigation);
         other?.RestoreItemChange(itemChange);
+        if (restoreStatusVersion)
+            other?.RestoreStatusVersion(_statusVersion.Capture());
     }
 
     private LatestOnly.Stamp ReserveNavigation(bool paneSwitch = false)
@@ -1309,6 +1317,7 @@ public sealed partial class ReviewWindow : Window
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public ReviewStateRead StateRead { get; set; }
         public StatusAuthority? StateReadStatus { get; set; }
+        public bool StateReadRestorable { get; set; }
         public string? StateReadError { get; set; }
 
         /// <summary>The head last recorded as visited from this document.</summary>

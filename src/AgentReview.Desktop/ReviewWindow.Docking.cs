@@ -208,8 +208,9 @@ public sealed partial class ReviewWindow
         }
         else if (DocumentShown)
         {
-            RestoreStatusAuthority(_reviewStatusAuthority,
-                ReviewVisible ? _shownReview?.StateReadStatus : null);
+            RestoreStatusAuthority(_reviewStatusRestorable ? _reviewStatusAuthority : null,
+                ReviewVisible && _shownReview is { StateReadRestorable: true } reviewWithState ? reviewWithState.StateReadStatus : null,
+                restoreStatusVersion: true);
             if (_itemChangeStatusText != Status.Text)
             {
                 if (_shownReview is not { } review || !ShowReviewStateError(review, requireCurrentAuthority: false))
