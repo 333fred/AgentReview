@@ -1096,6 +1096,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     private readonly LatestOnly _navigation = new();
+    private readonly LatestOnly _statusNavigation = new();
     private StatusAuthority _reviewStatusAuthority;
 
     private readonly record struct StatusAuthority(LatestOnly.Stamp Navigation, LatestOnly.Stamp ItemChange)
@@ -1103,11 +1104,13 @@ public sealed partial class ReviewWindow : Window
         public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent;
     }
 
-    private StatusAuthority CaptureStatus() => new(_navigation.Capture(), _itemChangeStatus.Capture());
+    private StatusAuthority CaptureStatus() => new(_statusNavigation.Capture(), _itemChangeStatus.Capture());
 
-    private LatestOnly.Stamp ReserveNavigation()
+    private LatestOnly.Stamp ReserveNavigation(bool paneSwitch = false)
     {
         using var request = _navigation.Begin();
+        if (!paneSwitch)
+            _statusNavigation.Begin().Dispose();
         return _navigation.Capture();
     }
 

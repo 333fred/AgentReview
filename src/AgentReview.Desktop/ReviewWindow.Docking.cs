@@ -194,7 +194,7 @@ public sealed partial class ReviewWindow
     {
         if (chat == _showingChat && issue == _showingIssue)
             return;
-        ReserveNavigation();
+        ReserveNavigation(paneSwitch: true);
         _showingChat = chat;
         _showingIssue = issue;
         UpdateDocumentPane(activate: false);

@@ -751,6 +751,84 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public Task PaneSwitchKeepsPendingReviewStatus(bool fail, bool completeWhileAway) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["pr", "view", "42", ..] ? Details(directory, program, args, token)
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            StringAssert.Contains(status.Text, "Issue #7");
+            if (completeWhileAway)
+            {
+                var issueStatus = status.Text;
+                release.SetResult();
+                await WaitForSignal(opening);
+                Assert.AreEqual(issueStatus, status.Text);
+            }
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            if (!completeWhileAway)
+            {
+                release.SetResult();
+                await WaitForSignal(opening);
+            }
+            await IdleAsync(window);
+            if (fail)
+                StringAssert.Contains(status.Text, "Review unavailable");
+            else
+            {
+                StringAssert.Contains(status.Text, "GitHub patch");
+                Assert.IsTrue(MovingPullRequest.Files(window).Contains("app.txt"));
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> Details(string directory, string program, IReadOnlyList<string> args, CancellationToken token)
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Review unavailable");
+            return await inner.Run(directory, program, args, token);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]
