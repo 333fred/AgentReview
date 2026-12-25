@@ -1282,4 +1282,78 @@ public sealed partial class DocumentSurfaceTests
             return Task.FromResult(result);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("navigation")]
+    [DataRow("review key")]
+    public Task ItemCheckoutNoticeDoesNotReplaceNewerForegroundStatus(string newerStatus) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("checkout-status-authority-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 7)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeItemCheckoutSave = async () =>
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = slug });
+            await IdleAsync(window);
+            var target = new PullRequest(7, "Other", "dev", false) { Repository = slug };
+            window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
+                .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
+                .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitForSignal(waiting.Task);
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            string expected;
+            if (newerStatus == "review key")
+            {
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+                expected = "Review files are read-only. Press \\rt to edit them again.";
+            }
+            else
+            {
+                await window.OpenCheckoutFileAsync(primary, "visible.txt");
+                expected = Path.Combine(primary, "visible.txt");
+            }
+
+            Assert.AreEqual(expected, status.Text);
+            release.SetResult();
+            await IdleAsync(window);
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(shared, saved.Load().Workspaces.Single().Items
+                .Single(item => item.Kind == WorkspaceItemKind.PullRequest && item.Number == 7).Checkout);
+            Assert.AreEqual(expected, status.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
 }

@@ -2169,6 +2169,115 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task SelectedIterationRefreshKeepsNewerReviewKeyStatus() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("iteration-refresh-status-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            var selection = MovingPullRequest.IterationButtons(window)[0];
+            await Click(selection, () => MovingPullRequest.Files(window).Contains("a1.txt"));
+
+            review.HoldNextPullRequestDiff(waiting, release);
+            var refresh = window.RefreshCurrentReviewFilesAsync();
+            await WaitForSignal(waiting.Task);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+
+            release.SetResult();
+            await WaitForSignal(refresh);
+            await IdleAsync(window);
+            CollectionAssert.Contains(MovingPullRequest.Files(window), "a1.txt");
+            Assert.IsTrue(MovingPullRequest.Checked(window)[0]);
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PendingGoToKeepsNewerReviewKeyStatus(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("goto-review-key-status-").FullName;
+        var file = Path.Combine(checkout, "target.txt");
+        File.WriteAllText(file, "target");
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, new MovingPullRequest { Checkout = checkout }.Service(),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeGoToRead = async () =>
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            var opening = window.OpenCheckoutFileAsync(checkout, "target.txt");
+            await WaitForSignal(waiting.Task);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+
+            if (fail)
+                File.Delete(file);
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            if (!fail)
+                Assert.AreEqual("target", window.FindControl<DocumentSurface>("Diff")!.Blocks.OfType<CodeBlock>()
+                    .Single().Document.Text);
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task PendingPinDoesNotReplaceNewerReviewKeyStatus() => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";

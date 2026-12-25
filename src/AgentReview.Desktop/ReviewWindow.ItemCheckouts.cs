@@ -238,6 +238,8 @@ public sealed partial class ReviewWindow
         return true;
     }
 
+    internal Func<Task>? BeforeItemCheckoutSave { get; set; }
+
     private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
@@ -257,6 +259,8 @@ public sealed partial class ReviewWindow
             status = ReserveItemChange();
             statusNavigation = _statusNavigation.Capture();
             navigationAtStart = _navigation.Capture();
+            if (BeforeItemCheckoutSave is { } beforeSave)
+                await beforeSave();
             await Task.Run(() => _store.Save(updated));
             SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         }))
@@ -273,9 +277,15 @@ public sealed partial class ReviewWindow
 
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
         var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
+        var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+            && navigationAtStart.IsCurrent;
         var switching = SwitchWorkspaceAsync(workspace);
-        statusNavigation = _statusNavigation.Capture();
-        navigationAtStart = _navigation.Capture();
+        if (statusMayFollowSwitch)
+        {
+            statusNavigation = _statusNavigation.Capture();
+            navigationAtStart = _navigation.Capture();
+        }
+
         var navigation = navigationAtStart;
         var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
             && navigationAtStart.IsCurrent;
