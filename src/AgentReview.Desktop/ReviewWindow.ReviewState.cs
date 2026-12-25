@@ -164,6 +164,7 @@ public sealed partial class ReviewWindow
         }
 
         document.StateRead = ReviewStateRead.Reading;
+        document.StateReadStatus = status;
         PullRequestReviewState state;
         try
         {

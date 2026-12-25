@@ -1286,6 +1286,108 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("failure", false)]
+    [DataRow("failure", true)]
+    [DataRow("failure-pane", true)]
+    [DataRow("success", true)]
+    [DataRow("pin", true)]
+    [DataRow("goto", true)]
+    [DataRow("hidden", true)]
+    public Task CachedReviewRestoresPendingStateReadStatus(string scenario, bool openOtherReview) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-state-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins",
+                [WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+        using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
+            state.SetSeenHead(repository, 42, new string('2', 40));
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeReviewStateRead = async () =>
+        {
+            if (Interlocked.Increment(ref reads) != 1)
+                throw new IOException("Other read failed");
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (scenario != "success")
+                throw new IOException("Cached read failed");
+        };
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                tabs.Items.OfType<PullRequest>().Single());
+            await WaitForSignal(waiting.Task);
+            await WaitForSignal(opening);
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins" && tabs.Items.OfType<PullRequest>().Any(), window);
+            if (openOtherReview)
+            {
+                await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                    tabs.Items.OfType<PullRequest>().Single());
+                await WaitFor(() => Volatile.Read(ref reads) == 2, window);
+            }
+            if (scenario != "hidden")
+            {
+                rail.SelectedIndex = 0;
+                await WaitFor(() => title.Text == "Main"
+                    && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+            }
+            string? previous = null;
+            if (scenario == "failure-pane")
+            {
+                await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+                var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            }
+            if (scenario == "pin")
+                previous = await window.SetWorkspaceItemAsync(first.Id,
+                    window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            else if (scenario == "goto")
+            {
+                await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+                previous = status.Text;
+            }
+            else if (scenario == "hidden")
+                previous = status.Text;
+            release.SetResult();
+            await IdleAsync(window);
+            if (scenario is "failure" or "failure-pane")
+                StringAssert.Contains(status.Text, "Couldn't read review state: Cached read failed");
+            else if (scenario == "success")
+                StringAssert.Contains(status.Text, "1 new iteration since your last visit");
+            else
+                Assert.AreEqual(previous, status.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task ReturningToPendingIssueAfterPinIsSupersededRestoresLoadStatus(bool fail) => s_session.Dispatch<bool>(async () =>

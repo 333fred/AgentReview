@@ -237,6 +237,8 @@ public sealed partial class ReviewWindow : Window
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 RecordCurrentVisit();
+                if (document.StateRead == ReviewStateRead.Reading && ReviewVisible)
+                    RestoreStatusAuthority(document.StateReadStatus);
                 if (document.FilesStale)
                 {
                     await RefreshReviewFilesAsync(document);
@@ -1116,13 +1118,17 @@ public sealed partial class ReviewWindow : Window
 
     private StatusAuthority CaptureStatus() => new(_statusNavigation.Capture(), _itemChangeStatus.Capture());
 
-    private void RestoreStatusAuthority(StatusAuthority? authority)
+    private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null)
     {
-        if (authority is null || _itemChangeStatusText == Status.Text)
+        if (authority is null && other is null || _itemChangeStatusText == Status.Text)
             return;
         using var request = _statusNavigation.Begin();
-        authority.RestoreNavigation(_statusNavigation.Capture());
-        authority.RestoreItemChange(_itemChangeStatus.Capture());
+        var navigation = _statusNavigation.Capture();
+        var itemChange = _itemChangeStatus.Capture();
+        authority?.RestoreNavigation(navigation);
+        authority?.RestoreItemChange(itemChange);
+        other?.RestoreNavigation(navigation);
+        other?.RestoreItemChange(itemChange);
     }
 
     private LatestOnly.Stamp ReserveNavigation(bool paneSwitch = false)
@@ -1234,6 +1240,7 @@ public sealed partial class ReviewWindow : Window
         /// <summary>The fingerprints the reviewer marked viewed, by path.</summary>
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public ReviewStateRead StateRead { get; set; }
+        public StatusAuthority? StateReadStatus { get; set; }
 
         /// <summary>The head last recorded as visited from this document.</summary>
         public string? VisitedHead { get; set; }
