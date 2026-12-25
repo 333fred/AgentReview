@@ -408,7 +408,10 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task VisitIsPersistedAfterNavigatingDuringStateRead() => s_session.Dispatch<bool>(async () =>
+    [DataRow("visit")]
+    [DataRow("failure-active")]
+    [DataRow("failure-issue")]
+    public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"visit-read-{Guid.NewGuid():N}")).FullName;
@@ -432,6 +435,8 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (scenario != "visit")
+                throw new IOException("State read failed");
         };
         window.Show();
         try
@@ -441,13 +446,23 @@ public sealed partial class DocumentSurfaceTests
                 new PullRequest(42, "Review", "dev", false) { Repository = repository });
             await WaitForSignal(waiting.Task);
             await WaitForSignal(opening);
-            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            if (scenario != "failure-active")
+                await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            var status = window.FindControl<TextBlock>("Status")!;
+            var previous = status.Text;
             release.SetResult();
             await IdleAsync(window);
-            using var state = new ReviewStateStore(statePath);
-            Assert.AreEqual(new string('3', 40), state.Load(repository, 42).SeenHead);
-            Assert.IsFalse(window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>()
-                .Single(item => item.Number == 42).HasNewPushes);
+            if (scenario == "visit")
+            {
+                using var state = new ReviewStateStore(statePath);
+                Assert.AreEqual(new string('3', 40), state.Load(repository, 42).SeenHead);
+                Assert.IsFalse(window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>()
+                    .Single(item => item.Number == 42).HasNewPushes);
+            }
+            else if (scenario == "failure-active")
+                StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
+            else
+                Assert.AreEqual(previous, status.Text);
         }
         finally
         {

@@ -175,7 +175,7 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             document.StateRead = ReviewStateRead.Settled;
-            if (_shownReview == document && status.IsCurrent)
+            if (ReviewVisible && _shownReview == document && status.IsCurrent)
             {
                 Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
             }
