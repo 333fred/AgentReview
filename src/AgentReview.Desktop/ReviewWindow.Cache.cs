@@ -100,6 +100,7 @@ public sealed partial class ReviewWindow
         ResetReview();
         using var load = _primary.Begin();
         var navigation = _navigation.Capture();
+        var status = _itemChangeStatus.Capture();
         var directory = target.Directory;
         var slug = target.Repository?.Slug;
         if (directory is null && slug is null)
@@ -118,24 +119,24 @@ public sealed partial class ReviewWindow
         {
             if (cached is not null)
             {
-                DisplayReview(cached.Workspace, navigation.IsCurrent);
+                DisplayReview(cached.Workspace, navigation.IsCurrent && status.IsCurrent);
                 age = Age(cached.FetchedAt, _time.GetUtcNow());
             }
         }))
             return;
 
-        await RefreshPrimaryAsync(directory, Open, age, load, navigation);
+        await RefreshPrimaryAsync(directory, Open, age, load, navigation, status);
     }
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
     private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
-        string? age, LatestOnly.Lease load, LatestOnly.Stamp navigation)
+        string? age, LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status)
     {
         if (!load.TryApply(() =>
         {
-            if (navigation.IsCurrent && !ShowingDocumentStatus)
+            if (navigation.IsCurrent && status.IsCurrent && !ShowingDocumentStatus)
                 Status.Text = WithCheckoutNotice(age is null ? "Loading pull requests and issues..."
                     : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotices());
             SetLoading(true);
@@ -148,9 +149,9 @@ public sealed partial class ReviewWindow
             {
                 var authority = _primary.Capture();
                 fresh = Observe(fresh);
-                DisplayReview(fresh, navigation.IsCurrent);
+                DisplayReview(fresh, navigation.IsCurrent && status.IsCurrent);
                 if (authority.IsCurrent)
-                    CacheListing(directory, fresh, () => authority.IsCurrent && navigation.IsCurrent);
+                    CacheListing(directory, fresh, () => authority.IsCurrent && navigation.IsCurrent && status.IsCurrent);
             });
         }
         catch (OperationCanceledException) when (load.Token.IsCancellationRequested)
@@ -160,7 +161,7 @@ public sealed partial class ReviewWindow
         {
             load.TryApply(() =>
             {
-                if (navigation.IsCurrent && !ShowingDocumentStatus)
+                if (navigation.IsCurrent && status.IsCurrent && !ShowingDocumentStatus)
                 {
                     Status.Text = WithCheckoutNotice(age is null
                         ? error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message)

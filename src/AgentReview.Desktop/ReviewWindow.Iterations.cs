@@ -268,7 +268,7 @@ public partial class ReviewWindow
                 set.Files = ComposeIterationFiles(set);
                 set.State = FileSetState.Ready;
                 if (_shownReview == document && document.Current == set)
-                    ShowFileSet(document, path);
+                    ShowFileSet(document, path, _reviewStatusAuthority.IsCurrent);
             });
             if (applied && authority.IsCurrent)
                 await FinishFileSetAsync(document, set, load.Token, authority);
@@ -285,7 +285,7 @@ public partial class ReviewWindow
     }
 
     /// <summary>Opens the same file in the new selection when it changed there, and the overview otherwise.</summary>
-    private void ShowFileSet(ReviewDocument document, string? path)
+    private void ShowFileSet(ReviewDocument document, string? path, bool updateStatus = true)
     {
         if (_shownReview != document)
         {
@@ -297,7 +297,7 @@ public partial class ReviewWindow
                 ?? (document.ShowAllFiles ? document.AllFiles?.FirstOrDefault(file => file.Path == path) : null)
                 ?? ReviewBrowserItem.Overview;
         UpdateReviewFiles();
-        DisplayReviewPage(document);
+        DisplayReviewPage(document, updateStatus);
     }
 
     /// <summary>Groups each run's files by path; a file changed in several runs stacks one titled block per run.</summary>

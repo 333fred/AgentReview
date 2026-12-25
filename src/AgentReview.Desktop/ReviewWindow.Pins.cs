@@ -463,7 +463,6 @@ public sealed partial class ReviewWindow
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var changed = false;
         string? linkWarning = null;
-        WorkspaceEntry? previouslyShown = null;
         LatestOnly.Stamp? status = null;
         var navigationAtStart = _navigation.Capture();
 
@@ -488,7 +487,6 @@ public sealed partial class ReviewWindow
                 }
 
                 changed = true;
-                previouslyShown = _activeWorkspace;
                 // Whoever asked for the change may have given up while it waited for other work or loaded links.
                 cancellationToken.ThrowIfCancellationRequested();
                 await Task.Run(() => _store.Save(catalog));
@@ -513,9 +511,8 @@ public sealed partial class ReviewWindow
             (true, false) => $"Added {target.Label} to {name}.",
             (false, false) => $"Removed {target.Label} from {name}.",
         }) + linkWarning;
-        if (status is not { IsCurrent: true } currentStatus || !navigationAtStart.IsCurrent)
-            return message;
-
+        var statusMayShow = status is { IsCurrent: true } && navigationAtStart.IsCurrent;
+        var previouslyShown = _activeWorkspace;
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
         Task? switching = null;
         // A switch this change starts reloads the workspace, including any item whose checkout changed.
@@ -554,6 +551,9 @@ public sealed partial class ReviewWindow
         {
             InvalidateCheckoutSearch();
         }
+
+        if (!statusMayShow || status is not { IsCurrent: true } currentStatus)
+            return message;
 
         // A reload of a pane that isn't in front doesn't report progress, so the message shows now and anything written
         // later wins.

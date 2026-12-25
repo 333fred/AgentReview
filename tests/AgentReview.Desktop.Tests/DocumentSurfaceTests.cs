@@ -4665,7 +4665,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 listing.SetException(new CommandException("gh: listing failed"));
                 await window.ItemChangeMessage!;
-                Assert.Contains("listing failed", status.Text ?? "", "The listing's failure is newer than the add and stays.");
+                Assert.AreEqual("Added issue org/main#4 to Main.", status.Text,
+                    "The older listing's failure doesn't replace the newer add.");
             }
             else
             {

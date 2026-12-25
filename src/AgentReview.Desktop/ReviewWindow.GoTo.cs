@@ -579,6 +579,9 @@ public sealed partial class ReviewWindow
         }
     }
 
+    internal Func<Task>? BeforeGoToRead { get; set; }
+    internal Task? GoToOpenTask { get; private set; }
+
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
         var navigation = ReserveNavigation();
@@ -595,12 +598,12 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        CancelLoad();
-        SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         SurfaceBlock block;
         string? notice = null;
         try
         {
+            if (BeforeGoToRead is { } beforeRead)
+                await beforeRead();
             (block, notice) = await LoadGoToBlockAsync(file, _goToLifetime.Token);
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
@@ -621,6 +624,8 @@ public sealed partial class ReviewWindow
         if (!navigation.IsCurrent)
             return;
 
+        CancelLoad();
+        SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         ClearPullRequest();
         _showDiffHint = false;
         _activeItemTab = null;
@@ -801,7 +806,8 @@ public sealed partial class ReviewWindow
         public Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken) =>
             window.Tracked(window.GoToPreviewAsync(item, cancellationToken));
 
-        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.Tracked(window.OpenGoToItemAsync(item, placement));
+        public Task OpenAsync(GoToItem item, GoToPlacement placement) =>
+            window.GoToOpenTask = window.Tracked(window.OpenGoToItemAsync(item, placement));
 
         public IReadOnlyList<GoToItem> DocumentSymbols()
         {

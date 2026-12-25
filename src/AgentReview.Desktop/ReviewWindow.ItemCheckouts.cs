@@ -264,16 +264,21 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (status is not { IsCurrent: true } currentStatus || !navigationAtStart.IsCurrent || _activeWorkspace?.Id != workspaceId
+        if (_activeWorkspace?.Id != workspaceId
             || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
             return;
 
+        var statusMayShow = status is { IsCurrent: true } && navigationAtStart.IsCurrent;
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
-        if (currentStatus.IsCurrent)
-            SettingsStatus.Text = message;
         var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
         var switching = SwitchWorkspaceAsync(workspace);
         var navigation = _navigation.Capture();
+        if (!statusMayShow || status is not { IsCurrent: true } currentStatus)
+        {
+            await switching;
+            return;
+        }
+        SettingsStatus.Text = message;
         if (!frontReloads)
         {
             // Nothing in front reports a reload's progress, so the message shows now and anything written later wins.

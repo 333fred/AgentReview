@@ -47,6 +47,7 @@ public sealed partial class ReviewWindow : Window
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         _layouts = layouts ?? new WorkspaceLayoutStore(Path.ChangeExtension(store.FilePath, ".layouts.db"));
+        ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
         InitializeEditors();
@@ -279,13 +280,14 @@ public sealed partial class ReviewWindow : Window
 
         using var load = _primary.Begin();
         var navigation = _navigation.Capture();
+        var status = _itemChangeStatus.Capture();
         try
         {
             await Task.WhenAll(
-                RefreshListAsync(load, navigation, "pull requests",
+                RefreshListAsync(load, navigation, status, "pull requests",
                     (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
                     (workspace, items) => workspace with { PullRequests = items }),
-                RefreshListAsync(load, navigation, "issues",
+                RefreshListAsync(load, navigation, status, "issues",
                     (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
                     (workspace, items) => workspace with { Issues = items }));
         }
@@ -310,7 +312,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
-    private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, string noun,
+    private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status, string noun,
         Func<ReviewWorkspace, CancellationToken, Task<T>> fetch,
         Func<ReviewWorkspace, T, ReviewWorkspace> update)
     {
@@ -333,8 +335,8 @@ public sealed partial class ReviewWindow : Window
                 DisplayItemTabs();
                 if (!authority.IsCurrent)
                     return;
-                CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent);
-                if (navigation.IsCurrent && !ShowingDocumentStatus)
+                CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent && status.IsCurrent);
+                if (navigation.IsCurrent && status.IsCurrent && !ShowingDocumentStatus)
                     UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
             });
@@ -351,7 +353,7 @@ public sealed partial class ReviewWindow : Window
                     : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
                 var notice = _showingIssue ? _shownIssueCheckout?.Notice
                     : DocumentShown ? (_openingReview?.Checkout ?? _shownReview?.ItemCheckout)?.Notice : null;
-                if (navigation.IsCurrent)
+                if (navigation.IsCurrent && status.IsCurrent)
                     Status.Text = WithCheckoutNotice(message, notice);
                 if (error is GitHubAuthException auth)
                 {
@@ -456,12 +458,12 @@ public sealed partial class ReviewWindow : Window
                 return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
             }, document =>
             {
-                DisplayPullRequest(document);
+                DisplayPullRequest(document, _reviewStatusAuthority.IsCurrent);
                 if (ReviewVisible)
                     RecordVisitHead(document, document.Workspace!.Repository);
                 else
                     ObserveDocumentHead(document, document.Workspace!.Repository);
-                Track(LoadReviewStateAsync(document));
+                Track(LoadReviewStateAsync(document, _reviewStatusAuthority));
                 if (activate && DocumentShown)
                     FocusList(ReviewFiles);
             });
@@ -549,7 +551,7 @@ public sealed partial class ReviewWindow : Window
 
         if (reopen.Reopen)
         {
-            ShowFileSet(document, reopen.Path);
+            ShowFileSet(document, reopen.Path, _reviewStatusAuthority.IsCurrent);
         }
         else
         {
@@ -558,7 +560,7 @@ public sealed partial class ReviewWindow : Window
 
         Track(EnsureAllFilesAsync(document));
         UpdateHeaderControls();
-        if (DiffPane.IsVisible)
+        if (DiffPane.IsVisible && _reviewStatusAuthority.IsCurrent)
         {
             UpdateDiffStatus(document);
         }
@@ -679,7 +681,7 @@ public sealed partial class ReviewWindow : Window
             Track(AttachEditableFileAsync(document, document.ActivePage));
         }
 
-        if (_shownReview == document && document.Current == set && DiffPane.IsVisible)
+        if (_shownReview == document && document.Current == set && DiffPane.IsVisible && _reviewStatusAuthority.IsCurrent)
         {
             UpdateDiffStatus(document);
         }
@@ -735,7 +737,7 @@ public sealed partial class ReviewWindow : Window
         DiffScroll.IsVisible = true;
     }
 
-    private void DisplayPullRequest(ReviewDocument document)
+    private void DisplayPullRequest(ReviewDocument document, bool updateStatus = true)
     {
         _shownReview = document;
         _showDiffHint = false;
@@ -748,7 +750,7 @@ public sealed partial class ReviewWindow : Window
         ShowOverview(document);
         Track(LoadConversationAsync(document));
         UpdateReviewFiles();
-        DisplayReviewPage(document);
+        DisplayReviewPage(document, updateStatus);
         UpdateItemMenuButton();
         ReconcileMonitors();
         InvalidateCheckoutSearch();
@@ -890,7 +892,7 @@ public sealed partial class ReviewWindow : Window
         return true;
     }
 
-    private void DisplayReviewPage(ReviewDocument document)
+    private void DisplayReviewPage(ReviewDocument document, bool updateStatus = true)
     {
         MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
@@ -915,7 +917,8 @@ public sealed partial class ReviewWindow : Window
 
         UpdatePullRequestView();
         UpdateFileTitle();
-        UpdateDiffStatus(document);
+        if (updateStatus)
+            UpdateDiffStatus(document);
         UpdateHeaderControls();
     }
 
@@ -1003,7 +1006,7 @@ public sealed partial class ReviewWindow : Window
 
         Diff.RefreshSyntaxHighlighting();
         HighlightSemantically(document);
-        if (DiffPane.IsVisible)
+        if (DiffPane.IsVisible && _reviewStatusAuthority.IsCurrent)
         {
             UpdateDiffStatus(document);
         }
@@ -1044,7 +1047,10 @@ public sealed partial class ReviewWindow : Window
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
         var authority = slot.Capture();
-        if (showStatus?.Invoke() != false)
+        var status = _itemChangeStatus.Capture();
+        if (!issueSlot)
+            _reviewStatusAuthority = status;
+        if (status.IsCurrent && showStatus?.Invoke() != false)
             Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
         try
@@ -1060,7 +1066,7 @@ public sealed partial class ReviewWindow : Window
             {
                 var failure = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
                     checkoutNotice);
-                if (showStatus?.Invoke() != false)
+                if (status.IsCurrent && showStatus?.Invoke() != false)
                     Status.Text = failure;
                 onErrorStatus?.Invoke(failure);
                 onFailure?.Invoke();
@@ -1090,6 +1096,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     private readonly LatestOnly _navigation = new();
+    private LatestOnly.Stamp _reviewStatusAuthority;
 
     private LatestOnly.Stamp ReserveNavigation()
     {

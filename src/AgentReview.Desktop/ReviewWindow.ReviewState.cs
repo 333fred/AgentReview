@@ -153,8 +153,10 @@ public sealed partial class ReviewWindow
 
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
+    internal Func<Task>? BeforeReviewStateRead { get; set; }
+
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
-    private async Task LoadReviewStateAsync(ReviewDocument document)
+    private async Task LoadReviewStateAsync(ReviewDocument document, LatestOnly.Stamp status)
     {
         if (document.StateRead != ReviewStateRead.NotStarted || StateKey(document) is not { } key)
         {
@@ -166,12 +168,14 @@ public sealed partial class ReviewWindow
         try
         {
             await _backgroundWrites;
+            if (BeforeReviewStateRead is { } beforeRead)
+                await beforeRead();
             state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             document.StateRead = ReviewStateRead.Settled;
-            if (ReviewVisible && _shownReview == document)
+            if (_shownReview == document && status.IsCurrent)
             {
                 Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
             }
@@ -195,17 +199,14 @@ public sealed partial class ReviewWindow
         if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
             && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
         {
-            if (ReviewVisible && _shownReview == document)
-                QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
-            else
-                document.VisitedHead = null;
+            QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
 
         if (_shownReview == document)
         {
             UpdateReviewFiles();
             UpdateIterationBar();
-            if (DiffPane.IsVisible)
+            if (DiffPane.IsVisible && status.IsCurrent)
             {
                 UpdateDiffStatus(document);
             }

@@ -31,6 +31,7 @@ public sealed partial class ReviewWindow
         if (issue.Repository is not { } repository)
             return;
 
+        var status = _itemChangeStatus.Capture();
         var checkout = ResolveItemCheckout(issue);
         var checkoutDirectory = CheckoutDirectory(issue, checkout);
         var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
@@ -143,7 +144,7 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice));
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice), status.IsCurrent);
                 _issueNotice = null;
                 if (refresh)
                 {
@@ -163,7 +164,7 @@ public sealed partial class ReviewWindow
                 return;
             var notice = await MarkdownCodeFence.HighlightAsync(fences, load.Token, _reviews.Run);
             if (!load.Token.IsCancellationRequested && authority.IsCurrent && notice is not null)
-                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
+                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), status.IsCurrent);
         }, onFailure: () =>
             {
                 if (refresh || _shownIssue?.Number != issue.Number)
@@ -173,14 +174,14 @@ public sealed partial class ReviewWindow
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
             {
                 _shownIssueFailed = true;
-                SetIssueStatus(failure);
+                SetIssueStatus(failure, status.IsCurrent);
             });
     }
 
-    private void SetIssueStatus(string? message)
+    private void SetIssueStatus(string? message, bool publish = true)
     {
         _shownIssueStatus = message;
-        if (_showingIssue)
+        if (_showingIssue && publish)
             Status.Text = message;
     }
 
