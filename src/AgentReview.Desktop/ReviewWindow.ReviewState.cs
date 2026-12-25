@@ -312,7 +312,7 @@ public sealed partial class ReviewWindow
     {
         if (ReviewFiles.SelectedItem is ReviewBrowserItem { IsOverview: true })
         {
-            Status.Text = "Select a file or folder to mark it viewed.";
+            SetReviewKeyStatus("Select a file or folder to mark it viewed.");
             return true;
         }
 
@@ -334,8 +334,8 @@ public sealed partial class ReviewWindow
             .Select(file => file.Path).Where(document.Fingerprints.ContainsKey).Distinct(StringComparer.Ordinal).ToArray();
         if (paths.Length == 0)
         {
-            Status.Text = selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
-                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.";
+            SetReviewKeyStatus(selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
+                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.");
             return true;
         }
 
@@ -357,8 +357,7 @@ public sealed partial class ReviewWindow
         ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
         var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
             : selected.Path;
-        InvalidateStatusAuthority();
-        Status.Text = $"Marked {subject} {(view ? "viewed" : "not viewed")}.";
+        SetReviewKeyStatus($"Marked {subject} {(view ? "viewed" : "not viewed")}.");
         return true;
     }
 

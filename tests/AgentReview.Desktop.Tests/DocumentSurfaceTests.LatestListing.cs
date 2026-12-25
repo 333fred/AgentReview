@@ -1208,6 +1208,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("failure-active")]
     [DataRow("failure-issue")]
     [DataRow("failure-return")]
+    [DataRow("failure-review-key")]
     [DataRow("goto-visit")]
     [DataRow("goto-failure")]
     public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
@@ -1234,7 +1235,7 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
-            if (scenario is "failure-active" or "failure-issue" or "failure-return" or "goto-failure")
+            if (scenario is "failure-active" or "failure-issue" or "failure-return" or "failure-review-key" or "goto-failure")
                 throw new IOException("State read failed");
         };
         window.Show();
@@ -1257,6 +1258,11 @@ public sealed partial class DocumentSurfaceTests
             if (scenario.StartsWith("goto-", StringComparison.Ordinal))
                 await window.OpenCheckoutFileAsync(checkout, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
+            if (scenario == "failure-review-key")
+            {
+                KeyInput.Send(window.FindControl<ListBox>("ReviewFiles")!, "\\rm");
+                Assert.AreEqual("Select a file or folder to mark it viewed.", status.Text);
+            }
             var previous = status.Text;
             release.SetResult();
             await IdleAsync(window);
@@ -1273,6 +1279,8 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
             else if (scenario == "failure-return")
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
+            else if (scenario == "failure-review-key")
+                Assert.AreEqual(previous, status.Text);
             else
                 Assert.AreEqual(previous, status.Text);
         }
