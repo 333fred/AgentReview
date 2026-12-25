@@ -1314,6 +1314,72 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task CheckoutUpdateKeepsNewerReviewKeyNotice(bool failUpdate) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("checkout-status-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
+            state.SetCheckout(repository, 42, checkout);
+
+        var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout, WorktreeHead = '1', ListedHead = '3' };
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var highlightWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHighlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        review.HoldNextCheckoutUpdate(waiting, release, failUpdate ? new CommandException("Gated update failed.") : null);
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await IdleAsync(window);
+            var update = window.FindControl<Button>("UpdateCheckoutButton")!;
+            Assert.IsTrue(update.IsVisible);
+            update.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(waiting.Task);
+            if (!failUpdate)
+                review.HoldNextHighlight(highlightWaiting, releaseHighlight);
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, status.Text);
+            release.SetResult();
+            if (!failUpdate)
+                await WaitForSignal(highlightWaiting.Task);
+            Assert.AreEqual(notice, status.Text);
+            releaseHighlight.SetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(notice, status.Text);
+            Assert.AreEqual(failUpdate ? '1' : '3', review.WorktreeHead);
+        }
+        finally
+        {
+            release.TrySetResult();
+            releaseHighlight.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("return")]
     [DataRow("pin-before")]
     [DataRow("pin-after")]

@@ -12,6 +12,8 @@ public sealed partial class ReviewWindow
         if (_shownReview is not { Workspace: { } workspace, Diff.Checkout: { State: CheckoutState.Behind } checkout } document)
             return;
 
+        InvalidateStatusAuthority();
+        var statusAuthority = CaptureStatus();
         UpdateCheckoutButton.IsEnabled = false;
         Status.Text = $"Updating {checkout.Path}...";
         try
@@ -21,7 +23,7 @@ public sealed partial class ReviewWindow
         }
         catch (CommandException error)
         {
-            if (_shownReview == document)
+            if (_shownReview == document && statusAuthority.IsCurrent)
                 Status.Text = $"Couldn't update the checkout: {OneLine(error.Message)}";
             return;
         }
@@ -31,7 +33,7 @@ public sealed partial class ReviewWindow
         }
 
         if (_shownReview == document)
-            await RefreshReviewFilesAsync(document);
+            await RefreshReviewFilesAsync(document, capturedStatus: statusAuthority);
     }
 
     /// <summary>
@@ -41,12 +43,13 @@ public sealed partial class ReviewWindow
     internal Task RefreshCurrentReviewFilesAsync() =>
         _shownReview is { } document ? RefreshReviewFilesAsync(document) : Task.CompletedTask;
 
-    private async Task RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null)
+    private async Task RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null,
+        StatusAuthority? capturedStatus = null)
     {
         if (document.Workspace is not { } workspace || _shownReview != document)
             return;
 
-        var statusAuthority = CaptureStatus(canPublishStatus);
+        var statusAuthority = capturedStatus ?? CaptureStatus(canPublishStatus);
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
         // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.

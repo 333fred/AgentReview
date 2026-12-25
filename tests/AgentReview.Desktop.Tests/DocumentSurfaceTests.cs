@@ -1731,6 +1731,7 @@ public sealed partial class DocumentSurfaceTests
 
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
         public string? Worktree { get; init; }
+        public char? WorktreeHead { get; set; }
         public bool Dirty { get; set; }
 
         /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
@@ -1747,6 +1748,7 @@ public sealed partial class DocumentSurfaceTests
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestDiffGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _iterationGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _checkoutUpdateGates = [];
 
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
@@ -1764,6 +1766,9 @@ public sealed partial class DocumentSurfaceTests
 
         public void HoldNextIterationDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
             _iterationGates.Enqueue((waiting, release, error));
+
+        public void HoldNextCheckoutUpdate(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _checkoutUpdateGates.Enqueue((waiting, release, error));
 
         private async Task<string> Run(string program, IReadOnlyList<string> args)
         {
@@ -1810,15 +1815,26 @@ public sealed partial class DocumentSurfaceTests
                 switch (args)
                 {
                     case ["worktree", "list", "--porcelain", "-z"]:
-                        return $"worktree {Worktree}\0HEAD {Sha(Head)}\0\0";
+                        return $"worktree {Worktree}\0HEAD {Sha(WorktreeHead ?? Head)}\0\0";
                     case ["rev-parse", "HEAD"]:
-                        return Sha(Head) + "\n";
+                        return Sha(WorktreeHead ?? Head) + "\n";
                     case ["rev-parse", "--absolute-git-dir"]:
                         return Path.Combine(Worktree, ".git") + "\n";
                     case ["cat-file", "-e", _]:
                         return "";
                     case ["merge-base", _, _]:
-                        return Sha('a');
+                        return Sha(WorktreeHead ?? 'a');
+                    case ["checkout", "--detach", "--quiet", var revision]:
+                        if (_checkoutUpdateGates.TryDequeue(out var checkoutGate))
+                        {
+                            checkoutGate.Waiting.TrySetResult();
+                            await checkoutGate.Release.Task;
+                            if (checkoutGate.Error is { } checkoutError)
+                                throw checkoutError;
+                        }
+
+                        WorktreeHead = revision[0];
+                        return "";
                     case ["status", ..]:
                         return Dirty ? " M app.txt\0" : "";
                     case ["ls-files", ..]:
