@@ -1716,6 +1716,7 @@ public sealed partial class DocumentSurfaceTests
     {
         private readonly System.Collections.Concurrent.ConcurrentQueue<string> _comments = new();
         private int _diffs;
+        private int _localDiffs;
 
         /// <summary>The pull request's commits, one character each; the last is the head.</summary>
         public string History { get; set; } = "123";
@@ -1740,10 +1741,12 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>A local checkout of the pull request at its head, with uncommitted changes while <see cref="Dirty"/>.</summary>
         public string? Worktree { get; init; }
         public bool Dirty { get; set; }
+        public string TrackedFiles { get; set; } = "";
 
         /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
         public TaskCompletionSource? Gate { get; set; }
         public int Diffs => Volatile.Read(ref _diffs);
+        public int LocalDiffs => Volatile.Read(ref _localDiffs);
 
         /// <summary>When set, the next details request signals <see cref="DetailsWaiting"/> and waits for it.</summary>
         public TaskCompletionSource? DetailsGate { get; set; }
@@ -1832,8 +1835,9 @@ public sealed partial class DocumentSurfaceTests
                     case ["status", ..]:
                         return Dirty ? " M app.txt\0" : "";
                     case ["ls-files", ..]:
-                        return "";
+                        return TrackedFiles;
                     case ["diff", ..]:
+                        Interlocked.Increment(ref _localDiffs);
                         var shas = args.Where(arg => arg.Length == 40).ToArray();
                         return args.FirstOrDefault(arg => arg.Contains("...", StringComparison.Ordinal)) is { } range
                             ? Patch($"{range[0]}{range[^1]}.txt", "y")
@@ -3074,6 +3078,70 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(new string('4', 40), state.Load("github.com/org/main", 42).SeenHead,
                 "Reloading files at an unchanged head doesn't roll back the seen head.");
             Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            checkout.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UnreadableChangedFileRefreshesWorkingTreeDiffAndKeepsBuffer() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("unreadable-monitor-");
+        var path = Path.Combine(checkout.FullName, "local.txt");
+        File.WriteAllText(path, "two\n");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var pullRequest = new MovingPullRequest
+        {
+            Checkout = checkout.FullName,
+            Worktree = checkout.FullName,
+            Dirty = true,
+            TrackedFiles = "local.txt\0",
+        };
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
+            Guid.NewGuid(), "github.com", "org", "main", checkout.FullName));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(checkout.FullName, "local.txt");
+            var surface = window.FindControl<DocumentSurface>("Diff")!;
+            var buffer = (CodeBlock)surface.Blocks.Single();
+            surface.Focus();
+            KeyInput.Send(surface, "A");
+            KeyInput.Type(surface, "!");
+            KeyInput.Send(surface, "<Esc>");
+            Assert.IsTrue(buffer.IsDirty);
+
+            await window.OpenPullRequestAsync(
+                new(checkout.FullName, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
+            await IdleAsync(window);
+            Assert.AreEqual("local.txt", buffer.File?.Path);
+
+            var localDiffs = pullRequest.LocalDiffs;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                stream.SetLength(WorkspaceFiles.MaximumFileBytes + 1);
+            Watches.Raise(path);
+            await AdvanceAsync(window, TimeSpan.FromMilliseconds(400));
+            await IdleAsync(window);
+
+            Assert.IsGreaterThan(localDiffs, pullRequest.LocalDiffs);
+            Assert.IsTrue(window.UnsavedFiles.Contains(buffer));
+            Assert.IsTrue(buffer.IsDirty);
+            Assert.AreEqual("two!", buffer.GetRow(0));
             return true;
         }
         finally

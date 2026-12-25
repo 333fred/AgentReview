@@ -101,7 +101,7 @@ public sealed partial class ReviewWindow
 
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
             || !diskChecks.TryGetValue(open, out var check)
-            || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing).ToArray();
+            || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
         await RefreshMovedCheckoutAsync(root, changes, externalFiles);
 
         foreach (var (block, check) in diskChecks)
