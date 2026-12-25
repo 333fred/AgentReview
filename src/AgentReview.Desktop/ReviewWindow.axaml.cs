@@ -1105,22 +1105,24 @@ public sealed partial class ReviewWindow : Window
     private sealed class StatusAuthority(LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange)
     {
         private LatestOnly.Stamp Navigation { get; set; } = navigation;
-        private LatestOnly.Stamp ItemChange { get; } = itemChange;
+        private LatestOnly.Stamp ItemChange { get; set; } = itemChange;
 
         public bool IsItemChangeCurrent => ItemChange.IsCurrent;
         public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent;
 
         public void RestoreNavigation(LatestOnly.Stamp navigation) => Navigation = navigation;
+        public void RestoreItemChange(LatestOnly.Stamp itemChange) => ItemChange = itemChange;
     }
 
     private StatusAuthority CaptureStatus() => new(_statusNavigation.Capture(), _itemChangeStatus.Capture());
 
     private void RestoreStatusAuthority(StatusAuthority? authority)
     {
-        if (authority is null || !authority.IsItemChangeCurrent)
+        if (authority is null || _itemChangeStatusText == Status.Text)
             return;
         using var request = _statusNavigation.Begin();
         authority.RestoreNavigation(_statusNavigation.Capture());
+        authority.RestoreItemChange(_itemChangeStatus.Capture());
     }
 
     private LatestOnly.Stamp ReserveNavigation(bool paneSwitch = false)

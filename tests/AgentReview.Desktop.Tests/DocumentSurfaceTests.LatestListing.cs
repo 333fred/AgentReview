@@ -1207,6 +1207,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]
+    [DataRow("failure-return")]
     [DataRow("goto-visit")]
     [DataRow("goto-failure")]
     public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
@@ -1233,7 +1234,7 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
-            if (scenario is "failure-active" or "failure-issue" or "goto-failure")
+            if (scenario is "failure-active" or "failure-issue" or "failure-return" or "goto-failure")
                 throw new IOException("State read failed");
         };
         window.Show();
@@ -1244,8 +1245,15 @@ public sealed partial class DocumentSurfaceTests
                 new PullRequest(42, "Review", "dev", false) { Repository = repository });
             await WaitForSignal(waiting.Task);
             await WaitForSignal(opening);
-            if (scenario is "visit" or "failure-issue")
+            if (scenario is "visit" or "failure-issue" or "failure-return")
                 await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            if (scenario == "failure-return")
+            {
+                var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+                StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "GitHub patch");
+            }
             if (scenario.StartsWith("goto-", StringComparison.Ordinal))
                 await window.OpenCheckoutFileAsync(checkout, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
@@ -1263,6 +1271,8 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (scenario == "failure-active")
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
+            else if (scenario == "failure-return")
+                StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
             else
                 Assert.AreEqual(previous, status.Text);
         }
@@ -1273,6 +1283,83 @@ public sealed partial class DocumentSurfaceTests
             Directory.Delete(checkout, recursive: true);
         }
         return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ReturningToPendingIssueAfterPinIsSupersededRestoresLoadStatus(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-return-after-pin-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var issueWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseIssue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["issue", "view", "7", ..] ? LoadIssue()
+                : program == "gh" && args is ["issue", "view", "8", ..]
+                    ? Task.FromResult("""{"number":8,"title":"Pinned","body":"Text","state":"OPEN","author":{"login":"dev"}}""")
+                    : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await WaitForSignal(issueWaiting.Task);
+            Assert.IsTrue(window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!
+                .FocusPane(ReviewWindow.Panes.Issue));
+
+            var pin = await window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new Issue(8, "Pinned", "dev", []) { Repository = repository })!, include: true, pin: true);
+            StringAssert.StartsWith(pin, "Pinned");
+            Assert.AreEqual(pin, window.FindControl<TextBlock>("Status")!.Text);
+
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            Assert.IsFalse(string.Equals(pin, window.FindControl<TextBlock>("Status")!.Text, StringComparison.Ordinal));
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.AreEqual("Loading issue #7...", window.FindControl<TextBlock>("Status")!.Text);
+
+            releaseIssue.SetResult();
+            await WaitForSignal(openingIssue);
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("Status")!.Text;
+            StringAssert.Contains(status, fail ? "Issue unavailable" : "Issue #7 ·");
+            Assert.IsFalse(status.StartsWith("Loading issue", StringComparison.Ordinal));
+        }
+        finally
+        {
+            releaseIssue.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadIssue()
+        {
+            issueWaiting.TrySetResult();
+            await releaseIssue.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Issue unavailable");
+            return """{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+        }
     }, TestContext.CancellationToken);
 
     [TestMethod]

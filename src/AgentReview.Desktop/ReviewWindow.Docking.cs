@@ -209,7 +209,7 @@ public sealed partial class ReviewWindow
         }
         else if (DocumentShown)
         {
-            if (_load.IsRunning)
+            if (_load.IsRunning || _shownReview?.StateRead == ReviewStateRead.Reading)
                 RestoreStatusAuthority(_reviewStatusAuthority);
             if (_itemChangeStatusText != Status.Text)
             {
