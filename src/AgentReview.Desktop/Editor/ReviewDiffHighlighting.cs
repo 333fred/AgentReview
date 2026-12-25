@@ -158,7 +158,7 @@ internal static class ReviewDiffHighlighting
                     return [];
                 }
 
-                var syntax = await SyntaxHighlighting.TreeSitterAsync(path, text.ToString(), syntaxTimeout.Token)
+                var syntax = await SyntaxHighlighting.TreeSitterAsync(path, text.ToString(), syntaxTimeout.Token, reviews.Run)
                     .ConfigureAwait(false);
                 return Project(map, syntax);
             }

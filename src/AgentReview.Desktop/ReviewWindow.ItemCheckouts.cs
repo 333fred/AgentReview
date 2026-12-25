@@ -59,7 +59,7 @@ public sealed partial class ReviewWindow
             ShownWorkspaceRecord is not { } workspace || UnassignedWorktreeItem(target) is not { } item)
             return false;
 
-        _ = CheckoutWorkspaceItemAsync(workspace.Id, item, target);
+        Track(CheckoutWorkspaceItemAsync(workspace.Id, item, target));
         return true;
     }
 

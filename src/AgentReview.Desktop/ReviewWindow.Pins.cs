@@ -96,7 +96,7 @@ public sealed partial class ReviewWindow
 
         if (missing.Count > 0)
         {
-            _ = LoadPinnedAsync(workspace, repository, kind, missing, failed, load);
+            Track(LoadPinnedAsync(workspace, repository, kind, missing, failed, load));
         }
 
         if (reopened is not null)
@@ -271,6 +271,7 @@ public sealed partial class ReviewWindow
 
     private async void HideFinishedItemsClicked(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (ShownWorkspaceRecord is not { } shown)
             return;
 
@@ -310,6 +311,7 @@ public sealed partial class ReviewWindow
 
     private async void ItemTabTapped(object? sender, TappedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (args.Source is Avalonia.Visual visual
             && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { } row)
             await OpenItemTabAsync(row.DataContext);
@@ -430,10 +432,14 @@ public sealed partial class ReviewWindow
 
         return menu;
 
-        static MenuItem Action(string header, Func<Task> run)
+        MenuItem Action(string header, Func<Task> run)
         {
             var item = new MenuItem { Header = header };
-            item.Click += async (_, _) => await run();
+            item.Click += async (_, _) =>
+            {
+                using var busy = _work.Begin();
+                await run();
+            };
             return item;
         }
     }
@@ -534,6 +540,7 @@ public sealed partial class ReviewWindow
         var version = ++_itemChangeVersion;
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
         var (reload, frontReloads) = reloadCheckouts ? ReloadChangedItemCheckouts() : (Task.CompletedTask, false);
+        Track(reload);
         var navigation = _navigation;
         if (reloadCheckouts)
         {
@@ -548,7 +555,7 @@ public sealed partial class ReviewWindow
         }
         else
         {
-            ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, message, version, workspaceId, switching);
+            Track(ItemChangeMessage = ShowAfterReloadAsync(reload, navigation, message, version, workspaceId, switching));
         }
 
         return message;
@@ -565,7 +572,7 @@ public sealed partial class ReviewWindow
         _reviewSummary = null;
         if (switching is not null)
         {
-            ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId);
+            Track(ItemChangeMessage = ShowAfterSwitchAsync(switching, message, version, workspaceId));
         }
     }
 
@@ -615,7 +622,7 @@ public sealed partial class ReviewWindow
         if (_activeWorkspace is not null && (!SessionRoots().SequenceEqual(_sessionRoots, WorkspaceStore.PathComparer)
             || !_sessionPins.SetEquals(PinnedSessionIds())))
         {
-            _ = LoadSessionsAsync(SessionRoots());
+            Track(LoadSessionsAsync(SessionRoots()));
         }
     }
 
@@ -662,6 +669,7 @@ public sealed partial class ReviewWindow
 
     private async void NewWorkspace(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         await CreateWorkspaceAsync(null);
         WorkspaceName.Focus();
         WorkspaceName.SelectAll();
@@ -673,7 +681,7 @@ public sealed partial class ReviewWindow
             return false;
         }
 
-        _ = TogglePinnedAsync(item);
+        Track(TogglePinnedAsync(item));
         return true;
     }
 }

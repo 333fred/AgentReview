@@ -14,7 +14,7 @@ internal static class CodeHighlighter
     public static event Action<CodeBlock>? Changed;
 
     /// <summary>Starts highlighting the block's current text unless its colors are current or already being made.</summary>
-    public static void Request(CodeBlock block)
+    public static void Request(CodeBlock block, RunCommand? run = null)
     {
         if (block.LanguagePath is not { } path || block.HighlightUnsupported || block.HighlightedRevision == block.Document.Revision)
             return;
@@ -53,7 +53,7 @@ internal static class CodeHighlighter
             {
                 try
                 {
-                    spans = await Task.Run(() => SyntaxHighlighting.HighlightAsync(path, text, timeout.Token), timeout.Token);
+                    spans = await Task.Run(() => SyntaxHighlighting.HighlightAsync(path, text, timeout.Token, run), timeout.Token);
                 }
                 catch (CommandException)
                 {
@@ -78,7 +78,7 @@ internal static class CodeHighlighter
 
                 block.HighlightedRevision = revision;
                 if (block.HighlightAgain || block.Document.Revision != revision)
-                    Request(block);
+                    Request(block, run);
             });
         }
     }

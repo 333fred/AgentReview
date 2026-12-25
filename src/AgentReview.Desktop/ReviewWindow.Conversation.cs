@@ -47,7 +47,7 @@ public sealed partial class ReviewWindow
         }
 
         var threads = document.Conversation?.Threads is { } loaded
-            ? new OverviewThreads(loaded, thread => _ = OpenThreadInDiffAsync(document, thread))
+            ? new OverviewThreads(loaded, thread => Track(OpenThreadInDiffAsync(document, thread)))
             : null;
         ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads);
     }
@@ -92,7 +92,7 @@ public sealed partial class ReviewWindow
         var repository = workspace?.Repository;
         Func<string, Func<Task>?> links = href => repository is null ? null : IssueLink(href, repository);
         if (workspace is null || document.Conversation is null)
-            return new(message => Status.Text = message, _drafts) { ResolveLink = links };
+            return new(message => Status.Text = message, _drafts, _work) { ResolveLink = links };
 
         return Comments(workspace.Directory, workspace.Repository, () => _shownReview == document
                 ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
@@ -164,7 +164,7 @@ public sealed partial class ReviewWindow
             {
                 document.FilesStale = true;
                 if (_shownReview == document)
-                    _ = RefreshReviewFilesAsync(document);
+                    Track(RefreshReviewFilesAsync(document));
             }
             document.ConversationError = conversation.Viewer is null || conversation.Threads is null || !conversation.PendingKnown
                 ? "Some review state couldn't be loaded from GitHub. Refresh to try again." : null;
@@ -546,7 +546,11 @@ public sealed partial class ReviewWindow
         {
             var resolve = new Button { Classes = { "ghost", "cardTool" }, Content = thread.IsResolved ? "Unresolve" : "Resolve" };
             ToolTip.SetTip(resolve, thread.IsResolved ? "Reopen this thread (\\cR)" : "Resolve this thread (\\cr)");
-            resolve.Click += async (_, _) => await surface.Run(resolve, () => SetThreadResolvedAsync(document, thread, !thread.IsResolved));
+            resolve.Click += async (_, _) =>
+            {
+                using var busy = _work.Begin();
+                await surface.Run(resolve, () => SetThreadResolvedAsync(document, thread, !thread.IsResolved));
+            };
             tools.Children.Add(resolve);
         }
 

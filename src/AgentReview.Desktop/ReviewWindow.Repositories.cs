@@ -44,6 +44,7 @@ public sealed partial class ReviewWindow
 
     private async void AddRepository(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (await RunSettingsChangeAsync(async () =>
         {
             if (await PickCheckoutAsync("Add a repository checkout") is { } path)
@@ -76,6 +77,7 @@ public sealed partial class ReviewWindow
 
     private async void LocateRepository(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (RepositoryList.SelectedItem is not RepositoryEntry selected)
         {
             return;
@@ -128,6 +130,7 @@ public sealed partial class ReviewWindow
     }
     private async void RemoveRepository(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (RepositoryList.SelectedItem is not RepositoryEntry selected)
         {
             return;
@@ -191,7 +194,7 @@ public sealed partial class ReviewWindow
         yield return Submenu("Forget checkout", repository.Checkouts, checkout => ChangeCheckoutAsync(repository.Id, checkout, primary: false));
 
         // Checkouts are usually sibling folders, so the folder name tells them apart and the tooltip has the full path.
-        static MenuItem Submenu(string header, IEnumerable<string> checkouts, Func<string, Task> run)
+        MenuItem Submenu(string header, IEnumerable<string> checkouts, Func<string, Task> run)
         {
             var menu = new MenuItem { Header = header };
             foreach (var checkout in checkouts)

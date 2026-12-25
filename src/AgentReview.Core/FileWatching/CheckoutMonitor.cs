@@ -20,7 +20,8 @@ public sealed class CheckoutMonitor : IDisposable
     private readonly TimeSpan _limit;
     private readonly List<IDisposable> _watches = [];
     private readonly Lock _gate = new();
-    private readonly Timer _timer;
+    private readonly TimeProvider _time;
+    private readonly ITimer _timer;
     private HashSet<string> _files = new(WorkspaceStore.PathComparer);
     private bool _gitState;
     private bool _overflowed;
@@ -29,15 +30,16 @@ public sealed class CheckoutMonitor : IDisposable
 
     /// <param name="gitDirectory">The checkout's own Git directory, which a linked worktree keeps outside its root.</param>
     public CheckoutMonitor(string root, string? gitDirectory, FileWatchService watchers, Action<CheckoutChanges> changed,
-        TimeSpan? idle = null, TimeSpan? limit = null)
+        TimeSpan? idle = null, TimeSpan? limit = null, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _root = FileWatchService.Normalize(root);
         _dotGit = Path.Combine(_root, ".git");
         _gitDirectory = gitDirectory is null ? null : FileWatchService.Normalize(gitDirectory);
         _changed = changed;
         _idle = idle ?? TimeSpan.FromMilliseconds(400);
         _limit = limit ?? TimeSpan.FromSeconds(2);
-        _timer = new Timer(_ => Flush());
+        _timer = _time.CreateTimer(_ => Flush(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _watches.Add(watchers.Watch(_root, recursive: true, Record, Overflow));
         if (_gitDirectory is not null && !FileWatchService.IsUnder(_gitDirectory, _root))
             _watches.Add(watchers.Watch(_gitDirectory, recursive: true, Record, Overflow));
@@ -46,11 +48,11 @@ public sealed class CheckoutMonitor : IDisposable
     public string Root => _root;
 
     /// <summary>Finds the checkout's Git directory, or null when it isn't a Git checkout.</summary>
-    public static async Task<string?> FindGitDirectoryAsync(string root, CancellationToken cancellationToken)
+    public static async Task<string?> FindGitDirectoryAsync(RunCommand run, string root, CancellationToken cancellationToken)
     {
         try
         {
-            var directory = (await CommandRunner.RunAsync(root, "git", ["rev-parse", "--absolute-git-dir"], cancellationToken)
+            var directory = (await run(root, "git", ["rev-parse", "--absolute-git-dir"], cancellationToken)
                 .ConfigureAwait(false)).Trim();
             return directory.Length == 0 ? null : Path.GetFullPath(directory);
         }
@@ -104,10 +106,9 @@ public sealed class CheckoutMonitor : IDisposable
     {
         if (_disposed)
             return;
-        var now = Environment.TickCount64;
         if (_firstPending < 0)
-            _firstPending = now;
-        var remaining = _limit - TimeSpan.FromMilliseconds(now - _firstPending);
+            _firstPending = _time.GetTimestamp();
+        var remaining = _limit - _time.GetElapsedTime(_firstPending);
         var due = remaining < _idle ? remaining : _idle;
         _timer.Change(due < TimeSpan.Zero ? TimeSpan.Zero : due, Timeout.InfiniteTimeSpan);
     }

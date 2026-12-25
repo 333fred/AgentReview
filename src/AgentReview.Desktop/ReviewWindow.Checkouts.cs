@@ -8,6 +8,7 @@ public sealed partial class ReviewWindow
 {
     private async void UpdateCheckout(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is not { Workspace: { } workspace, Diff.Checkout: { State: CheckoutState.Behind } checkout } document)
             return;
 
@@ -66,7 +67,7 @@ public sealed partial class ReviewWindow
                     return;
 
                 document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
-                _ = EnsureAllFilesAsync(document);
+                Track(EnsureAllFilesAsync(document));
                 UpdateHeaderControls();
                 await ApplyIterationSelectionAsync(document);
             });

@@ -74,7 +74,7 @@ public sealed partial class ReviewWindow
 
     private void CacheListing(string? checkout, ReviewWorkspace workspace)
     {
-        var fetched = DateTimeOffset.UtcNow;
+        var fetched = _time.GetUtcNow();
         QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache");
     }
 
@@ -117,7 +117,7 @@ public sealed partial class ReviewWindow
         if (cached is not null)
         {
             DisplayReview(cached.Workspace);
-            age = Age(cached.FetchedAt, DateTimeOffset.UtcNow);
+            age = Age(cached.FetchedAt, _time.GetUtcNow());
         }
 
         await RefreshPrimaryAsync(directory, Open, age);

@@ -153,7 +153,7 @@ public sealed partial class ReviewWindow
                 IssueContent.Children.Add(IssueText(_shownIssueStatus ?? "Couldn't load the issue."));
             }, async (_, token) =>
             {
-                var notice = await MarkdownCodeFence.HighlightAsync(fences, token);
+                var notice = await MarkdownCodeFence.HighlightAsync(fences, token, _reviews.Run);
                 if (!token.IsCancellationRequested && notice is not null)
                     SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice));
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
@@ -220,7 +220,7 @@ public sealed partial class ReviewWindow
     /// <summary>Creates the comment surface for one GitHub conversation; every write refreshes it afterward.</summary>
     private CommentSurface Comments(string directory, string repository, Func<Task> refresh,
         Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences) =>
-        new(message => Status.Text = message, _drafts)
+        new(message => Status.Text = message, _drafts, _work)
         {
             ResolveLink = resolveLink,
             Fences = fences,
@@ -264,6 +264,7 @@ public sealed partial class ReviewWindow
 
     private async void OpenIssueOnGitHub(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownIssue is { Repository: { } repository } issue
             && !await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{issue.Number}")))
             Status.Text = "Couldn't open the issue in your browser.";
@@ -272,9 +273,10 @@ public sealed partial class ReviewWindow
     private static SelectableTextBlock IssueText(string text, double size = 13) =>
         new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
 
+    // Links are clicked in controls outside the window, which don't count the work they start.
     private Func<Task>? IssueLink(string href, string repository) =>
         TryIssueReference(href, repository, out var target, out var number)
-            ? () => OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target })
+            ? () => Tracked(OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target }))
             : null;
 
     internal static bool TryIssueReference(string? href, string context, out string repository, out int number)

@@ -138,7 +138,7 @@ public sealed partial class ReviewWindow
         if (ItemTabs.SelectedItem is null)
             return false;
 
-        _ = OpenItemTabAsync(ItemTabs.SelectedItem);
+        Track(OpenItemTabAsync(ItemTabs.SelectedItem));
         return true;
     }
 
@@ -147,7 +147,7 @@ public sealed partial class ReviewWindow
         if (!IsPinned(list.SelectedItem))
             return false;
 
-        _ = MovePinnedAsync(list, list.SelectedItem!, direction);
+        Track(MovePinnedAsync(list, list.SelectedItem!, direction));
         return true;
     }
 

@@ -26,9 +26,10 @@ public sealed partial class ReviewWindow
     {
         AttachEditing(Diff);
         Diff.CodeEdited += _ => _shownDiffHighlight?.Cancel();
-        Diff.DiffRediffed += block => _ = HighlightShownDiffAsync([block]);
+        Diff.DiffRediffed += block => Track(HighlightShownDiffAsync([block]));
         Closed += async (_, _) =>
         {
+            using var busy = _work.Begin();
             _closed = true;
             _shownDiffHighlight?.Cancel();
             await _languages.DisposeAsync();
@@ -154,7 +155,7 @@ public sealed partial class ReviewWindow
                     Status.Text = notice;
                 // Lines the buffer changed since the diff loaded lost their colors when it was diffed again.
                 if (block.File is { IsDirty: true })
-                    _ = HighlightShownDiffAsync([block]);
+                    Track(HighlightShownDiffAsync([block]));
             }
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
@@ -268,16 +269,16 @@ public sealed partial class ReviewWindow
 
                 surface.RediffNow();
                 if (command.Name == "write")
-                    _ = SaveAsync([code], command.Bang);
+                    Track(SaveAsync([code], command.Bang));
                 else
-                    _ = SaveAndCloseAsync(surface, code, command);
+                    Track(SaveAndCloseAsync(surface, code, command));
                 return true;
             case "wa" or "wall":
                 var unsaved = UnsavedFiles.ToList();
                 if (unsaved.Count == 0)
                     Status.Text = "No files have unsaved changes.";
                 else
-                    _ = SaveAsync(unsaved, command.Bang);
+                    Track(SaveAsync(unsaved, command.Bang));
                 return true;
             case "edit" when surface.EditableFile is { } code:
                 if (command.Argument.Length > 0)
@@ -292,7 +293,7 @@ public sealed partial class ReviewWindow
                     return true;
                 }
 
-                _ = ReloadAsync(code);
+                Track(ReloadAsync(code));
                 return true;
             case "split" or "vsplit":
                 var side = command.Name == "split" ? Core.Layout.DockSide.Bottom : Core.Layout.DockSide.Right;
@@ -309,7 +310,7 @@ public sealed partial class ReviewWindow
                         return true;
                     }
 
-                    _ = OpenBesideAsync(shown, line, side);
+                    Track(OpenBesideAsync(shown, line, side));
                     return true;
                 }
 
@@ -319,7 +320,7 @@ public sealed partial class ReviewWindow
                     return true;
                 }
 
-                _ = OpenBesideAsync(new GoToFile(root, command.Argument.Replace('\\', '/'), shown?.Repository), null, side);
+                Track(OpenBesideAsync(new GoToFile(root, command.Argument.Replace('\\', '/'), shown?.Repository), null, side));
                 return true;
             case "quit" when EditorOf(surface) is { } view:
                 Dock.Close(view.Pane);
@@ -420,7 +421,7 @@ public sealed partial class ReviewWindow
                         diff.AttachFile(block);
                     surface.FilesAttached();
                     if (surface == Diff)
-                        _ = HighlightShownDiffAsync(diffs);
+                        Track(HighlightShownDiffAsync(diffs));
                     reloaded = true;
                     continue;
                 }

@@ -20,7 +20,7 @@ public sealed partial class ReviewWindow
         {
             // Watchers can miss changes, and Git commands run elsewhere are the usual reason to come back.
             foreach (var root in _monitors.Keys.ToArray())
-                _ = CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false));
+                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false)));
         };
         Closed += (_, _) =>
         {
@@ -53,7 +53,7 @@ public sealed partial class ReviewWindow
         foreach (var root in roots)
         {
             if (!_monitors.ContainsKey(root) && _startingMonitors.Add(root))
-                _ = StartMonitorAsync(root);
+                Track(StartMonitorAsync(root));
         }
     }
 
@@ -62,7 +62,7 @@ public sealed partial class ReviewWindow
         string? gitDirectory;
         try
         {
-            gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(root, CancellationToken.None));
+            gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(_reviews.Run, root, CancellationToken.None));
         }
         finally
         {
@@ -71,8 +71,8 @@ public sealed partial class ReviewWindow
 
         if (_closed || _monitors.ContainsKey(root))
             return;
-        _monitors[root] = new CheckoutMonitor(root, gitDirectory, FileWatchService.Shared,
-            changes => Dispatcher.UIThread.Post(() => _ = CheckoutChangedAsync(root, changes)));
+        _monitors[root] = new CheckoutMonitor(root, gitDirectory, _watchers,
+            changes => _work.Post(() => Track(CheckoutChangedAsync(root, changes))), time: _time);
         // The checkout may have moved while it wasn't watched.
         ReconcileMonitors();
     }

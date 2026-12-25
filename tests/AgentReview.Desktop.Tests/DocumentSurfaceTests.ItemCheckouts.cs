@@ -182,7 +182,7 @@ public sealed partial class DocumentSurfaceTests
         });
         Func<Window, string, Task<string?>> pickFolder = (_, _) => Task.FromResult<string?>(root);
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path),
-            sessions: new SessionCatalog(sessionState, _ => false))
+            sessions: new SessionCatalog(sessionState, _ => false), watchers: Watches.Service, time: Time)
         {
             PickWorkspaceItemFolder = (owner, title) => pickFolder(owner, title),
         };
@@ -191,7 +191,8 @@ public sealed partial class DocumentSurfaceTests
         {
             var status = window.FindControl<TextBlock>("Status")!;
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => status.Text?.Contains(missingListing ? "GitHub is unavailable" : "1 open pull requests",
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.Contains(missingListing ? "GitHub is unavailable" : "1 open pull requests",
                 StringComparison.Ordinal) == true);
             object row = item.Kind == WorkspaceItemKind.PullRequest
                 ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
@@ -199,7 +200,8 @@ public sealed partial class DocumentSurfaceTests
             if (refreshBehindPicker || failingLoad || resumedDiff || reloadFails)
             {
                 const string takenReason = "The worktree destination already exists";
-                await WaitFor(() => tabs.Items.OfType<PullRequest>().Any());
+                await IdleAsync(window);
+                Assert.IsTrue(tabs.Items.OfType<PullRequest>().Any());
                 tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
                 var target = window.DescribeItem(row)!;
                 MenuItem CheckOut() => window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
@@ -207,9 +209,11 @@ public sealed partial class DocumentSurfaceTests
                 if (reloadFails)
                 {
                     KeyInput.Send(tabs, "<CR>");
-                    await WaitFor(() => status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
                     CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                    await WaitFor(() => status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true);
                     StringAssert.Contains(status.Text, "GitHub is unavailable.",
                         "The open item's failure to reload on the worktree stays beside the checkout's outcome.");
                     using var saved = new WorkspaceCatalogStore(path);
@@ -221,13 +225,15 @@ public sealed partial class DocumentSurfaceTests
                     var rail = window.FindControl<ListBox>("WorkspaceRail")!;
                     var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
                     _ = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
-                    await expansionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(expansionStarted.Task);
                     rail.SelectedIndex = 1;
-                    await WaitFor(() => title.Text == "Other");
+                    await IdleAsync(window);
+                    Assert.IsTrue(title.Text == "Other");
                     rail.SelectedIndex = 0;
-                    await WaitFor(() => title.Text == "Review" && status.Text == "Highlighting diff...");
+                    await Expect(() => title.Text == "Review" && status.Text == "Highlighting diff...");
                     resumeExpansion.TrySetResult();
-                    await WaitFor(() => status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains("shows changed lines only", StringComparison.Ordinal) == true);
                     StringAssert.StartsWith(status.Text, "GitHub patch", "A resumed diff ends on its own status.");
                     return true;
                 }
@@ -241,26 +247,30 @@ public sealed partial class DocumentSurfaceTests
                         // The listing's summary is written while the picker is open, before the checkout's outcome.
                         status.Text = "";
                         refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        await WaitFor(() => status.Text?.Contains("1 open pull requests", StringComparison.Ordinal) == true);
+                        await WaitFor(() => status.Text?.Contains("1 open pull requests", StringComparison.Ordinal) == true, window);
                         File.WriteAllText(created, "Not a worktree");
                         return root;
                     };
                     CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                    await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     StringAssert.Contains(status.Text, takenReason);
 
                     // Presses in the Add items dialog are the user's too, so its status replaces the checkout's outcome.
                     window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                    await IdleAsync(window);
+                    Assert.IsTrue(window.WorkspaceItemPicker is { IsVisible: true });
                     var picker = window.WorkspaceItemPicker!;
                     picker.FindControl<ListBox>("PickerKind")!.SelectedItem = "Issues";
                     var pickItems = picker.FindControl<ListBox>("PickerItems")!;
-                    await WaitFor(() => pickItems.ItemCount == 1);
+                    await IdleAsync(window);
+                    Assert.IsTrue(pickItems.ItemCount == 1);
                     KeyInput.Send(pickItems, "<Down>");
                     var add = picker.FindControl<Button>("PickerAdd")!;
                     Assert.IsTrue(add.IsEnabled);
                     add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await WaitFor(() => status.Text?.Contains("Added", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains("Added", StringComparison.Ordinal) == true);
                     StringAssert.StartsWith(status.Text, "Added");
                     picker.Close();
                     return true;
@@ -270,29 +280,32 @@ public sealed partial class DocumentSurfaceTests
                 Volatile.Write(ref holdReviews, hold);
                 var loads = Volatile.Read(ref reviewLoads);
                 KeyInput.Send(tabs, "<CR>");
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
                 File.WriteAllText(created, "Not a worktree");
                 CheckOut().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                await Expect(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                 Volatile.Write(ref holdReviews, null);
                 if (pressAfterFailure)
                 {
                     // Any press ends the hold, even one that writes no status of its own.
                     KeyInput.Send(tabs, "j");
                     hold.SetException(new CommandException("GitHub is unavailable."));
-                    await WaitFor(() => status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
                     Assert.IsFalse(status.Text!.Contains("Couldn't check out item", StringComparison.Ordinal),
                         $"A press since the checkout's outcome ends its hold: {status.Text}");
                     return true;
                 }
 
                 hold.SetException(new CommandException("GitHub is unavailable."));
-                await WaitFor(() => status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
+                await IdleAsync(window);
+                Assert.IsTrue(status.Text?.Contains("GitHub is unavailable.", StringComparison.Ordinal) == true);
                 StringAssert.StartsWith(status.Text, $"Couldn't check out item: {takenReason}",
                     "The open that was already running when the checkout failed doesn't replace its reason.");
 
                 KeyInput.Send(tabs, "<CR>");
-                await WaitFor(() => status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
+                await IdleAsync(window);
+                Assert.IsTrue(status.Text?.Contains("Local checkout", StringComparison.Ordinal) == true);
                 Assert.IsFalse(status.Text!.Contains("Couldn't check out item", StringComparison.Ordinal),
                     $"Opening the item again is newer than the checkout's outcome: {status.Text}");
                 return true;
@@ -300,7 +313,8 @@ public sealed partial class DocumentSurfaceTests
 
             if (directCheckout)
             {
-                await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
+                await IdleAsync(window);
+                Assert.IsTrue(tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
                 tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
                 Task opening = Task.CompletedTask;
                 if (fetchFails)
@@ -309,28 +323,28 @@ public sealed partial class DocumentSurfaceTests
                     KeyInput.Send(tabs, "<CR>");
                 var openStatus = initialDiff ? "Loading pull request" : fetchFails || refreshDiff ? "GitHub patch"
                     : item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7";
-                await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
+                await Expect(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
 
                 if (fetchFails)
                 {
-                    await (initialDiff ? diffStarted.Task : expansionStarted.Task)
-                        .WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(initialDiff ? diffStarted.Task : expansionStarted.Task);
                     if (!diffFinishesFirst && !initialDiff)
                     {
                         var allFiles = window.FindControl<ToggleButton>("AllFilesToggle")!;
                         allFiles.IsChecked = true;
                         allFiles.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        await listStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(listStarted.Task);
                         if (loadingUnchangedFile)
                         {
                             resumeExpansion.TrySetResult();
                             resumeList.TrySetResult();
-                            await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                            await WaitForSignal(opening);
                             var files = window.FindControl<ListBox>("ReviewFiles")!;
-                            await WaitFor(() => files.Items.OfType<ReviewBrowserItem>().Any(file => file.Path == "readme.md"));
+                            await IdleAsync(window);
+                            Assert.IsTrue(files.Items.OfType<ReviewBrowserItem>().Any(file => file.Path == "readme.md"));
                             files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(file => file.Path == "readme.md");
                             KeyInput.Send(files, "<CR>");
-                            await fileStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                            await WaitForSignal(fileStarted.Task);
                         }
                     }
                 }
@@ -342,14 +356,15 @@ public sealed partial class DocumentSurfaceTests
                     var update = window.FindControl<Button>("UpdateCheckoutButton")!;
                     Assert.IsTrue(update.IsVisible);
                     update.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await diffStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                    await WaitForSignal(diffStarted.Task);
                 }
                 var target = window.DescribeItem(row)!;
                 var checkout = window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
                     .Single(entry => Equals(entry.Header, "Check out"));
                 if (scenario.EndsWith("shortcut", StringComparison.Ordinal))
                 {
-                    await WaitFor(() => tabs.ContainerFromIndex(tabs.SelectedIndex) is not null);
+                    await IdleAsync(window);
+                    Assert.IsTrue(tabs.ContainerFromIndex(tabs.SelectedIndex) is not null);
                     tabs.ContainerFromIndex(tabs.SelectedIndex)!.Focus();
                     KeyInput.Send(tabs, ",?");
                     Assert.IsTrue(window.FindControl<WrapPanel>("KeyHintsItems")!.GetVisualDescendants().OfType<TextBlock>()
@@ -362,7 +377,8 @@ public sealed partial class DocumentSurfaceTests
 
                 if (renamedRepository)
                 {
-                    await WaitFor(() => status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.StartsWith("Worktree created at", StringComparison.Ordinal) == true
                         || status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     StringAssert.StartsWith(status.Text, "Worktree created at");
                 }
@@ -371,15 +387,15 @@ public sealed partial class DocumentSurfaceTests
                 {
                     try
                     {
-                        await fetchStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(fetchStarted.Task);
                         if (lateCollision)
                             Directory.CreateDirectory(created);
                         else if (changedAssignment)
                         {
                             ChooseCheckout(remembered);
-                            await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+                            await Expect(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
                             ChooseCheckout(null);
-                            await WaitFor(() => status.Text == "Item checkout assignment cleared.");
+                            await Expect(() => status.Text == "Item checkout assignment cleared.");
                         }
                         else if (diffFinishesFirst)
                         {
@@ -389,7 +405,7 @@ public sealed partial class DocumentSurfaceTests
                             resumeDiff.TrySetResult();
                             resumeExpansion.TrySetResult();
                             var refinement = initialDiff ? "Local checkout" : "shows changed lines only";
-                            await WaitFor(() => status.Text?.Contains(refinement, StringComparison.Ordinal) == true);
+                            await Expect(() => status.Text?.Contains(refinement, StringComparison.Ordinal) == true);
                         }
                     }
                     finally
@@ -400,47 +416,49 @@ public sealed partial class DocumentSurfaceTests
 
                 if (changedAssignment)
                 {
-                    await WaitFor(() =>
-                    {
-                        // A second attempt can report a path collision only once the old attempt has finished
-                        // and the item is still unassigned.
-                        KeyInput.Send(tabs, ",c");
-                        return status.Text?.Contains("The worktree destination already exists", StringComparison.Ordinal) == true;
-                    });
+                    await IdleAsync(window);
+                    // A second attempt can report a path collision only once the old attempt has finished
+                    // and the item is still unassigned.
+                    KeyInput.Send(tabs, ",c");
+                    await IdleAsync(window);
+                    Assert.Contains("The worktree destination already exists", status.Text ?? "");
                 }
                 else if (existingBranch || takenPath || lateCollision || fetchFails)
                 {
                     var reason = existingBranch ? "a branch named 'issue-7' already exists"
                         : fetchFails ? fetchError : "The worktree destination already exists";
-                    await WaitFor(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
+                    await Expect(() => status.Text?.StartsWith("Couldn't check out item:", StringComparison.Ordinal) == true);
                     if (fetchFails)
                     {
                         resumeDiff.TrySetResult();
                         resumeExpansion.TrySetResult();
                         resumeList.TrySetResult();
-                        await opening.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+                        await WaitForSignal(opening);
                         if (!diffFinishesFirst && !initialDiff)
-                            await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                            await Expect(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                                 .Any(file => file.Path == "readme.md"));
                         if (loadingUnchangedFile)
                         {
                             resumeFile.TrySetResult();
-                            await WaitFor(() => window.FindControl<DocumentSurface>("Diff")!.Blocks.OfType<CodeBlock>().Any());
+                            await IdleAsync(window);
+                            Assert.IsTrue(window.FindControl<DocumentSurface>("Diff")!.Blocks.OfType<CodeBlock>().Any());
                         }
                     }
                     else if (refreshDiff)
                     {
                         resumeDiff.TrySetResult();
-                        await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                        await IdleAsync(window);
+                        Assert.IsTrue(window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                             .Any(file => file.Path == "app.txt"));
                     }
                     StringAssert.Contains(status.Text, reason);
                 }
                 else
                 {
-                    Assert.AreEqual(created, await reopenedOnWorktree.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken),
+                    Assert.AreEqual(created, await WaitForSignal(reopenedOnWorktree.Task),
                         "The open item must reload on the new worktree without another open action.");
-                    await WaitFor(() => status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains(openStatus, StringComparison.Ordinal) == true);
                     Assert.IsFalse(window.BuildItemMenu(target, pinnable: true, row).OfType<MenuItem>()
                         .Any(entry => Equals(entry.Header, "Check out")));
                 }
@@ -484,15 +502,17 @@ public sealed partial class DocumentSurfaceTests
             }
             else
             {
-                await WaitFor(() => tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
+                await IdleAsync(window);
+                Assert.IsTrue(tabs.Items.Cast<object>().Any(entry => entry.GetType() == row.GetType()));
                 tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
                 KeyInput.Send(tabs, "<CR>");
             }
 
             var opened = item.Kind == WorkspaceItemKind.PullRequest ? diffDirectory : issueDirectory;
             Assert.AreEqual(usesCreated ? created : remembered,
-                await opened.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken));
-            await WaitFor(() => status.Text?.Contains(
+                await WaitForSignal(opened.Task));
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.Contains(
                 item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
             Assert.IsFalse(status.Text?.Contains("no longer registered", StringComparison.Ordinal) == true);
             if (scenario == "legacy PR")
@@ -517,7 +537,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
                 KeyInput.Send(tabs, "<CR>");
-                await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
+                await IdleAsync(window);
+                Assert.IsTrue(window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
                 var loads = Volatile.Read(ref reviewLoads);
                 var diffs = Volatile.Read(ref diffLoads);
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -527,10 +548,11 @@ public sealed partial class DocumentSurfaceTests
                     .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                     .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), remembered))
                     .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
-                await WaitFor(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
+                await Expect(() => status.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
                 hold.SetResult();
-                await WaitFor(() => Volatile.Read(ref diffLoads) > diffs);
+                await IdleAsync(window);
+                Assert.IsTrue(Volatile.Read(ref diffLoads) > diffs);
                 StringAssert.StartsWith(status.Text, "Item checkout:", "A reload behind the chat leaves its status to the change's message.");
             }
             else if (addsOpenPr)
@@ -543,7 +565,7 @@ public sealed partial class DocumentSurfaceTests
                     Volatile.Write(ref failListing, 1);
                     status.Text = "";
                     refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    await WaitFor(() => status.Text?.Contains(refreshError, StringComparison.Ordinal) == true);
+                    await Expect(() => status.Text?.Contains(refreshError, StringComparison.Ordinal) == true);
                     Volatile.Write(ref failListing, 0);
                 }
 
@@ -551,14 +573,16 @@ public sealed partial class DocumentSurfaceTests
                 {
                     tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
                     KeyInput.Send(tabs, "<CR>");
-                    await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
+                    await IdleAsync(window);
+                    Assert.IsTrue(window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Side chat");
                 }
 
                 if (behindIssue)
                 {
                     tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
                     KeyInput.Send(tabs, "<CR>");
-                    await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
+                    await IdleAsync(window);
+                    Assert.IsTrue(status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
                 }
 
                 if (scenario.Contains("refresh error", StringComparison.Ordinal))
@@ -569,7 +593,7 @@ public sealed partial class DocumentSurfaceTests
                 var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref holdReviews, hold);
                 StringAssert.StartsWith(await PickAsync(), "Added", "The reload's progress must not replace the change's message.");
-                await WaitFor(() => Volatile.Read(ref reviewLoads) > loads);
+                await Expect(() => Volatile.Read(ref reviewLoads) > loads);
                 if (behindChat || behindIssue)
                 {
                     StringAssert.StartsWith(status.Text, "Added", "Behind another pane the change's message shows without waiting for the reload.");
@@ -597,7 +621,8 @@ public sealed partial class DocumentSurfaceTests
                 }
 
                 hold.SetResult();
-                await WaitFor(() => Volatile.Read(ref diffLoads) > diffs);
+                await IdleAsync(window);
+                Assert.IsTrue(Volatile.Read(ref diffLoads) > diffs);
                 if (window.ItemChangeMessage is { } pending)
                     await pending;
                 if (scenario == "add open PR behind a chat, refresh error recurs")
@@ -614,23 +639,45 @@ public sealed partial class DocumentSurfaceTests
             async Task<string?> PickAsync()
             {
                 window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true });
+                await IdleAsync(window);
+                Assert.IsTrue(window.WorkspaceItemPicker is { IsVisible: true });
                 var picker = window.WorkspaceItemPicker!;
                 picker.FindControl<ListBox>("PickerKind")!.SelectedItem = item.Kind == WorkspaceItemKind.PullRequest
                     ? "Pull requests" : "Issues";
                 var pickItems = picker.FindControl<ListBox>("PickerItems")!;
-                await WaitFor(() => pickItems.ItemCount == 1);
+                await IdleAsync(window);
+                Assert.IsTrue(pickItems.ItemCount == 1);
                 var add = picker.FindControl<Button>("PickerAdd")!;
                 var worktree = picker.FindControl<Button>("PickerWorktree")!;
                 var action = usesCreated ? worktree : add;
                 Assert.AreEqual(!usesCreated, add.IsEnabled);
                 Assert.IsTrue(action.IsEnabled);
                 action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                await WaitFor(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
+                await Expect(() => picker.FindControl<Button>("PickerDone")!.IsEnabled && !add.IsEnabled);
                 var hint = picker.FindControl<TextBlock>("PickerHint")!.Text;
                 picker.Close();
-                await WaitFor(() => window.WorkspaceItemPicker is null);
+                await Expect(() => window.WorkspaceItemPicker is null);
                 return hint;
+            }
+
+            // Whether a request the scenario holds may still be unanswered, so the window can't finish its work yet.
+            bool Held() => holdReviews is { Task.IsCompleted: false }
+                || (lateCollision || changedAssignment || fetchFails) && !resumeFetch.Task.IsCompleted
+                || gitHubPatch && !resumeExpansion.Task.IsCompleted
+                || fetchFails && !resumeList.Task.IsCompleted
+                || (initialDiff || refreshDiff) && !resumeDiff.Task.IsCompleted
+                || loadingUnchangedFile && !resumeFile.Task.IsCompleted;
+
+            async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+            {
+                if (Held())
+                {
+                    await WaitFor(done, window, condition: condition);
+                    return;
+                }
+
+                await IdleAsync(window);
+                Assert.IsTrue(done(), condition);
             }
         }
         finally
@@ -778,38 +825,44 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => tabs.Items.OfType<Issue>().Any(issue => issue.Title == "Rendering bug") && commands.Contains((primary, "list issues")));
+            await IdleAsync(window);
+            Assert.IsTrue(tabs.Items.OfType<Issue>().Any(issue => issue.Title == "Rendering bug") && commands.Contains((primary, "list issues")));
             var issue = tabs.Items.OfType<Issue>().Single();
             tabs.SelectedItem = issue;
-            await WaitFor(() => tabs.ContainerFromIndex(0) is not null);
+            await IdleAsync(window);
+            Assert.IsTrue(tabs.ContainerFromIndex(0) is not null);
             tabs.ContainerFromIndex(0)!.Focus();
             KeyInput.Send(tabs, ",?");
             Assert.IsTrue(window.FindControl<WrapPanel>("KeyHintsItems")!.GetVisualDescendants().OfType<TextBlock>()
                 .Any(text => text.Text == "Choose item checkout"));
             KeyInput.Send(tabs, "<Esc>");
             ChooseCheckout(window, issue, shared);
-            await WaitFor(() => StatusOf(window).StartsWith("Item checkout:", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).StartsWith("Item checkout:", StringComparison.Ordinal));
             await window.SetWorkspaceItemAsync(workspace.Id, window.DescribeItem(new PullRequest(42, "Fix rendering", "dev", false)
                 { Repository = slug })!, include: true);
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         window = ShowWorkspace();
         try
         {
             await OpenAsync(window, row => row is PullRequest, "diff", shared);
-            await WaitFor(() => StatusOf(window).Contains("Local checkout", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).Contains("Local checkout", StringComparison.Ordinal));
             Assert.IsTrue(commands.Contains((shared, "review")));
             Assert.IsFalse(commands.Contains((primary, "diff")), "Another worktree at the head must not take over a pinned review.");
             Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"));
+            await IdleAsync(window);
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"), window);
             KeyInput.Send(palette.Query, "<Esc>");
             await OpenAsync(window, row => row is Issue, "issue", shared);
-            await WaitFor(() => StatusOf(window).Contains("Issue #7", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).Contains("Issue #7", StringComparison.Ordinal));
             Assert.IsFalse(commands.Contains((primary, "issue")));
 
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
@@ -817,14 +870,15 @@ public sealed partial class DocumentSurfaceTests
             Volatile.Write(ref pauseSharedReview, 1);
             tabs.SelectedItem = request;
             KeyInput.Send(tabs, "<CR>");
-            await reviewStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
+            await WaitForSignal(reviewStarted.Task);
             ChooseCheckout(window, request, primary);
-            await reviewCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.CancellationToken);
-            await WaitFor(() => commands.Contains((primary, "diff")));
+            await WaitForSignal(reviewCanceled.Task);
+            await IdleAsync(window);
+            Assert.IsTrue(commands.Contains((primary, "diff")));
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
         }
 
         commands.Clear();
@@ -838,21 +892,25 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await OpenAsync(window, row => row is Issue, "issue", primary);
-            await WaitFor(() => StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal));
             await OpenAsync(window, row => row is PullRequest, "diff", primary);
-            await WaitFor(() => StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal)
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).Contains($"using primary checkout {primary}", StringComparison.Ordinal)
                 && StatusOf(window).Contains("Local checkout", StringComparison.Ordinal));
             Volatile.Write(ref refreshed, 1);
             var refresh = window.GetVisualDescendants().OfType<Button>()
                 .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
             refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => tabs.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering after refresh"
+            await IdleAsync(window);
+            Assert.IsTrue(tabs.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Fix rendering after refresh"
                 && tabs.Items.OfType<Issue>().SingleOrDefault()?.Title == "Rendering bug after refresh");
             StringAssert.Contains(StatusOf(window), $"using primary checkout {primary}");
             Volatile.Write(ref refreshed, 2);
             refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => StatusOf(window).Contains("Couldn't refresh pull requests: Listing unavailable.", StringComparison.Ordinal));
+            await IdleAsync(window);
+            Assert.IsTrue(StatusOf(window).Contains("Couldn't refresh pull requests: Listing unavailable.", StringComparison.Ordinal));
             StringAssert.Contains(StatusOf(window), $"using primary checkout {primary}");
         }
         finally
@@ -884,7 +942,7 @@ public sealed partial class DocumentSurfaceTests
 
         ReviewWindow ShowWorkspace()
         {
-            var view = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+            var view = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
             view.Show();
             return view;
         }
@@ -903,10 +961,12 @@ public sealed partial class DocumentSurfaceTests
         async Task OpenAsync(ReviewWindow view, Func<object, bool> match, string command, string checkout)
         {
             var tabs = view.FindControl<ListBox>("ItemTabs")!;
-            await WaitFor(() => tabs.Items.Cast<object>().Any(match));
+            await IdleAsync(view);
+            Assert.IsTrue(tabs.Items.Cast<object>().Any(match));
             tabs.SelectedItem = tabs.Items.Cast<object>().Single(match);
             KeyInput.Send(tabs, "<CR>");
-            await WaitFor(() => commands.Contains((checkout, command)));
+            await IdleAsync(view);
+            Assert.IsTrue(commands.Contains((checkout, command)));
         }
     }, TestContext.CancellationToken);
 
@@ -955,29 +1015,34 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
             var status = window.FindControl<TextBlock>("Status")!;
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
-            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any() && tabs.Items.OfType<Issue>().Any());
+            await IdleAsync(window);
+            Assert.IsTrue(tabs.Items.OfType<PullRequest>().Any() && tabs.Items.OfType<Issue>().Any());
             tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
             KeyInput.Send(tabs, "<CR>");
-            await WaitFor(() => state.Load(slug, 42).SeenHead == Sha('1') && commands.Contains((primary, "diff")));
+            await IdleAsync(window);
+            Assert.IsTrue(state.Load(slug, 42).SeenHead == Sha('1') && commands.Contains((primary, "diff")));
 
             Volatile.Write(ref head, Sha('2'));
             window.GetVisualDescendants().OfType<Button>().Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(Marked);
+            await IdleAsync(window);
+            Assert.IsTrue(Marked());
 
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
             KeyInput.Send(tabs, "<CR>");
-            await WaitFor(() => status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.Contains("Issue #7", StringComparison.Ordinal) == true);
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
-            await WaitFor(() => dock.FocusedPane == ReviewWindow.Panes.Issue);
+            await IdleAsync(window);
+            Assert.IsTrue(dock.FocusedPane == ReviewWindow.Panes.Issue);
 
             // Behind the issue, the pull request reloads in its new checkout at the push the reviewer hasn't seen.
             var request = tabs.Items.OfType<PullRequest>().Single();
@@ -985,14 +1050,15 @@ public sealed partial class DocumentSurfaceTests
                 .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitFor(() => commands.Contains((shared, "review")) && commands.Contains((shared, "diff")));
-            await Task.Delay(300);
+            await IdleAsync(window);
+            Assert.IsTrue(commands.Contains((shared, "review")) && commands.Contains((shared, "diff")));
             Assert.AreEqual(Sha('1'), state.Load(slug, 42).SeenHead, "Reloading behind the issue doesn't visit the new push.");
             Assert.IsTrue(Marked(), "The push stays marked until the pull request is shown.");
 
             // Returning to the pull request's loaded pane shows the push.
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
-            await WaitFor(() => state.Load(slug, 42).SeenHead == Sha('2') && !Marked());
+            await IdleAsync(window);
+            Assert.IsTrue(state.Load(slug, 42).SeenHead == Sha('2') && !Marked());
             return true;
 
             bool Marked() => tabs.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } listed
@@ -1001,7 +1067,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(root, recursive: true); }
             catch (IOException) { }
         }
@@ -1103,34 +1169,37 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
-            await WaitFor(() => commands.Contains((docs, "list")));
+            await Expect(() => commands.Contains((docs, "list")));
             var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug };
             if (searchesFiles)
             {
                 // An issue's file from its own checkout, then a pull request without one: searching must not stay in the issue's.
                 var tabs = window.FindControl<ListBox>("ItemTabs")!;
-                await WaitFor(() => tabs.Items.OfType<Issue>().Any());
+                await Expect(() => tabs.Items.OfType<Issue>().Any());
                 tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
                 KeyInput.Send(tabs, "<CR>");
-                await WaitFor(() => commands.Contains((shared, "issue")));
+                await Expect(() => commands.Contains((shared, "issue")));
                 var palette = window.FindControl<GoToPalette>("GoTo")!;
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 palette.Query.Text = "SharedOnly";
-                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "SharedOnly.txt");
+                await IdleAsync(window);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "SharedOnly.txt", window);
                 KeyInput.Send(palette.Query, "<CR>");
                 var status = window.FindControl<TextBlock>("Status")!;
-                await WaitFor(() => status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true);
+                await IdleAsync(window);
+                Assert.IsTrue(status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true);
 
                 await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
-                await WaitFor(() => commands.Any(command => command.Command is "diff" or "remote diff"));
+                await Expect(() => commands.Any(command => command.Command is "diff" or "remote diff"));
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 palette.Query.Text = "";
+                await IdleAsync(window);
                 await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Docs.txt")
-                    && palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Main.txt"));
+                    && palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "Main.txt"), window);
                 Assert.IsFalse(palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "SharedOnly.txt"),
                     "The issue's file is no longer shown, so its checkout isn't searched for the pull request.");
                 KeyInput.Send(palette.Query, "<Esc>");
@@ -1141,44 +1210,44 @@ public sealed partial class DocumentSurfaceTests
             if (scenario == "failed open, then another checkout")
             {
                 var status = window.FindControl<TextBlock>("Status")!;
-                await WaitFor(() => status.Text?.Contains("github.com/org/other", StringComparison.Ordinal) == true);
+                await Expect(() => status.Text?.Contains("github.com/org/other", StringComparison.Ordinal) == true);
                 window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
                     .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
                     .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), docs) && choice.Header is not "Find PR checkout automatically")
                     .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitFor(() => commands.Contains((docs, "review")));
+                await Expect(() => commands.Contains((docs, "review")));
                 return true;
             }
             if (scenario == "missing checkout")
             {
-                await WaitFor(() => commands.Contains((docs, "remote diff")));
+                await Expect(() => commands.Contains((docs, "remote diff")));
                 Assert.IsFalse(commands.Contains((docs, "diff")), "The fallback checkout's other branch isn't the review's local side.");
                 return true;
             }
 
             if (scenario == "chosen issue branch")
             {
-                await WaitFor(() => commands.Contains((shared, "diff")));
+                await Expect(() => commands.Contains((shared, "diff")));
                 window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
                     .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
                     .Items.OfType<MenuItem>().Single(choice => Equals(choice.Header, "Find PR checkout automatically"))
                     .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 // The issue branch was chosen for the pull request, so finding its checkout automatically doesn't return to it.
-                await WaitFor(() => commands.Contains((docs, "remote diff")));
+                await Expect(() => commands.Contains((docs, "remote diff")));
                 return true;
             }
 
-            await WaitFor(() => commands.Contains((docs, "review")));
+            await Expect(() => commands.Contains((docs, "review")));
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
-            await WaitFor(() => repositories.Items.OfType<RepositoryEntry>().Any(entry => entry.Id == docsRepository.Id));
+            await Expect(() => repositories.Items.OfType<RepositoryEntry>().Any(entry => entry.Id == docsRepository.Id));
             var entry = repositories.Items.OfType<RepositoryEntry>().Single(entry => entry.Id == docsRepository.Id);
             window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry)
                 .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitFor(() => commands.Contains((shared, "review")));
+            await Expect(() => commands.Contains((shared, "review")));
             // The reload starts before the repository lists again, and still fetches from the checkout's remote.
-            await WaitFor(() => commands.Contains((shared, "fetch from 'origin'")));
+            await Expect(() => commands.Contains((shared, "fetch from 'origin'")));
         }
         finally
         {
@@ -1192,6 +1261,19 @@ public sealed partial class DocumentSurfaceTests
         {
             commands.Enqueue((directory, command));
             return await result;
+        }
+
+        // The cached listing scenario holds the listing open, so its waits can only watch for the state they expect.
+        async Task Expect(Func<bool> done, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(done))] string condition = "")
+        {
+            if (!holdListing.Task.IsCompleted)
+            {
+                await WaitFor(done, window, condition: condition);
+                return;
+            }
+
+            await IdleAsync(window);
+            Assert.IsTrue(done(), condition);
         }
 
         Task<string> Log(string directory, string command, string result)

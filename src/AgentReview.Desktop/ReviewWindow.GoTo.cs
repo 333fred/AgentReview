@@ -26,6 +26,7 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<(string Repository, int Number), Task<string>> _goToBodies = [];
     private readonly CancellationTokenSource _goToLifetime = new();
     private GoToProvider? _goTo;
+    private Debounce? _symbolSearchDelay;
     private CodeBlock? _shownCheckoutBlock;
     private GoToFile? _shownCheckoutFile;
     private (string Path, int Line)? _pendingReveal;
@@ -127,7 +128,8 @@ public sealed partial class ReviewWindow
         var index = IndexFor(root);
         if (index.Listing is { } listing)
             return listing;
-        if (index.Paths is not null && DateTime.UtcNow - index.ListedAt < s_fileListAge)
+        // A failed listing waits as long as a successful one before trying again, so redrawing its error doesn't relist.
+        if (index.ListedAt != default && DateTime.UtcNow - index.ListedAt < s_fileListAge)
             return Task.CompletedTask;
 
         return index.Listing = ListAsync();
@@ -146,6 +148,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
             {
+                index.ListedAt = DateTime.UtcNow;
                 index.ListError = $"Couldn't list files in {root}: {OneLine(error.Message)}";
             }
             finally
@@ -160,10 +163,10 @@ public sealed partial class ReviewWindow
     private void IndexGoToSymbols(string root)
     {
         var index = IndexFor(root);
-        if (index.Indexing is not null || index.Symbols is not null && DateTime.UtcNow - index.IndexedAt < s_symbolIndexAge)
+        if (index.Indexing is not null || index.IndexedAt != default && DateTime.UtcNow - index.IndexedAt < s_symbolIndexAge)
             return;
 
-        index.Indexing = IndexAsync();
+        Track(index.Indexing = IndexAsync());
 
         async Task IndexAsync()
         {
@@ -174,7 +177,7 @@ public sealed partial class ReviewWindow
             try
             {
                 await ListGoToFiles(root);
-                await foreach (var batch in CodeSymbols.ForFilesAsync(root, index.Paths ?? [], _goToLifetime.Token))
+                await foreach (var batch in CodeSymbols.ForFilesAsync(root, index.Paths ?? [], _goToLifetime.Token, _reviews.Run))
                 {
                     found.AddRange(batch.Symbols);
                     skipped += batch.Skipped;
@@ -201,6 +204,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
             {
+                index.IndexedAt = DateTime.UtcNow;
                 index.IndexError = $"Couldn't index symbols: {OneLine(error.Message)}";
             }
             finally
@@ -232,7 +236,7 @@ public sealed partial class ReviewWindow
         var icon = new GoToIcon("Base04", Geometry: "FileIcon");
         foreach (var (root, label, repository) in roots)
         {
-            _ = ListGoToFiles(root);
+            Track(ListGoToFiles(root));
             foreach (var path in IndexFor(root).Paths ?? [])
                 items.Add(new(GoToSources.Files, path, roots.Count > 1 ? label : "", new GoToFile(root, path, repository), icon));
         }
@@ -474,7 +478,7 @@ public sealed partial class ReviewWindow
             if (!_goToBodies.TryGetValue((slug, number), out var load) || load.IsFaulted || load.IsCanceled)
                 _goToBodies[(slug, number)] = load = Task.Run(() =>
                     _reviews.LoadBodyAsync(review.Directory, slug, pullRequest, number, _goToLifetime.Token));
-            _ = ShowBodyAsync(load, body);
+            Track(ShowBodyAsync(load, body));
             return card;
         });
     }
@@ -742,16 +746,23 @@ public sealed partial class ReviewWindow
                 return;
             _symbolQuery = query;
             _symbolSearch?.Cancel();
+            _symbolSearch = null;
+            // Typing pauses before the servers are asked, so each keystroke doesn't start a search.
+            (window._symbolSearchDelay ??= window.Debounced(150, () => window._goTo?.SearchSymbols())).Restart();
+        }
+
+        private void SearchSymbols()
+        {
+            if (_symbolQuery is not { } query || _symbolSearch is not null)
+                return;
             var search = _symbolSearch = CancellationTokenSource.CreateLinkedTokenSource(window._goToLifetime.Token);
-            _ = SearchAsync();
+            window.Track(SearchAsync());
 
             async Task SearchAsync()
             {
                 IReadOnlyList<GoToItem> found;
                 try
                 {
-                    // Typing pauses before the servers are asked, so each keystroke doesn't start a search.
-                    await Task.Delay(150, search.Token);
                     found = await window.ServerSymbolsAsync(query, search.Token);
                 }
                 catch (OperationCanceledException)
@@ -786,10 +797,11 @@ public sealed partial class ReviewWindow
             Changed?.Invoke(source);
         }
 
+        // The palette doesn't keep these tasks, so the window tracks the work they start.
         public Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken) =>
-            window.GoToPreviewAsync(item, cancellationToken);
+            window.Tracked(window.GoToPreviewAsync(item, cancellationToken));
 
-        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.OpenGoToItemAsync(item, placement);
+        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.Tracked(window.OpenGoToItemAsync(item, placement));
 
         public IReadOnlyList<GoToItem> DocumentSymbols()
         {
@@ -798,7 +810,7 @@ public sealed partial class ReviewWindow
             if (!_documentStarted)
             {
                 _documentStarted = true;
-                _ = LoadDocumentSymbolsAsync();
+                window.Track(LoadDocumentSymbolsAsync());
             }
 
             return [];

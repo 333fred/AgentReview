@@ -182,6 +182,7 @@ public sealed partial class ReviewWindow
 
     private async void FinishItemDrag(object? sender, PointerReleasedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_drag is not { Active: true } drag)
         {
             var pressed = _drag;
