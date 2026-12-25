@@ -79,7 +79,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return null;
             }
@@ -221,7 +221,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!(_database.IsOpen || File.Exists(FilePath)) || !EnsureSchema(create: false))
+            if (!(_database.IsOpen || StorageExists()) || !EnsureSchema(create: false))
                 return;
 
             _database.Exec("BEGIN IMMEDIATE");
@@ -297,7 +297,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return;
             }
@@ -397,7 +397,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return found;
             }
@@ -428,7 +428,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!StorageExists() || !EnsureSchema(create: false))
             {
                 return;
             }
@@ -480,6 +480,23 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
 
         return _hasSchema = true;
+    }
+
+    private bool StorageExists()
+    {
+        try
+        {
+            _ = File.GetAttributes(FilePath);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
     }
 
     private static string Key(string? checkout, string? repository) =>

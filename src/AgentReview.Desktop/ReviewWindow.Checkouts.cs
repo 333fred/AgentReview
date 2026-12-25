@@ -19,10 +19,10 @@ public sealed partial class ReviewWindow
             await Task.Run(() => _reviews.UpdatePullRequestCheckoutAsync(workspace, document.Request.Number, document.Details,
                 checkout, CancellationToken.None));
         }
-        catch (CommandException error)
+        catch (CommandException)
         {
             if (_shownReview == document)
-                Status.Text = $"Couldn't update the checkout: {OneLine(error.Message)}";
+                Status.Text = "Couldn't update the checkout; Git couldn't verify or move it. Reload and try again.";
             return;
         }
         finally

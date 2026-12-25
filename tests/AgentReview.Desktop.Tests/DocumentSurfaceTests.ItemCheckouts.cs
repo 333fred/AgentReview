@@ -131,7 +131,8 @@ public sealed partial class DocumentSurfaceTests
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["rev-parse", "HEAD"]) when refreshDiff => Task.FromResult(@base),
-            ("git", ["symbolic-ref", "-q", "--short", "HEAD"]) when refreshDiff => Task.FromResult(""),
+            ("git", ["symbolic-ref", "-q", "--short", "HEAD"]) when refreshDiff =>
+                Task.FromException<string>(new CommandException("HEAD is detached.", exitCode: 1, diagnostics: "")),
             ("git", ["checkout", "--detach", "--quiet", var revision]) when refreshDiff && revision == head => UpdateFixtureCheckout(),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"https://{slug}.git\n"),
@@ -155,6 +156,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["show", var file]) when gitHubPatch && file == $"{head}:app.txt" => HoldExpansion(),
             ("git", ["show", var file]) when loadingUnchangedFile && file == $"{head}:readme.md" => HoldFile(),
             ("git", ["ls-tree", "-r", "--name-only", "-z", _]) when fetchFails => HoldList(),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) or ("git", ["ls-tree", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) when initialDiff || refreshDiff => HoldDiff(),
             ("git", ["diff", ..]) when gitHubPatch => Task.FromException<string>(new CommandException("Use the fixture's GitHub patch.")),
@@ -813,6 +815,7 @@ public sealed partial class DocumentSurfaceTests
                 ("git", ["worktree", "list", "--porcelain", "-z"]) =>
                     Task.FromResult($"worktree {primary}\0HEAD {head}\0\0worktree {shared}\0HEAD {head}\0\0"),
                 ("git", ["merge-base", ..]) => Task.FromResult(@base),
+                ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
                 ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
                 ("git", ["diff", ..]) => Log(directory, "diff", ""),
                 ("git", ["ls-tree", ..]) => Task.FromResult(""),
@@ -1009,6 +1012,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) =>
                 Task.FromResult($"worktree {primary}\0HEAD {@base}\0\0worktree {shared}\0HEAD {@base}\0\0"),
             ("git", ["merge-base", ..]) => Task.FromResult(@base),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) or ("gh", ["pr", "diff", "42", ..]) => Log(directory, "diff", ""),
             ("git", ["ls-tree", ..]) or ("git", ["ls-files", ..]) => Task.FromResult(""),
@@ -1152,6 +1156,7 @@ public sealed partial class DocumentSurfaceTests
                 Log(directory, "issue", """{"number":7,"title":"Docs bug","body":"Broken.","state":"OPEN","author":{"login":"tester"}}"""),
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Docs bug","state":"OPEN","author":{"login":"tester"}}"""),
             ("gh", ["pr", "view", "9", .., "--json", "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", "9", .., "--json", "headRefOid"]) => Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
             ("gh", ["pr", "view", "9", .., "--json", var fields]) when fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal) =>
                 Log(directory, "review", $$"""{"baseRefOid":"{{@base}}","headRefOid":"{{head}}","headRefName":"topic","state":"OPEN","body":""}"""),
             ("gh", ["pr", "diff", "9", ..]) => Log(directory, "remote diff", ""),
@@ -1161,7 +1166,8 @@ public sealed partial class DocumentSurfaceTests
                 Task.FromResult(stacked),
             ("git", ["fetch", "--quiet", "--no-tags", "--", var remote, _]) => Log(directory, $"fetch from '{remote}'", ""),
             ("git", ["cat-file", "-e", var commit]) when unsaved && commit.StartsWith(head, StringComparison.Ordinal) =>
-                Task.FromException<string>(new CommandException("Not fetched.")),
+                Task.FromException<string>(new CommandException("Not fetched.", exitCode: 1, diagnostics: "")),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["cat-file", "-e", ..]) or ("git", ["status", ..]) => Task.FromResult(""),
             ("git", ["diff", ..]) => Log(directory, "diff", ""),
             ("git", ["ls-files", ..]) => Task.FromResult(directory == shared ? "SharedOnly.txt\0" : directory == docs ? "Docs.txt\0" : "Main.txt\0"),
@@ -1289,6 +1295,8 @@ public sealed partial class DocumentSurfaceTests
     public Task ItemCheckoutNoticeDoesNotReplaceNewerForegroundStatus(string newerStatus) => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
+        var gitOutput = OutputChannels.Shared.Get("Git");
+        var gitOutputLineCount = gitOutput.Lines.Count;
         var root = Directory.CreateTempSubdirectory("checkout-status-authority-").FullName;
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
@@ -1347,6 +1355,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(shared, saved.Load().Workspaces.Single().Items
                 .Single(item => item.Kind == WorkspaceItemKind.PullRequest && item.Number == 7).Checkout);
             Assert.AreEqual(expected, status.Text);
+            if (newerStatus == "navigation")
+                Assert.IsTrue(gitOutput.Lines.Skip(gitOutputLineCount)
+                    .Any(line => line.Contains("Couldn't verify the Git directory", StringComparison.Ordinal)));
         }
         finally
         {

@@ -68,17 +68,25 @@ public sealed partial class ReviewWindow
         var full = CheckoutPaths.Resolve(file.Root!, file.Path) ?? throw new IOException("The file is outside its checkout.");
         if (_openFiles.TryGetValue(full, out var open))
         {
-            if (open.IsDirty)
+            var check = await Task.Run(() => open.File!.CheckOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
+                cancellationToken);
+            if (_openFiles.TryGetValue(full, out var currentOpen) && ReferenceEquals(currentOpen, open))
             {
-                if (!await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
-                    cancellationToken))
-                    return (open, $"{file.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.");
-                return (open, null);
-            }
+                if (check.State == LocalFileDiskState.Unreadable)
+                    return (open, $"Couldn't verify {file.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.");
 
-            if (await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
-                cancellationToken))
-                return (open, null);
+                if (open.IsDirty)
+                {
+                    if (check.State != LocalFileDiskState.Unchanged)
+                        return (open, $"{file.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.");
+                    return (open, null);
+                }
+
+                if (check.State == LocalFileDiskState.Unchanged)
+                    return (open, null);
+            }
+            else if (currentOpen is not null)
+                return (currentOpen, null);
         }
 
         var loaded = await Task.Run(() => LocalTextFile.LoadAsync(file.Root!, file.Path, WorkspaceFiles.MaximumFileBytes,
@@ -135,7 +143,21 @@ public sealed partial class ReviewWindow
         try
         {
             // The checkout may have moved to another commit since the diff loaded, when its files aren't this diff's.
-            if (!await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, CancellationToken.None))
+            bool checkedOut;
+            try
+            {
+                checkedOut = await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, CancellationToken.None);
+            }
+            catch (CommandException)
+            {
+                if (block.File is not null)
+                    Detach();
+                if (Shown())
+                    Status.Text = "Couldn't verify the checkout; the diff is read-only until it can be reloaded.";
+                return;
+            }
+
+            if (!checkedOut)
             {
                 if (block.File is not null)
                     Detach();
@@ -145,14 +167,23 @@ public sealed partial class ReviewWindow
             }
 
             var (code, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, path, null), CancellationToken.None);
+            if (notice?.StartsWith("Couldn't verify ", StringComparison.Ordinal) == true)
+            {
+                if (block.File is not null)
+                    Detach();
+                if (Shown())
+                    Status.Text = $"{notice} The diff is read-only.";
+                return;
+            }
+
+            if (Shown() && notice is not null)
+                Status.Text = notice;
             if (ReferenceEquals(block.File, code))
                 return;
             block.AttachFile(code);
             if (Shown())
             {
                 Diff.FilesAttached();
-                if (notice is not null)
-                    Status.Text = notice;
                 // Lines the buffer changed since the diff loaded lost their colors when it was diffed again.
                 if (block.File is { IsDirty: true })
                     Track(HighlightShownDiffAsync([block]));
@@ -160,7 +191,10 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
         {
-            // The file stays read-only, as when it can't be opened from the palette.
+            if (block.File is not null)
+                Detach();
+            if (Shown())
+                Status.Text = $"Couldn't verify or open {path}; the diff is read-only.";
         }
     }
 

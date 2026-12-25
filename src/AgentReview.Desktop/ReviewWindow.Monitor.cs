@@ -21,6 +21,7 @@ public sealed partial class ReviewWindow
             // Watchers can miss changes, and Git commands run elsewhere are the usual reason to come back.
             foreach (var root in _monitors.Keys.ToArray())
                 Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false)));
+            ReconcileMonitors();
         };
         Closed += (_, _) =>
         {
@@ -59,22 +60,27 @@ public sealed partial class ReviewWindow
 
     private async Task StartMonitorAsync(string root)
     {
-        string? gitDirectory;
         try
         {
-            gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(_reviews.Run, root, CancellationToken.None));
+            var gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(_reviews.Run, root, CancellationToken.None));
+            if (_closed || _monitors.ContainsKey(root))
+                return;
+
+            _monitors[root] = new CheckoutMonitor(root, gitDirectory, _watchers,
+                changes => _work.Post(() => Track(CheckoutChangedAsync(root, changes))), time: _time);
+            // The checkout may have moved while it wasn't watched.
+            ReconcileMonitors();
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
+        {
+            if (!_closed)
+                OutputChannels.Shared.Get("Git").Write(
+                    $"Couldn't verify the Git directory for {root}; checkout monitoring will retry when reconciled.");
         }
         finally
         {
             _startingMonitors.Remove(root);
         }
-
-        if (_closed || _monitors.ContainsKey(root))
-            return;
-        _monitors[root] = new CheckoutMonitor(root, gitDirectory, _watchers,
-            changes => _work.Post(() => Track(CheckoutChangedAsync(root, changes))), time: _time);
-        // The checkout may have moved while it wasn't watched.
-        ReconcileMonitors();
     }
 
     private static string NormalizeRoot(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -89,36 +95,33 @@ public sealed partial class ReviewWindow
         var buffers = _openFiles.Values.Where(block => block.File is { } file
             && WorkspaceStore.PathComparer.Equals(NormalizeRoot(file.Root), root)
             && (changes.Overflowed || changes.GitState || changes.Files.Contains(file.FullPath))).ToArray();
-        var differs = new Dictionary<CodeBlock, bool>();
+        var diskChecks = new Dictionary<CodeBlock, LocalFileDiskCheck>();
         foreach (var block in buffers)
-            differs[block] = !await IsUnchangedOnDiskAsync(block);
+            diskChecks[block] = await CheckFileOnDiskAsync(block);
 
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
-            || !differs.TryGetValue(open, out var changed) || changed).ToArray();
+            || !diskChecks.TryGetValue(open, out var check)
+            || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing).ToArray();
         await RefreshMovedCheckoutAsync(root, changes, externalFiles);
 
-        foreach (var (block, changed) in differs)
+        foreach (var (block, check) in diskChecks)
         {
-            if (!changed || !_openFiles.Values.Contains(block))
+            if (!_openFiles.Values.Contains(block))
                 continue;
-            if (!block.IsDirty)
+            if (check.State == LocalFileDiskState.Unreadable)
+            {
+                if (IsBufferShown(block))
+                    Status.Text = $"Couldn't verify {block.File!.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.";
+            }
+            else if ((check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing) && !block.IsDirty)
                 await ReloadAsync(block);
-            else if (IsBufferShown(block))
+            else if ((check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing) && IsBufferShown(block))
                 Status.Text = $"{block.File!.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.";
         }
     }
 
-    private static async Task<bool> IsUnchangedOnDiskAsync(CodeBlock block)
-    {
-        try
-        {
-            return await Task.Run(() => block.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            return false;
-        }
-    }
+    private static Task<LocalFileDiskCheck> CheckFileOnDiskAsync(CodeBlock block) =>
+        Task.Run(() => block.File!.CheckOnDiskAsync(WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
 
     /// <summary>
     /// Reloads the shown pull request when its checkout's HEAD moved, its working tree gained or lost uncommitted
@@ -138,6 +141,8 @@ public sealed partial class ReviewWindow
         }
         catch (CommandException)
         {
+            if (_shownReview == document && document.Diff == diff)
+                Status.Text = "Couldn't verify the checkout; keeping the current diff.";
             return;
         }
 

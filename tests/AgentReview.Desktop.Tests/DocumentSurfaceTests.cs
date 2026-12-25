@@ -869,6 +869,7 @@ public sealed partial class DocumentSurfaceTests
                 """),
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {head}\0\0"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(baseRevision),
             ("git", ["diff", ..]) => Task.FromResult(""),
             ("git", ["status", ..]) => Task.FromResult(""),
@@ -976,6 +977,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('2')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('2') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(args.Contains($"{Sha('1')}...{Sha('2')}")
                 ? Patch("one", "two") : Patch("zero", "two")),
@@ -1057,6 +1059,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('3')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('3') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(
                 args.Contains($"{Sha('a')}...{Sha('1')}") ? Deleted
@@ -1140,6 +1143,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('3')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('3') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(
                 args.Contains($"{Sha('a')}...{Sha('1')}") ? Deleted
@@ -1224,6 +1228,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('1')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('1') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(Patch),
             ("git", ["status", ..]) => Task.FromResult(""),
@@ -1296,6 +1301,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('2')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('2') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(Patch(args.Contains($"{Sha('1')}...{Sha('2')}") ? "one" : "zero")),
             ("git", ["status", ..]) => Task.FromResult(""),
@@ -1368,6 +1374,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('1')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('1') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(Patch),
             ("git", ["status", ..]) => Task.FromResult(""),
@@ -1440,6 +1447,7 @@ public sealed partial class DocumentSurfaceTests
             ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult($"worktree {checkout.FullName}\0HEAD {Sha('1')}\0\0"),
             ("git", ["rev-parse", "HEAD"]) => Task.FromResult(Sha('1') + "\n"),
             ("git", ["cat-file", "-e", _]) => Task.FromResult(""),
+            ("git", ["cat-file", "-t", _]) => Task.FromResult("commit\n"),
             ("git", ["merge-base", _, _]) => Task.FromResult(Sha('a')),
             ("git", ["diff", ..]) => Task.FromResult(Patch),
             ("git", ["status", ..]) => Task.FromResult(""),
@@ -1817,6 +1825,8 @@ public sealed partial class DocumentSurfaceTests
                         return Path.Combine(Worktree, ".git") + "\n";
                     case ["cat-file", "-e", _]:
                         return "";
+                    case ["cat-file", "-t", _]:
+                        return "commit\n";
                     case ["merge-base", _, _]:
                         return Sha('a');
                     case ["status", ..]:

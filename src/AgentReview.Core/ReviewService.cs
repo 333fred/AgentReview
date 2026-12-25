@@ -570,9 +570,9 @@ public sealed partial class ReviewService(RunCommand run)
                 };
             }
         }
-        catch (CommandException error)
+        catch (CommandException)
         {
-            notice = $"Using the GitHub patch because the local diff is unavailable: {error.Message}";
+            notice = "Using the GitHub patch because the local checkout could not be verified.";
         }
 
         var rows = await LoadDiffAsync(workspace, number, details, cancellationToken).ConfigureAwait(false);
@@ -582,9 +582,16 @@ public sealed partial class ReviewService(RunCommand run)
             Checkout = checkout,
         };
     }
-    internal async Task<bool> IsCheckedOutAsync(string worktree, string commit, CancellationToken token) =>
-        string.Equals((await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).TrimEnd('\r', '\n'),
-            commit, StringComparison.OrdinalIgnoreCase);
+    internal async Task<bool> IsCheckedOutAsync(string worktree, string commit, CancellationToken token)
+    {
+        if (!IsObjectId(commit))
+            throw new CommandException("The checkout comparison revision is invalid.");
+
+        var head = (await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).Trim();
+        if (!IsObjectId(head))
+            throw new CommandException("Git did not return a valid checkout revision.");
+        return string.Equals(head, commit, StringComparison.OrdinalIgnoreCase);
+    }
 
     internal Task<string> ReadCommitFileAsync(string worktree, string commit, string path, CancellationToken cancellationToken) =>
         run(worktree, "git", ["show", $"{commit}:{path}"], cancellationToken);
