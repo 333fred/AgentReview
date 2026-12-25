@@ -26,7 +26,8 @@ public sealed partial class ReviewWindow
 
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true)
+    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
+        Func<bool>? canPublishStatus = null)
     {
         if (issue.Repository is not { } repository)
             return;
@@ -35,7 +36,8 @@ public sealed partial class ReviewWindow
         var checkoutDirectory = CheckoutDirectory(issue, checkout);
         var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
         _shownIssueFailed = false;
-        SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
+        if (canPublishStatus?.Invoke() != false)
+            SetIssueStatus(WithCheckoutNotice(loading, checkout?.Notice));
         var offset = IssuePane.Offset;
         if (!refresh)
         {
@@ -175,7 +177,7 @@ public sealed partial class ReviewWindow
             {
                 _shownIssueFailed = true;
                 SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
-            });
+            }, statusAuthority: canPublishStatus is null ? null : CaptureStatus(canPublishStatus));
     }
 
     private void SetIssueStatus(string? message, bool publish = true)

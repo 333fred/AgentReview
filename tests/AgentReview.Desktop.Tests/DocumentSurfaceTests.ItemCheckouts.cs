@@ -1504,6 +1504,120 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("checkout")]
+    [DataRow("pin")]
+    public Task QueuedItemChangeReloadKeepsNewerReadOnlyStatus(string change) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        const string notice = "Review files are read-only. Press \\rt to edit them again.";
+        var root = Directory.CreateTempSubdirectory("queued-item-reload-status-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
+            LocalPath: primary) { OtherCheckouts = [shared] });
+        var item = WorkspaceItem.ForPullRequest(repository.Id, 42) with { Checkout = change == "pin" ? shared : null };
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = primary };
+        var inner = review.Service();
+        var holdReload = false;
+        var service = new ReviewService((directory, program, args, token) =>
+            Volatile.Read(ref holdReload) && program == "gh" && args is ["pr", "view", "42", .., "--json", var fields]
+                && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal)
+                ? HoldReloadAsync(directory, program, args, token)
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time)
+        {
+            Width = 1200,
+            Height = 800,
+            BeforeRepositoryIdentitySave = async () =>
+            {
+                quietWaiting.TrySetResult();
+                await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
+            },
+            BeforeItemCheckoutSave = async () =>
+            {
+                checkoutWaiting.TrySetResult();
+                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
+            },
+        };
+        window.Show();
+        try
+        {
+            await WaitForSignal(quietWaiting.Task);
+            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
+            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), request));
+            await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "3")) == true, window);
+
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 42),
+                repository.Id, "pull request #42", "Iterate");
+            Task itemChange = change == "checkout"
+                ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
+                : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
+                    cancellationToken: TestContext.CancellationToken, wait: true);
+            review.Head = '4';
+            Volatile.Write(ref holdReload, true);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual(notice, status.Text);
+
+            releaseQuiet.TrySetResult();
+            if (change == "checkout")
+            {
+                await WaitForSignal(checkoutWaiting.Task);
+                releaseCheckout.TrySetResult();
+            }
+
+            await WaitForSignal(reloadWaiting.Task);
+            Assert.AreEqual(notice, status.Text, "The queued change's blocked reload must not replace the newer notice.");
+            releaseReload.TrySetResult();
+            await WaitForSignal(itemChange);
+            await IdleAsync(window).WaitAsync(TestContext.CancellationToken);
+            Assert.AreEqual(notice, status.Text, "The completed reload must not replace the newer notice.");
+            Assert.IsTrue(App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "4")) == true,
+                "The reloaded pull request's new diff must be applied.");
+            using var saved = new WorkspaceCatalogStore(database);
+            var items = saved.Load().Workspaces.Single().Items;
+            if (change == "checkout")
+                Assert.AreEqual(shared, items.Single(entry => entry.Id == item.Id).Checkout);
+            else
+                Assert.IsFalse(items.Any(entry => entry.Id == item.Id));
+        }
+        finally
+        {
+            releaseQuiet.TrySetResult();
+            releaseCheckout.TrySetResult();
+            releaseReload.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        ReviewBrowserItem? App() => window.FindControl<ListBox>("ReviewFiles")!.Items
+            .OfType<ReviewBrowserItem>().SingleOrDefault(entry => entry.Path == "app.txt");
+
+        async Task<string> HoldReloadAsync(string directory, string program, IReadOnlyList<string> args, CancellationToken token)
+        {
+            reloadWaiting.TrySetResult();
+            await releaseReload.Task.WaitAsync(TestContext.CancellationToken);
+            return await inner.Run(directory, program, args, token);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("checkout", false)]
     [DataRow("checkout", true)]
     [DataRow("pin", false)]

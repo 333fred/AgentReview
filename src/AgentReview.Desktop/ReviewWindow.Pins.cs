@@ -464,6 +464,7 @@ public sealed partial class ReviewWindow
         var changed = false;
         string? linkWarning = null;
         LatestOnly.Stamp? status = null;
+        var reloadStatusAuthority = CaptureStatus();
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
 
@@ -477,6 +478,8 @@ public sealed partial class ReviewWindow
                 if (include == (existing is not null))
                     return;
                 status = ReserveItemChange(navigationAtStart, statusNavigation);
+                if (status is { } reservedStatus)
+                    reloadStatusAuthority.RestoreItemChange(reservedStatus);
                 if (include && existing is null)
                 {
                     (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
@@ -535,6 +538,7 @@ public sealed partial class ReviewWindow
             {
                 statusNavigation = _statusNavigation.Capture();
                 navigationAtStart = _navigation.Capture();
+                reloadStatusAuthority.RestoreNavigation(statusNavigation);
             }
 
             _itemSwitch = (workspaceId, switching);
@@ -556,7 +560,9 @@ public sealed partial class ReviewWindow
         }
 
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
-        var (reload, frontReloads) = reloadCheckouts ? ReloadChangedItemCheckouts() : (Task.CompletedTask, false);
+        var (reload, frontReloads) = reloadCheckouts
+            ? ReloadChangedItemCheckouts(() => reloadStatusAuthority.IsCurrent && navigationAtStart.IsCurrent)
+            : (Task.CompletedTask, false);
         Track(reload);
         var navigation = _navigation.Capture();
         if (reloadCheckouts)

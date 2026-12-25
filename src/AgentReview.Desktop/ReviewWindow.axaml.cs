@@ -137,7 +137,8 @@ public sealed partial class ReviewWindow : Window
         return debounce;
     }
 
-    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true)
+    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true,
+        Func<bool>? reloadStatusAuthority = null)
     {
         if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
             && shown.Repository?.Id == target.Repository?.Id
@@ -152,7 +153,7 @@ public sealed partial class ReviewWindow : Window
 
             // The workspace's other repositories may have changed.
             RefreshShownItems();
-            await ReloadChangedItemCheckoutAsync();
+            await ReloadChangedItemCheckoutAsync(reloadStatusAuthority);
             InvalidateCheckoutSearch();
             return;
         }
@@ -451,7 +452,7 @@ public sealed partial class ReviewWindow : Window
     private string? _reviewLoadStatus;
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true,
-        bool foreground = true)
+        bool foreground = true, Func<bool>? canPublishStatus = null)
     {
         if (foreground)
             ReserveNavigation();
@@ -461,7 +462,8 @@ public sealed partial class ReviewWindow : Window
         ClearPullRequest();
         var opening = _openingReview = new(request, checkout, checkoutDirectory);
         var loading = $"Loading pull request #{request.Number}...";
-        _reviewLoadStatus = WithCheckoutNotice(loading, checkout?.Notice);
+        if (canPublishStatus?.Invoke() != false)
+            _reviewLoadStatus = WithCheckoutNotice(loading, checkout?.Notice);
         UpdateHeaderControls();
         SetDocumentTitle(title);
         DiffHint.Text = "Loading pull request...";
@@ -517,7 +519,11 @@ public sealed partial class ReviewWindow : Window
                 UpdateReviewFiles();
             }
         }, checkoutNotice: checkout?.Notice,
-            showStatus: () => DocumentShown, onErrorStatus: failure => _reviewLoadStatus = failure);
+            showStatus: () => DocumentShown, onErrorStatus: failure =>
+            {
+                if (canPublishStatus?.Invoke() != false)
+                    _reviewLoadStatus = failure;
+            }, statusAuthority: canPublishStatus is null ? null : CaptureStatus(canPublishStatus));
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
