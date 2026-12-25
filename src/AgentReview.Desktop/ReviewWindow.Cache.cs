@@ -91,6 +91,7 @@ public sealed partial class ReviewWindow
     }
 
     internal Task? PrimaryListingTask { get; private set; }
+    internal Func<Task>? BeforePrimaryCacheApply { get; set; }
 
     private Task StartPrimaryAsync(WorkspaceEntry target) => PrimaryListingTask = LoadPrimaryAsync(target);
 
@@ -114,6 +115,8 @@ public sealed partial class ReviewWindow
             directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
 
         var cached = await ReadCacheAsync(directory, slug);
+        if (BeforePrimaryCacheApply is { } beforeApply)
+            await beforeApply();
         string? age = null;
         if (!load.TryApply(() =>
         {
