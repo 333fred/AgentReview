@@ -48,7 +48,7 @@ public sealed partial class ReviewWindow
             return false;
         if (found.Threads.Count == 0)
         {
-            Status.Text = "No comment at cursor.";
+            SetReviewKeyStatus("No comment at cursor.");
             return true;
         }
 
@@ -74,7 +74,7 @@ public sealed partial class ReviewWindow
         var threads = ThreadsFor(document, page);
         if (threads.Count == 0)
         {
-            Status.Text = "No comments on this file.";
+            SetReviewKeyStatus("No comments on this file.");
             return true;
         }
 
@@ -91,7 +91,7 @@ public sealed partial class ReviewWindow
             return false;
 
         if (!Diff.MoveToMark(forward))
-            Status.Text = forward ? "No more comments below." : "No more comments above.";
+            SetReviewKeyStatus(forward ? "No more comments below." : "No more comments above.");
         return true;
     }
 
@@ -104,12 +104,12 @@ public sealed partial class ReviewWindow
             && (resolved ? thread.ViewerCanResolve : thread.ViewerCanUnresolve));
         if (thread is null)
         {
-            Status.Text = found.Threads.Count == 0 ? "No comment at cursor."
-                : resolved ? "No thread here that you can resolve." : "No thread here that you can reopen.";
+            SetReviewKeyStatus(found.Threads.Count == 0 ? "No comment at cursor."
+                : resolved ? "No thread here that you can resolve." : "No thread here that you can reopen.");
             return true;
         }
 
-        Track(WriteReviewFromKeyAsync(found.Document, () => SetThreadResolvedAsync(found.Document, thread, resolved)));
+        Track(WriteReviewFromKeyAsync(found.Document, _ => SetThreadResolvedAsync(found.Document, thread, resolved)));
         return true;
     }
 }

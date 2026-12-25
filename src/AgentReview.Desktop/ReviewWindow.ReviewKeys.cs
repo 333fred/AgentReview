@@ -38,7 +38,7 @@ public sealed partial class ReviewWindow
     {
         if (!IterationBar.IsVisible || !IterationBar.IsEnabled)
         {
-            Status.Text = "The pull request's iterations are still loading.";
+            SetReviewKeyStatus("The pull request's iterations are still loading.");
             return true;
         }
 
@@ -50,7 +50,7 @@ public sealed partial class ReviewWindow
     {
         if (document.ReviewIterations.Count == 0)
         {
-            Status.Text = document.ReviewIterationHint ?? "There are no iterations since your last review.";
+            SetReviewKeyStatus(document.ReviewIterationHint ?? "There are no iterations since your last review.");
             return true;
         }
 
@@ -61,8 +61,7 @@ public sealed partial class ReviewWindow
     {
         if (document.RangeIterations.FirstOrDefault(iteration => iteration.Commit == PullRequestIterations.WorkingTree) is not { } local)
         {
-            InvalidateStatusAuthority();
-            Status.Text = "This pull request's checkout has no uncommitted changes.";
+            SetReviewKeyStatus("This pull request's checkout has no uncommitted changes.");
             return true;
         }
 
@@ -83,27 +82,27 @@ public sealed partial class ReviewWindow
     {
         if (document.Conversation is not { } conversation)
         {
-            Status.Text = "Your review status is still loading.";
+            SetReviewKeyStatus("Your review status is still loading.");
             return true;
         }
 
         if (conversation.Pending is not null)
         {
-            Status.Text = "Review already started.";
+            SetReviewKeyStatus("Review already started.");
             return true;
         }
 
         if (document.Diff?.Head is not { } head || !string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
         {
-            Status.Text = "The pull request has new commits. Reopen it to review the latest code.";
+            SetReviewKeyStatus("The pull request has new commits. Reopen it to review the latest code.");
             return true;
         }
 
-        Track(WriteReviewFromKeyAsync(document, async () =>
+        Track(WriteReviewFromKeyAsync(document, async status =>
         {
             await WriteAsync(document, (directory, repository, token) =>
                 _reviews.StartReviewAsync(directory, repository, document.Details.Id!, head, token));
-            Status.Text = "Review started. Comments are held until you submit it with \\ru.";
+            PublishReviewKeyStatus(status, "Review started. Comments are held until you submit it with \\ru.");
         }));
         return true;
     }
@@ -113,13 +112,13 @@ public sealed partial class ReviewWindow
     {
         if (document.Conversation is not { } conversation)
         {
-            Status.Text = "Your review status is still loading.";
+            SetReviewKeyStatus("Your review status is still loading.");
             return true;
         }
 
         if (conversation.Pending is not { } pending)
         {
-            Status.Text = "No review started. Use \\rs to start one.";
+            SetReviewKeyStatus("No review started. Use \\rs to start one.");
             return true;
         }
 
@@ -129,6 +128,7 @@ public sealed partial class ReviewWindow
 
     private async Task SubmitReviewFromKeyAsync(ReviewDocument document, PendingReview pending)
     {
+        InvalidateStatusAuthority();
         var restore = FocusRestorer();
         var choice = await Prompt.SelectAsync("Submit review as:", ["Comment", "Approve", "Request changes"], restore);
         if (choice is null || !SameReview(document, pending))
@@ -137,11 +137,13 @@ public sealed partial class ReviewWindow
         var kind = choice switch { 1 => ReviewEvent.Approve, 2 => ReviewEvent.RequestChanges, _ => ReviewEvent.Comment };
         if (kind == ReviewEvent.Approve)
         {
-            Track(WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, "")));
+            Track(WriteReviewFromKeyAsync(document, status =>
+                SubmitReviewAsync(document, ReviewEvent.Approve, "", status)));
             return;
         }
 
-        var surface = new Editor.CommentSurface(message => Status.Text = message, _drafts, _work)
+        var statusAuthority = BeginReviewKeyStatus();
+        var surface = new Editor.CommentSurface(message => PublishReviewKeyStatus(statusAuthority, message), _drafts, _work)
         {
             Refresh = () => _shownReview == document ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
         };
@@ -149,7 +151,7 @@ public sealed partial class ReviewWindow
         var composer = surface.Composer(ReviewSummaryKey(document), "Review summary (Markdown)",
             [new(label, async text =>
             {
-                await SubmitReviewAsync(document, kind, text);
+                await SubmitReviewAsync(document, kind, text, statusAuthority);
                 Prompt.Close();
             }, Accent: true, AllowEmpty: kind == ReviewEvent.Comment && pending.CommentCount > 0)]);
         // Esc leaves the summary as a draft, which the overview's review card shares.
@@ -163,18 +165,18 @@ public sealed partial class ReviewWindow
     {
         if (document.Conversation is not { } conversation)
         {
-            Status.Text = "Your review status is still loading.";
+            SetReviewKeyStatus("Your review status is still loading.");
             return true;
         }
 
         if (string.Equals(conversation.Viewer, document.Request.Author, StringComparison.OrdinalIgnoreCase))
         {
-            Status.Text = "You can't approve your own pull request.";
+            SetReviewKeyStatus("You can't approve your own pull request.");
             return true;
         }
 
-        Status.Text = $"Approving #{document.Request.Number}...";
-        Track(WriteReviewFromKeyAsync(document, () => SubmitReviewAsync(document, ReviewEvent.Approve, "")));
+        Track(WriteReviewFromKeyAsync(document, status => SubmitReviewAsync(document, ReviewEvent.Approve, "", status),
+            $"Approving #{document.Request.Number}..."));
         return true;
     }
 
@@ -182,13 +184,13 @@ public sealed partial class ReviewWindow
     {
         if (document.Conversation is not { } conversation)
         {
-            Status.Text = "Your review status is still loading.";
+            SetReviewKeyStatus("Your review status is still loading.");
             return true;
         }
 
         if (conversation.Pending is not { } pending)
         {
-            Status.Text = "No review started.";
+            SetReviewKeyStatus("No review started.");
             return true;
         }
 
@@ -198,6 +200,7 @@ public sealed partial class ReviewWindow
 
     private async Task DiscardReviewFromKeyAsync(ReviewDocument document, PendingReview pending)
     {
+        var statusAuthority = BeginReviewKeyStatus();
         var comments = pending.CommentCount switch
         {
             0 => "",
@@ -210,14 +213,14 @@ public sealed partial class ReviewWindow
             return;
         if (!SameReview(document, pending))
         {
-            Status.Text = "The review changed; retry the action.";
+            PublishReviewKeyStatus(statusAuthority, "The review changed; retry the action.");
             return;
         }
 
-        Track(WriteReviewFromKeyAsync(document, async () =>
+        Track(WriteReviewFromKeyAsync(document, async status =>
         {
             await WriteAsync(document, (directory, repository, token) => _reviews.DiscardReviewAsync(directory, repository, pending.Id, token));
-            Status.Text = "Review discarded.";
+            PublishReviewKeyStatus(status, "Review discarded.");
         }));
     }
 
@@ -235,28 +238,33 @@ public sealed partial class ReviewWindow
         };
     }
 
-    private async Task WriteReviewFromKeyAsync(ReviewDocument document, Func<Task> write)
+    private async Task WriteReviewFromKeyAsync(ReviewDocument document, Func<StatusAuthority, Task> write,
+        string? startingStatus = null)
     {
         if (_reviewKeyWriting)
         {
-            Status.Text = "Your previous review update is still being sent.";
+            SetReviewKeyStatus("Your previous review update is still being sent.");
             return;
         }
 
+        var status = BeginReviewKeyStatus(startingStatus);
         _reviewKeyWriting = true;
         try
         {
-            await write();
-            if (_shownReview == document)
+            await write(status);
+            if (status.IsCurrent && _shownReview == document)
                 await LoadConversationAsync(document, reloadDetails: true);
         }
         catch (Exception error) when (Editor.CommentSurface.IsExpected(error))
         {
-            if (error is GitHubAuthException auth)
-                ShowAuthExpired(auth.Host);
-            Status.Text = error is System.Text.Json.JsonException
-                ? "GitHub's response couldn't be read, so the update may have been applied. Refresh to check."
-                : OneLine(error.Message);
+            if (status.IsCurrent)
+            {
+                if (error is GitHubAuthException auth)
+                    ShowAuthExpired(auth.Host);
+                PublishReviewKeyStatus(status, error is System.Text.Json.JsonException
+                    ? "GitHub's response couldn't be read, so the update may have been applied. Refresh to check."
+                    : OneLine(error.Message));
+            }
         }
         finally
         {
@@ -269,9 +277,26 @@ public sealed partial class ReviewWindow
     private bool ToggleReviewReadOnly(ReviewDocument document)
     {
         document.IsReadOnly = Diff.IsReadOnly = !document.IsReadOnly;
-        InvalidateStatusAuthority();
-        Status.Text = document.IsReadOnly ? "Review files are read-only. Press \\rt to edit them again."
-            : "Review files are editable where they match the checkout.";
+        SetReviewKeyStatus(document.IsReadOnly ? "Review files are read-only. Press \\rt to edit them again."
+            : "Review files are editable where they match the checkout.");
         return true;
+    }
+
+    private void SetReviewKeyStatus(string message) =>
+        PublishReviewKeyStatus(BeginReviewKeyStatus(), message);
+
+    private StatusAuthority BeginReviewKeyStatus(string? message = null)
+    {
+        InvalidateStatusAuthority();
+        var authority = CaptureStatus();
+        if (message is not null)
+            PublishReviewKeyStatus(authority, message);
+        return authority;
+    }
+
+    private void PublishReviewKeyStatus(StatusAuthority authority, string message)
+    {
+        if (authority.IsCurrent)
+            Status.Text = message;
     }
 }

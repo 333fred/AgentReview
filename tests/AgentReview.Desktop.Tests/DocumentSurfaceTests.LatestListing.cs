@@ -2334,8 +2334,8 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             var opening = window.OpenCheckoutFileAsync(checkout, "target.txt");
             await WaitForSignal(waiting.Task);
-            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
-            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rd");
+            const string notice = "No review started.";
             Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
 
             if (fail)

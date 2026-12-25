@@ -99,7 +99,8 @@ public sealed partial class ReviewWindow
             links, null);
     }
 
-    private async Task SubmitReviewAsync(ReviewDocument document, ReviewEvent kind, string text)
+    private async Task SubmitReviewAsync(ReviewDocument document, ReviewEvent kind, string text,
+        StatusAuthority? statusAuthority = null)
     {
         var conversation = document.Conversation;
         var pending = conversation?.Pending;
@@ -114,12 +115,15 @@ public sealed partial class ReviewWindow
         await WriteAsync(document, (directory, repository, token) => pending is not null
             ? _reviews.SubmitReviewAsync(directory, repository, pending.Id, kind, text, token)
             : _reviews.SubmitNewReviewAsync(directory, repository, document.Details.Id!, head, kind, text, token));
-        Status.Text = kind switch
+        if (statusAuthority?.IsCurrent != false)
         {
-            ReviewEvent.Approve => "Approved the pull request.",
-            ReviewEvent.RequestChanges => "Requested changes.",
-            _ => "Submitted your review.",
-        };
+            Status.Text = kind switch
+            {
+                ReviewEvent.Approve => "Approved the pull request.",
+                ReviewEvent.RequestChanges => "Requested changes.",
+                _ => "Submitted your review.",
+            };
+        }
     }
 
     /// <summary>Runs a write for the pull request. The comment surface refreshes afterward; failures reach the caller.</summary>
