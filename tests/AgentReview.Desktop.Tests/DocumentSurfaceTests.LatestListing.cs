@@ -1376,6 +1376,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("hidden", true)]
     [DataRow("settled-away", false)]
     [DataRow("settled-away-pin", false)]
+    [DataRow("settled-away-other-pin", false)]
     public Task CachedReviewRestoresPendingStateReadStatus(string scenario, bool openOtherReview) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
@@ -1384,11 +1385,11 @@ public sealed partial class DocumentSurfaceTests
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
-            store.Save(catalog.AddWorkspace(first).AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins",
-                [WorkspaceItem.ForPullRequest(main.Id, 42)])));
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(pins));
         }
         using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
             state.SetSeenHead(repository, 42, new string('2', 40));
@@ -1434,8 +1435,8 @@ public sealed partial class DocumentSurfaceTests
                 release.SetResult();
                 await IdleAsync(window);
                 Assert.AreEqual(previousStatus, status.Text);
-                if (scenario == "settled-away-pin")
-                    heldNotice = await window.SetWorkspaceItemAsync(first.Id,
+                if (scenario is "settled-away-pin" or "settled-away-other-pin")
+                    heldNotice = await window.SetWorkspaceItemAsync(scenario == "settled-away-pin" ? first.Id : pins.Id,
                         window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
             }
             if (scenario != "hidden")
@@ -1464,7 +1465,7 @@ public sealed partial class DocumentSurfaceTests
                 previous = status.Text;
             release.TrySetResult();
             await IdleAsync(window);
-            if (scenario is "failure" or "failure-pane" or "settled-away")
+            if (scenario is "failure" or "failure-pane" or "settled-away" or "settled-away-other-pin")
                 StringAssert.Contains(status.Text, "Couldn't read review state: Cached read failed");
             else if (scenario == "success")
                 StringAssert.Contains(status.Text, "1 new iteration since your last visit");
@@ -1476,6 +1477,55 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             release.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task CachedListingKeepsOnlyTargetWorkspaceNotice(bool noticeForTarget) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-listing-notice-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(pins));
+        }
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins", window);
+            await IdleAsync(window);
+            var notice = await window.SetWorkspaceItemAsync(noticeForTarget ? first.Id : pins.Id,
+                window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            Assert.AreEqual(notice, status.Text);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main", window);
+            await IdleAsync(window);
+            if (noticeForTarget)
+                Assert.AreEqual(notice, status.Text);
+            else
+                StringAssert.Contains(status.Text, "open pull requests");
+        }
+        finally
+        {
             await IdleAsync(window);
             await CloseAsync(window);
             Directory.Delete(checkout, recursive: true);

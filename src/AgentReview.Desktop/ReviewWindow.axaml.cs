@@ -228,7 +228,8 @@ public sealed partial class ReviewWindow : Window
         Track(LoadSessionsAsync(SessionRoots()));
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
-            var preserveNotice = _itemChangeStatusText is not null && _itemChangeStatusText == Status.Text;
+            var preserveNotice = _itemChangeStatusWorkspace == target.Id
+                && _itemChangeStatusText is not null && _itemChangeStatusText == Status.Text;
             DisplayReview(cached.Workspace, !preserveNotice);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
