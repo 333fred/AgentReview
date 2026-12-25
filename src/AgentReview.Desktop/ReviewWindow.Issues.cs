@@ -31,7 +31,6 @@ public sealed partial class ReviewWindow
         if (issue.Repository is not { } repository)
             return;
 
-        var status = _itemChangeStatus.Capture();
         var checkout = ResolveItemCheckout(issue);
         var checkoutDirectory = CheckoutDirectory(issue, checkout);
         var loading = refresh ? "Refreshing issue..." : $"Loading issue #{issue.Number}...";
@@ -60,6 +59,7 @@ public sealed partial class ReviewWindow
             InvalidateCheckoutSearch();
         }
 
+        var status = CaptureStatus();
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
             : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();

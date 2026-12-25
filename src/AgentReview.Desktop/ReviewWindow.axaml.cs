@@ -469,7 +469,7 @@ public sealed partial class ReviewWindow : Window
             });
             if (applied && authority.IsCurrent)
                 await Task.WhenAll(LoadReviewFilesAsync(document.Workspace!, request.Number, document, load.Token, authority),
-                    LoadViewerReviewAsync(document.Workspace!, document, load.Token, authority));
+                    LoadViewerReviewAsync(document.Workspace!, document));
         }, onFailure: () =>
         {
             if (_shownReview is null)
@@ -1047,7 +1047,7 @@ public sealed partial class ReviewWindow : Window
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
         var authority = slot.Capture();
-        var status = _itemChangeStatus.Capture();
+        var status = CaptureStatus();
         if (!issueSlot)
             _reviewStatusAuthority = status;
         if (status.IsCurrent && showStatus?.Invoke() != false)
@@ -1096,7 +1096,14 @@ public sealed partial class ReviewWindow : Window
     }
 
     private readonly LatestOnly _navigation = new();
-    private LatestOnly.Stamp _reviewStatusAuthority;
+    private StatusAuthority _reviewStatusAuthority;
+
+    private readonly record struct StatusAuthority(LatestOnly.Stamp Navigation, LatestOnly.Stamp ItemChange)
+    {
+        public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent;
+    }
+
+    private StatusAuthority CaptureStatus() => new(_navigation.Capture(), _itemChangeStatus.Capture());
 
     private LatestOnly.Stamp ReserveNavigation()
     {

@@ -1,4 +1,5 @@
 using AgentReview.Core;
+using AgentReview.Desktop.Editor;
 using AgentReview.Desktop.Palette;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -582,9 +583,179 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PendingGoToCannotReplaceNewerPinStatus(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"goto-pin-{Guid.NewGuid():N}")).FullName;
+        var file = Path.Combine(checkout, "target.txt");
+        File.WriteAllText(file, "target");
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, new MovingPullRequest { Checkout = checkout }.Service(),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeGoToRead = async () =>
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenCheckoutFileAsync(checkout, "target.txt");
+            await WaitForSignal(waiting.Task);
+            var pin = await window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            StringAssert.StartsWith(pin, "Pinned");
+            if (fail)
+                File.Delete(file);
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(pin, window.FindControl<TextBlock>("Status")!.Text);
+            if (!fail)
+                Assert.IsTrue(window.FindControl<DocumentSurface>("Diff")!.Blocks.OfType<CodeBlock>().Any());
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task IterationSelectionKeepsPendingViewerReviewLookup() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"review-lookup-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+        var review = new MovingPullRequest { Checkout = checkout, Reviewed = '2' };
+        var inner = review.Service();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["api", "--hostname", _, "user", "--jq", ".login"]
+                ? Lookup() : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            await WaitFor(() => MovingPullRequest.IterationButtons(window).Length == 3
+                && window.FindControl<Border>("IterationBar")!.IsEnabled, window);
+            var selection = MovingPullRequest.IterationButtons(window)[0];
+            selection.IsChecked = true;
+            selection.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => MovingPullRequest.Files(window).Contains("a1.txt"), window);
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Button>("SinceReviewButton")!.IsEnabled);
+            Assert.IsTrue(MovingPullRequest.Checked(window)[0]);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> Lookup()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            return "viewer\n";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task FailedGoToStatusSurvivesOlderReviewLoad(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"goto-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["pr", "view", "42", ..] ? Details(directory, program, args, token)
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            var error = status.Text;
+            StringAssert.Contains(error, "Couldn't open missing.txt");
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(error, status.Text);
+            if (!fail)
+                Assert.IsTrue(MovingPullRequest.Files(window).Contains("app.txt"));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> Details(string directory, string program, IReadOnlyList<string> args, CancellationToken token)
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Review unavailable");
+            return await inner.Run(directory, program, args, token);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]
+    [DataRow("goto-visit")]
+    [DataRow("goto-failure")]
     public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
@@ -609,7 +780,7 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
-            if (scenario != "visit")
+            if (scenario is "failure-active" or "failure-issue" or "goto-failure")
                 throw new IOException("State read failed");
         };
         window.Show();
@@ -620,18 +791,22 @@ public sealed partial class DocumentSurfaceTests
                 new PullRequest(42, "Review", "dev", false) { Repository = repository });
             await WaitForSignal(waiting.Task);
             await WaitForSignal(opening);
-            if (scenario != "failure-active")
+            if (scenario is "visit" or "failure-issue")
                 await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            if (scenario.StartsWith("goto-", StringComparison.Ordinal))
+                await window.OpenCheckoutFileAsync(checkout, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
             var previous = status.Text;
             release.SetResult();
             await IdleAsync(window);
-            if (scenario == "visit")
+            if (scenario is "visit" or "goto-visit")
             {
                 using var state = new ReviewStateStore(statePath);
                 Assert.AreEqual(new string('3', 40), state.Load(repository, 42).SeenHead);
                 Assert.IsFalse(window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>()
                     .Single(item => item.Number == 42).HasNewPushes);
+                if (scenario == "goto-visit")
+                    Assert.AreEqual(previous, status.Text);
             }
             else if (scenario == "failure-active")
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");

@@ -153,17 +153,16 @@ public partial class ReviewWindow
         return SelectIterationsAsync(document);
     }
 
-    private async Task LoadViewerReviewAsync(ReviewWorkspace workspace, ReviewDocument document,
-        CancellationToken lifetime, LatestOnly.Stamp authority)
+    private async Task LoadViewerReviewAsync(ReviewWorkspace workspace, ReviewDocument document)
     {
-        using var load = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        using var load = new CancellationTokenSource();
         _viewerReviewLoad = load;
         var token = load.Token;
         try
         {
             var review = await Task.Run(() => _reviews.FindViewerReviewAsync(workspace, document.Details, token), token);
             token.ThrowIfCancellationRequested();
-            if (!authority.IsCurrent || _shownReview != document)
+            if (_shownReview != document)
                 return;
             if (review is null)
                 document.ReviewIterationHint = "You haven't submitted a review for this pull request.";
@@ -178,7 +177,7 @@ public partial class ReviewWindow
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            if (authority.IsCurrent && _shownReview == document)
+            if (!token.IsCancellationRequested && _shownReview == document)
                 document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
         }
         finally
@@ -187,7 +186,7 @@ public partial class ReviewWindow
                 _viewerReviewLoad = null;
         }
 
-        if (!token.IsCancellationRequested && authority.IsCurrent && _shownReview == document)
+        if (!token.IsCancellationRequested && _shownReview == document)
             UpdateIterationBar();
     }
 

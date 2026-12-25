@@ -156,7 +156,7 @@ public sealed partial class ReviewWindow
     internal Func<Task>? BeforeReviewStateRead { get; set; }
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
-    private async Task LoadReviewStateAsync(ReviewDocument document, LatestOnly.Stamp status)
+    private async Task LoadReviewStateAsync(ReviewDocument document, StatusAuthority status)
     {
         if (document.StateRead != ReviewStateRead.NotStarted || StateKey(document) is not { } key)
         {

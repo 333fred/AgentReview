@@ -585,6 +585,7 @@ public sealed partial class ReviewWindow
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
         var navigation = ReserveNavigation();
+        var status = _itemChangeStatus.Capture();
         if (file.Root is null)
         {
             OpenReviewFile(file, line);
@@ -614,7 +615,8 @@ public sealed partial class ReviewWindow
         {
             if (navigation.IsCurrent)
             {
-                Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
+                if (status.IsCurrent)
+                    Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
             }
 
@@ -640,9 +642,10 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
-            ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
-            : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
+        if (status.IsCurrent)
+            Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
+                ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
+                : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
         FocusPane(Panes.Document);
