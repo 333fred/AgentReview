@@ -1753,6 +1753,119 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("checkout", false)]
+    [DataRow("checkout", true)]
+    [DataRow("pin", false)]
+    [DataRow("pin", true)]
+    public Task StaleIssueCheckoutReloadDoesNotRegainAuthorityOnPaneReturn(string change, bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("stale-issue-reload-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
+            LocalPath: primary) { OtherCheckouts = [shared] });
+        var item = WorkspaceItem.ForIssue(repository.Id, 7) with { Checkout = change == "pin" ? shared : null };
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
+        var inner = review.Service();
+        var holdReload = false;
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["issue", "view", "7", ..]
+                ? Volatile.Read(ref holdReload) ? LoadIssue() : Task.FromResult(IssueJson("Original"))
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time)
+        {
+            Width = 1200,
+            Height = 800,
+            BeforeRepositoryIdentitySave = async () =>
+            {
+                quietWaiting.TrySetResult();
+                await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
+            },
+            BeforeItemCheckoutSave = async () =>
+            {
+                checkoutWaiting.TrySetResult();
+                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
+            },
+        };
+        window.Show();
+        try
+        {
+            await WaitForSignal(quietWaiting.Task);
+            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug }));
+            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = slug }));
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7),
+                repository.Id, "issue #7", "Issue");
+            Task itemChange = change == "checkout"
+                ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
+                : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
+                    cancellationToken: TestContext.CancellationToken, wait: true);
+            Volatile.Write(ref holdReload, true);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text);
+            releaseQuiet.TrySetResult();
+            if (change == "checkout")
+            {
+                await WaitForSignal(checkoutWaiting.Task);
+                releaseCheckout.TrySetResult();
+            }
+            await WaitForSignal(reloadWaiting.Task);
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            var paneStatus = status.Text;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.AreEqual(paneStatus, status.Text);
+            releaseReload.TrySetResult();
+            await WaitForSignal(itemChange);
+            await IdleAsync(window);
+            Assert.AreEqual(paneStatus, status.Text, "A stale background reload must not regain status authority.");
+            if (!fail)
+                Assert.AreEqual("#7 Reloaded", window.FindControl<TextBlock>("IssueTitle")!.Text);
+        }
+        finally
+        {
+            releaseQuiet.TrySetResult();
+            releaseCheckout.TrySetResult();
+            releaseReload.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadIssue()
+        {
+            reloadWaiting.TrySetResult();
+            await releaseReload.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Issue reload unavailable");
+            return IssueJson("Reloaded");
+        }
+
+        static string IssueJson(string title) =>
+            $$$"""{"number":7,"title":"{{{title}}}","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task HeldPullRequestReloadDoesNotOverwriteForegroundIssueStatus() => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";

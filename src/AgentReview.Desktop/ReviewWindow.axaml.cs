@@ -1097,7 +1097,10 @@ public sealed partial class ReviewWindow : Window
         if (!issueSlot)
             _reviewStatusAuthority = status;
         else
+        {
             _issueStatusAuthority = status;
+            _issueStatusRestorable = status.IsCurrent;
+        }
         if (status.IsCurrent && showStatus?.Invoke() != false)
             Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
@@ -1148,6 +1151,7 @@ public sealed partial class ReviewWindow : Window
     private readonly LatestOnly _statusVersion = new();
     private StatusAuthority _reviewStatusAuthority = new(default, default, default);
     private StatusAuthority? _issueStatusAuthority;
+    private bool _issueStatusRestorable;
 
     internal sealed class StatusAuthority(
         LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange, LatestOnly.Stamp statusVersion, Func<bool>? canPublish = null)
@@ -1169,7 +1173,7 @@ public sealed partial class ReviewWindow : Window
         new(_statusNavigation.Capture(), _itemChangeStatus.Capture(), _statusVersion.Capture(), canPublish);
 
     private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null,
-        bool preserveItemChangeNotice = true)
+        bool preserveItemChangeNotice = true, bool restoreStatusVersion = false)
     {
         if (authority is null && other is null || preserveItemChangeNotice && _itemChangeStatusText == Status.Text)
             return;
@@ -1178,6 +1182,8 @@ public sealed partial class ReviewWindow : Window
         var itemChange = _itemChangeStatus.Capture();
         authority?.RestoreNavigation(navigation);
         authority?.RestoreItemChange(itemChange);
+        if (restoreStatusVersion)
+            authority?.RestoreStatusVersion(_statusVersion.Capture());
         other?.RestoreNavigation(navigation);
         other?.RestoreItemChange(itemChange);
     }

@@ -202,7 +202,7 @@ public sealed partial class ReviewWindow
             SelectItemTab(item);
         if (issue && _shownIssueStatus is { } status)
         {
-            RestoreStatusAuthority(_issueStatusAuthority);
+            RestoreStatusAuthority(_issueStatusRestorable ? _issueStatusAuthority : null, restoreStatusVersion: true);
             if (_itemChangeStatusText != Status.Text)
                 Status.Text = status;
         }

@@ -1005,6 +1005,95 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false, false, false)]
+    [DataRow(false, true, false)]
+    [DataRow(true, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(false, false, true)]
+    [DataRow(true, false, true)]
+    public Task PendingIssueRestoresStatusAfterReviewNoticeAndPaneReturn(bool fail, bool settleWhileAway, bool pinAfterReturn) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-return-notice-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["issue", "view", "7", ..] ? LoadIssue()
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            var opening = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text);
+            if (settleWhileAway)
+            {
+                release.SetResult();
+                await WaitForSignal(opening);
+                Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text);
+            }
+
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            string? pin = null;
+            if (pinAfterReturn)
+            {
+                pin = await window.SetWorkspaceItemAsync(workspace.Id,
+                    window.DescribeItem(new Issue(8, "Pinned", "dev", []) { Repository = repository })!, include: true, pin: true);
+                StringAssert.StartsWith(pin, "Pinned");
+                Assert.AreEqual(pin, status.Text);
+            }
+            if (!settleWhileAway)
+            {
+                release.SetResult();
+                await WaitForSignal(opening);
+            }
+            await IdleAsync(window);
+            if (pinAfterReturn)
+                Assert.AreEqual(pin, status.Text);
+            else
+                StringAssert.Contains(status.Text, fail ? "Issue unavailable" : $"Issue #7 · {repository}");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadIssue()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Issue unavailable");
+            return """{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task ReturningToStaleItemPanesDoesNotReplacePinStatus() => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
