@@ -203,6 +203,78 @@ public sealed partial class DocumentSurfaceTests
             }
         }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task FailedAttachmentKeepsNewerReviewStatusButDetachesBuffer() =>
+        s_session.Dispatch(async Task<bool> () =>
+        {
+            var temporary = Directory.CreateTempSubdirectory("attachment-status-authority-");
+            var root = temporary.FullName;
+            File.WriteAllText(Path.Combine(root, "local.txt"), "two\n");
+            var pullRequest = new MovingPullRequest
+            {
+                History = "1", Checkout = root, Worktree = root, Dirty = true,
+                TrackedFiles = "local.txt\0", StatusPath = "local.txt",
+            };
+            var inner = pullRequest.Service();
+            var hold = false;
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            async Task<string> FailAsync()
+            {
+                waiting.TrySetResult();
+                await release.Task;
+                throw new CommandException("checkout check failed");
+            }
+            var service = new ReviewService((directory, program, args, token) =>
+                Volatile.Read(ref hold) && program == "git" && args is ["rev-parse", "HEAD"]
+                    ? FailAsync() : inner.Run(directory, program, args, token));
+            var database = Path.Combine(root, "catalog.db");
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                store.Load();
+                store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(repository.Id)])));
+            }
+            var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+                sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            window.Show();
+            try
+            {
+                await IdleAsync(window);
+                await window.OpenCheckoutFileAsync(root, "local.txt");
+                var buffer = (CodeBlock)window.FindControl<DocumentSurface>("Diff")!.Blocks.Single();
+                await IdleAsync(window);
+                await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+                    new(42, "Iterate", "author", false));
+                await IdleAsync(window);
+                await Click(MovingPullRequest.IterationButtons(window).Last(),
+                    () => MovingPullRequest.Files(window).Contains("local.txt"));
+                var files = window.FindControl<ListBox>("ReviewFiles")!;
+                files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "local.txt");
+                files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+                await IdleAsync(window);
+                var block = FocusSingleEditableDiffBlock(window, "local.txt", buffer);
+                Volatile.Write(ref hold, true);
+                var attachment = StartCurrentEditableAttachment(window);
+                await WaitForSignal(waiting.Task);
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+                const string notice = "Review files are read-only. Press \\rt to edit them again.";
+                Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+                release.SetResult();
+                await WaitForSignal(attachment);
+                Assert.IsNull(block.File);
+                Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+                return true;
+            }
+            finally
+            {
+                release.TrySetResult();
+                await CloseAsync(window);
+                temporary.Delete(recursive: true);
+            }
+        }, TestContext.CancellationToken);
+
     private static Task StartCurrentEditableAttachment(ReviewWindow window)
     {
         var document = CurrentReviewDocument(window);

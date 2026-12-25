@@ -132,8 +132,14 @@ public sealed partial class ReviewWindow
         using var attachment = _editableFileAttachment.Begin();
         if (_closed)
             return;
+        var status = CaptureStatus();
         bool Shown() => !_closed && _shownReview == document && document.ActivePage == page;
         bool IsCurrent() => attachment.TryApply(() => { }) && Shown();
+        void PublishStatus(string message)
+        {
+            if (status.IsCurrent)
+                Status.Text = message;
+        }
         bool TryApply(Action action) => attachment.TryApply(() =>
         {
             if (Shown())
@@ -176,7 +182,7 @@ public sealed partial class ReviewWindow
                 {
                     if (block.File is not null)
                         Detach();
-                    Status.Text = "Couldn't verify the checkout; the diff is read-only until it can be reloaded.";
+                    PublishStatus("Couldn't verify the checkout; the diff is read-only until it can be reloaded.");
                 });
                 return;
             }
@@ -189,7 +195,7 @@ public sealed partial class ReviewWindow
                 {
                     if (block.File is not null)
                         Detach();
-                    Status.Text = "The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.";
+                    PublishStatus("The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.");
                 });
                 return;
             }
@@ -201,12 +207,12 @@ public sealed partial class ReviewWindow
                 {
                     if (block.File is not null)
                         Detach();
-                    Status.Text = $"{loaded.Notice} The diff is read-only.";
+                    PublishStatus($"{loaded.Notice} The diff is read-only.");
                     return;
                 }
 
                 if (loaded.Notice is not null)
-                    Status.Text = loaded.Notice;
+                    PublishStatus(loaded.Notice);
                 if (ReferenceEquals(block.File, loaded.Block))
                     return;
                 block.AttachFile(loaded.Block);
@@ -225,7 +231,7 @@ public sealed partial class ReviewWindow
             {
                 if (block.File is not null)
                     Detach();
-                Status.Text = $"Couldn't verify or open {path}; the diff is read-only.";
+                PublishStatus($"Couldn't verify or open {path}; the diff is read-only.");
             });
         }
     }

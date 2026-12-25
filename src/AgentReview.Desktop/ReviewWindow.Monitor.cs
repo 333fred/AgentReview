@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<string, CheckoutMonitor> _monitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _startingMonitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _gitDirectoryUnavailable = new(WorkspaceStore.PathComparer);
+    private readonly HashSet<string> _pendingMonitorRescans = new(WorkspaceStore.PathComparer);
 
     private void InitializeMonitoring()
     {
@@ -23,7 +24,7 @@ public sealed partial class ReviewWindow
             foreach (var root in _monitors.Keys.ToArray())
             {
                 if (!_gitDirectoryUnavailable.Contains(root))
-                    Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false)));
+                    Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: _pendingMonitorRescans.Contains(root))));
             }
             ReconcileMonitors();
         };
@@ -33,6 +34,7 @@ public sealed partial class ReviewWindow
                 monitor.Dispose();
             _monitors.Clear();
             _gitDirectoryUnavailable.Clear();
+            _pendingMonitorRescans.Clear();
         };
     }
 
@@ -47,6 +49,7 @@ public sealed partial class ReviewWindow
         {
             _monitors.Remove(root, out var monitor);
             _gitDirectoryUnavailable.Remove(root);
+            _pendingMonitorRescans.Remove(root);
             monitor!.Dispose();
         }
 
@@ -110,7 +113,10 @@ public sealed partial class ReviewWindow
                 _gitDirectoryUnavailable.Add(root);
 
             if (recoveredGitDirectory)
+            {
+                _pendingMonitorRescans.Add(root);
                 Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: true), publishGitFailureStatus: false));
+            }
             else
                 Track(CatchUpOpenBuffersAsync(root));
             // Buffers may have changed while Git-directory checks were failing.
@@ -133,7 +139,7 @@ public sealed partial class ReviewWindow
 
     private async Task CheckoutChangedAsync(string root, CheckoutChanges changes, bool publishGitFailureStatus = true)
     {
-        if (_closed || !_monitors.ContainsKey(root))
+        if (_closed || !_monitors.TryGetValue(root, out var monitor))
             return;
 
         // Decided before buffers reload: a file that matches its buffer was saved from here, and reloading would make
@@ -146,7 +152,10 @@ public sealed partial class ReviewWindow
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
             || !diskChecks.TryGetValue(open, out var check)
             || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
-        await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
+        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
+        if (checkoutChecked && changes.Overflowed && _monitors.TryGetValue(root, out var currentMonitor)
+            && ReferenceEquals(monitor, currentMonitor))
+            _pendingMonitorRescans.Remove(root);
 
         await ApplyOpenBufferChecksAsync(diskChecks);
     }
@@ -194,14 +203,15 @@ public sealed partial class ReviewWindow
     /// Reloads the shown pull request when its checkout's HEAD moved, its working tree gained or lost uncommitted
     /// changes, or a file the diff shows changed outside the app.
     /// </summary>
-    private async Task RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
+    private async Task<bool> RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
         bool publishGitFailureStatus)
     {
         if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
             || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
             || (!diff.IsWorkingTree && !changes.GitState && !changes.Overflowed))
-            return;
+            return false;
 
+        var status = CaptureStatus();
         (string Head, IReadOnlySet<string> Changed) probe;
         try
         {
@@ -211,16 +221,16 @@ public sealed partial class ReviewWindow
         {
             if (_shownReview == document && document.Diff == diff)
             {
-                if (publishGitFailureStatus)
+                if (publishGitFailureStatus && status.IsCurrent)
                     Status.Text = "Couldn't verify the checkout; keeping the current diff.";
                 else
                     OutputChannels.Shared.Get("Git").Write("Couldn't verify the checkout; keeping the current diff.");
             }
-            return;
+            return false;
         }
 
         if (_shownReview != document || document.Diff != diff)
-            return;
+            return false;
         var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
@@ -236,5 +246,6 @@ public sealed partial class ReviewWindow
 
         if (refresh)
             await RefreshReviewFilesAsync(document);
+        return true;
     }
 }

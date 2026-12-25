@@ -149,7 +149,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage(bool failFirstCatchUp) => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-file-recovery-");
         var root = temporary.FullName;
@@ -167,11 +169,14 @@ public sealed partial class DocumentSurfaceTests
         };
         var pullRequestService = pullRequest.Service();
         var gitDirectoryChecks = 0;
+        var failProbe = 0;
         var service = new ReviewService((directory, program, args, token) =>
         {
             if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
                 && Interlocked.Increment(ref gitDirectoryChecks) == 1)
                 return Task.FromException<string>(new CommandException("temporary Git failure"));
+            if (program == "git" && args is ["rev-parse", "HEAD"] && Interlocked.Exchange(ref failProbe, 0) == 1)
+                return Task.FromException<string>(new CommandException("temporary checkout probe failure"));
             return pullRequestService.Run(directory, program, args, token);
         });
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
@@ -212,8 +217,16 @@ public sealed partial class DocumentSurfaceTests
             pullRequest.LocalChange = "after";
             Watches.Raise(path);
 
+            if (failFirstCatchUp)
+                Interlocked.Exchange(ref failProbe, 1);
             window.Activate();
             await IdleAsync(window);
+            if (failFirstCatchUp)
+            {
+                Assert.AreEqual(previousLocalDiffs, pullRequest.LocalDiffs);
+                window.Activate();
+                await IdleAsync(window);
+            }
 
             Assert.IsGreaterThan(previousLocalDiffs, pullRequest.LocalDiffs,
                 "Recovering Git monitoring must fully rescan a tracked file edit even when HEAD and the dirty flag did not change.");
@@ -226,6 +239,64 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task FailedMonitorProbeKeepsNewerReviewStatus() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-status-authority-");
+        var root = temporary.FullName;
+        var pullRequest = new MovingPullRequest { Checkout = root, Worktree = root, Dirty = true };
+        var inner = pullRequest.Service();
+        var hold = false;
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<string> FailAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task;
+            throw new CommandException("checkout probe failed");
+        }
+        var service = new ReviewService((directory, program, args, token) =>
+            Volatile.Read(ref hold) && program == "git" && args is ["rev-parse", "HEAD"]
+                ? FailAsync() : inner.Run(directory, program, args, token));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+        var database = Path.Combine(root, "catalog.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+        var output = OutputChannels.Shared.Get("Git");
+        output.Clear();
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await IdleAsync(window);
+            Volatile.Write(ref hold, true);
+            window.Activate();
+            await WaitForSignal(waiting.Task);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+            StringAssert.Contains(string.Join('\n', output.Lines), "Couldn't verify the checkout; keeping the current diff.");
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
             await CloseAsync(window);
             temporary.Delete(recursive: true);
         }
