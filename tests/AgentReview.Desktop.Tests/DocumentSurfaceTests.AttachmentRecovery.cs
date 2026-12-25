@@ -276,7 +276,9 @@ public sealed partial class DocumentSurfaceTests
         }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task UnreadableWorkingTreeFileKeepsNewerReviewStatusAndBuffer() =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task UnreadableWorkingTreeFileKeepsNewerReviewStatusAndBuffer(bool attachment) =>
         s_session.Dispatch(async Task<bool> () =>
         {
             var temporary = Directory.CreateTempSubdirectory("working-tree-status-authority-");
@@ -314,7 +316,19 @@ public sealed partial class DocumentSurfaceTests
                 await IdleAsync(window);
                 var document = CurrentReviewDocument(window);
                 var page = ReviewBrowserItem.ForFile("local.txt");
-                document.GetType().GetProperty("ActivePage")!.SetValue(document, page);
+                DiffBlock? attached = null;
+                if (attachment)
+                {
+                    await Click(MovingPullRequest.IterationButtons(window).Last(),
+                        () => MovingPullRequest.Files(window).Contains("local.txt"));
+                    var files = window.FindControl<ListBox>("ReviewFiles")!;
+                    files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "local.txt");
+                    files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+                    await IdleAsync(window);
+                    attached = FocusSingleEditableDiffBlock(window, "local.txt", buffer);
+                }
+                else
+                    document.GetType().GetProperty("ActivePage")!.SetValue(document, page);
                 using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
                     stream.SetLength(WorkspaceFiles.MaximumFileBytes + 1);
                 window.BeforeCheckoutFileCheck = async () =>
@@ -322,18 +336,26 @@ public sealed partial class DocumentSurfaceTests
                     waiting.TrySetResult();
                     await release.Task;
                 };
-                var load = (Task<bool>)typeof(ReviewWindow).GetMethod("ShowWorkingTreeFileAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .Invoke(window, [document, page, root])!;
+                var load = attachment ? StartCurrentEditableAttachment(window)
+                    : (Task<bool>)typeof(ReviewWindow).GetMethod("ShowWorkingTreeFileAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .Invoke(window, [document, page, root])!;
                 await WaitForSignal(waiting.Task);
                 KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
                 const string notice = "Review files are read-only. Press \\rt to edit them again.";
                 Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
                 release.SetResult();
-                Assert.IsTrue(await load);
-                Assert.AreSame(buffer, window.FindControl<DocumentSurface>("Diff")!.Blocks.Single());
+                await WaitForSignal(load);
+                if (attachment)
+                    Assert.IsNull(attached!.File);
+                else
+                {
+                    Assert.IsTrue(await (Task<bool>)load);
+                    Assert.AreSame(buffer, window.FindControl<DocumentSurface>("Diff")!.Blocks.Single());
+                }
                 Assert.AreEqual("two", buffer.GetRow(0));
                 Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
                 StringAssert.Contains(string.Join('\n', output.Lines), "Couldn't verify local.txt on disk:");
+                StringAssert.Contains(string.Join('\n', output.Lines), "This file is too large to show.");
                 return true;
             }
             finally

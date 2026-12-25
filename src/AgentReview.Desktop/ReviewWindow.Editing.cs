@@ -138,10 +138,12 @@ public sealed partial class ReviewWindow
         var status = CaptureStatus();
         bool Shown() => !_closed && _shownReview == document && document.ActivePage == page;
         bool IsCurrent() => attachment.TryApply(() => { }) && Shown();
-        void PublishStatus(string message)
+        void PublishStatus(string message, bool failure = false)
         {
             if (status.IsCurrent)
                 Status.Text = message;
+            else if (failure)
+                OutputChannels.Shared.Get("Git").Write(message);
         }
         bool TryApply(Action action) => attachment.TryApply(() =>
         {
@@ -185,7 +187,7 @@ public sealed partial class ReviewWindow
                 {
                     if (block.File is not null)
                         Detach();
-                    PublishStatus("Couldn't verify the checkout; the diff is read-only until it can be reloaded.");
+                    PublishStatus("Couldn't verify the checkout; the diff is read-only until it can be reloaded.", failure: true);
                 });
                 return;
             }
@@ -210,7 +212,7 @@ public sealed partial class ReviewWindow
                 {
                     if (block.File is not null)
                         Detach();
-                    PublishStatus($"{loaded.Notice} The diff is read-only.");
+                    PublishStatus($"{loaded.Notice} The diff is read-only.", failure: true);
                     return;
                 }
 
@@ -234,7 +236,7 @@ public sealed partial class ReviewWindow
             {
                 if (block.File is not null)
                     Detach();
-                PublishStatus($"Couldn't verify or open {path}; the diff is read-only.");
+                PublishStatus($"Couldn't verify or open {path}; the diff is read-only.", failure: true);
             });
         }
     }
