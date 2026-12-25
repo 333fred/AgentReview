@@ -198,7 +198,7 @@ public sealed class MetadataCacheStoreTests
     }
 
     [TestMethod]
-    public void MissingCacheIsAMissButUnreadableStorageIsAnError()
+    public void MissingCacheIsAMissButStorageInspectionFailureIsAnError()
     {
         using var directory = new TemporaryDirectory();
         var path = Path.Combine(directory.Root, "cache.db");
@@ -208,8 +208,10 @@ public sealed class MetadataCacheStoreTests
             Assert.IsFalse(File.Exists(path));
         }
 
-        File.WriteAllText(path, "not a SQLite database");
-        using var unreadable = new MetadataCacheStore(path);
-        Assert.ThrowsExactly<InvalidDataException>(() => unreadable.Load(null, "github.com/example/docs"));
+        using var failedInspection = new MetadataCacheStore(path,
+            _ => throw new IOException("Storage inspection failed."));
+        var error = Assert.ThrowsExactly<IOException>(
+            () => failedInspection.Load(null, "github.com/example/docs"));
+        Assert.AreEqual("Storage inspection failed.", error.Message);
     }
 }

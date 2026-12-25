@@ -12,7 +12,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// closed ones, are cached individually by repository and number. Deleting the file only costs the next startup its
 /// head start.
 /// </summary>
-public sealed class MetadataCacheStore(string filePath) : IDisposable
+public sealed class MetadataCacheStore : IDisposable
 {
     private const int SchemaVersion = 4;
 
@@ -63,9 +63,20 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
     private const char LabelSeparator = '\u001f';
 
     private readonly Lock _gate = new();
-    private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "metadata cache");
+    private readonly SqliteDatabase _database;
+    private readonly Func<string, FileAttributes> _getAttributes;
     private bool _hasSchema;
     private bool _disposed;
+
+    public MetadataCacheStore(string filePath) : this(filePath, File.GetAttributes)
+    {
+    }
+
+    internal MetadataCacheStore(string filePath, Func<string, FileAttributes> getAttributes)
+    {
+        _database = new(Path.GetFullPath(filePath), "metadata cache");
+        _getAttributes = getAttributes;
+    }
 
     public string FilePath => _database.FilePath;
 
@@ -486,7 +497,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
     {
         try
         {
-            _ = File.GetAttributes(FilePath);
+            _ = _getAttributes(FilePath);
             return true;
         }
         catch (FileNotFoundException)

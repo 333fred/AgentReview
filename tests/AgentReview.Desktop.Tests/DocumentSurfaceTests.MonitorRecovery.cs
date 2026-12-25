@@ -1,0 +1,168 @@
+using Avalonia.Controls;
+using AgentReview.Core;
+using AgentReview.Desktop.Editor;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    [TestMethod]
+    public Task GitDirectoryFailureKeepsWatchingOpenBuffers() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-git-failure-");
+        var gitOutput = OutputChannels.Shared.Get("Git");
+        gitOutput.Clear();
+        var root = Directory.CreateDirectory(Path.Combine(temporary.FullName, "checkout")).FullName;
+        var path = Path.Combine(root, "notes.txt");
+        File.WriteAllText(path, "first\n");
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        var attempts = 0;
+        var service = MonitoringService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--absolute-git-dir"]) =>
+                FailGitDirectoryProbe(ref attempts),
+            _ => MonitoringCommand(root, program, args),
+        });
+        var window = CreateMonitoringWindow(root, database, service);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "notes.txt");
+            await IdleAsync(window);
+
+            File.WriteAllText(path, "second\n");
+            Watches.Raise(path);
+            await AdvanceAsync(window, TimeSpan.FromMilliseconds(400));
+
+            var buffer = window.EditorSurface(ReviewWindow.Panes.Document)!.Blocks.OfType<CodeBlock>().Single();
+            Assert.AreEqual("second", buffer.GetRow(0));
+            Assert.IsFalse(buffer.IsDirty);
+            Assert.IsGreaterThan(0, attempts);
+            StringAssert.Contains(string.Join('\n', gitOutput.Lines),
+                "file monitoring remains active");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ActivationCatchesUpAFileChangedBeforeGitMonitoringRecovers() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-recovery-");
+        var root = Directory.CreateDirectory(Path.Combine(temporary.FullName, "checkout")).FullName;
+        var path = Path.Combine(root, "notes.txt");
+        File.WriteAllText(path, "first\n");
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        var attempts = 0;
+        var service = MonitoringService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--absolute-git-dir"]) =>
+                Interlocked.Increment(ref attempts) == 1
+                    ? Task.FromException<string>(new CommandException("temporary Git failure"))
+                    : Task.FromResult(Path.Combine(root, ".git") + "\n"),
+            _ => MonitoringCommand(root, program, args),
+        });
+        var window = CreateMonitoringWindow(root, database, service);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "notes.txt");
+            await IdleAsync(window);
+            Assert.AreEqual(1, attempts);
+
+            File.WriteAllText(path, "after activation\n");
+            window.Activate();
+            await IdleAsync(window);
+
+            var buffer = window.EditorSurface(ReviewWindow.Panes.Document)!.Blocks.OfType<CodeBlock>().Single();
+            Assert.AreEqual("after activation", buffer.GetRow(0));
+            Assert.IsGreaterThan(1, attempts);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task UnreadableUneditedBufferIsKeptWithoutAnExternalChangeWarning() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-unreadable-buffer-");
+        var root = Directory.CreateDirectory(Path.Combine(temporary.FullName, "checkout")).FullName;
+        var path = Path.Combine(root, "notes.txt");
+        File.WriteAllText(path, "original\n");
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        var service = MonitoringService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--absolute-git-dir"]) =>
+                Task.FromException<string>(new CommandException("temporary Git failure")),
+            _ => MonitoringCommand(root, program, args),
+        });
+        var window = CreateMonitoringWindow(root, database, service);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "notes.txt");
+            await IdleAsync(window);
+            var buffer = window.EditorSurface(ReviewWindow.Panes.Document)!.Blocks.OfType<CodeBlock>().Single();
+
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                stream.SetLength(WorkspaceFiles.MaximumFileBytes + 1);
+            Watches.Raise(path);
+            await AdvanceAsync(window, TimeSpan.FromMilliseconds(400));
+
+            Assert.AreEqual("original", buffer.GetRow(0));
+            Assert.IsFalse(buffer.IsDirty);
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Couldn't verify");
+            Assert.IsFalse(window.FindControl<TextBlock>("Status")!.Text!.Contains("changed on disk", StringComparison.Ordinal));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    private ReviewWindow CreateMonitoringWindow(string root, string database, ReviewService service)
+    {
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(
+            Guid.NewGuid(), "github.com", "org", "main", root));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+
+        return new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+    }
+
+    private static ReviewService MonitoringService(RunCommand run) => new(run);
+
+    private static Task<string> FailGitDirectoryProbe(ref int attempts)
+    {
+        Interlocked.Increment(ref attempts);
+        return Task.FromException<string>(new CommandException("temporary Git failure"));
+    }
+
+    private static Task<string> MonitoringCommand(string root, string program, IReadOnlyList<string> args) => (program, args) switch
+    {
+        ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(root + "\n"),
+        ("git", ["remote"]) => Task.FromResult("origin\n"),
+        ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+        ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+        ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+        _ => Task.FromException<string>(new CommandException($"Unexpected {program} {string.Join(' ', args)}")),
+    };
+}
