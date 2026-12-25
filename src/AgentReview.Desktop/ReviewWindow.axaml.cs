@@ -137,7 +137,7 @@ public sealed partial class ReviewWindow : Window
         return debounce;
     }
 
-    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target)
+    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true)
     {
         if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
             && shown.Repository?.Id == target.Repository?.Id
@@ -157,7 +157,7 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
-        ReserveNavigation();
+        ReserveNavigation(preserveStatusAuthority);
         // A cached listing that is still opening isn't kept, so returning lists the repository again.
         if (_workspace is not null && _activeWorkspace is { Directory: { } currentDirectory }
             && !IsOpeningPrimary(currentDirectory) &&
@@ -221,7 +221,7 @@ public sealed partial class ReviewWindow : Window
             }
 
             Track(LoadSessionsAsync(SessionRoots()));
-            await StartPrimaryAsync(target);
+            await StartPrimaryAsync(target, publishStatus);
             return;
         }
 
@@ -229,13 +229,13 @@ public sealed partial class ReviewWindow : Window
         Track(LoadSessionsAsync(SessionRoots()));
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
-            var preserveNotice = _itemChangeStatusWorkspace == target.Id
+            var preserveNotice = !publishStatus || _itemChangeStatusWorkspace == target.Id
                 && _itemChangeStatusText is not null && _itemChangeStatusText == Status.Text;
             var preservedNotice = preserveNotice ? Status.Text : null;
-            bool CanPublishResumedStatus() => preservedNotice is null
+            bool CanPublishResumedStatus() => publishStatus && (preservedNotice is null
                 || _itemChangeStatusWorkspace != target.Id
                 || _itemChangeStatusText != preservedNotice
-                || Status.Text != preservedNotice;
+                || Status.Text != preservedNotice);
             DisplayReview(cached.Workspace, !preserveNotice);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
@@ -245,7 +245,7 @@ public sealed partial class ReviewWindow : Window
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 RecordCurrentVisit();
-                if (document.StateRead == ReviewStateRead.Reading && ReviewVisible)
+                if (publishStatus && document.StateRead == ReviewStateRead.Reading && ReviewVisible)
                     RestoreStatusAuthority(document.StateReadStatus);
                 var returnStatus = CaptureStatus();
                 if (document.FilesStale)
@@ -262,13 +262,13 @@ public sealed partial class ReviewWindow : Window
                 {
                     await SelectIterationsAsync(document, CanPublishResumedStatus);
                 }
-                if (returnStatus.IsCurrent)
+                if (publishStatus && returnStatus.IsCurrent)
                     ShowReviewStateError(document);
             }
         }
         else
         {
-            await StartPrimaryAsync(target);
+            await StartPrimaryAsync(target, publishStatus);
         }
     }
 

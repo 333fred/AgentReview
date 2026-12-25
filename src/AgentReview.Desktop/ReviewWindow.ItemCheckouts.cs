@@ -279,7 +279,8 @@ public sealed partial class ReviewWindow
         var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
         var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
             && navigationAtStart.IsCurrent;
-        var switching = SwitchWorkspaceAsync(workspace);
+        var switching = SwitchWorkspaceAsync(workspace, preserveStatusAuthority: !statusMayFollowSwitch,
+            publishStatus: statusMayFollowSwitch);
         if (statusMayFollowSwitch)
         {
             statusNavigation = _statusNavigation.Capture();

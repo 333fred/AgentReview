@@ -528,10 +528,17 @@ public sealed partial class ReviewWindow
         {
             // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
             // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
+            var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+                && navigationAtStart.IsCurrent;
             _activeWorkspace = previouslyShown;
-            switching = SwitchWorkspaceAsync(updated);
-            statusNavigation = _statusNavigation.Capture();
-            navigationAtStart = _navigation.Capture();
+            switching = SwitchWorkspaceAsync(updated, preserveStatusAuthority: !statusMayFollowSwitch,
+                publishStatus: statusMayFollowSwitch);
+            if (statusMayFollowSwitch)
+            {
+                statusNavigation = _statusNavigation.Capture();
+                navigationAtStart = _navigation.Capture();
+            }
+
             _itemSwitch = (workspaceId, switching);
         }
         else

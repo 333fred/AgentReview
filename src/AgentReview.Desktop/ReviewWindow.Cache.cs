@@ -96,16 +96,16 @@ public sealed partial class ReviewWindow
     internal Task? PrimaryListingTask { get; private set; }
     internal Func<Task>? BeforePrimaryCacheApply { get; set; }
 
-    private Task StartPrimaryAsync(WorkspaceEntry target)
+    private Task StartPrimaryAsync(WorkspaceEntry target, bool publishStatus = true)
     {
-        var task = LoadPrimaryAsync(target);
+        var task = LoadPrimaryAsync(target, publishStatus);
         PrimaryListingTask = task;
         _openingPrimary = new(target.Directory, task);
         return task;
     }
 
     /// <summary>Lists the repository a workspace opens, from its checkout or, without one, from GitHub.</summary>
-    private async Task LoadPrimaryAsync(WorkspaceEntry target)
+    private async Task LoadPrimaryAsync(WorkspaceEntry target, bool publishStatus = true)
     {
         ResetReview();
         using var load = _primary.Begin();
@@ -132,13 +132,13 @@ public sealed partial class ReviewWindow
         {
             if (cached is not null)
             {
-                DisplayReview(cached.Workspace, navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
+                DisplayReview(cached.Workspace, publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
                 age = Age(cached.FetchedAt, _time.GetUtcNow());
             }
         }))
             return;
 
-        await RefreshPrimaryAsync(directory, Open, age, load, navigation, status, statusNavigation);
+        await RefreshPrimaryAsync(directory, Open, age, load, navigation, status, statusNavigation, publishStatus);
     }
 
     /// <summary>
@@ -146,11 +146,11 @@ public sealed partial class ReviewWindow
     /// </summary>
     private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
         string? age, LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status,
-        LatestOnly.Stamp statusNavigation)
+        LatestOnly.Stamp statusNavigation, bool publishStatus)
     {
         if (!load.TryApply(() =>
         {
-            if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
+            if (publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
                 Status.Text = WithCheckoutNotice(age is null ? "Loading pull requests and issues..."
                     : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotices());
             SetLoading(true);
@@ -163,7 +163,7 @@ public sealed partial class ReviewWindow
             {
                 var authority = _primary.Capture();
                 fresh = Observe(fresh);
-                DisplayReview(fresh, navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
+                DisplayReview(fresh, publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
                 if (authority.IsCurrent)
                     CacheListing(directory, fresh, () => authority.IsCurrent && navigation.IsCurrent
                         && status.IsCurrent && statusNavigation.IsCurrent);
@@ -176,7 +176,7 @@ public sealed partial class ReviewWindow
         {
             load.TryApply(() =>
             {
-                if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
+                if (publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
                 {
                     Status.Text = WithCheckoutNotice(age is null
                         ? error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message)

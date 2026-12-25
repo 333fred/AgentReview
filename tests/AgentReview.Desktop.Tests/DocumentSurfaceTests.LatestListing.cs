@@ -2341,4 +2341,70 @@ public sealed partial class DocumentSurfaceTests
             return """{"issues":[]}""";
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PinFromNewRepositoryDoesNotReplaceNewerGoToFailure() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("pin-new-repository-status-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var linkedWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLinked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new MovingPullRequest { Checkout = checkout }.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["pr", "view", "7", ..] && args.Contains("closingIssuesReferences") ? LoadLinked()
+                : program == "gh" && args is ["pr", "view", "7", ..]
+                    ? Task.FromResult("""{"number":7,"title":"Pinned","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}""")
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var pin = window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new PullRequest(7, "Pinned", "dev", false) { Repository = repository })!,
+                include: true, pin: true);
+            await WaitForSignal(linkedWaiting.Task);
+
+            await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            StringAssert.Contains(status.Text, "Couldn't open missing.txt");
+            var goToFailure = status.Text;
+
+            releaseLinked.SetResult();
+            var pinResult = await WaitForSignal(pin);
+            Assert.AreEqual("Pinned pull request #7 to Main.", pinResult);
+            await IdleAsync(window);
+            Assert.AreEqual(goToFailure, status.Text,
+                "Pinning a repository that changes the workspace source must not reauthorize its notice over newer navigation.");
+            using var saved = new WorkspaceCatalogStore(database);
+            var savedWorkspace = saved.Load().Workspaces.Single();
+            Assert.IsTrue(savedWorkspace.Items.Any(item => item.Kind == WorkspaceItemKind.Repository && item.RepositoryId == main.Id));
+            Assert.IsTrue(savedWorkspace.Items.Any(item =>
+                item.Kind == WorkspaceItemKind.PullRequest && item.RepositoryId == main.Id && item.Number == 7));
+        }
+        finally
+        {
+            releaseLinked.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadLinked()
+        {
+            linkedWaiting.TrySetResult();
+            await releaseLinked.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"closingIssuesReferences":[]}""";
+        }
+    }, TestContext.CancellationToken);
 }
