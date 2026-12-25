@@ -242,7 +242,7 @@ public sealed partial class ReviewWindow
     private bool ShowReviewStateError(ReviewDocument document)
     {
         if (!ReviewVisible || _shownReview != document || document.StateReadError is not { } error
-            || _itemChangeStatusText == Status.Text)
+            || document.StateReadStatus?.IsCurrent != true || _itemChangeStatusText == Status.Text)
             return false;
         Status.Text = error;
         return true;

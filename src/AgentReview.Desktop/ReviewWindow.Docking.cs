@@ -202,24 +202,25 @@ public sealed partial class ReviewWindow
             SelectItemTab(item);
         if (issue && _shownIssueStatus is { } status)
         {
-            if (_issueLoad.IsRunning)
-                RestoreStatusAuthority(_issueStatusAuthority);
+            RestoreStatusAuthority(_issueStatusAuthority);
             if (_itemChangeStatusText != Status.Text)
                 Status.Text = status;
         }
         else if (DocumentShown)
         {
-            if (_load.IsRunning || _shownReview?.StateRead == ReviewStateRead.Reading)
-                RestoreStatusAuthority(_load.IsRunning ? _reviewStatusAuthority : null,
-                    ReviewVisible && _shownReview?.StateRead == ReviewStateRead.Reading ? _shownReview.StateReadStatus : null);
+            RestoreStatusAuthority(_reviewStatusAuthority,
+                ReviewVisible ? _shownReview?.StateReadStatus : null);
             if (_itemChangeStatusText != Status.Text)
             {
                 if (_shownReview is not { } review || !ShowReviewStateError(review))
                 {
-                    if (_shownReview is { Diff: not null } reviewWithDiff)
-                        UpdateDiffStatus(reviewWithDiff);
-                    else if (_reviewLoadStatus is { } reviewStatus)
-                        Status.Text = reviewStatus;
+                    if (_reviewStatusAuthority.IsCurrent)
+                    {
+                        if (_shownReview is { Diff: not null } reviewWithDiff)
+                            UpdateDiffStatus(reviewWithDiff);
+                        else if (_reviewLoadStatus is { } reviewStatus)
+                            Status.Text = reviewStatus;
+                    }
                 }
             }
         }

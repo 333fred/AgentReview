@@ -282,12 +282,13 @@ public sealed partial class ReviewWindow
             && navigationAtStart.IsCurrent;
         var switching = SwitchWorkspaceAsync(workspace, preserveStatusAuthority: !statusMayFollowSwitch,
             publishStatus: statusMayFollowSwitch,
-            reloadStatusAuthority: () => reloadStatusAuthority.IsCurrent && navigationAtStart.IsCurrent);
+            reloadStatusAuthority);
         if (statusMayFollowSwitch)
         {
             statusNavigation = _statusNavigation.Capture();
             navigationAtStart = _navigation.Capture();
             reloadStatusAuthority.RestoreNavigation(statusNavigation);
+            reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
         }
 
         var navigation = navigationAtStart;
@@ -331,14 +332,14 @@ public sealed partial class ReviewWindow
         ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
         : _showingIssue && !_issueLoad.IsRunning && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
 
-    private Task ReloadChangedItemCheckoutAsync(Func<bool>? reloadStatusAuthority = null) =>
+    private Task ReloadChangedItemCheckoutAsync(StatusAuthority? reloadStatusAuthority = null) =>
         ReloadChangedItemCheckouts(reloadStatusAuthority).Reload;
 
     /// <summary>
     /// Reloads the open review and issue whose checkouts changed. Only a reload of the pane in front reports progress in
     /// the status bar, so callers learn whether that pane is one of them.
     /// </summary>
-    private (Task Reload, bool FrontReloads) ReloadChangedItemCheckouts(Func<bool>? reloadStatusAuthority = null)
+    private (Task Reload, bool FrontReloads) ReloadChangedItemCheckouts(StatusAuthority? reloadStatusAuthority = null)
     {
         var review = OpenReview();
         var (reloadReview, reloadIssue) = ChangedItemCheckouts();
@@ -360,9 +361,9 @@ public sealed partial class ReviewWindow
 
         return (Task.WhenAll(
             reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown, foreground: false,
-                canPublishStatus: reloadStatusAuthority) : Task.CompletedTask,
+                statusAuthority: reloadStatusAuthority) : Task.CompletedTask,
             reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue, foreground: false,
-                canPublishStatus: reloadStatusAuthority) : Task.CompletedTask), frontReloads);
+                statusAuthority: reloadStatusAuthority) : Task.CompletedTask), frontReloads);
     }
 
     private void InvalidateCheckoutSearch()

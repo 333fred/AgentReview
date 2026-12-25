@@ -539,6 +539,7 @@ public sealed partial class ReviewWindow
                 statusNavigation = _statusNavigation.Capture();
                 navigationAtStart = _navigation.Capture();
                 reloadStatusAuthority.RestoreNavigation(statusNavigation);
+                reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
             }
 
             _itemSwitch = (workspaceId, switching);
@@ -561,7 +562,7 @@ public sealed partial class ReviewWindow
 
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
         var (reload, frontReloads) = reloadCheckouts
-            ? ReloadChangedItemCheckouts(() => reloadStatusAuthority.IsCurrent && navigationAtStart.IsCurrent)
+            ? ReloadChangedItemCheckouts(reloadStatusAuthority)
             : (Task.CompletedTask, false);
         Track(reload);
         var navigation = _navigation.Capture();

@@ -47,6 +47,7 @@ public sealed partial class ReviewWindow : Window
         _reviewState = reviewState ?? new ReviewStateStore(Path.ChangeExtension(store.FilePath, ".review-state.db"));
         _metadataCache = metadataCache ?? new MetadataCacheStore(Path.ChangeExtension(store.FilePath, ".cache.db"));
         _layouts = layouts ?? new WorkspaceLayoutStore(Path.ChangeExtension(store.FilePath, ".layouts.db"));
+        using var statusVersion = _statusVersion.Begin();
         ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
@@ -138,7 +139,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true,
-        Func<bool>? reloadStatusAuthority = null)
+        StatusAuthority? reloadStatusAuthority = null)
     {
         if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
             && shown.Repository?.Id == target.Repository?.Id
@@ -246,8 +247,12 @@ public sealed partial class ReviewWindow : Window
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 RecordCurrentVisit();
-                if (publishStatus && document.StateRead == ReviewStateRead.Reading && ReviewVisible)
-                    RestoreStatusAuthority(document.StateReadStatus);
+                if (publishStatus && ReviewVisible)
+                {
+                    RestoreStatusAuthority(document.StateReadStatus, preserveItemChangeNotice: preserveNotice);
+                    if (document.StateRead == ReviewStateRead.Settled && _reviewStatusAuthority.IsCurrent)
+                        UpdateDiffStatus(document);
+                }
                 var returnStatus = CaptureStatus();
                 if (document.FilesStale)
                 {
@@ -452,7 +457,7 @@ public sealed partial class ReviewWindow : Window
     private string? _reviewLoadStatus;
 
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true,
-        bool foreground = true, Func<bool>? canPublishStatus = null)
+        bool foreground = true, StatusAuthority? statusAuthority = null)
     {
         if (foreground)
             ReserveNavigation();
@@ -462,7 +467,7 @@ public sealed partial class ReviewWindow : Window
         ClearPullRequest();
         var opening = _openingReview = new(request, checkout, checkoutDirectory);
         var loading = $"Loading pull request #{request.Number}...";
-        if (canPublishStatus?.Invoke() != false)
+        if (statusAuthority?.IsCurrent != false)
             _reviewLoadStatus = WithCheckoutNotice(loading, checkout?.Notice);
         UpdateHeaderControls();
         SetDocumentTitle(title);
@@ -521,9 +526,8 @@ public sealed partial class ReviewWindow : Window
         }, checkoutNotice: checkout?.Notice,
             showStatus: () => DocumentShown, onErrorStatus: failure =>
             {
-                if (canPublishStatus?.Invoke() != false)
-                    _reviewLoadStatus = failure;
-            }, statusAuthority: canPublishStatus is null ? null : CaptureStatus(canPublishStatus));
+                _reviewLoadStatus = failure;
+            }, statusAuthority: statusAuthority);
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
@@ -1141,28 +1145,33 @@ public sealed partial class ReviewWindow : Window
 
     private readonly LatestOnly _navigation = new();
     private readonly LatestOnly _statusNavigation = new();
-    private StatusAuthority _reviewStatusAuthority = new(default, default);
+    private readonly LatestOnly _statusVersion = new();
+    private StatusAuthority _reviewStatusAuthority = new(default, default, default);
     private StatusAuthority? _issueStatusAuthority;
 
-    private sealed class StatusAuthority(
-        LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange, Func<bool>? canPublish = null)
+    internal sealed class StatusAuthority(
+        LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange, LatestOnly.Stamp statusVersion, Func<bool>? canPublish = null)
     {
         private LatestOnly.Stamp Navigation { get; set; } = navigation;
         private LatestOnly.Stamp ItemChange { get; set; } = itemChange;
+        private LatestOnly.Stamp StatusVersion { get; set; } = statusVersion;
 
         public bool IsItemChangeCurrent => ItemChange.IsCurrent;
-        public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent && canPublish?.Invoke() != false;
+        public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent && StatusVersion.IsCurrent
+            && canPublish?.Invoke() != false;
 
         public void RestoreNavigation(LatestOnly.Stamp navigation) => Navigation = navigation;
         public void RestoreItemChange(LatestOnly.Stamp itemChange) => ItemChange = itemChange;
+        public void RestoreStatusVersion(LatestOnly.Stamp statusVersion) => StatusVersion = statusVersion;
     }
 
     private StatusAuthority CaptureStatus(Func<bool>? canPublish = null) =>
-        new(_statusNavigation.Capture(), _itemChangeStatus.Capture(), canPublish);
+        new(_statusNavigation.Capture(), _itemChangeStatus.Capture(), _statusVersion.Capture(), canPublish);
 
-    private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null)
+    private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null,
+        bool preserveItemChangeNotice = true)
     {
-        if (authority is null && other is null || _itemChangeStatusText == Status.Text)
+        if (authority is null && other is null || preserveItemChangeNotice && _itemChangeStatusText == Status.Text)
             return;
         using var request = _statusNavigation.Begin();
         var navigation = _statusNavigation.Capture();
@@ -1177,11 +1186,17 @@ public sealed partial class ReviewWindow : Window
     {
         using var request = _navigation.Begin();
         if (!paneSwitch)
-            InvalidateStatusAuthority();
+            InvalidateStatusNavigation();
         return _navigation.Capture();
     }
 
     private void InvalidateStatusAuthority()
+    {
+        InvalidateStatusNavigation();
+        using var version = _statusVersion.Begin();
+    }
+
+    private void InvalidateStatusNavigation()
     {
         using var request = _statusNavigation.Begin();
     }
