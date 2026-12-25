@@ -1380,6 +1380,64 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task FailedReviewStateWriteDoesNotReplaceNewerNotice() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("review-state-write-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await IdleAsync(window);
+
+            window.BeforeReviewStateWrite = async () =>
+            {
+                waiting.TrySetResult();
+                await release.Task.WaitAsync(TestContext.CancellationToken);
+                throw new IOException("Gated write failed.");
+            };
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            KeyInput.Send(files, "\\rm");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("Marked app.txt viewed.", status.Text);
+            await WaitForSignal(waiting.Task);
+
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, status.Text);
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(notice, status.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("return")]
     [DataRow("pin-before")]
     [DataRow("pin-after")]

@@ -154,6 +154,7 @@ public sealed partial class ReviewWindow
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
     internal Func<Task>? BeforeReviewStateRead { get; set; }
+    internal Func<Task>? BeforeReviewStateWrite { get; set; }
 
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
     private async Task LoadReviewStateAsync(ReviewDocument document, StatusAuthority status)
@@ -361,20 +362,25 @@ public sealed partial class ReviewWindow
             }
         }
 
-        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
         var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
             : selected.Path;
         SetReviewKeyStatus($"Marked {subject} {(view ? "viewed" : "not viewed")}.");
+        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         return true;
     }
 
     /// <summary>Runs review state writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueReviewStateWrite(Action<ReviewStateStore> write) =>
-        QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
+    private void QueueReviewStateWrite(Action<ReviewStateStore> write)
+    {
+        var status = CaptureStatus();
+        QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state", () => status.IsCurrent,
+            BeforeReviewStateWrite);
+    }
 
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
+    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null,
+        Func<Task>? beforeWrite = null)
     {
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
@@ -382,6 +388,8 @@ public sealed partial class ReviewWindow
             await previous;
             try
             {
+                if (beforeWrite is { } before)
+                    await before().ConfigureAwait(false);
                 write();
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
