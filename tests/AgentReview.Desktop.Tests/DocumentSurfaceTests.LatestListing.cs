@@ -2407,4 +2407,86 @@ public sealed partial class DocumentSurfaceTests
             return """{"closingIssuesReferences":[]}""";
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task QueuedPinDoesNotReplaceStatusAfterWorkspaceSwitch() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("queued-pin-status-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var primary = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(primary).AddWorkspace(pins));
+        }
+
+        var linkedWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLinked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new MovingPullRequest { Checkout = checkout }.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["pr", "view", "8", ..] && args.Contains("closingIssuesReferences") ? LoadFirstLinks()
+                : program == "gh" && args is ["pr", "view", "8", ..]
+                    ? Task.FromResult("""{"number":8,"title":"First","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}""")
+                : program == "gh" && args is ["pr", "view", "7", .., "closingIssuesReferences"]
+                    ? Task.FromResult("""{"closingIssuesReferences":[]}""")
+                : program == "gh" && args is ["pr", "view", "7", ..]
+                    ? Task.FromResult("""{"number":7,"title":"Queued","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}""")
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var changeBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.SettingsChangeBusy += () => changeBusy.TrySetResult();
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var first = window.SetWorkspaceItemAsync(primary.Id,
+                window.DescribeItem(new PullRequest(8, "First", "dev", false) { Repository = repository })!,
+                include: true, pin: true);
+            await WaitForSignal(linkedWaiting.Task);
+            var queued = window.SetWorkspaceItemAsync(primary.Id,
+                window.DescribeItem(new PullRequest(7, "Queued", "dev", false) { Repository = repository })!,
+                include: true, pin: true, wait: true);
+            await WaitForSignal(changeBusy.Task);
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedIndex = 1;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            await WaitFor(() => title.Text == "Pins", window);
+            await WaitForSignal(window.PrimaryListingTask!);
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var pinsStatus = status.Text;
+
+            releaseLinked.SetResult();
+            StringAssert.StartsWith(await WaitForSignal(first), "Pinned pull request #8 to Main.");
+            var queuedResult = await WaitForSignal(queued);
+            StringAssert.StartsWith(queuedResult, "Pinned pull request #7 to Main.");
+            await IdleAsync(window);
+
+            Assert.AreEqual("Pins", title.Text);
+            Assert.AreEqual(pinsStatus, status.Text,
+                "A queued pin invoked before switching workspaces must not publish its old workspace notice afterward.");
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.IsTrue(saved.Load().Workspaces.Single(workspace => workspace.Id == primary.Id).Items.Any(item =>
+                item.Kind == WorkspaceItemKind.PullRequest && item.RepositoryId == main.Id && item.Number == 7));
+        }
+        finally
+        {
+            releaseLinked.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadFirstLinks()
+        {
+            linkedWaiting.TrySetResult();
+            await releaseLinked.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"closingIssuesReferences":[]}""";
+        }
+    }, TestContext.CancellationToken);
 }

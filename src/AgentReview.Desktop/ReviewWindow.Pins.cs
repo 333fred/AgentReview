@@ -464,8 +464,8 @@ public sealed partial class ReviewWindow
         var changed = false;
         string? linkWarning = null;
         LatestOnly.Stamp? status = null;
-        LatestOnly.Stamp? statusNavigation = null;
         var navigationAtStart = _navigation.Capture();
+        var statusNavigation = _statusNavigation.Capture();
 
         // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
         if (!await RunSettingsChangeAsync(async () =>
@@ -477,8 +477,6 @@ public sealed partial class ReviewWindow
                 if (include == (existing is not null))
                     return;
                 status = ReserveItemChange();
-                statusNavigation = _statusNavigation.Capture();
-                navigationAtStart = _navigation.Capture();
                 if (include && existing is null)
                 {
                     (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
@@ -496,7 +494,7 @@ public sealed partial class ReviewWindow
             }, wait: wait, cancellationToken: cancellationToken))
         {
             var failure = $"Couldn't update {name}: {SettingsStatus.Text}";
-            if ((status is null || status.Value.IsCurrent) && (statusNavigation is null || statusNavigation.Value.IsCurrent)
+            if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && navigationAtStart.IsCurrent)
             {
                 Status.Text = _itemChangeStatusText = failure;
