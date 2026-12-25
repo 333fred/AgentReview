@@ -1534,6 +1534,81 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("pin")]
+    [DataRow("navigation")]
+    public Task ResumedCachedHighlightDoesNotReplaceNewerStatus(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-highlight-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(pins));
+        }
+
+        var firstHighlightWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstHighlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumedHighlightWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResumedHighlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        review.HoldNextHighlight(firstHighlightWaiting, releaseFirstHighlight);
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await WaitForSignal(firstHighlightWaiting.Task);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins", window);
+            releaseFirstHighlight.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            var notice = await window.SetWorkspaceItemAsync(first.Id,
+                window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            Assert.AreEqual(notice, status.Text);
+            review.HoldNextHighlight(resumedHighlightWaiting, releaseResumedHighlight);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main", window);
+            await WaitForSignal(resumedHighlightWaiting.Task);
+            Assert.AreEqual(notice, status.Text, "Resuming expansion/highlighting must not replace the target workspace's notice.");
+
+            var expected = notice;
+            if (scenario == "navigation")
+            {
+                await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+                expected = status.Text;
+                Assert.IsTrue(expected?.StartsWith("Couldn't open missing.txt:", StringComparison.Ordinal) == true);
+            }
+
+            releaseResumedHighlight.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(expected, status.Text, "The resumed background load must not overwrite newer status.");
+        }
+        finally
+        {
+            releaseFirstHighlight.TrySetResult();
+            releaseResumedHighlight.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task ReturningToPendingIssueAfterPinIsSupersededRestoresLoadStatus(bool fail) => s_session.Dispatch<bool>(async () =>

@@ -1743,17 +1743,30 @@ public sealed partial class DocumentSurfaceTests
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
 
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
 
         public ReviewService Service() => new((_, program, args, _) => Run(program, args));
 
+        public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
+            _highlightGates.Enqueue((waiting, release));
+
         private async Task<string> Run(string program, IReadOnlyList<string> args)
         {
             static string Sha(char c) => new(c, 40);
             static string Patch(string path, string @new) =>
                 $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{@new}\n";
+            if (program == "tree-sitter" && _highlightGates.TryDequeue(out var highlightGate))
+            {
+                highlightGate.Waiting.TrySetResult();
+                await highlightGate.Release.Task;
+                return "";
+            }
+
+            if (program == "tree-sitter")
+                return "";
             if (GraphQLCall.From(args) is { } call)
             {
                 if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))

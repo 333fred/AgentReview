@@ -230,6 +230,11 @@ public sealed partial class ReviewWindow : Window
         {
             var preserveNotice = _itemChangeStatusWorkspace == target.Id
                 && _itemChangeStatusText is not null && _itemChangeStatusText == Status.Text;
+            var preservedNotice = preserveNotice ? Status.Text : null;
+            bool CanPublishResumedStatus() => preservedNotice is null
+                || _itemChangeStatusWorkspace != target.Id
+                || _itemChangeStatusText != preservedNotice
+                || Status.Text != preservedNotice;
             DisplayReview(cached.Workspace, !preserveNotice);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
@@ -249,7 +254,8 @@ public sealed partial class ReviewWindow : Window
                 else if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
                     await RunLoadAsync("Highlighting diff...", (load, authority) =>
-                        FinishFileSetAsync(document, document.Current, load.Token, authority));
+                        FinishFileSetAsync(document, document.Current, load.Token, authority),
+                        showStatus: CanPublishResumedStatus);
                 }
                 else if (!document.Current.Loaded && document.Diff is not null)
                 {
@@ -1054,7 +1060,7 @@ public sealed partial class ReviewWindow : Window
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
         var authority = slot.Capture();
-        var status = CaptureStatus();
+        var status = CaptureStatus(showStatus);
         if (!issueSlot)
             _reviewStatusAuthority = status;
         else
@@ -1109,19 +1115,21 @@ public sealed partial class ReviewWindow : Window
     private StatusAuthority _reviewStatusAuthority = new(default, default);
     private StatusAuthority? _issueStatusAuthority;
 
-    private sealed class StatusAuthority(LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange)
+    private sealed class StatusAuthority(
+        LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange, Func<bool>? canPublish = null)
     {
         private LatestOnly.Stamp Navigation { get; set; } = navigation;
         private LatestOnly.Stamp ItemChange { get; set; } = itemChange;
 
         public bool IsItemChangeCurrent => ItemChange.IsCurrent;
-        public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent;
+        public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent && canPublish?.Invoke() != false;
 
         public void RestoreNavigation(LatestOnly.Stamp navigation) => Navigation = navigation;
         public void RestoreItemChange(LatestOnly.Stamp itemChange) => ItemChange = itemChange;
     }
 
-    private StatusAuthority CaptureStatus() => new(_statusNavigation.Capture(), _itemChangeStatus.Capture());
+    private StatusAuthority CaptureStatus(Func<bool>? canPublish = null) =>
+        new(_statusNavigation.Capture(), _itemChangeStatus.Capture(), canPublish);
 
     private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null)
     {
