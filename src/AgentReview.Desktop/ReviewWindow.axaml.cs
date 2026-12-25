@@ -158,8 +158,9 @@ public sealed partial class ReviewWindow : Window
         }
 
         ReserveNavigation();
-        // A cached listing that is still refreshing isn't kept, so returning lists the repository again.
-        if (_workspace is not null && !_primary.IsRunning && _activeWorkspace is { Directory: { } currentDirectory } &&
+        // A cached listing that is still opening isn't kept, so returning lists the repository again.
+        if (_workspace is not null && _openingPrimaryTask?.IsCompleted != false
+            && _activeWorkspace is { Directory: { } currentDirectory } &&
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
@@ -278,7 +279,13 @@ public sealed partial class ReviewWindow : Window
             await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
     }
 
-    private Task RefreshRepositoryItemsAsync() => PrimaryListingTask = RefreshRepositoryItemsCoreAsync();
+    private Task RefreshRepositoryItemsAsync()
+    {
+        var task = RefreshRepositoryItemsCoreAsync();
+        PrimaryListingTask = task;
+        _openingPrimaryTask = _workspace is null ? task : null;
+        return task;
+    }
 
     private async Task RefreshRepositoryItemsCoreAsync()
     {
@@ -1149,8 +1156,13 @@ public sealed partial class ReviewWindow : Window
     {
         using var request = _navigation.Begin();
         if (!paneSwitch)
-            _statusNavigation.Begin().Dispose();
+            InvalidateStatusAuthority();
         return _navigation.Capture();
+    }
+
+    private void InvalidateStatusAuthority()
+    {
+        using var request = _statusNavigation.Begin();
     }
 
     private void CancelLoad()

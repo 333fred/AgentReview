@@ -357,6 +357,7 @@ public sealed partial class ReviewWindow
         ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
         var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
             : selected.Path;
+        InvalidateStatusAuthority();
         Status.Text = $"Marked {subject} {(view ? "viewed" : "not viewed")}.";
         return true;
     }

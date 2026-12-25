@@ -11,6 +11,7 @@ public sealed partial class ReviewWindow
 {
     private readonly MetadataCacheStore _metadataCache;
     private readonly LatestOnly _primary = new();
+    private Task? _openingPrimaryTask;
 
     private async Task PruneCacheAsync()
     {
@@ -93,7 +94,13 @@ public sealed partial class ReviewWindow
     internal Task? PrimaryListingTask { get; private set; }
     internal Func<Task>? BeforePrimaryCacheApply { get; set; }
 
-    private Task StartPrimaryAsync(WorkspaceEntry target) => PrimaryListingTask = LoadPrimaryAsync(target);
+    private Task StartPrimaryAsync(WorkspaceEntry target)
+    {
+        var task = LoadPrimaryAsync(target);
+        PrimaryListingTask = task;
+        _openingPrimaryTask = task;
+        return task;
+    }
 
     /// <summary>Lists the repository a workspace opens, from its checkout or, without one, from GitHub.</summary>
     private async Task LoadPrimaryAsync(WorkspaceEntry target)
