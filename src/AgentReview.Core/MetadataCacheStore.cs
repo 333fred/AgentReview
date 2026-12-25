@@ -12,7 +12,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// closed ones, are cached individually by repository and number. Deleting the file only costs the next startup its
 /// head start.
 /// </summary>
-public sealed class MetadataCacheStore(string filePath) : IDisposable
+public sealed class MetadataCacheStore : IDisposable
 {
     private const int SchemaVersion = 4;
 
@@ -63,9 +63,20 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
     private const char LabelSeparator = '\u001f';
 
     private readonly Lock _gate = new();
-    private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "metadata cache");
+    private readonly SqliteDatabase _database;
+    private readonly Func<string, FileAttributes> _getAttributes;
     private bool _hasSchema;
     private bool _disposed;
+
+    public MetadataCacheStore(string filePath) : this(filePath, File.GetAttributes)
+    {
+    }
+
+    internal MetadataCacheStore(string filePath, Func<string, FileAttributes> getAttributes)
+    {
+        _database = new(Path.GetFullPath(filePath), "metadata cache");
+        _getAttributes = getAttributes;
+    }
 
     public string FilePath => _database.FilePath;
 
@@ -79,7 +90,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return null;
             }
@@ -221,7 +232,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!(_database.IsOpen || File.Exists(FilePath)) || !EnsureSchema(create: false))
+            if (!(_database.IsOpen || StorageExists()) || !EnsureSchema(create: false))
                 return;
 
             _database.Exec("BEGIN IMMEDIATE");
@@ -297,7 +308,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return;
             }
@@ -397,7 +408,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_database.IsOpen && !File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!_database.IsOpen && !StorageExists() || !EnsureSchema(create: false))
             {
                 return found;
             }
@@ -428,7 +439,7 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!File.Exists(FilePath) || !EnsureSchema(create: false))
+            if (!StorageExists() || !EnsureSchema(create: false))
             {
                 return;
             }
@@ -480,6 +491,23 @@ public sealed class MetadataCacheStore(string filePath) : IDisposable
         }
 
         return _hasSchema = true;
+    }
+
+    private bool StorageExists()
+    {
+        try
+        {
+            _ = _getAttributes(FilePath);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
     }
 
     private static string Key(string? checkout, string? repository) =>

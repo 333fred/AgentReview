@@ -74,7 +74,8 @@ public sealed partial class ReviewWindow
 
         ReviewWorkspace? review = null;
         string? failure = null;
-        if (await ReadCacheAsync(directory, repository.Slug) is { } cached && !token.IsCancellationRequested
+        var cacheRead = await ReadCacheAsync(directory, repository.Slug);
+        if (cacheRead.State == CacheReadState.Hit && cacheRead.Value is { } cached && !token.IsCancellationRequested
             && IsCurrent() && !_otherReviews.ContainsKey(repository.Id))
         {
             _otherReviews[repository.Id] = cached.Workspace;

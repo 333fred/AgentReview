@@ -13,6 +13,27 @@ public sealed partial class ReviewWindow
     private readonly LatestOnly _primary = new();
     private OpeningPrimary? _openingPrimary;
 
+    private enum CacheReadState
+    {
+        Hit,
+        Miss,
+        Failed,
+    }
+
+    private sealed record CacheRead<T>(CacheReadState State, T? Value, Exception? Error) where T : class
+    {
+        public static CacheRead<T> Hit(T value) => new(CacheReadState.Hit, value, null);
+
+        public static CacheRead<T> Miss() => new(CacheReadState.Miss, null, null);
+
+        public static CacheRead<T> Failed(Exception error)
+        {
+            OutputChannels.Shared.Get("Metadata cache").Write(
+                $"Cache read failed ({error.GetType().Name}): {OneLine(error.Message)}");
+            return new(CacheReadState.Failed, null, error);
+        }
+    }
+
     private sealed record OpeningPrimary(string? Directory, Task Task);
 
     private async Task PruneCacheAsync()
@@ -33,41 +54,45 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private async Task<CachedReview?> ReadCacheAsync(string? checkout, string? repository)
+    private async Task<CacheRead<CachedReview>> ReadCacheAsync(string? checkout, string? repository)
     {
         if (checkout is null && repository is null)
         {
-            return null;
+            return CacheRead<CachedReview>.Miss();
         }
 
         try
         {
-            return await Task.Run(() => _metadataCache.Load(checkout, repository)) is { } cached
-                ? cached with { Workspace = cached.Workspace with { PullRequests = cached.Workspace.PullRequests
-                    .Select(Cached).ToArray() } }
-                : null;
+            var cached = await Task.Run(() => _metadataCache.Load(checkout, repository));
+            return cached is null ? CacheRead<CachedReview>.Miss()
+                : CacheRead<CachedReview>.Hit(cached with { Workspace = cached.Workspace with
+                {
+                    PullRequests = cached.Workspace.PullRequests.Select(Cached).ToArray(),
+                } });
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            return null;
+            return CacheRead<CachedReview>.Failed(error);
         }
     }
 
     private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
 
-    private async Task<Dictionary<int, object>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
+    private async Task<CacheRead<Dictionary<int, object>>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
         IReadOnlyList<int> numbers)
     {
         try
         {
-            return await Task.Run(() => kind == WorkspaceItemKind.PullRequest
+            var cached = await Task.Run(() => kind == WorkspaceItemKind.PullRequest
                 ? _metadataCache.LoadPullRequestDetails(repository, numbers)
                     .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
                 : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
+            return cached.Count == 0 ? CacheRead<Dictionary<int, object>>.Miss()
+                : CacheRead<Dictionary<int, object>>.Hit(cached);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            return [];
+            return CacheRead<Dictionary<int, object>>.Failed(error);
         }
     }
 
@@ -124,7 +149,8 @@ public sealed partial class ReviewWindow
         Task<ReviewWorkspace> Open(CancellationToken token) =>
             directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
 
-        var cached = await ReadCacheAsync(directory, slug);
+        var cacheRead = await ReadCacheAsync(directory, slug);
+        var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
         if (BeforePrimaryCacheApply is { } beforeApply)
             await beforeApply();
         string? age = null;

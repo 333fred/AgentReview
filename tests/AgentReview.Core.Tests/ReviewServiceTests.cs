@@ -29,6 +29,31 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public async Task CommandFailuresKeepTheirExitCodeAndDiagnostics()
+    {
+        using var directory = new TemporaryDirectory();
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            CommandRunner.RunAsync(directory.Root, "git", ["rev-parse", "HEAD"], TestContext.CancellationToken));
+
+        Assert.AreEqual(128, error.ExitCode);
+        StringAssert.Contains(error.Diagnostics!, "not a git repository");
+    }
+
+    [TestMethod]
+    public async Task MissingObjectProbeUsesTheQuietExitOneOutcome()
+    {
+        using var directory = new TemporaryDirectory();
+        await CommandRunner.RunAsync(directory.Root, "git", ["init", "-q"], TestContext.CancellationToken);
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() => CommandRunner.RunAsync(
+            directory.Root, "git", ["cat-file", "-e", new string('0', 40)], TestContext.CancellationToken));
+
+        Assert.AreEqual(1, error.ExitCode);
+        Assert.IsTrue(string.IsNullOrWhiteSpace(error.Diagnostics));
+    }
+
+    [TestMethod]
     [DataRow("origin\nupstream\n", "upstream", "git@github.com:org/main.git", "github.com/org/main")]
     [DataRow("origin\n", "origin", "https://github.com/me/fork.git", "github.com/me/fork")]
     [DataRow("origin\nupstream\n", "upstream", "ssh://git@ssh.github.com:443/org/main.git", "github.com/org/main")]
@@ -503,8 +528,10 @@ public sealed class ReviewServiceTests
                     Task.FromResult($"worktree checkout\0HEAD {target}\0\0worktree {worktree}\0HEAD {(exactHead ? head : target)}\0detached\0\0"),
                 ("checkout", "git", ["rev-parse", "-q", "--verify", "refs/agent-review/pull/42^{commit}"]) =>
                     throw new CommandException("No fetched pull request"),
-                (worktree, "git", ["cat-file", "-e", var commit]) when exactHead && commit == target + "^{commit}" =>
+                (worktree, "git", ["cat-file", "-e", var commit]) when exactHead && commit == target =>
                     Task.FromResult(""),
+                (worktree, "git", ["cat-file", "-t", var commit]) when exactHead && commit == target =>
+                    Task.FromResult("commit\n"),
                 (worktree, "git", ["merge-base", var a, var b]) when exactHead && a == target && b == head =>
                     hasMergeBase ? Task.FromResult(mergeBase + "\n") : throw new CommandException("Missing merge base"),
                 (worktree, "git", ["diff", "--no-ext-diff", "--no-textconv", .., var a, var b, "--"])
@@ -527,7 +554,153 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(result.IsLocalPatch ? "+local" : "+remote", result.Rows.Single(row => row.IsAdded).Text);
         if (exactHead && !hasMergeBase)
         {
-            StringAssert.Contains(result.Notice!, "Missing merge base");
+            Assert.AreEqual("Using the GitHub patch because the local checkout could not be verified.", result.Notice);
+        }
+    }
+
+    [TestMethod]
+    public async Task FailedRememberedWorktreeCommitProbeFallsBackWithoutClassifyingOrFetching()
+    {
+        var head = new string('a', 40);
+        var local = new string('b', 40);
+        var baseCommit = new string('c', 40);
+        const string remembered = "linked checkout";
+        var worktreeLists = 0;
+        var fetches = 0;
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["worktree", "list", "--porcelain", "-z"]) =>
+                CountWorktreeList($"worktree checkout\0HEAD {baseCommit}\0branch refs/heads/main\0\0"
+                    + $"worktree {remembered}\0HEAD {local}\0branch refs/heads/topic\0\0"),
+            ("git", ["cat-file", "-e", var commit]) when commit == head =>
+                Task.FromException<string>(new CommandException("fatal: object database is unavailable",
+                    exitCode: 128, diagnostics: "fatal: object database is unavailable")),
+            ("git", ["fetch", ..]) => CountFetch(),
+            ("gh", ["pr", "view", "1", "--repo", "github.com/org/main", "--json", "headRefOid"]) =>
+                Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+            ("gh", ["pr", "diff", "1", ..]) => Task.FromResult("@@ -0,0 +1 @@\n+remote\n"),
+            _ => Task.FromException<string>(new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}")),
+        });
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var details = new PullRequestDetails(baseCommit, head, "main", "topic", "OPEN", "", null, null, null, null, null, null);
+
+        var diff = await service.LoadPullRequestDiffAsync(workspace, 1, details, TestContext.CancellationToken,
+            remembered: remembered);
+
+        Assert.AreEqual(1, worktreeLists, "The selected remembered worktree list succeeded before the commit probe failed.");
+        Assert.AreEqual(0, fetches, "An unexpected commit-check failure is not treated as a missing commit.");
+        Assert.IsFalse(diff.IsLocalPatch);
+        Assert.IsNull(diff.Checkout, "A failed check isn't presented as an unrelated checkout.");
+        Assert.AreEqual("+remote", diff.Rows.Single(row => row.IsAdded).Text);
+        Assert.AreEqual("Using the GitHub patch because the local checkout could not be verified.", diff.Notice);
+
+        Task<string> CountWorktreeList(string listing)
+        {
+            worktreeLists++;
+            return Task.FromResult(listing);
+        }
+
+        Task<string> CountFetch()
+        {
+            fetches++;
+            return Task.FromResult("");
+        }
+    }
+
+    [TestMethod]
+    public async Task ConfirmedMissingRememberedWorktreeCommitFetchesAndRechecks()
+    {
+        var head = new string('a', 40);
+        var local = new string('b', 40);
+        var baseCommit = new string('c', 40);
+        const string remembered = "linked checkout";
+        var commitChecks = 0;
+        var fetches = 0;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["worktree", "list", "--porcelain", "-z"]) =>
+                Task.FromResult($"worktree checkout\0HEAD {baseCommit}\0branch refs/heads/main\0\0"
+                    + $"worktree {remembered}\0HEAD {local}\0branch refs/heads/topic\0\0"),
+            ("git", ["cat-file", "-e", var commit]) when commit == head => MissingThenPresent(),
+            ("git", ["cat-file", "-t", var commit]) when commit == head => Task.FromResult("commit\n"),
+            ("git", ["fetch", ..]) => CountFetch(),
+            ("git", ["merge-base", var left, var right]) when left == local && right == head =>
+                Task.FromResult(local + "\n"),
+            _ => Task.FromException<string>(new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}")),
+        });
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var details = new PullRequestDetails(baseCommit, head, "main", "topic", "OPEN", "", null, null, null, null, null, null);
+
+        var checkout = await service.FindPullRequestCheckoutAsync(workspace, 1, details, remembered,
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(2, commitChecks, "A confirmed absence is checked again after fetch.");
+        Assert.AreEqual(1, fetches);
+        Assert.AreEqual(CheckoutState.Behind, checkout?.State);
+
+        Task<string> MissingThenPresent()
+        {
+            if (Interlocked.Increment(ref commitChecks) == 1)
+                return Task.FromException<string>(new CommandException("object is missing", exitCode: 1, diagnostics: ""));
+            return Task.FromResult("");
+        }
+
+        Task<string> CountFetch()
+        {
+            fetches++;
+            return Task.FromResult("");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task MissingHeadAfterFetchOrFailedFetchUsesSafePatchFallback(bool fetchFails)
+    {
+        var head = new string('a', 40);
+        var local = new string('b', 40);
+        var baseCommit = new string('c', 40);
+        const string remembered = "linked checkout";
+        var commitChecks = 0;
+        var fetches = 0;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["worktree", "list", "--porcelain", "-z"]) =>
+                Task.FromResult($"worktree checkout\0HEAD {baseCommit}\0branch refs/heads/main\0\0"
+                    + $"worktree {remembered}\0HEAD {local}\0branch refs/heads/topic\0\0"),
+            ("git", ["cat-file", "-e", var commit]) when commit == head => Missing(),
+            ("git", ["fetch", ..]) => Fetch(),
+            ("gh", ["pr", "view", "1", "--repo", "github.com/org/main", "--json", "headRefOid"]) =>
+                Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
+            ("gh", ["pr", "diff", "1", ..]) => Task.FromResult("@@ -0,0 +1 @@\n+remote\n"),
+            _ => Task.FromException<string>(new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}")),
+        });
+        var workspace = new ReviewWorkspace("checkout", "origin", "github.com/org/main", [], []);
+        var details = new PullRequestDetails(baseCommit, head, "main", "topic", "OPEN", "", null, null, null, null, null, null);
+
+        var diff = await service.LoadPullRequestDiffAsync(workspace, 1, details, TestContext.CancellationToken,
+            remembered: remembered);
+
+        Assert.AreEqual(1, fetches);
+        Assert.AreEqual(fetchFails ? 1 : 2, commitChecks);
+        Assert.IsFalse(diff.IsLocalPatch);
+        Assert.IsNull(diff.Checkout);
+        Assert.AreEqual("Using the GitHub patch because the local checkout could not be verified.", diff.Notice);
+        Assert.IsFalse(diff.Notice!.Contains("https://", StringComparison.Ordinal));
+
+        Task<string> Missing()
+        {
+            commitChecks++;
+            return Task.FromException<string>(new CommandException("object is missing", exitCode: 1, diagnostics: ""));
+        }
+
+        Task<string> Fetch()
+        {
+            fetches++;
+            return fetchFails
+                ? Task.FromException<string>(new CommandException("remote https://example.invalid/repo: fetch failed",
+                    exitCode: 128, diagnostics: "remote https://example.invalid/repo: fetch failed"))
+                : Task.FromResult("");
         }
     }
 

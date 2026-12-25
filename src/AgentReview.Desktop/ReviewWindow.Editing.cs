@@ -15,10 +15,12 @@ public sealed partial class ReviewWindow
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     // Saves and reloads run one at a time, in the order they were asked for, so an older snapshot never lands last.
     private readonly SemaphoreSlim _fileWrites = new(1, 1);
+    private readonly LatestOnly _editableFileAttachment = new();
     private readonly LanguageDocuments _languages = new();
     private CancellationTokenSource? _shownDiffHighlight;
     private bool _closed;
     private bool _discardUnsaved;
+    internal Func<Task>? BeforeCheckoutFileCheck { get; set; }
 
     internal IEnumerable<CodeBlock> UnsavedFiles => _openFiles.Values.Where(block => block.IsDirty);
 
@@ -31,6 +33,7 @@ public sealed partial class ReviewWindow
         {
             using var busy = _work.Begin();
             _closed = true;
+            _editableFileAttachment.Invalidate();
             _shownDiffHighlight?.Cancel();
             await _languages.DisposeAsync();
         };
@@ -63,36 +66,52 @@ public sealed partial class ReviewWindow
     /// The editable buffer for a checkout file: the open one when it has edits or still matches the disk, else a fresh
     /// load. The notice reports edits to a file that has since changed on disk.
     /// </summary>
-    private async Task<(CodeBlock Block, string? Notice)> LoadCheckoutFileAsync(GoToFile file, CancellationToken cancellationToken)
+    private async Task<CheckoutFileLoad> LoadCheckoutFileAsync(GoToFile file, CancellationToken cancellationToken)
     {
         var full = CheckoutPaths.Resolve(file.Root!, file.Path) ?? throw new IOException("The file is outside its checkout.");
         if (_openFiles.TryGetValue(full, out var open))
         {
-            if (open.IsDirty)
+            if (BeforeCheckoutFileCheck is { } beforeCheck)
+                await beforeCheck();
+            var check = await Task.Run(() => open.File!.CheckOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
+                cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_openFiles.TryGetValue(full, out var currentOpen) && ReferenceEquals(currentOpen, open))
             {
-                if (!await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
-                    cancellationToken))
-                    return (open, $"{file.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.");
-                return (open, null);
-            }
+                if (check.State == LocalFileDiskState.Unreadable)
+                    return new(open, $"Couldn't verify {file.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.",
+                        DiskStateUnverified: true);
 
-            if (await Task.Run(() => open.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
-                cancellationToken))
-                return (open, null);
+                if (open.IsDirty)
+                {
+                    if (check.State != LocalFileDiskState.Unchanged)
+                        return new(open, $"{file.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.",
+                            DiskStateUnverified: false);
+                    return new(open, null, DiskStateUnverified: false);
+                }
+
+                if (check.State == LocalFileDiskState.Unchanged)
+                    return new(open, null, DiskStateUnverified: false);
+            }
+            else if (currentOpen is not null)
+                return new(currentOpen, null, DiskStateUnverified: false);
         }
 
         var loaded = await Task.Run(() => LocalTextFile.LoadAsync(file.Root!, file.Path, WorkspaceFiles.MaximumFileBytes,
             cancellationToken), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         // Another open or an edit may have claimed the path while the file loaded; keep that buffer.
         if (_openFiles.TryGetValue(full, out var current) && (!ReferenceEquals(current, open) || current.IsDirty))
-            return (current, null);
+            return new(current, null, DiskStateUnverified: false);
         // Replacing a buffer a view shows would leave that view editing a file nobody tracks; :e reloads it there.
         if (current is not null && IsBufferShown(current))
-            return (current, $"{file.Path} changed on disk. :e reloads it.");
+            return new(current, $"{file.Path} changed on disk. :e reloads it.", DiskStateUnverified: false);
         var block = new CodeBlock(loaded);
         RegisterBuffer(full, block);
-        return (block, null);
+        return new(block, null, DiskStateUnverified: false);
     }
+
+    private sealed record CheckoutFileLoad(CodeBlock Block, string? Notice, bool DiskStateUnverified);
 
     /// <summary>Whether a view shows the buffer: as a file opened with <c>,f</c> or a review page, or as a diff's right side.</summary>
     private bool IsBufferShown(CodeBlock block) => EditorSurfaces.Any(surface => ShowsBuffer(surface, block));
@@ -113,13 +132,31 @@ public sealed partial class ReviewWindow
     /// </summary>
     private async Task AttachEditableFileAsync(ReviewDocument document, ReviewBrowserItem page)
     {
+        using var attachment = _editableFileAttachment.Begin();
+        if (_closed)
+            return;
+        var status = CaptureStatus();
+        bool Shown() => !_closed && _shownReview == document && document.ActivePage == page;
+        bool IsCurrent() => attachment.TryApply(() => { }) && Shown();
+        void PublishStatus(string message, bool failure = false)
+        {
+            if (status.IsCurrent)
+                Status.Text = message;
+            else if (failure)
+                OutputChannels.Shared.Get("Git").Write(message);
+        }
+        bool TryApply(Action action) => attachment.TryApply(() =>
+        {
+            if (Shown())
+                action();
+        });
+
         // Anchors that couldn't read the file mark rows that may not match the disk, so they stay read-only.
         if (page.Blocks is not [DiffBlock { IsWholeFile: true } block] || (block.File is null && block.Anchors?.Unavailable is not null)
             || document.Current.Runs.FirstOrDefault(run => run.Blocks.Contains(block)).Diff is not { IsWorkingTree: true, Worktree: { } worktree } diff
             || ReviewDiffPaths.SidePath(block, right: true) is not { } path)
             return;
 
-        bool Shown() => _shownReview == document && document.ActivePage == page;
         void Detach()
         {
             block.DetachFile();
@@ -135,32 +172,72 @@ public sealed partial class ReviewWindow
         try
         {
             // The checkout may have moved to another commit since the diff loaded, when its files aren't this diff's.
-            if (!await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, CancellationToken.None))
+            bool checkedOut;
+            try
             {
-                if (block.File is not null)
-                    Detach();
-                if (Shown())
-                    Status.Text = "The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.";
+                checkedOut = await _reviews.IsCheckedOutAsync(worktree, diff.LocalHead ?? diff.Head, attachment.Token);
+            }
+            catch (OperationCanceledException) when (attachment.Token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (CommandException)
+            {
+                TryApply(() =>
+                {
+                    if (block.File is not null)
+                        Detach();
+                    PublishStatus("Couldn't verify the checkout; the diff is read-only until it can be reloaded.", failure: true);
+                });
                 return;
             }
 
-            var (code, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, path, null), CancellationToken.None);
-            if (ReferenceEquals(block.File, code))
+            if (!IsCurrent())
                 return;
-            block.AttachFile(code);
-            if (Shown())
+            if (!checkedOut)
             {
+                TryApply(() =>
+                {
+                    if (block.File is not null)
+                        Detach();
+                    PublishStatus("The checkout is no longer at this pull request's head, so the diff is read-only. Reload to compare it again.");
+                });
+                return;
+            }
+
+            var loaded = await LoadCheckoutFileAsync(new GoToFile(worktree, path, null), attachment.Token);
+            TryApply(() =>
+            {
+                if (loaded.DiskStateUnverified)
+                {
+                    if (block.File is not null)
+                        Detach();
+                    PublishStatus($"{loaded.Notice} The diff is read-only.", failure: true);
+                    return;
+                }
+
+                if (loaded.Notice is not null)
+                    PublishStatus(loaded.Notice);
+                if (ReferenceEquals(block.File, loaded.Block))
+                    return;
+                block.AttachFile(loaded.Block);
                 Diff.FilesAttached();
-                if (notice is not null)
-                    Status.Text = notice;
                 // Lines the buffer changed since the diff loaded lost their colors when it was diffed again.
                 if (block.File is { IsDirty: true })
                     Track(HighlightShownDiffAsync([block]));
-            }
+            });
+        }
+        catch (OperationCanceledException) when (attachment.Token.IsCancellationRequested)
+        {
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CommandException)
         {
-            // The file stays read-only, as when it can't be opened from the palette.
+            TryApply(() =>
+            {
+                if (block.File is not null)
+                    Detach();
+                PublishStatus($"Couldn't verify or open {path}; the diff is read-only.", failure: true);
+            });
         }
     }
 

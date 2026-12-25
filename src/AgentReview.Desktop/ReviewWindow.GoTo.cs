@@ -708,7 +708,8 @@ public sealed partial class ReviewWindow
     {
         try
         {
-            return await LoadCheckoutFileAsync(file, cancellationToken);
+            var loaded = await LoadCheckoutFileAsync(file, cancellationToken);
+            return (loaded.Block, loaded.Notice);
         }
         catch (InvalidDataException error)
         {

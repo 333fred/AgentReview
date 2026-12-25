@@ -28,11 +28,11 @@ public sealed partial class ReviewWindow
     {
         using var load = new CancellationTokenSource();
         _fileLoad = load;
-        CodeBlock block;
-        string? notice;
+        var status = CaptureStatus();
+        CheckoutFileLoad loaded;
         try
         {
-            (block, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, page.Path, null), load.Token);
+            loaded = await LoadCheckoutFileAsync(new GoToFile(worktree, page.Path, null), load.Token);
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {
@@ -51,12 +51,17 @@ public sealed partial class ReviewWindow
 
         if (_shownReview == document && document.ActivePage == page)
         {
-            Diff.SetBlocks([block]);
+            Diff.SetBlocks([loaded.Block]);
             UpdateFileTitle();
-            ApplyPendingReveal(page.Path, block);
-            UpdateDiffStatus(document);
-            if (notice is not null)
-                Status.Text = notice;
+            ApplyPendingReveal(page.Path, loaded.Block);
+            if (status.IsCurrent)
+            {
+                UpdateDiffStatus(document);
+                if (loaded.Notice is not null)
+                    Status.Text = loaded.Notice;
+            }
+            else if (loaded.DiskStateUnverified)
+                OutputChannels.Shared.Get("Git").Write(loaded.Notice!);
         }
 
         return true;

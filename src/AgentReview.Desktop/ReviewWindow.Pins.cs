@@ -124,15 +124,19 @@ public sealed partial class ReviewWindow
             }
         })).ToArray();
 
-        var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
-        foreach (var (number, item) in cached)
+        var cacheRead = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
+        var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
+        if (cached is not null)
         {
-            var key = (repository, kind, number);
-            if (IsCurrent(number))
-                _pinnedDetails.TryAdd(key, (item, false));
+            foreach (var (number, item) in cached)
+            {
+                var key = (repository, kind, number);
+                if (IsCurrent(number))
+                    _pinnedDetails.TryAdd(key, (item, false));
+            }
         }
 
-        if (cached.Count > 0)
+        if (cached is { Count: > 0 })
         {
             ShowPinned(repository);
         }

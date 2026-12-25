@@ -40,26 +40,31 @@ public sealed class CheckoutMonitor : IDisposable
         _idle = idle ?? TimeSpan.FromMilliseconds(400);
         _limit = limit ?? TimeSpan.FromSeconds(2);
         _timer = _time.CreateTimer(_ => Flush(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        _watches.Add(watchers.Watch(_root, recursive: true, Record, Overflow));
-        if (_gitDirectory is not null && !FileWatchService.IsUnder(_gitDirectory, _root))
-            _watches.Add(watchers.Watch(_gitDirectory, recursive: true, Record, Overflow));
+        try
+        {
+            _watches.Add(watchers.Watch(_root, recursive: true, Record, Overflow));
+            if (_gitDirectory is not null && !FileWatchService.IsUnder(_gitDirectory, _root))
+                _watches.Add(watchers.Watch(_gitDirectory, recursive: true, Record, Overflow));
+        }
+        catch
+        {
+            _timer.Dispose();
+            foreach (var watch in _watches)
+                watch.Dispose();
+            throw;
+        }
     }
 
     public string Root => _root;
 
-    /// <summary>Finds the checkout's Git directory, or null when it isn't a Git checkout.</summary>
-    public static async Task<string?> FindGitDirectoryAsync(RunCommand run, string root, CancellationToken cancellationToken)
+    /// <summary>Finds the checkout's Git directory, failing when Git can't confirm it.</summary>
+    public static async Task<string> FindGitDirectoryAsync(RunCommand run, string root, CancellationToken cancellationToken)
     {
-        try
-        {
-            var directory = (await run(root, "git", ["rev-parse", "--absolute-git-dir"], cancellationToken)
-                .ConfigureAwait(false)).Trim();
-            return directory.Length == 0 ? null : Path.GetFullPath(directory);
-        }
-        catch (CommandException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return null;
-        }
+        var directory = (await run(root, "git", ["rev-parse", "--absolute-git-dir"], cancellationToken)
+            .ConfigureAwait(false)).Trim();
+        if (!Path.IsPathFullyQualified(directory))
+            throw new CommandException("Git did not return a valid absolute Git directory.");
+        return Path.GetFullPath(directory);
     }
 
     /// <summary>Whether a path in the Git directory is state that changes what's checked out or committed.</summary>

@@ -71,6 +71,8 @@ public sealed class LocalTextFileTests
             var file = await LocalTextFile.LoadAsync(root, "a.txt", 1000, TestContext.CancellationToken);
             await File.WriteAllTextAsync(path, "two\n", TestContext.CancellationToken);
 
+            Assert.AreEqual(LocalFileDiskState.Changed,
+                (await file.CheckOnDiskAsync(1000, TestContext.CancellationToken)).State);
             Assert.IsFalse(await file.IsUnchangedOnDiskAsync(1000, TestContext.CancellationToken));
             await Assert.ThrowsExactlyAsync<LocalFileChangedException>(() =>
                 file.SaveAsync("mine", force: false, 1000, TestContext.CancellationToken));
@@ -81,9 +83,35 @@ public sealed class LocalTextFileTests
             Assert.IsTrue(await file.IsUnchangedOnDiskAsync(1000, TestContext.CancellationToken), "Saving records the new content.");
 
             File.Delete(path);
+            Assert.AreEqual(LocalFileDiskState.Missing,
+                (await file.CheckOnDiskAsync(1000, TestContext.CancellationToken)).State);
             await Assert.ThrowsExactlyAsync<LocalFileChangedException>(() =>
                 file.SaveAsync("again", force: false, 1000, TestContext.CancellationToken));
             Assert.IsFalse(File.Exists(path), "An ordinary save doesn't recreate a file deleted on disk.");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task UnreadableDiskContentIsNotTreatedAsChangedOrMissing()
+    {
+        var root = Directory.CreateTempSubdirectory("local-file-").FullName;
+        try
+        {
+            var path = Path.Combine(root, "a.txt");
+            await File.WriteAllTextAsync(path, "old", TestContext.CancellationToken);
+            var file = await LocalTextFile.LoadAsync(root, "a.txt", 4, TestContext.CancellationToken);
+            await File.WriteAllTextAsync(path, "longer than the read limit", TestContext.CancellationToken);
+
+            var check = await file.CheckOnDiskAsync(4, TestContext.CancellationToken);
+            Assert.AreEqual(LocalFileDiskState.Unreadable, check.State);
+            Assert.IsInstanceOfType<IOException>(check.Error);
+            await Assert.ThrowsExactlyAsync<IOException>(() => file.SaveAsync("mine", force: false, 4, TestContext.CancellationToken));
+            await Assert.ThrowsExactlyAsync<IOException>(() => file.SaveAsync("mine", force: true, 4, TestContext.CancellationToken));
+            Assert.AreEqual("longer than the read limit", await File.ReadAllTextAsync(path, TestContext.CancellationToken));
         }
         finally
         {

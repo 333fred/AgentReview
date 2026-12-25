@@ -14,7 +14,7 @@ public enum CheckoutState
     /// <summary>An ancestor of the head; updating it fast-forwards.</summary>
     Behind,
 
-    /// <summary>Unrelated to the head, or the head couldn't be fetched to compare.</summary>
+    /// <summary>Confirmed unrelated to the head.</summary>
     Elsewhere,
 }
 
@@ -58,7 +58,13 @@ public sealed partial class ReviewService
     {
         var listing = await run(workspace.Directory, "git", ["worktree", "list", "--porcelain", "-z"], token).ConfigureAwait(false);
         var directory = onlyWorkspaceCheckout || chosenCheckout ? RepositoryRecord.NormalizePath(workspace.Directory) : null;
-        var worktrees = ParseWorktrees(listing).Where(worktree => !worktree.Prunable && worktree.Head is not null
+        var parsedWorktrees = ParseWorktrees(listing).ToArray();
+        if (parsedWorktrees.Length == 0)
+            throw new CommandException("Git did not return a valid worktree list.");
+        if (parsedWorktrees.Any(worktree => !worktree.Prunable
+            && (worktree.Head is not { } head || !IsObjectId(head))))
+            throw new CommandException("Git returned an incomplete or invalid worktree revision.");
+        var worktrees = parsedWorktrees.Where(worktree => !worktree.Prunable && worktree.Head is not null
             && (directory is null || WorkspaceStore.PathComparer.Equals(RepositoryRecord.NormalizePath(worktree.Path), directory))).ToArray();
         // A fork's branch name says nothing about which local branch tracks it; "main" would match the user's own.
         var headBranch = !details.IsCrossRepository && details.HeadBranch is { Length: > 0 } branch ? "refs/heads/" + branch : null;
@@ -94,8 +100,7 @@ public sealed partial class ReviewService
 
         var match = headBranch is null ? null : worktrees.FirstOrDefault(worktree => worktree.Branch == headBranch);
         if (match is null && worktrees.Any(worktree => worktree.Branch is null)
-            && await TryRunAsync(workspace.Directory, ["rev-parse", "-q", "--verify", PullRequestReference(number) + "^{commit}"], token)
-                .ConfigureAwait(false) is { } fetched)
+            && await FetchedPullRequestHeadAsync(workspace.Directory, number, token).ConfigureAwait(false) is { } fetched)
             match = worktrees.FirstOrDefault(worktree => worktree.Branch is null && string.Equals(worktree.Head, fetched, StringComparison.OrdinalIgnoreCase));
         if (match is not null && match != rememberedWorktree)
         {
@@ -112,6 +117,9 @@ public sealed partial class ReviewService
         ListedWorktree worktree, CancellationToken token)
     {
         var local = worktree.Head!;
+        if (!IsObjectId(local))
+            throw new CommandException("Git did not return a valid checkout revision.");
+
         var branchName = BranchName(worktree);
         if (string.Equals(local, details.Head, StringComparison.OrdinalIgnoreCase))
             return new(worktree.Path, local, branchName, CheckoutState.AtHead);
@@ -119,19 +127,13 @@ public sealed partial class ReviewService
         // Comparing needs the head's commit, which a checkout that's behind hasn't fetched yet.
         if (!await HasCommitAsync(worktree.Path, details.Head, token).ConfigureAwait(false))
         {
-            try
-            {
-                await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
-            }
-            catch (CommandException) when (!token.IsCancellationRequested)
-            {
-            }
+            await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
 
             if (!await HasCommitAsync(worktree.Path, details.Head, token).ConfigureAwait(false))
-                return new(worktree.Path, local, branchName, CheckoutState.Elsewhere);
+                throw new CommandException("Git could not verify the pull request head after fetching it.");
         }
 
-        var mergeBase = await TryRunAsync(worktree.Path, ["merge-base", local, details.Head], token).ConfigureAwait(false);
+        var mergeBase = await FindMergeBaseAsync(worktree.Path, local, details.Head, token).ConfigureAwait(false);
         var state = string.Equals(mergeBase, details.Head, StringComparison.OrdinalIgnoreCase) ? CheckoutState.Ahead
             : string.Equals(mergeBase, local, StringComparison.OrdinalIgnoreCase) ? CheckoutState.Behind
             : CheckoutState.Elsewhere;
@@ -148,18 +150,22 @@ public sealed partial class ReviewService
     internal async Task UpdatePullRequestCheckoutAsync(ReviewWorkspace workspace, int number, PullRequestDetails details,
         PullRequestCheckout checkout, CancellationToken token)
     {
-        if (checkout.State is CheckoutState.Ahead or CheckoutState.AtHead)
-            throw new CommandException("The checkout already has the pull request head.");
+        if (checkout.State is not CheckoutState.Behind || !checkout.FollowsPullRequest(details))
+            throw new CommandException("The checkout is not confirmed to be behind the pull request head.");
         if (!await HasCommitAsync(checkout.Path, details.Head, token).ConfigureAwait(false))
+        {
             await FetchPullRequestAsync(workspace, number, token).ConfigureAwait(false);
+            if (!await HasCommitAsync(checkout.Path, details.Head, token).ConfigureAwait(false))
+                throw new CommandException("Git could not verify the pull request head after fetching it.");
+        }
 
         // The checkout may have moved since it was classified; updating whatever it holds now could move another branch.
         var current = (await run(checkout.Path, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).Trim();
-        var branch = await TryRunAsync(checkout.Path, ["symbolic-ref", "-q", "--short", "HEAD"], token).ConfigureAwait(false);
+        var branch = await BranchNameAsync(checkout.Path, token).ConfigureAwait(false);
         if (!string.Equals(current, checkout.LocalHead, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(branch is { Length: > 0 } ? branch : null, checkout.Branch, StringComparison.Ordinal))
             throw new CommandException("The checkout changed since the pull request loaded. Reload it and try again.");
-        var mergeBase = await TryRunAsync(checkout.Path, ["merge-base", current, details.Head], token).ConfigureAwait(false);
+        var mergeBase = await FindMergeBaseAsync(checkout.Path, current, details.Head, token).ConfigureAwait(false);
         if (!string.Equals(mergeBase, current, StringComparison.OrdinalIgnoreCase))
             throw new CommandException(checkout.Branch is null
                 ? "The checkout has commits the pull request doesn't, so updating it would leave them behind."
@@ -175,11 +181,16 @@ public sealed partial class ReviewService
     private async Task<string> PullRequestMergeBaseAsync(ReviewWorkspace workspace, string worktree, PullRequestDetails details,
         CancellationToken token)
     {
-        if (!await HasCommitAsync(worktree, details.Base, token).ConfigureAwait(false) && details.BaseBranch is { Length: > 0 } branch)
+        if (!await HasCommitAsync(worktree, details.Base, token).ConfigureAwait(false))
         {
+            if (details.BaseBranch is not { Length: > 0 } branch)
+                throw new CommandException("Git could not verify the pull request base.");
+
             // The base branch usually moved on since the last fetch; GitHub reports its current tip.
             await run(workspace.Directory, "git", ["fetch", "--quiet", "--no-tags", "--", workspace.Remote,
                 $"+refs/heads/{branch}:refs/agent-review/base/{branch}"], token).ConfigureAwait(false);
+            if (!await HasCommitAsync(worktree, details.Base, token).ConfigureAwait(false))
+                throw new CommandException("Git could not verify the pull request base after fetching it.");
         }
 
         var mergeBase = (await run(worktree, "git", ["merge-base", details.Base, details.Head], token).ConfigureAwait(false))
@@ -194,26 +205,78 @@ public sealed partial class ReviewService
     internal static string PullRequestReference(int number) =>
         $"refs/agent-review/pull/{number.ToString(CultureInfo.InvariantCulture)}";
 
-    private async Task<bool> HasCommitAsync(string worktree, string commit, CancellationToken token) =>
-        await TryRunAsync(worktree, ["cat-file", "-e", commit + "^{commit}"], token).ConfigureAwait(false) is not null;
+    private async Task<bool> HasCommitAsync(string worktree, string commit, CancellationToken token)
+    {
+        if (!IsObjectId(commit))
+            throw new CommandException("GitHub did not provide a valid commit ID.");
 
-    /// <summary>Runs Git and returns its trimmed output, or null when it fails.</summary>
-    private async Task<string?> TryRunAsync(string directory, IReadOnlyList<string> arguments, CancellationToken token)
+        try
+        {
+            await run(worktree, "git", ["cat-file", "-e", commit], token).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (!token.IsCancellationRequested && IsQuietExit(error, 1))
+        {
+            return false;
+        }
+
+        var kind = (await run(worktree, "git", ["cat-file", "-t", commit], token).ConfigureAwait(false)).Trim();
+        if (kind != "commit")
+            throw new CommandException("Git found the pull request revision, but it is not a usable commit.");
+        return true;
+    }
+
+    private async Task<string?> FetchedPullRequestHeadAsync(string directory, int number, CancellationToken token)
+    {
+        string output;
+        try
+        {
+            output = await run(directory, "git",
+                ["rev-parse", "-q", "--verify", PullRequestReference(number) + "^{commit}"], token).ConfigureAwait(false);
+        }
+        catch (CommandException error) when (!token.IsCancellationRequested && IsQuietExit(error, 1))
+        {
+            return null;
+        }
+
+        var head = output.Trim();
+        return IsObjectId(head) ? head : throw new CommandException("Git did not return a valid fetched pull request head.");
+    }
+
+    private async Task<string?> BranchNameAsync(string directory, CancellationToken token)
     {
         try
         {
-            return (await run(directory, "git", arguments, token).ConfigureAwait(false)).Trim();
+            var branch = (await run(directory, "git", ["symbolic-ref", "-q", "--short", "HEAD"], token).ConfigureAwait(false)).Trim();
+            return branch.Length > 0 ? branch : throw new CommandException("Git did not return a valid branch name.");
         }
-        catch (CommandException) when (!token.IsCancellationRequested)
+        catch (CommandException error) when (!token.IsCancellationRequested && IsQuietExit(error, 1))
         {
             return null;
         }
     }
 
+    private async Task<string?> FindMergeBaseAsync(string directory, string left, string right, CancellationToken token)
+    {
+        try
+        {
+            var mergeBase = (await run(directory, "git", ["merge-base", left, right], token).ConfigureAwait(false)).Trim();
+            return IsObjectId(mergeBase) ? mergeBase : throw new CommandException("Git did not return a valid merge base.");
+        }
+        catch (CommandException error) when (!token.IsCancellationRequested && IsQuietExit(error, 1))
+        {
+            return null;
+        }
+    }
+
+    private static bool IsQuietExit(CommandException error, int exitCode) =>
+        error.ExitCode == exitCode && string.IsNullOrWhiteSpace(error.Diagnostics);
+
     /// <summary>A checkout's HEAD and the paths Git reports as changed, untracked, or renamed from.</summary>
     internal async Task<(string Head, IReadOnlySet<string> Changed)> ProbeCheckoutAsync(string worktree, CancellationToken token)
     {
         var head = (await run(worktree, "git", ["rev-parse", "HEAD"], token).ConfigureAwait(false)).Trim();
+        if (!IsObjectId(head))
+            throw new CommandException("Git did not return a valid checkout revision.");
         var status = await run(worktree, "git", ["status", "--porcelain", "-z", "--untracked-files=all"], token).ConfigureAwait(false);
         return (head, ParseStatusPaths(status));
     }

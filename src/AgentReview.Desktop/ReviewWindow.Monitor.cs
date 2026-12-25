@@ -13,6 +13,9 @@ public sealed partial class ReviewWindow
 {
     private readonly Dictionary<string, CheckoutMonitor> _monitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _startingMonitors = new(WorkspaceStore.PathComparer);
+    private readonly HashSet<string> _gitDirectoryUnavailable = new(WorkspaceStore.PathComparer);
+    private readonly HashSet<string> _pendingMonitorRescans = new(WorkspaceStore.PathComparer);
+    internal Func<Task>? BeforeMonitorDiskCheck { get; set; }
 
     private void InitializeMonitoring()
     {
@@ -20,13 +23,19 @@ public sealed partial class ReviewWindow
         {
             // Watchers can miss changes, and Git commands run elsewhere are the usual reason to come back.
             foreach (var root in _monitors.Keys.ToArray())
-                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false)));
+            {
+                if (!_gitDirectoryUnavailable.Contains(root))
+                    Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: _pendingMonitorRescans.Contains(root))));
+            }
+            ReconcileMonitors();
         };
         Closed += (_, _) =>
         {
             foreach (var monitor in _monitors.Values)
                 monitor.Dispose();
             _monitors.Clear();
+            _gitDirectoryUnavailable.Clear();
+            _pendingMonitorRescans.Clear();
         };
     }
 
@@ -35,6 +44,25 @@ public sealed partial class ReviewWindow
     {
         if (_closed)
             return;
+        var roots = GetMonitorRoots();
+
+        foreach (var root in _monitors.Keys.Where(root => !roots.Contains(root)).ToArray())
+        {
+            _monitors.Remove(root, out var monitor);
+            _gitDirectoryUnavailable.Remove(root);
+            _pendingMonitorRescans.Remove(root);
+            monitor!.Dispose();
+        }
+
+        foreach (var root in roots)
+        {
+            if ((!_monitors.ContainsKey(root) || _gitDirectoryUnavailable.Contains(root)) && _startingMonitors.Add(root))
+                Track(StartMonitorAsync(root));
+        }
+    }
+
+    private HashSet<string> GetMonitorRoots()
+    {
         var roots = new HashSet<string>(WorkspaceStore.PathComparer);
         if (_shownReview?.Diff?.Checkout?.Path is { } checkout)
             roots.Add(NormalizeRoot(checkout));
@@ -44,93 +72,160 @@ public sealed partial class ReviewWindow
                 roots.Add(NormalizeRoot(file.Root));
         }
 
-        foreach (var root in _monitors.Keys.Where(root => !roots.Contains(root)).ToArray())
-        {
-            _monitors.Remove(root, out var monitor);
-            monitor!.Dispose();
-        }
-
-        foreach (var root in roots)
-        {
-            if (!_monitors.ContainsKey(root) && _startingMonitors.Add(root))
-                Track(StartMonitorAsync(root));
-        }
+        return roots;
     }
 
     private async Task StartMonitorAsync(string root)
     {
-        string? gitDirectory;
         try
         {
-            gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(_reviews.Run, root, CancellationToken.None));
+            string? gitDirectory;
+            var gitDirectoryUnavailable = false;
+            try
+            {
+                gitDirectory = await Task.Run(() => CheckoutMonitor.FindGitDirectoryAsync(_reviews.Run, root, CancellationToken.None));
+            }
+            catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
+            {
+                gitDirectory = null;
+                gitDirectoryUnavailable = true;
+                if (!_closed)
+                    OutputChannels.Shared.Get("Git").Write(
+                        $"Couldn't verify the Git directory for {root}; file monitoring remains active and Git monitoring will retry when reconciled.");
+            }
+
+            if (_closed || !GetMonitorRoots().Contains(root))
+                return;
+
+            if (gitDirectoryUnavailable && _monitors.ContainsKey(root))
+            {
+                _gitDirectoryUnavailable.Add(root);
+                Track(CatchUpOpenBuffersAsync(root));
+                return;
+            }
+
+            var monitor = new CheckoutMonitor(root, gitDirectory, _watchers,
+                changes => _work.Post(() => Track(CheckoutChangedAsync(root, changes))), time: _time);
+            _monitors.Remove(root, out var previous);
+            previous?.Dispose();
+            _monitors[root] = monitor;
+            var recoveredGitDirectory = !gitDirectoryUnavailable && _gitDirectoryUnavailable.Remove(root);
+            if (gitDirectoryUnavailable)
+                _gitDirectoryUnavailable.Add(root);
+
+            if (recoveredGitDirectory)
+            {
+                _pendingMonitorRescans.Add(root);
+                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: true), publishGitFailureStatus: false));
+            }
+            else
+                Track(CatchUpOpenBuffersAsync(root));
+            // Buffers may have changed while Git-directory checks were failing.
+            if (!gitDirectoryUnavailable)
+                ReconcileMonitors();
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
+        {
+            if (!_closed)
+                OutputChannels.Shared.Get("Git").Write(
+                    $"Couldn't monitor checkout {root}; file monitoring will retry when reconciled.");
         }
         finally
         {
             _startingMonitors.Remove(root);
         }
-
-        if (_closed || _monitors.ContainsKey(root))
-            return;
-        _monitors[root] = new CheckoutMonitor(root, gitDirectory, _watchers,
-            changes => _work.Post(() => Track(CheckoutChangedAsync(root, changes))), time: _time);
-        // The checkout may have moved while it wasn't watched.
-        ReconcileMonitors();
     }
 
     private static string NormalizeRoot(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    private async Task CheckoutChangedAsync(string root, CheckoutChanges changes)
+    private async Task CheckoutChangedAsync(string root, CheckoutChanges changes, bool publishGitFailureStatus = true)
     {
-        if (_closed || !_monitors.ContainsKey(root))
+        if (_closed || !_monitors.TryGetValue(root, out var monitor))
             return;
 
+        var status = CaptureStatus();
         // Decided before buffers reload: a file that matches its buffer was saved from here, and reloading would make
         // every external change look like that too.
         var buffers = _openFiles.Values.Where(block => block.File is { } file
             && WorkspaceStore.PathComparer.Equals(NormalizeRoot(file.Root), root)
             && (changes.Overflowed || changes.GitState || changes.Files.Contains(file.FullPath))).ToArray();
-        var differs = new Dictionary<CodeBlock, bool>();
-        foreach (var block in buffers)
-            differs[block] = !await IsUnchangedOnDiskAsync(block);
+        var diskChecks = await CheckOpenBuffersOnDiskAsync(buffers);
 
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
-            || !differs.TryGetValue(open, out var changed) || changed).ToArray();
-        await RefreshMovedCheckoutAsync(root, changes, externalFiles);
+            || !diskChecks.TryGetValue(open, out var check)
+            || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
+        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
+        if (checkoutChecked && changes.Overflowed && _monitors.TryGetValue(root, out var currentMonitor)
+            && ReferenceEquals(monitor, currentMonitor))
+            _pendingMonitorRescans.Remove(root);
 
-        foreach (var (block, changed) in differs)
+        await ApplyOpenBufferChecksAsync(diskChecks, status);
+    }
+
+    private async Task CatchUpOpenBuffersAsync(string root)
+    {
+        if (_closed || !_monitors.ContainsKey(root))
+            return;
+        var status = CaptureStatus();
+        var buffers = _openFiles.Values.Where(block => block.File is { } file
+            && WorkspaceStore.PathComparer.Equals(NormalizeRoot(file.Root), root)).ToArray();
+        await ApplyOpenBufferChecksAsync(await CheckOpenBuffersOnDiskAsync(buffers), status);
+    }
+
+    private async Task<Dictionary<CodeBlock, LocalFileDiskCheck>> CheckOpenBuffersOnDiskAsync(
+        IReadOnlyCollection<CodeBlock> buffers)
+    {
+        var checks = new Dictionary<CodeBlock, LocalFileDiskCheck>();
+        foreach (var block in buffers)
         {
-            if (!changed || !_openFiles.Values.Contains(block))
+            if (BeforeMonitorDiskCheck is { } beforeCheck)
+                await beforeCheck();
+            checks[block] = await CheckFileOnDiskAsync(block);
+        }
+        return checks;
+    }
+
+    private async Task ApplyOpenBufferChecksAsync(IReadOnlyDictionary<CodeBlock, LocalFileDiskCheck> diskChecks,
+        StatusAuthority status)
+    {
+        foreach (var (block, check) in diskChecks)
+        {
+            if (!_openFiles.Values.Contains(block))
                 continue;
-            if (!block.IsDirty)
+            if (check.State == LocalFileDiskState.Unreadable)
+            {
+                if (IsBufferShown(block))
+                {
+                    var message = $"Couldn't verify {block.File!.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.";
+                    if (status.IsCurrent)
+                        Status.Text = message;
+                    else
+                        OutputChannels.Shared.Get("Git").Write(message);
+                }
+            }
+            else if ((check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing) && !block.IsDirty)
                 await ReloadAsync(block);
-            else if (IsBufferShown(block))
+            else if ((check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing) && IsBufferShown(block))
                 Status.Text = $"{block.File!.Path} changed on disk. :e! discards your changes and reloads it; :w! overwrites it.";
         }
     }
 
-    private static async Task<bool> IsUnchangedOnDiskAsync(CodeBlock block)
-    {
-        try
-        {
-            return await Task.Run(() => block.File!.IsUnchangedOnDiskAsync(WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
-        {
-            return false;
-        }
-    }
+    private static Task<LocalFileDiskCheck> CheckFileOnDiskAsync(CodeBlock block) =>
+        Task.Run(() => block.File!.CheckOnDiskAsync(WorkspaceFiles.MaximumFileBytes, CancellationToken.None));
 
     /// <summary>
     /// Reloads the shown pull request when its checkout's HEAD moved, its working tree gained or lost uncommitted
     /// changes, or a file the diff shows changed outside the app.
     /// </summary>
-    private async Task RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles)
+    private async Task<bool> RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
+        bool publishGitFailureStatus)
     {
         if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
             || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
             || (!diff.IsWorkingTree && !changes.GitState && !changes.Overflowed))
-            return;
+            return false;
 
+        var status = CaptureStatus();
         (string Head, IReadOnlySet<string> Changed) probe;
         try
         {
@@ -138,11 +233,18 @@ public sealed partial class ReviewWindow
         }
         catch (CommandException)
         {
-            return;
+            if (_shownReview == document && document.Diff == diff)
+            {
+                if (publishGitFailureStatus && status.IsCurrent)
+                    Status.Text = "Couldn't verify the checkout; keeping the current diff.";
+                else
+                    OutputChannels.Shared.Get("Git").Write("Couldn't verify the checkout; keeping the current diff.");
+            }
+            return false;
         }
 
         if (_shownReview != document || document.Diff != diff)
-            return;
+            return false;
         var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
@@ -158,5 +260,6 @@ public sealed partial class ReviewWindow
 
         if (refresh)
             await RefreshReviewFilesAsync(document);
+        return true;
     }
 }

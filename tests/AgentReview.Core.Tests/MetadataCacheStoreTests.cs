@@ -196,4 +196,22 @@ public sealed class MetadataCacheStoreTests
         cache.Save(null, docs, DateTimeOffset.UnixEpoch);
         Assert.IsNotNull(cache.Load(null, "github.com/example/docs"));
     }
+
+    [TestMethod]
+    public void MissingCacheIsAMissButStorageInspectionFailureIsAnError()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "cache.db");
+        using (var missing = new MetadataCacheStore(path))
+        {
+            Assert.IsNull(missing.Load(null, "github.com/example/docs"));
+            Assert.IsFalse(File.Exists(path));
+        }
+
+        using var failedInspection = new MetadataCacheStore(path,
+            _ => throw new IOException("Storage inspection failed."));
+        var error = Assert.ThrowsExactly<IOException>(
+            () => failedInspection.Load(null, "github.com/example/docs"));
+        Assert.AreEqual("Storage inspection failed.", error.Message);
+    }
 }
