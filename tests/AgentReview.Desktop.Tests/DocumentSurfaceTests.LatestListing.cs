@@ -1627,12 +1627,16 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("stale", "pin", "success")]
     [DataRow("stale", "navigation", "success")]
+    [DataRow("stale", "uncommitted", "success")]
     [DataRow("iteration", "pin", "success")]
     [DataRow("iteration", "navigation", "success")]
+    [DataRow("iteration", "uncommitted", "success")]
     [DataRow("stale", "pin", "failure")]
     [DataRow("stale", "navigation", "failure")]
+    [DataRow("stale", "uncommitted", "failure")]
     [DataRow("iteration", "pin", "failure")]
     [DataRow("iteration", "navigation", "failure")]
+    [DataRow("iteration", "uncommitted", "failure")]
     public Task ResumedCachedReloadDoesNotReplaceNewerStatus(string resumeKind, string newerStatus, string outcome) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
@@ -1710,6 +1714,12 @@ public sealed partial class DocumentSurfaceTests
                 await window.OpenCheckoutFileAsync(checkout, "missing.txt");
                 expected = status.Text;
                 Assert.IsTrue(expected?.StartsWith("Couldn't open missing.txt:", StringComparison.Ordinal) == true);
+            }
+            else if (newerStatus == "uncommitted")
+            {
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rl");
+                expected = status.Text;
+                Assert.AreEqual("This pull request's checkout has no uncommitted changes.", expected);
             }
             releaseResumedGate.SetResult();
             await IdleAsync(window);
@@ -1909,6 +1919,14 @@ public sealed partial class DocumentSurfaceTests
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main"
                 && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+
+            request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(mainCheckout, "origin", mainRepository, [], []), request);
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            KeyInput.Send(files, "\\rm");
+            Assert.AreEqual("Marked app.txt viewed.", window.FindControl<TextBlock>("Status")!.Text);
+
             rail.SelectedIndex = 2;
             await WaitFor(() => title.Text == "Pins", window);
             releaseBeta.SetResult();
@@ -1916,6 +1934,9 @@ public sealed partial class DocumentSurfaceTests
             rail.SelectedIndex = 0;
             await WaitFor(() => title.Text == "Main"
                 && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+            Assert.IsTrue(window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                .Single(item => item.Path == "app.txt").IsViewed,
+                "Switching away while another workspace is still opening must cache the newly opened document state.");
         }
         finally
         {
@@ -2144,6 +2165,71 @@ public sealed partial class DocumentSurfaceTests
             detailsWaiting.SetResult();
             await releaseDetails.Task.WaitAsync(TestContext.CancellationToken);
             throw new CommandException("Details unavailable");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PendingPinDoesNotReplaceNewerReviewKeyStatus() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pin-status-authority-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var linkedWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLinked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["pr", "view", "7", ..] && args.Contains("closingIssuesReferences") ? LoadLinked()
+                : program == "gh" && args is ["pr", "view", "7", ..]
+                    ? Task.FromResult("""{"number":7,"title":"Pinned","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}""")
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await IdleAsync(window);
+
+            var pin = window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new PullRequest(7, "Pinned", "dev", false) { Repository = repository })!,
+                include: true, pin: true);
+            await WaitForSignal(linkedWaiting.Task);
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            KeyInput.Send(diff, "\\rt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text);
+
+            releaseLinked.SetResult();
+            StringAssert.StartsWith(await WaitForSignal(pin), "Pinned");
+            await IdleAsync(window);
+            Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text,
+                "A pending item change must not replace a newer foreground review-key notice.");
+        }
+        finally
+        {
+            releaseLinked.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> LoadLinked()
+        {
+            linkedWaiting.TrySetResult();
+            await releaseLinked.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"issues":[]}""";
         }
     }, TestContext.CancellationToken);
 }

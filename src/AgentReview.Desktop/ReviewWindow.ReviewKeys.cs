@@ -61,6 +61,7 @@ public sealed partial class ReviewWindow
     {
         if (document.RangeIterations.FirstOrDefault(iteration => iteration.Commit == PullRequestIterations.WorkingTree) is not { } local)
         {
+            InvalidateStatusAuthority();
             Status.Text = "This pull request's checkout has no uncommitted changes.";
             return true;
         }

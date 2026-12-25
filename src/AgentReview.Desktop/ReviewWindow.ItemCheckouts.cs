@@ -241,6 +241,7 @@ public sealed partial class ReviewWindow
     private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
+        LatestOnly.Stamp? statusNavigation = null;
         var navigationAtStart = _navigation.Capture();
         if (!await RunSettingsChangeAsync(async () =>
         {
@@ -254,12 +255,14 @@ public sealed partial class ReviewWindow
                 throw new InvalidOperationException(error.Message, error);
             }
             status = ReserveItemChange();
+            statusNavigation = _statusNavigation.Capture();
             navigationAtStart = _navigation.Capture();
             await Task.Run(() => _store.Save(updated));
             SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         }))
         {
-            if ((status is null || status.Value.IsCurrent) && navigationAtStart.IsCurrent)
+            if ((status is null || status.Value.IsCurrent)
+                && (statusNavigation is null || statusNavigation.Value.IsCurrent) && navigationAtStart.IsCurrent)
                 Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
             return;
         }
@@ -268,12 +271,16 @@ public sealed partial class ReviewWindow
             || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
             return;
 
-        var statusMayShow = status is { IsCurrent: true } && navigationAtStart.IsCurrent;
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
         var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
         var switching = SwitchWorkspaceAsync(workspace);
-        var navigation = _navigation.Capture();
-        if (!statusMayShow || status is not { IsCurrent: true } currentStatus)
+        statusNavigation = _statusNavigation.Capture();
+        navigationAtStart = _navigation.Capture();
+        var navigation = navigationAtStart;
+        var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+            && navigationAtStart.IsCurrent;
+        if (!statusMayShow || status is not { IsCurrent: true } currentStatus
+            || statusNavigation is not { IsCurrent: true } currentStatusNavigation)
         {
             await switching;
             return;
@@ -282,14 +289,16 @@ public sealed partial class ReviewWindow
         if (!frontReloads)
         {
             // Nothing in front reports a reload's progress, so the message shows now and anything written later wins.
-            ShowItemChange(message, currentStatus, navigation, workspaceId, switching.IsCompleted ? null : switching);
+            ShowItemChange(message, currentStatus, currentStatusNavigation, navigation, workspaceId,
+                switching.IsCompleted ? null : switching);
             await switching;
             return;
         }
 
         await switching;
-        if (_activeWorkspace?.Id == workspaceId && navigation.IsCurrent && FrontPaneShowsItsOwnStatus())
-            ShowItemChange(message, currentStatus, navigation, workspaceId, null);
+        if (_activeWorkspace?.Id == workspaceId && currentStatusNavigation.IsCurrent
+            && navigation.IsCurrent && FrontPaneShowsItsOwnStatus())
+            ShowItemChange(message, currentStatus, currentStatusNavigation, navigation, workspaceId, null);
     }
 
     /// <summary>Whether the open review and issue would now open in a different checkout than they show.</summary>
