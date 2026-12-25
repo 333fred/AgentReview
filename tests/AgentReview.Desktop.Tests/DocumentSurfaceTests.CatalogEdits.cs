@@ -12,6 +12,118 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow("shown")]
+    [DataRow("other")]
+    [DataRow("duplicate")]
+    public Task UnpinSkipsLookupAndPrecedesLaterCatalogEdit(string destination) => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue"));
+        WorkspaceRecord Workspace(string name) => new(Guid.NewGuid(), name,
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 3)]);
+        var main = Workspace("Main");
+        var other = Workspace("Other");
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(main).AddWorkspace(other));
+            seed.ExecuteForTesting("""
+                CREATE TRIGGER require_unpin_before_reorder BEFORE UPDATE OF position ON workspaces
+                WHEN (SELECT count(*) FROM workspace_items WHERE kind = 1 AND number = 3) > 1
+                BEGIN SELECT RAISE(FAIL, 'unpin must precede reorder'); END;
+                """);
+        }
+
+        var unexpectedLookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishLookup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":3,"title":"Fix","author":{"login":"dev"},"isDraft":false}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "3", .., "closingIssuesReferences"]) => Lookup(),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var request = tabs.Items.OfType<PullRequest>().Single(pr => pr.Number == 3);
+            tabs.SelectedItem = request;
+            if (destination == "duplicate")
+            {
+                var duplicate = window.SetWorkspaceItemAsync(main.Id, window.DescribeItem(request)!, include: true);
+                Assert.IsTrue(duplicate.IsCompleted, "A known duplicate must not require an add lookup.");
+                Assert.IsNull(await duplicate);
+                Assert.IsFalse(unexpectedLookup.Task.IsCompleted);
+                return true;
+            }
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var before = window.CatalogEditsForTesting;
+            if (destination == "shown")
+                KeyInput.Send(tabs, ",p");
+            else
+            {
+                var menu = window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
+                    .OfType<MenuItem>().Single(item => Equals(item.Header, "Add to workspace"));
+                menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Other"))
+                    .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            }
+            var unpin = window.CatalogEditsForTesting;
+            Assert.AreNotSame(before, unpin, "Removal must enter the queue synchronously.");
+            Assert.IsFalse(unpin.IsCompleted);
+            Assert.IsFalse(unexpectedLookup.Task.IsCompleted);
+
+            var reorder = window.MoveWorkspaceAsync(entries["Other"], entries["Main"], after: false);
+            Assert.IsFalse(reorder.IsCompleted);
+            Assert.AreNotSame(unpin, window.CatalogEditsForTesting);
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(reorder);
+            await IdleAsync(window);
+            Assert.IsFalse(unexpectedLookup.Task.IsCompleted, "Unpinning must not look up linked issues.");
+            using var saved = new WorkspaceCatalogStore(database);
+            var committed = saved.Load();
+            CollectionAssert.AreEqual(new[] { "Other", "Main" }, committed.Workspaces.Select(entry => entry.Name).ToArray());
+            var removedFrom = destination == "shown" ? main.Id : other.Id;
+            Assert.IsFalse(committed.Workspaces.Single(entry => entry.Id == removedFrom).Items
+                .Any(item => item.Kind == WorkspaceItemKind.PullRequest && item.Number == 3));
+            if (destination == "shown")
+                Assert.IsFalse(tabs.Items.OfType<PullRequest>().Any(item => item.Number == 3));
+            else
+            {
+                var menu = window.BuildItemMenu(window.DescribeItem(request)!, pinnable: true, request)
+                    .OfType<MenuItem>().Single(item => Equals(item.Header, "Add to workspace"));
+                Assert.IsFalse(menu.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Other")).IsChecked);
+            }
+        }
+        finally
+        {
+            finishLookup.TrySetResult("""{"closingIssuesReferences":[]}""");
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+        return true;
+
+        Task<string> Lookup()
+        {
+            unexpectedLookup.TrySetResult();
+            return finishLookup.Task;
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task ReferenceUsesRememberedCheckoutForLinkedIssues() => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("linked-checkout-").FullName;
@@ -75,6 +187,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("reorder")]
     [DataRow("toggle")]
+    [DataRow("pull-request-toggle")]
     [DataRow("reference")]
     public Task QueuedItemCommandsUseLatestMembershipAndOrder(string command) => s_session.Dispatch<bool>(async () =>
     {
@@ -83,7 +196,8 @@ public sealed partial class DocumentSurfaceTests
             new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue"));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 1),
-             WorkspaceItem.ForIssue(repository.Id, 2), WorkspaceItem.ForIssue(repository.Id, 3)]);
+             WorkspaceItem.ForIssue(repository.Id, 2), command == "pull-request-toggle"
+                 ? WorkspaceItem.ForPullRequest(repository.Id, 3) : WorkspaceItem.ForIssue(repository.Id, 3)]);
         var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
         using (var seed = new WorkspaceCatalogStore(database))
         {
@@ -98,7 +212,10 @@ public sealed partial class DocumentSurfaceTests
                  {"number":2,"title":"Two","author":{"login":"dev"},"labels":[]},
                  {"number":3,"title":"Three","author":{"login":"dev"},"labels":[]}]
                 """),
-            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult(command == "pull-request-toggle"
+                ? """[{"number":3,"title":"Fix","author":{"login":"dev"},"isDraft":false}]""" : "[]"),
+            ("gh", ["pr", "view", "3", .., "closingIssuesReferences"]) =>
+                Task.FromResult("""{"closingIssuesReferences":[{"url":"https://github.com/org/queue/issues/4"}]}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/queue/issues/3"]) => Task.FromResult("""
                 {"number":3,"title":"Three","html_url":"https://github.com/org/queue/issues/3"}
                 """),
@@ -113,7 +230,9 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single(issue => issue.Number == 3);
+            tabs.SelectedItem = command == "pull-request-toggle"
+                ? tabs.Items.OfType<PullRequest>().Single(request => request.Number == 3)
+                : tabs.Items.OfType<Issue>().Single(issue => issue.Number == 3);
             if (command == "reference")
             {
                 window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -142,7 +261,7 @@ public sealed partial class DocumentSurfaceTests
             else
             {
                 KeyInput.Send(tabs, command == "reorder" ? ",K" : ",p");
-                Assert.AreNotSame(next, window.CatalogEditsForTesting);
+                await WaitFor(() => !ReferenceEquals(next, window.CatalogEditsForTesting), window);
             }
 
             blocker.ExecuteForTesting("COMMIT");
@@ -150,6 +269,13 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(first);
             await IdleAsync(window);
             using var saved = new WorkspaceCatalogStore(database);
+            if (command == "pull-request-toggle")
+            {
+                var items = saved.Load().Workspaces.Single(entry => entry.Id == workspace.Id).Items;
+                Assert.IsTrue(items.Any(item => item.Kind == WorkspaceItemKind.PullRequest && item.Number == 3));
+                Assert.IsTrue(items.Any(item => item.Kind == WorkspaceItemKind.Issue && item.Number == 4));
+                return true;
+            }
             var expected = command == "reorder" ? new[] { 3, 1, 2 } : new[] { 1, 2, 3 };
             CollectionAssert.AreEqual(expected, saved.Load().Workspaces.Single(entry => entry.Id == workspace.Id).Items
                 .Where(item => item.Kind == WorkspaceItemKind.Issue).Select(item => item.Number!.Value).ToArray());

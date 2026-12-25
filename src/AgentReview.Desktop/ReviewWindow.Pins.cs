@@ -477,6 +477,8 @@ public sealed partial class ReviewWindow
         CancellationToken cancellationToken = default) =>
         (await SetWorkspaceItemResultAsync(workspaceId, target, include, pin, cancellationToken)).Message;
 
+    private readonly List<(Guid Workspace, WorkspaceItem Item)> _pendingItemRemovals = [];
+
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
         bool? include, bool pin, CancellationToken cancellationToken)
     {
@@ -486,11 +488,23 @@ public sealed partial class ReviewWindow
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
         LatestOnly.Stamp? status = null;
+        var reservation = (Workspace: workspaceId, Item: target.Item);
+        var reserved = false;
 
         try
         {
-            var prepared = include != false ? await PrepareItemAsync(target, cancellationToken) : null;
+            var present = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId) is { } workspace
+                && Contains(workspace, target.Item);
+            var mayBeRemoved = _pendingItemRemovals.Any(pending => pending.Workspace == workspaceId
+                && WorkspaceCatalog.SameTarget(pending.Item, target.Item));
+            var needsPreparation = include != false && (!present || mayBeRemoved);
+            var prepared = needsPreparation ? await PrepareItemAsync(target, cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
+            if (include != true)
+            {
+                _pendingItemRemovals.Add(reservation);
+                reserved = true;
+            }
             await EditCatalogAsync(catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
@@ -503,7 +517,8 @@ public sealed partial class ReviewWindow
                 if (adding == (existing is not null))
                     return (catalog, (bool?)null);
                 if (adding && existing is null)
-                    catalog = AddPreparedItem(catalog, workspaceId, target, prepared!);
+                    catalog = AddPreparedItem(catalog, workspaceId, target, prepared
+                        ?? throw new InvalidOperationException("The item changed before the workspace edit was applied."));
                 else if (!adding && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
                 status = ReserveItemChange(navigationAtStart, statusNavigation);
@@ -536,6 +551,11 @@ public sealed partial class ReviewWindow
                 _itemChangeStatusWorkspace = workspaceId;
             }
             return (false, failure);
+        }
+        finally
+        {
+            if (reserved)
+                _pendingItemRemovals.Remove(reservation);
         }
 
         return (message is not null, message);
