@@ -1358,6 +1358,80 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task RepositoryCheckoutSaveDoesNotClaimStatusAfterWorkspaceNavigation() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("checkout-workspace-status-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
+            Guid.NewGuid(), "github.com", "org", "main", primary) { OtherCheckouts = [shared] });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace).AddWorkspace(other));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time)
+        {
+            BeforeItemCheckoutSave = async () =>
+            {
+                waiting.TrySetResult();
+                await release.Task.WaitAsync(TestContext.CancellationToken);
+            },
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var repositories = window.FindControl<ListBox>("RepositoryList")!;
+            var entry = repositories.Items.OfType<RepositoryEntry>().Single();
+            window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry)
+                .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
+                .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitForSignal(waiting.Task);
+
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(item => item.Id == other.Id);
+            await WaitFor(() => title.Text == "Other", window);
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(item => item.Id == workspace.Id);
+            await WaitFor(() => title.Text == "Main", window);
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text == "0 open pull requests · 0 open issues", window);
+            var navigationStatus = Path.Combine(primary, "visible.txt");
+            await window.OpenCheckoutFileAsync(primary, "visible.txt");
+            await WaitFor(() => status.Text == navigationStatus, window);
+
+            release.SetResult();
+            await IdleAsync(window);
+
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(shared, saved.Load().Workspaces.Single(item => item.Id == workspace.Id)
+                .Items.Single(item => item.Kind == WorkspaceItemKind.Repository).Checkout);
+            Assert.AreEqual(workspace.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual(shared, ((WorkspaceEntry)rail.SelectedItem!).Directory);
+            Assert.AreEqual("Main", title.Text);
+            Assert.AreEqual(navigationStatus, status.Text,
+                "The older checkout save must not replace status from navigation after switching workspaces.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task QueuedItemCheckoutDoesNotReplaceNewerNavigationStatus() => s_session.Dispatch<bool>(async () =>
     {
         const string slug = "github.com/org/main";
