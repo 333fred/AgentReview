@@ -4617,16 +4617,22 @@ public sealed partial class DocumentSurfaceTests
         }
 
         var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
-            ("gh", ["issue", "list", ..]) => listing.Task,
+            ("gh", ["issue", "list", ..]) => StartListing(),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
                 """{"number":3,"title":"First","html_url":"https://github.com/org/main/issues/3"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
                 """{"number":4,"title":"Second","html_url":"https://github.com/org/main/issues/4"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
+        Task<string> StartListing()
+        {
+            listingStarted.TrySetResult();
+            return listing.Task;
+        }
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
@@ -4655,7 +4661,7 @@ public sealed partial class DocumentSurfaceTests
                 "The workspace switches to its new repository while that repository's listing loads.");
 
             var status = window.FindControl<TextBlock>("Status")!;
-            await WaitFor(() => status.Text == "Loading pull requests and issues...", window);
+            await WaitForSignal(listingStarted.Task);
             // A second add while that listing still runs doesn't start one of its own, but the listing would still
             // replace its message.
             reference.Text = "org/main#4";
