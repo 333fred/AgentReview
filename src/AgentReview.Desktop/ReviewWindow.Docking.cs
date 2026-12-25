@@ -54,7 +54,7 @@ public sealed partial class ReviewWindow
     {
         static void Map(string keys, string description, Func<ReviewWindow, int, bool> action) =>
             KeyMap.Map<ReviewWindow>("global", keys, description,
-                (window, request) => window.IsWorkspaceShown && action(window, Math.Max(request.Count, 1)));
+                (window, request) => window.IsWorkspaceShown && !window._closing && action(window, Math.Max(request.Count, 1)));
 
         foreach (var (key, side, name) in (ReadOnlySpan<(string, DockSide, string)>)
             [("h", DockSide.Left, "left"), ("j", DockSide.Bottom, "below"), ("k", DockSide.Top, "above"), ("l", DockSide.Right, "right")])
@@ -158,6 +158,9 @@ public sealed partial class ReviewWindow
 
     private void DockLayoutChanged(DockLayout layout)
     {
+        if (_closing)
+            return;
+
         SyncDockedPanes();
         if (_activeWorkspace is not { } workspace)
             return;

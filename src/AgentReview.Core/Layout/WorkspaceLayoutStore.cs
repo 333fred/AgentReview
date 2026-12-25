@@ -107,6 +107,15 @@ public sealed class WorkspaceLayoutStore(string filePath) : IDisposable
         }
     }
 
+    internal void ExecuteForTesting(string sql)
+    {
+        lock (_gate)
+        {
+            _database.Connect(create: false);
+            _database.Exec(sql);
+        }
+    }
+
     private static string Key(Guid workspace) => workspace.ToString("D");
 
     private bool EnsureSchema(bool create)

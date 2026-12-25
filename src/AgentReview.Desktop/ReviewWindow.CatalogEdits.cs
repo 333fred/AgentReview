@@ -7,6 +7,7 @@ public sealed partial class ReviewWindow
 {
     private Task _catalogEdits = Task.CompletedTask;
     internal Task CatalogEditsForTesting => _catalogEdits;
+    internal Task BackgroundWritesForTesting => _backgroundWrites;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
     private string? _catalogEditFailure;
@@ -24,6 +25,7 @@ public sealed partial class ReviewWindow
         _closing = true;
         _catalogEditsSealed = true;
         UpdateSettingsActions();
+        Dock.IsEnabled = false;
         Track(FinishCloseAsync(_catalogEditFailures, Volatile.Read(ref _backgroundWriteFailures)));
     }
 
@@ -76,6 +78,7 @@ public sealed partial class ReviewWindow
         _backgroundWritesSealed = false;
         _catalogEditsSealed = false;
         _closing = false;
+        Dock.IsEnabled = true;
         UpdateSettingsActions();
         if (error is not null)
             Status.Text = error;

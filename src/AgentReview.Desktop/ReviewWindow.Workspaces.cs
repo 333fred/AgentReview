@@ -62,6 +62,7 @@ public sealed partial class ReviewWindow
 
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false)
     {
+        var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
@@ -81,7 +82,7 @@ public sealed partial class ReviewWindow
             _updatingLists = false;
         }
 
-        if (keepName)
+        if (keepName || previousSelection?.Id == selected && selected is not null)
         {
             UpdateSettingsActions();
         }
@@ -333,8 +334,7 @@ public sealed partial class ReviewWindow
                 SettingsStatus.Text = $"Renamed workspace to {name}.";
                 Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
                     preserveStatusAuthority: true, publishStatus: false));
-            },
-                _ => (_activeWorkspace?.Id, selected.Id));
+            });
         });
     }
 
@@ -353,8 +353,7 @@ public sealed partial class ReviewWindow
                 if (catalog.Workspaces.All(workspace => workspace.Id != selected.Id))
                     throw new InvalidOperationException("The workspace was removed.");
                 var next = catalog.RemoveWorkspace(selected.Id);
-                var active = _activeWorkspace?.Id == selected.Id ? next.Workspaces.FirstOrDefault()?.Id : _activeWorkspace?.Id;
-                return (next, active);
+                return (next, (Removed: selected.Id, Fallback: next.Workspaces.FirstOrDefault()?.Id));
             }, _ =>
             {
                 if (selected.Directory is { } directory)
@@ -362,7 +361,16 @@ public sealed partial class ReviewWindow
                 SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
                 Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
                     preserveStatusAuthority: true, publishStatus: false));
-            }, active => (active, active));
+            }, result =>
+            {
+                var active = (WorkspaceRail.SelectedItem as WorkspaceEntry)?.Id;
+                if (active == result.Removed)
+                    active = result.Fallback;
+                var selectedWorkspace = (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id;
+                if (selectedWorkspace == result.Removed || selectedWorkspace is null)
+                    selectedWorkspace = active ?? result.Fallback;
+                return (active, selectedWorkspace);
+            });
         });
     }
 

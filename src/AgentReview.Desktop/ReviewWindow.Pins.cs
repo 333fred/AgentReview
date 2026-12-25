@@ -298,6 +298,8 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
             or InvalidOperationException or ArgumentException)
         {
+            HideFinishedItems.IsChecked = ShownWorkspaceRecord?.HideFinishedItems ?? false;
+            DisplayItemTabs();
             Status.Text = $"Couldn't update the finished-item filter for {shown.Name}: {error.Message}";
         }
     }
