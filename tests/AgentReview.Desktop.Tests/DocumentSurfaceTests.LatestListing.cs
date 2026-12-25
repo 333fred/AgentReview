@@ -2880,8 +2880,6 @@ public sealed partial class DocumentSurfaceTests
                 : inner.Run(directory, program, args, token));
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
-        var changeBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        window.SettingsChangeBusy += () => changeBusy.TrySetResult();
         window.Show();
         try
         {
@@ -2892,8 +2890,8 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(linkedWaiting.Task);
             var queued = window.SetWorkspaceItemAsync(primary.Id,
                 window.DescribeItem(new PullRequest(7, "Queued", "dev", false) { Repository = repository })!,
-                include: true, pin: true, wait: true);
-            await WaitForSignal(changeBusy.Task);
+                include: true, pin: true);
+            await WaitForSignal(queued);
 
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             rail.SelectedIndex = 1;

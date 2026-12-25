@@ -35,34 +35,28 @@ public sealed partial class ReviewWindow
     /// <summary>Moves a workspace to just before or after another in the rail.</summary>
     internal async Task MoveWorkspaceAsync(WorkspaceEntry workspace, WorkspaceEntry target, bool after)
     {
-        if (_changingSettings)
+        try
         {
-            return;
-        }
-
-        var moved = false;
-        if (!await RunSettingsChangeAsync(async () =>
+            await EditCatalogAsync(catalog =>
             {
-                if (workspace.Id == target.Id || _catalog.Workspaces.All(existing => existing.Id != workspace.Id)
-                    || _catalog.Workspaces.All(existing => existing.Id != target.Id))
-                {
+                if (workspace.Id == target.Id || catalog.Workspaces.All(existing => existing.Id != workspace.Id)
+                    || catalog.Workspaces.All(existing => existing.Id != target.Id))
+                    return (catalog, false);
+
+                return (catalog.MoveWorkspace(workspace.Id, target.Id, after), true);
+            }, moved =>
+            {
+                if (!moved)
                     return;
-                }
-
-                moved = true;
-                await SaveCatalogAsync(_catalog.MoveWorkspace(workspace.Id, target.Id, after), _activeWorkspace?.Id,
-                    (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }))
-        {
-            Status.Text = $"Couldn't move {workspace.Name}: {SettingsStatus.Text}";
-            return;
+                var active = _activeWorkspace?.Id;
+                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
+                Status.Text = $"Moved {workspace.Name} {(after ? "after" : "before")} {target.Name}.";
+            });
         }
-
-        if (moved)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or InvalidOperationException or ArgumentException)
         {
-            var active = _activeWorkspace?.Id;
-            _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
-            Status.Text = $"Moved {workspace.Name} {(after ? "after" : "before")} {target.Name}.";
+            Status.Text = $"Couldn't move {workspace.Name}: {error.Message}";
         }
     }
 
@@ -87,39 +81,37 @@ public sealed partial class ReviewWindow
     /// <summary>Moves a pinned item to just before or after another pinned item of the shown workspace.</summary>
     internal async Task MoveItemAsync(object item, object target, bool after)
     {
-        // A move made while a save is running is dropped rather than reported, since key repeat outpaces saves.
-        if (_changingSettings || ShownWorkspaceRecord is not { } shown || DescribeItem(item) is not { } moving
+        if (ShownWorkspaceRecord is not { } shown || DescribeItem(item) is not { } moving
             || DescribeItem(target) is not { } anchor)
         {
             return;
         }
 
-        var moved = false;
-        if (!await RunSettingsChangeAsync(async () =>
+        try
+        {
+            await EditCatalogAsync(catalog =>
             {
-                var current = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id);
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id);
                 var from = current?.Items.FirstOrDefault(existing => WorkspaceCatalog.SameTarget(existing, moving.Item));
                 var to = current?.Items.FirstOrDefault(existing => WorkspaceCatalog.SameTarget(existing, anchor.Item));
                 if (from is null || to is null || from.Id == to.Id)
-                {
+                    return (catalog, false);
+
+                return (catalog.MoveItem(shown.Id, from.Id, to.Id, after), true);
+            }, moved =>
+            {
+                if (!moved)
                     return;
-                }
-
-                moved = true;
-                await SaveCatalogAsync(_catalog.MoveItem(shown.Id, from.Id, to.Id, after), _activeWorkspace?.Id,
-                    (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }))
-        {
-            Status.Text = $"Couldn't reorder {shown.Name}: {SettingsStatus.Text}";
-            return;
+                var active = _activeWorkspace?.Id;
+                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
+                RefreshShownItems();
+                Status.Text = $"Moved {moving.Label} {(after ? "after" : "before")} {anchor.Label}.";
+            });
         }
-
-        if (moved)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or InvalidOperationException or ArgumentException)
         {
-            var active = _activeWorkspace?.Id;
-            _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
-            RefreshShownItems();
-            Status.Text = $"Moved {moving.Label} {(after ? "after" : "before")} {anchor.Label}.";
+            Status.Text = $"Couldn't reorder {shown.Name}: {error.Message}";
         }
     }
 

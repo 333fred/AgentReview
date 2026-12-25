@@ -105,7 +105,6 @@ public sealed partial class ReviewWindow
         Dock.LayoutChanged += DockLayoutChanged;
         Dock.SetLayout(DefaultLayout());
         _layoutSave = Debounced(400, SaveLayoutNow);
-        Closed += (_, _) => SaveLayoutNow();
     }
 
     private void TrackTitle(TextBlock source, string pane, string fallback, Func<string, string> title)

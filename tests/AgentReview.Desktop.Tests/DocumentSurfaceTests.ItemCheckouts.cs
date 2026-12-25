@@ -1581,7 +1581,7 @@ public sealed partial class DocumentSurfaceTests
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
-                    cancellationToken: TestContext.CancellationToken, wait: true);
+                    cancellationToken: TestContext.CancellationToken);
             review.Head = '4';
             Volatile.Write(ref holdReload, true);
             KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
@@ -1705,7 +1705,7 @@ public sealed partial class DocumentSurfaceTests
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
-                    cancellationToken: TestContext.CancellationToken, wait: true);
+                    cancellationToken: TestContext.CancellationToken);
             review.Head = '4';
             Volatile.Write(ref holdReload, true);
             releaseQuiet.TrySetResult();
@@ -1829,7 +1829,7 @@ public sealed partial class DocumentSurfaceTests
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
-                    cancellationToken: TestContext.CancellationToken, wait: true);
+                    cancellationToken: TestContext.CancellationToken);
             Volatile.Write(ref holdReload, true);
             KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
             var status = window.FindControl<TextBlock>("Status")!;
@@ -2044,7 +2044,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 var target = window.DescribeItem(new PullRequest(43, "Queued", "dev", false)
                     { Repository = repository })!;
-                itemChange = window.SetWorkspaceItemAsync(primaryWorkspace.Id, target, include: true, pin: true, wait: true);
+                itemChange = window.SetWorkspaceItemAsync(primaryWorkspace.Id, target, include: true, pin: true);
             }
             else
             {

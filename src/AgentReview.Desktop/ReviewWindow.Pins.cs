@@ -280,16 +280,26 @@ public sealed partial class ReviewWindow
             return;
 
         var hide = HideFinishedItems.IsChecked == true;
-        if (!await RunSettingsChangeAsync(async () =>
+        try
         {
-            var catalog = _catalog.UpdateWorkspace(shown.Id, workspace => workspace with { HideFinishedItems = hide });
-            await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        }))
-        {
-            Status.Text = $"Couldn't update the finished-item filter for {shown.Name}: {SettingsStatus.Text}";
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id)
+                    ?? throw new InvalidOperationException($"{shown.Name} was removed.");
+                return current.HideFinishedItems == hide ? (catalog, false)
+                    : (catalog.UpdateWorkspace(shown.Id, workspace => workspace with { HideFinishedItems = hide }), true);
+            }, _ =>
+            {
+                var active = _activeWorkspace?.Id;
+                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
+                DisplayItemTabs();
+            });
         }
-
-        DisplayItemTabs();
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or InvalidOperationException or ArgumentException)
+        {
+            Status.Text = $"Couldn't update the finished-item filter for {shown.Name}: {error.Message}";
+        }
     }
 
     private bool MatchesTab(object? row, WorkspaceItem? item) => (row, item) switch
@@ -462,66 +472,74 @@ public sealed partial class ReviewWindow
     /// there was nothing to change.
     /// </summary>
     internal async Task<string?> SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
-        CancellationToken cancellationToken = default, bool wait = false)
+        CancellationToken cancellationToken = default) =>
+        (await SetWorkspaceItemResultAsync(workspaceId, target, include, pin, cancellationToken)).Message;
+
+    private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
+        bool include, bool pin, CancellationToken cancellationToken)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
-        var changed = false;
-        string? linkWarning = null;
-        LatestOnly.Stamp? status = null;
+        string? message = null;
         var reloadStatusAuthority = CaptureStatus();
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
+        var status = ReserveItemChange(navigationAtStart, statusNavigation);
+        if (status is { } reservedStatus)
+            reloadStatusAuthority.RestoreItemChange(reservedStatus);
 
-        // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
-        if (!await RunSettingsChangeAsync(async () =>
-            {
-                var current = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
-                    ?? throw new InvalidOperationException($"{name} was removed.");
-                var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target.Item));
-                var catalog = _catalog;
-                if (include == (existing is not null))
-                    return;
-                status = ReserveItemChange(navigationAtStart, statusNavigation);
-                if (status is { } reservedStatus)
-                    reloadStatusAuthority.RestoreItemChange(reservedStatus);
-                if (include && existing is null)
-                {
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target, cancellationToken);
-                }
-                else if (!include && existing is not null)
-                {
-                    catalog = catalog.RemoveItem(workspaceId, existing.Id);
-                }
-
-                changed = true;
-                // Whoever asked for the change may have given up while it waited for other work or loaded links.
-                cancellationToken.ThrowIfCancellationRequested();
-                await Task.Run(() => _store.Save(catalog));
-                SetWorkspaceLists(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }, wait: wait, cancellationToken: cancellationToken))
+        try
         {
-            var failure = $"Couldn't update {name}: {SettingsStatus.Text}";
+            var prepared = include ? await PrepareItemAsync(target, cancellationToken) : null;
+            cancellationToken.ThrowIfCancellationRequested();
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
+                    ?? throw new InvalidOperationException($"{name} was removed.");
+                var matchingTarget = target.Item;
+                if (target.NewRepository?.Slug is { } slug && catalog.FindRepositoryBySlug(slug) is { } kept)
+                    matchingTarget = matchingTarget with { RepositoryId = kept.Id };
+                var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, matchingTarget));
+                if (include == (existing is not null))
+                    return (catalog, false);
+                if (include && existing is null)
+                    catalog = AddPreparedItem(catalog, workspaceId, target, prepared!);
+                else if (!include && existing is not null)
+                    catalog = catalog.RemoveItem(workspaceId, existing.Id);
+                return (catalog, true);
+            }, changed =>
+            {
+                if (!changed)
+                    return;
+                message = ((include, pin) switch
+                {
+                    (true, true) => $"Pinned {target.Label} to {name}.",
+                    (false, true) => $"Unpinned {target.Label} from {name}.",
+                    (true, false) => $"Added {target.Label} to {name}.",
+                    (false, false) => $"Removed {target.Label} from {name}.",
+                }) + prepared?.Warning;
+                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority);
+            });
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
+        {
+            SettingsStatus.Text = error.Message;
+            var failure = $"Couldn't update {name}: {error.Message}";
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && navigationAtStart.IsCurrent)
             {
                 Status.Text = _itemChangeStatusText = failure;
                 _itemChangeStatusWorkspace = workspaceId;
             }
-            return failure;
+            return (false, failure);
         }
 
-        if (!changed)
-        {
-            return null;
-        }
+        return (message is not null, message);
+    }
 
-        var message = ((include, pin) switch
-        {
-            (true, true) => $"Pinned {target.Label} to {name}.",
-            (false, true) => $"Unpinned {target.Label} from {name}.",
-            (true, false) => $"Added {target.Label} to {name}.",
-            (false, false) => $"Removed {target.Label} from {name}.",
-        }) + linkWarning;
+    private void PublishItemChange(string message, Guid workspaceId, LatestOnly.Stamp? status,
+        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority)
+    {
         var previouslyShown = _activeWorkspace;
         var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
         Task? switching = null;
@@ -538,6 +556,7 @@ public sealed partial class ReviewWindow
             _activeWorkspace = previouslyShown;
             switching = SwitchWorkspaceAsync(updated, preserveStatusAuthority: !statusMayFollowSwitch,
                 publishStatus: statusMayFollowSwitch);
+            Track(switching);
             if (statusMayFollowSwitch)
             {
                 statusNavigation = _statusNavigation.Capture();
@@ -579,7 +598,7 @@ public sealed partial class ReviewWindow
             && navigationAtStart.IsCurrent;
         if (!statusMayShow || status is not { IsCurrent: true } currentStatus
             || statusNavigation is not { IsCurrent: true } currentStatusNavigation)
-            return message;
+            return;
 
         // A reload of a pane that isn't in front doesn't report progress, so the message shows now and anything written
         // later wins.
@@ -592,8 +611,6 @@ public sealed partial class ReviewWindow
             Track(ItemChangeMessage = ShowAfterReloadAsync(reload, currentStatusNavigation, navigation, message,
                 currentStatus, workspaceId, switching));
         }
-
-        return message;
     }
 
     private void ShowItemChange(string message, LatestOnly.Stamp status, LatestOnly.Stamp statusNavigation,
@@ -682,35 +699,37 @@ public sealed partial class ReviewWindow
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
     internal async Task CreateWorkspaceAsync(ItemTarget? target)
     {
-        Guid? created = null;
-        if (!await RunSettingsChangeAsync(async () =>
+        try
+        {
+            var prepared = target is not null ? await PrepareItemAsync(target) : null;
+            var id = Guid.NewGuid();
+            await EditCatalogAsync(catalog =>
             {
-                var name = UniqueWorkspaceName(target?.WorkspaceName is { Length: > 0 } title
+                var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
                     ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
                     : "New workspace");
-                var workspace = new WorkspaceRecord(Guid.NewGuid(), name, []);
-                var catalog = _catalog.AddWorkspace(workspace);
-                string? linkWarning = null;
+                var workspace = new WorkspaceRecord(id, name, []);
+                catalog = catalog.AddWorkspace(workspace);
                 if (target is not null)
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspace.Id, target);
-                await SaveCatalogAsync(catalog, workspace.Id, workspace.Id);
-                created = workspace.Id;
-                SettingsStatus.Text = Status.Text = $"Created {name}." + linkWarning;
-            }))
-        {
-            Status.Text = $"Couldn't create a workspace: {SettingsStatus.Text}";
-            return;
+                    catalog = AddPreparedItem(catalog, id, target, prepared!);
+                return (catalog, name);
+            }, name =>
+            {
+                SettingsStatus.Text = Status.Text = $"Created {name}." + prepared?.Warning;
+                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry));
+            }, _ => (id, id));
         }
-
-        if (created is not null)
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+            SettingsStatus.Text = error.Message;
+            Status.Text = $"Couldn't create a workspace: {error.Message}";
         }
     }
 
-    private string UniqueWorkspaceName(string name)
+    private static string UniqueWorkspaceName(WorkspaceCatalog catalog, string name)
     {
-        var names = _catalog.Workspaces.Select(workspace => workspace.Name).ToHashSet(StringComparer.CurrentCultureIgnoreCase);
+        var names = catalog.Workspaces.Select(workspace => workspace.Name).ToHashSet(StringComparer.CurrentCultureIgnoreCase);
         var unique = name;
         for (var i = 2; names.Contains(unique); i++)
         {

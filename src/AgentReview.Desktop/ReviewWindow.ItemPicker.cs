@@ -35,35 +35,26 @@ public sealed partial class ReviewWindow
             await ShowItemPickerAsync(workspace.Id);
     }
 
-    private async Task<(WorkspaceCatalog Catalog, string? Warning)> AddItemWithLinksAsync(
-        WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target, CancellationToken cancellationToken = default)
+    private sealed record PreparedLink(string Slug, int Number, Guid RepositoryId, Guid RepositoryItemId, Guid IssueId);
+    private sealed record PreparedItem(Guid ItemId, Guid RepositoryItemId, string? SourceSlug, string? RememberedCheckout,
+        PreparedLink[] LinkedIssues, string? Warning);
+
+    private async Task<PreparedItem> PrepareItemAsync(ItemTarget target, CancellationToken cancellationToken = default)
     {
-        if (target.NewRepository is { } added)
+        var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id) ?? target.NewRepository : null;
+        var repository = knownRepository?.Slug ?? _workspace?.Repository;
+        var itemId = Guid.NewGuid();
+        var repositoryItemId = Guid.NewGuid();
+        string? remembered = null;
+        if (target.Item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, Number: { } prNumber }
+            && knownRepository is not null)
         {
-            // Another change may have added the repository since the target was made, so the item follows the record
-            // the catalog keeps.
-            (catalog, var kept) = catalog.AddRepository(added);
-            target = target with { Item = target.Item with { RepositoryId = kept.Id }, Repository = kept.Id };
-        }
-
-        if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } repositoryId)
-            catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(repositoryId));
-        var item = target.Item with { Id = Guid.NewGuid() };
-        if (item is { Kind: WorkspaceItemKind.PullRequest, Checkout: null, RepositoryId: { } prRepository, Number: { } prNumber }
-            && catalog.FindRepository(prRepository) is { } knownRepository)
-        {
-            var slug = knownRepository.Slug ?? (_activeWorkspace?.Repository?.Id == prRepository ? _workspace?.Repository : null);
             await _backgroundWrites;
-            var remembered = await Task.Run(() => RememberedCheckout(slug, prNumber));
-            if (remembered is not null && Path.IsPathFullyQualified(remembered) && knownRepository.HasCheckout(remembered))
-                item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
+            remembered = await Task.Run(() => RememberedCheckout(repository, prNumber), cancellationToken);
         }
 
-        catalog = catalog.AddItem(workspaceId, item);
-
-        if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, RepositoryId: { } id, Number: { } number }
-            || (catalog.FindRepository(id)?.Slug ?? _workspace?.Repository) is not { } repository)
-            return (catalog, null);
+        if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, Number: { } number } || repository is null)
+            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [], null);
 
         try
         {
@@ -72,35 +63,63 @@ public sealed partial class ReviewWindow
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
-                    catalog.FindRepository(id) is { } source ? item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
+                    knownRepository is { } source ? target.Item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, cancellationToken), cancellationToken);
+            var issues = new List<PreparedLink>();
             foreach (var reference in linked)
-            {
-                if (!TryIssueReference(reference.Url, repository, out var slug, out var issue))
-                    continue;
-
-                Guid issueRepository;
-                if (string.Equals(slug, target.CurrentName, StringComparison.OrdinalIgnoreCase))
-                {
-                    issueRepository = id;
-                }
-                else
-                {
-                    var parts = slug.Split('/');
-                    (catalog, var record) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), parts[0], parts[1], parts[2]));
-                    issueRepository = record.Id;
-                }
-                catalog = catalog.AddItem(workspaceId, WorkspaceItem.ForRepository(issueRepository))
-                    .AddItem(workspaceId, WorkspaceItem.ForIssue(issueRepository, issue));
-            }
-            return (catalog, null);
+                if (TryIssueReference(reference.Url, repository, out var slug, out var issue))
+                    issues.Add(new(slug, issue, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()));
+            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [.. issues], null);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
-            return (catalog, $" Couldn't add linked issues: {OneLine(error.Message)}");
+            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [],
+                $" Couldn't add linked issues: {OneLine(error.Message)}");
         }
+    }
+
+    private static WorkspaceCatalog AddPreparedItem(WorkspaceCatalog catalog, Guid workspaceId, ItemTarget target,
+        PreparedItem prepared)
+    {
+        if (target.NewRepository is { } added)
+        {
+            (catalog, var kept) = catalog.AddRepository(added);
+            target = target with { Item = target.Item with { RepositoryId = kept.Id }, Repository = kept.Id };
+        }
+
+        if (target.Repository is { } repositoryId)
+        {
+            var current = catalog.FindRepository(repositoryId) ?? throw new InvalidOperationException("The repository was removed.");
+            if (prepared.SourceSlug is { } source && !string.Equals(current.Slug, source, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The repository changed while preparing the item.");
+        }
+        if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } id)
+            catalog = catalog.AddItem(workspaceId, new WorkspaceItem(prepared.RepositoryItemId, WorkspaceItemKind.Repository, id));
+        var item = target.Item with { Id = prepared.ItemId };
+        if (item.Checkout is null && prepared.RememberedCheckout is { } remembered
+            && Path.IsPathFullyQualified(remembered) && item.RepositoryId is { } itemRepository
+            && catalog.FindRepository(itemRepository) is { } knownRepository && knownRepository.HasCheckout(remembered))
+            item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
+        catalog = catalog.AddItem(workspaceId, item);
+
+        foreach (var link in prepared.LinkedIssues)
+        {
+            Guid issueRepository;
+            if (string.Equals(link.Slug, target.CurrentName, StringComparison.OrdinalIgnoreCase)
+                && target.Repository is { } current)
+                issueRepository = current;
+            else
+            {
+                var parts = link.Slug.Split('/');
+                (catalog, var record) = catalog.AddRepository(new RepositoryRecord(link.RepositoryId, parts[0], parts[1], parts[2]));
+                issueRepository = record.Id;
+            }
+            catalog = catalog.AddItem(workspaceId, new WorkspaceItem(link.RepositoryItemId, WorkspaceItemKind.Repository, issueRepository))
+                .AddItem(workspaceId, new WorkspaceItem(link.IssueId, WorkspaceItemKind.Issue, issueRepository, link.Number));
+        }
+        return catalog;
     }
 
     private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
@@ -135,35 +154,41 @@ public sealed partial class ReviewWindow
             CurrentItem(CurrentWorkspace());
         var isPr = target.Item.Kind == WorkspaceItemKind.PullRequest;
         await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
-        string? linkWarning = null;
-        string? failure = null;
-        if (!await RunSettingsChangeAsync(async () =>
+        try
         {
-            var existing = CurrentItem(CurrentWorkspace());
-            var repository = _catalog.FindRepository(id)
-                ?? throw new InvalidOperationException("The repository was removed.");
-            var fullPath = RepositoryRecord.NormalizePath(path);
-            var catalog = repository.HasCheckout(fullPath) ? _catalog : _catalog.ReplaceRepository(repository with
+            var prepared = unassignedItem is null ? await PrepareItemAsync(target, token) : null;
+            token.ThrowIfCancellationRequested();
+            await EditCatalogAsync(catalog =>
             {
-                OtherCheckouts = [.. repository.OtherCheckouts, fullPath],
+                var workspace = catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
+                    ?? throw new InvalidOperationException("The workspace was removed.");
+                var existing = CurrentItem(workspace);
+                var repository = catalog.FindRepository(id)
+                    ?? throw new InvalidOperationException("The repository was removed.");
+                var fullPath = RepositoryRecord.NormalizePath(path);
+                if (!repository.HasCheckout(fullPath))
+                    catalog = catalog.ReplaceRepository(repository with { OtherCheckouts = [.. repository.OtherCheckouts, fullPath] });
+                if (existing is not null)
+                    catalog = catalog.SetItemCheckout(workspaceId, existing.Id, fullPath);
+                else
+                    catalog = AddPreparedItem(catalog, workspaceId,
+                        target with { Item = target.Item with { Checkout = fullPath } }, prepared!);
+                return (catalog, true);
+            }, _ =>
+            {
+                if (isPr)
+                    QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
+                if (_activeWorkspace?.Id == workspaceId)
+                    Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
+                        preserveStatusAuthority: true, publishStatus: false));
             });
-            if (existing is not null)
-                catalog = catalog.SetItemCheckout(workspaceId, existing.Id, fullPath);
-            else
-                (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId,
-                    target with { Item = target.Item with { Checkout = fullPath } });
-
-            await Task.Run(() => _store.Save(catalog));
-            SetWorkspaceLists(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        }, wait: unassignedItem is not null, cancellationToken: token,
-            reportError: unassignedItem is null ? null : error => failure = error.Message))
-            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {failure ?? SettingsStatus.Text}");
-
-        if (isPr)
-            QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
-        if (_activeWorkspace?.Id == workspaceId)
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        return $"Worktree created at {path}." + linkWarning;
+            return $"Worktree created at {path}." + prepared?.Warning;
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or InvalidOperationException or NotSupportedException or OperationCanceledException or ArgumentException)
+        {
+            throw new InvalidOperationException($"Worktree created at {path}, but it wasn't added: {error.Message}", error);
+        }
     }
 
     private async Task ShowItemPickerAsync(Guid workspaceId)
@@ -447,7 +472,7 @@ public sealed partial class ReviewWindow
             var folder = await PickWorkspaceItemFolder(dialog, "Choose an existing local Git folder");
             if (folder is null)
                 return;
-            if (!await RunSettingsChangeAsync(() => AddRepositoryAsync(folder)))
+            if (!await ReportSettingsErrorsAsync(() => AddRepositoryAsync(folder)))
             {
                 hint.Text = SettingsStatus.Text;
                 return;

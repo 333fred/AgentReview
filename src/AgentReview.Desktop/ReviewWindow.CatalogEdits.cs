@@ -1,0 +1,135 @@
+using AgentReview.Core;
+using Avalonia.Controls;
+
+namespace AgentReview.Desktop;
+
+public sealed partial class ReviewWindow
+{
+    private Task _catalogEdits = Task.CompletedTask;
+    private bool _catalogEditsSealed;
+    private int _catalogEditFailures;
+    private string? _catalogEditFailure;
+    private Task _startupStoreActivity = Task.CompletedTask;
+    private bool _closing;
+    private bool _closeAllowed;
+
+    private void BeginClose(object? sender, WindowClosingEventArgs args)
+    {
+        if (args.Cancel || _closeAllowed)
+            return;
+        args.Cancel = true;
+        if (_closing)
+            return;
+        _closing = true;
+        _catalogEditsSealed = true;
+        UpdateSettingsActions();
+        Track(FinishCloseAsync(_catalogEditFailures, Volatile.Read(ref _backgroundWriteFailures)));
+    }
+
+    private async Task FinishCloseAsync(int editFailures, int writeFailures)
+    {
+        try
+        {
+            await _startupStoreActivity;
+            await _catalogEdits;
+            SaveLayoutNow();
+            _backgroundWritesSealed = true;
+            await _backgroundWrites;
+        }
+        catch (Exception error)
+        {
+            ReopenCatalogEdits($"Couldn't finish saving before closing: {error.Message}");
+            return;
+        }
+
+        if (_catalogEditFailures != editFailures || Volatile.Read(ref _backgroundWriteFailures) != writeFailures)
+        {
+            ReopenCatalogEdits(_catalogEditFailures != editFailures
+                ? _catalogEditFailure ?? "Couldn't save workspace settings."
+                : "Couldn't finish saving background changes.");
+            return;
+        }
+
+        if (!_discardUnsaved && UnsavedFiles.Any())
+        {
+            ReopenCatalogEdits(null);
+            Close();
+            return;
+        }
+
+        IsEnabled = false;
+        _closed = true;
+        await Task.Run(() =>
+        {
+            _store.Dispose();
+            _reviewState.Dispose();
+            _metadataCache.Dispose();
+            _layouts.Dispose();
+        });
+        _closeAllowed = true;
+        Close();
+    }
+
+    private void ReopenCatalogEdits(string? error)
+    {
+        _backgroundWritesSealed = false;
+        _catalogEditsSealed = false;
+        _closing = false;
+        UpdateSettingsActions();
+        if (error is not null)
+            Status.Text = error;
+    }
+
+    private Task<T> EditCatalogAsync<T>(
+        Func<WorkspaceCatalog, (WorkspaceCatalog Next, T Result)> edit,
+        Action<T>? committed = null,
+        Func<T, (Guid? Active, Guid? Selected)>? selection = null,
+        bool keepName = false)
+    {
+        if (!_settingsReady || _catalogEditsSealed)
+            throw new InvalidOperationException("Workspace settings are not available for editing.");
+
+        var previous = _catalogEdits;
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _catalogEdits = finished.Task;
+        Track(finished.Task);
+        return ApplyAsync();
+
+        async Task<T> ApplyAsync()
+        {
+            try
+            {
+                await previous;
+                var (next, result) = edit(_catalog);
+                if (!SameCatalog(next, _catalog))
+                {
+                    await Task.Run(() => _store.Save(next));
+                    var chosen = selection?.Invoke(result)
+                        ?? (_activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+                    SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName);
+                }
+
+                committed?.Invoke(result);
+                return result;
+            }
+            catch (Exception error)
+            {
+                _catalogEditFailures++;
+                _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
+                throw;
+            }
+            finally
+            {
+                finished.SetResult();
+            }
+        }
+    }
+
+    private static bool SameCatalog(WorkspaceCatalog left, WorkspaceCatalog right) =>
+        ReferenceEquals(left, right) || left.Repositories.SequenceEqual(right.Repositories)
+        && left.Workspaces.Length == right.Workspaces.Length
+        && left.Workspaces.Zip(right.Workspaces).All(pair =>
+            pair.First.Id == pair.Second.Id && pair.First.Name == pair.Second.Name
+            && pair.First.HideFinishedItems == pair.Second.HideFinishedItems
+            && pair.First.Items.SequenceEqual(pair.Second.Items));
+}

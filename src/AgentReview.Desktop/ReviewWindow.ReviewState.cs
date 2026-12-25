@@ -20,6 +20,8 @@ public sealed partial class ReviewWindow
     // item can show a head older than one already observed.
     private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
+    private bool _backgroundWritesSealed;
+    private int _backgroundWriteFailures;
 
     private async Task LoadSeenHeadsAsync()
     {
@@ -373,6 +375,12 @@ public sealed partial class ReviewWindow
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
     private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
+        if (_backgroundWritesSealed)
+        {
+            if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                Status.Text = $"{failure}: the window is closing.";
+            return;
+        }
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
         {
@@ -383,6 +391,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
+                Interlocked.Increment(ref _backgroundWriteFailures);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (!_closed && (mayReportFailure?.Invoke() ?? true))

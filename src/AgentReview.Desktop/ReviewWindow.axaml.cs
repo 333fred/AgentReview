@@ -80,6 +80,7 @@ public sealed partial class ReviewWindow : Window
             }
         };
         InitializeEditing();
+        Closing += BeginClose;
         InitializeCodeServices();
         InitializeMonitoring();
         Chat.StatusChanged += message => Status.Text = message;
@@ -100,18 +101,13 @@ public sealed partial class ReviewWindow : Window
             _debouncesDisposed = true;
             foreach (var debounce in _debounces)
                 debounce.Dispose();
-            Track(Task.Run(_store.Dispose));
-
-            // Viewed markers and the cache are saved in the background; give pending writes a moment to land.
-            _backgroundWrites.Wait(TimeSpan.FromSeconds(2));
-            Track(Task.Run(_reviewState.Dispose));
-            Track(Task.Run(_metadataCache.Dispose));
-            Track(Task.Run(_layouts.Dispose));
         };
         Opened += async (_, _) =>
         {
             using var busy = _work.Begin();
-            await InitializeWorkspacesAsync(checkout);
+            var startup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _startupStoreActivity = startup.Task;
+            await InitializeWorkspacesAsync(checkout, startup);
         };
     }
 
