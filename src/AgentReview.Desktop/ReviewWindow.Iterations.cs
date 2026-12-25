@@ -116,6 +116,7 @@ public partial class ReviewWindow
     /// <summary>Selects exactly <paramref name="iterations"/>, or the whole pull request when empty.</summary>
     private Task SelectIterationsAsync(ReviewDocument document, IEnumerable<int> iterations)
     {
+        ReserveNavigation();
         document.IterationAnchor = null;
         document.SelectedIterations.Clear();
         document.SelectedIterations.UnionWith(iterations);
@@ -126,6 +127,7 @@ public partial class ReviewWindow
     {
         if (_shownReview is not { } document)
             return;
+        ReserveNavigation();
         if (extend && document.IterationAnchor is { } anchor)
         {
             document.SelectedIterations.Clear();

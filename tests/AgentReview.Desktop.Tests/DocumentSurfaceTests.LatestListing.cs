@@ -408,6 +408,75 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task IterationSelectionSupersedesPendingGoTo(bool selectAll) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"goto-iteration-{Guid.NewGuid():N}")).FullName;
+        File.WriteAllText(Path.Combine(checkout, "target.txt"), "target");
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+        var review = new MovingPullRequest { Checkout = checkout };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "git" && args is ["ls-files", ..] ? Task.FromResult("target.txt\0")
+                : inner.Run(directory, program, args, token));
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeGoToRead = async () =>
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            if (selectAll)
+                await Click(MovingPullRequest.IterationButtons(window)[0], () => MovingPullRequest.Files(window).Contains("a1.txt"));
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Any(item => item.Text == "target.txt"), window);
+            palette.Query.Text = "target";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "target.txt", window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitForSignal(waiting.Task);
+            var goTo = window.GoToOpenTask!;
+            var expected = selectAll ? "app.txt" : "a1.txt";
+            var selection = selectAll
+                ? window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllIterationsToggle")!
+                : MovingPullRequest.IterationButtons(window)[0];
+            selection.IsChecked = selection.IsChecked != true;
+            selection.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => MovingPullRequest.Files(window).Contains(expected), window);
+            release.SetResult();
+            await WaitForSignal(goTo);
+            await IdleAsync(window);
+            CollectionAssert.Contains(MovingPullRequest.Files(window), expected);
+            CollectionAssert.AreEqual(selectAll ? new[] { false, false, false } : new[] { true, false, false },
+                MovingPullRequest.Checked(window));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]
