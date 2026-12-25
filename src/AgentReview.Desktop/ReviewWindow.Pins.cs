@@ -495,7 +495,7 @@ public sealed partial class ReviewWindow
         {
             var failure = $"Couldn't update {name}: {SettingsStatus.Text}";
             if ((status is null || status.Value.IsCurrent) && navigationAtStart.IsCurrent)
-                Status.Text = failure;
+                Status.Text = _itemChangeStatusText = failure;
             return failure;
         }
 
@@ -577,7 +577,7 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        Status.Text = SettingsStatus.Text = message;
+        Status.Text = SettingsStatus.Text = _itemChangeStatusText = message;
         _reviewSummary = null;
         if (switching is not null)
         {
@@ -601,6 +601,7 @@ public sealed partial class ReviewWindow
     }
 
     private readonly LatestOnly _itemChangeStatus = new();
+    private string? _itemChangeStatusText;
 
     private LatestOnly.Stamp ReserveItemChange()
     {
@@ -626,7 +627,7 @@ public sealed partial class ReviewWindow
         if (status.IsCurrent && navigation.IsCurrent && _activeWorkspace?.Id == workspaceId
             && _reviewSummary is not null && Status.Text == _reviewSummary)
         {
-            Status.Text = message;
+            Status.Text = _itemChangeStatusText = message;
         }
     }
 

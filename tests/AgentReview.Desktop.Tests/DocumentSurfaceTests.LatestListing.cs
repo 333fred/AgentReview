@@ -1063,6 +1063,147 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ReturningToStaleIssuePaneDoesNotReplacePinStatus() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-pane-pin-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["issue", "view", "7", ..] ? IssueDetails()
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            var opening = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            var pin = await window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new Issue(8, "Pinned", "dev", []) { Repository = repository })!, include: true, pin: true);
+            StringAssert.StartsWith(pin, "Pinned");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual(pin, status.Text);
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            Assert.AreEqual(pin, status.Text);
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.AreEqual(pin, status.Text);
+
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(pin, status.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> IssueDetails()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task PaneReturnRestoresCurrentStatusAfterPin(bool returnToReview) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-pin-return-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            program == "gh" && args is ["issue", "view", "7", ..]
+                ? Task.FromResult("""{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""")
+                : inner.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await IdleAsync(window);
+
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            if (returnToReview)
+            {
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            }
+            else
+            {
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            }
+            var pin = await window.SetWorkspaceItemAsync(workspace.Id,
+                window.DescribeItem(new Issue(8, "Pinned", "dev", []) { Repository = repository })!, include: true, pin: true);
+            StringAssert.StartsWith(pin, "Pinned");
+            Assert.AreEqual(pin, status.Text);
+
+            if (returnToReview)
+            {
+                await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+                await IdleAsync(window);
+                StringAssert.Contains(status.Text, "Issue #7");
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+                StringAssert.Contains(status.Text, "GitHub patch");
+            }
+            else
+            {
+                await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                    new PullRequest(42, "Review", "dev", false) { Repository = repository });
+                await IdleAsync(window);
+                StringAssert.Contains(status.Text, "GitHub patch");
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                StringAssert.Contains(status.Text, "Issue #7");
+            }
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]

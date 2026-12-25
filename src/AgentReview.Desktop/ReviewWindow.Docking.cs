@@ -204,14 +204,14 @@ public sealed partial class ReviewWindow
         {
             if (_issueLoad.IsRunning)
                 RestoreStatusAuthority(_issueStatusAuthority);
-            if (_issueStatusAuthority?.IsItemChangeCurrent != false)
+            if (_itemChangeStatusText != Status.Text)
                 Status.Text = status;
         }
         else if (DocumentShown)
         {
             if (_load.IsRunning)
                 RestoreStatusAuthority(_reviewStatusAuthority);
-            if (_reviewStatusAuthority.IsItemChangeCurrent)
+            if (_itemChangeStatusText != Status.Text)
             {
                 if (_shownReview is { Diff: not null } review)
                     UpdateDiffStatus(review);
