@@ -1,14 +1,170 @@
 using AgentReview.Core;
 using AgentReview.Core.Layout;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AgentReview.Desktop.Tests;
 
 public sealed partial class DocumentSurfaceTests
 {
+    [TestMethod]
+    public Task ReferenceUsesRememberedCheckoutForLinkedIssues() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("linked-checkout-").FullName;
+        var primary = Path.Combine(root, "missing");
+        var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue", primary) { OtherCheckouts = [remembered] });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(workspace));
+        }
+        using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
+            state.SetCheckout("github.com/org/queue", 3, remembered);
+
+        var linkedDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/queue/issues/3"]) => Task.FromResult("""
+                {"number":3,"title":"Fix","html_url":"https://github.com/org/queue/pull/3","pull_request":{}}
+                """),
+            ("gh", ["pr", "view", "3", .., "closingIssuesReferences"]) => Linked(directory),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            var picker = window.WorkspaceItemPicker!;
+            picker.GetVisualDescendants().OfType<TextBox>().Single(control => control.Name == "PickerReference").Text = "org/queue#3";
+            picker.GetVisualDescendants().OfType<Button>().Single(control => control.Name == "PickerReferenceAdd")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.AreEqual(remembered, await WaitForSignal(linkedDirectory.Task));
+            await IdleAsync(window);
+            using var saved = new WorkspaceCatalogStore(database);
+            var items = saved.Load().Workspaces.Single().Items;
+            Assert.AreEqual(remembered, items.Single(item => item.Kind == WorkspaceItemKind.PullRequest).Checkout);
+            Assert.IsTrue(items.Any(item => item.Kind == WorkspaceItemKind.Issue && item.Number == 4));
+        }
+        finally
+        {
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+
+        Task<string> Linked(string directory)
+        {
+            linkedDirectory.TrySetResult(directory);
+            return Task.FromResult("""{"closingIssuesReferences":[{"url":"https://github.com/org/queue/issues/4"}]}""");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("reorder")]
+    [DataRow("toggle")]
+    [DataRow("reference")]
+    public Task QueuedItemCommandsUseLatestMembershipAndOrder(string command) => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 1),
+             WorkspaceItem.ForIssue(repository.Id, 2), WorkspaceItem.ForIssue(repository.Id, 3)]);
+        var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(workspace).AddWorkspace(other));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["issue", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"One","author":{"login":"dev"},"labels":[]},
+                 {"number":2,"title":"Two","author":{"login":"dev"},"labels":[]},
+                 {"number":3,"title":"Three","author":{"login":"dev"},"labels":[]}]
+                """),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/queue/issues/3"]) => Task.FromResult("""
+                {"number":3,"title":"Three","html_url":"https://github.com/org/queue/issues/3"}
+                """),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single(issue => issue.Number == 3);
+            if (command == "reference")
+            {
+                window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            }
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var first = window.MoveWorkspaceAsync(entries["Other"], entries["Main"], after: false);
+            Assert.IsFalse(first.IsCompleted);
+            var before = window.CatalogEditsForTesting;
+            KeyInput.Send(tabs, command == "reorder" ? ",K" : ",p");
+            var next = window.CatalogEditsForTesting;
+            Assert.AreNotSame(before, next);
+            Assert.IsFalse(next.IsCompleted);
+            if (command == "reference")
+            {
+                var picker = window.WorkspaceItemPicker!;
+                picker.GetVisualDescendants().OfType<TextBox>().Single(control => control.Name == "PickerReference").Text = "org/queue#3";
+                picker.GetVisualDescendants().OfType<Button>().Single(control => control.Name == "PickerReferenceAdd")
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => !ReferenceEquals(next, window.CatalogEditsForTesting), window);
+            }
+            else
+            {
+                KeyInput.Send(tabs, command == "reorder" ? ",K" : ",p");
+                Assert.AreNotSame(next, window.CatalogEditsForTesting);
+            }
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(first);
+            await IdleAsync(window);
+            using var saved = new WorkspaceCatalogStore(database);
+            var expected = command == "reorder" ? new[] { 3, 1, 2 } : new[] { 1, 2, 3 };
+            CollectionAssert.AreEqual(expected, saved.Load().Workspaces.Single(entry => entry.Id == workspace.Id).Items
+                .Where(item => item.Kind == WorkspaceItemKind.Issue).Select(item => item.Number!.Value).ToArray());
+            CollectionAssert.AreEqual(expected, tabs.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
     [TestMethod]
     [DataRow("duplicate")]
     [DataRow("canceled")]
@@ -317,6 +473,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(dock.IsEnabled);
             Assert.IsFalse(closed.Task.IsCompleted);
             Assert.IsFalse(window.BackgroundWritesForTesting.IsCompleted);
+            var before = dock.Layout.ToJson();
+            var sidebar = window.FindControl<ToggleButton>("SidebarToggle")!;
+            Assert.IsFalse(sidebar.IsEnabled);
+            KeyInput.Send(window, "<C-b>");
+            KeyInput.Send(window, ",o");
+            Assert.AreEqual(before, dock.Layout.ToJson());
             blocker.ExecuteForTesting("COMMIT");
             transaction = false;
             await WaitForSignal(closed.Task);
@@ -561,6 +723,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(closed);
             Assert.IsTrue(window.IsVisible);
             Assert.IsTrue(window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!.IsEnabled);
+            Assert.IsTrue(window.FindControl<ToggleButton>("SidebarToggle")!.IsEnabled);
             StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "first move rejected");
             await WaitForSignal(window.MoveWorkspaceAsync(entries["B"], entries["A"], after: false));
             using var saved = new WorkspaceCatalogStore(database);

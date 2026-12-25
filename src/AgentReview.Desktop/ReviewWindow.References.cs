@@ -62,9 +62,6 @@ public sealed partial class ReviewWindow
         var workspace = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         if (workspace is null)
             return (false, "The workspace was removed.");
-        if (Contains(workspace, item))
-            return (false, $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
-
         var result = await SetWorkspaceItemResultAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             known is null ? repository : null, resolved.Repository), include: true, pin: false,
             cancellationToken: cancellationToken);

@@ -424,7 +424,7 @@ public sealed partial class ReviewWindow
             .. others.Select(workspace =>
             {
                 var contained = Contains(workspace, target.Item);
-                var choice = Action(workspace.Name, () => SetWorkspaceItemAsync(workspace.Id, target, !contained));
+                var choice = Action(workspace.Name, () => SetWorkspaceItemResultAsync(workspace.Id, target, null, false, default));
                 choice.ToggleType = MenuItemToggleType.CheckBox;
                 choice.IsChecked = contained;
                 return (Control)choice;
@@ -464,7 +464,7 @@ public sealed partial class ReviewWindow
         DescribeItem(item) is { } target ? TogglePinnedAsync(target) : Task.CompletedTask;
 
     private Task TogglePinnedAsync(ItemTarget target) => ShownWorkspaceRecord is { } shown
-        ? SetWorkspaceItemAsync(shown.Id, target, !Contains(shown, target.Item), pin: true)
+        ? SetWorkspaceItemResultAsync(shown.Id, target, null, true, default)
         : Task.CompletedTask;
 
     /// <summary>
@@ -478,7 +478,7 @@ public sealed partial class ReviewWindow
         (await SetWorkspaceItemResultAsync(workspaceId, target, include, pin, cancellationToken)).Message;
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
-        bool include, bool pin, CancellationToken cancellationToken)
+        bool? include, bool pin, CancellationToken cancellationToken)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         string? message = null;
@@ -489,7 +489,7 @@ public sealed partial class ReviewWindow
 
         try
         {
-            var prepared = include ? await PrepareItemAsync(target, cancellationToken) : null;
+            var prepared = include != false ? await PrepareItemAsync(target, cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
             await EditCatalogAsync(catalog =>
             {
@@ -499,27 +499,28 @@ public sealed partial class ReviewWindow
                 if (target.NewRepository?.Slug is { } slug && catalog.FindRepositoryBySlug(slug) is { } kept)
                     matchingTarget = matchingTarget with { RepositoryId = kept.Id };
                 var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, matchingTarget));
-                if (include == (existing is not null))
-                    return (catalog, false);
-                if (include && existing is null)
+                var adding = include ?? existing is null;
+                if (adding == (existing is not null))
+                    return (catalog, (bool?)null);
+                if (adding && existing is null)
                     catalog = AddPreparedItem(catalog, workspaceId, target, prepared!);
-                else if (!include && existing is not null)
+                else if (!adding && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
                 status = ReserveItemChange(navigationAtStart, statusNavigation);
                 if (status is { } reservedStatus)
                     reloadStatusAuthority.RestoreItemChange(reservedStatus);
-                return (catalog, true);
-            }, changed =>
+                return (catalog, (bool?)adding);
+            }, outcome =>
             {
-                if (!changed)
+                if (outcome is not { } added)
                     return;
-                message = ((include, pin) switch
+                message = ((added, pin) switch
                 {
                     (true, true) => $"Pinned {target.Label} to {name}.",
                     (false, true) => $"Unpinned {target.Label} from {name}.",
                     (true, false) => $"Added {target.Label} to {name}.",
                     (false, false) => $"Removed {target.Label} from {name}.",
-                }) + prepared?.Warning;
+                }) + (added ? prepared?.Warning : null);
                 PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority);
             });
         }

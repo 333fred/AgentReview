@@ -70,11 +70,38 @@ public sealed partial class ReviewWindow
     /// <summary>Moves a pinned item past its pinned neighbor in the given direction.</summary>
     internal async Task MovePinnedAsync(ListBox list, object item, int direction)
     {
-        var index = list.Items.IndexOf(item);
-        var neighbor = index + direction;
-        if (IsPinned(item) && neighbor >= 0 && neighbor < list.ItemCount && IsPinned(list.Items[neighbor]))
+        if (!IsPinned(item) || ShownWorkspaceRecord is not { } shown || DescribeItem(item) is not { } moving)
+            return;
+
+        var visible = list.Items.OfType<object>().Where(IsPinned).Select(DescribeItem).OfType<ItemTarget>().ToArray();
+        try
         {
-            await MoveItemAsync(item, list.Items[neighbor]!, after: direction > 0);
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id);
+                var ordered = current?.Items.Where(existing =>
+                    visible.Any(target => WorkspaceCatalog.SameTarget(existing, target.Item))).ToArray() ?? [];
+                var index = Array.FindIndex(ordered, existing => WorkspaceCatalog.SameTarget(existing, moving.Item));
+                var neighbor = index + direction;
+                if (index < 0 || neighbor < 0 || neighbor >= ordered.Length)
+                    return (catalog, (string?)null);
+                var anchor = ordered[neighbor];
+                var label = visible.First(target => WorkspaceCatalog.SameTarget(anchor, target.Item)).Label;
+                return (catalog.MoveItem(shown.Id, ordered[index].Id, anchor.Id, after: direction > 0), label);
+            }, label =>
+            {
+                if (label is null)
+                    return;
+                var active = _activeWorkspace?.Id;
+                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
+                RefreshShownItems();
+                Status.Text = $"Moved {moving.Label} {(direction > 0 ? "after" : "before")} {label}.";
+            });
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or InvalidOperationException or ArgumentException)
+        {
+            Status.Text = $"Couldn't reorder {shown.Name}: {error.Message}";
         }
     }
 

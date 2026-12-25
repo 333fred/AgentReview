@@ -56,6 +56,7 @@ public sealed partial class ReviewWindow
         if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, Number: { } number } || repository is null)
             return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [], null);
 
+        var preparedItem = ApplyRememberedCheckout(target.Item, knownRepository, remembered);
         try
         {
             var linked = _shownReview is { } review && review.Request.Number == number
@@ -63,7 +64,7 @@ public sealed partial class ReviewWindow
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
-                    knownRepository is { } source ? target.Item.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
+                    knownRepository is { } source ? preparedItem.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, cancellationToken), cancellationToken);
             var issues = new List<PreparedLink>();
             foreach (var reference in linked)
@@ -98,10 +99,9 @@ public sealed partial class ReviewWindow
         if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } id)
             catalog = catalog.AddItem(workspaceId, new WorkspaceItem(prepared.RepositoryItemId, WorkspaceItemKind.Repository, id));
         var item = target.Item with { Id = prepared.ItemId };
-        if (item.Checkout is null && prepared.RememberedCheckout is { } remembered
-            && Path.IsPathFullyQualified(remembered) && item.RepositoryId is { } itemRepository
-            && catalog.FindRepository(itemRepository) is { } knownRepository && knownRepository.HasCheckout(remembered))
-            item = item with { Checkout = RepositoryRecord.NormalizePath(remembered) };
+        item = ApplyRememberedCheckout(item,
+            item.RepositoryId is { } itemRepository ? catalog.FindRepository(itemRepository) : null,
+            prepared.RememberedCheckout);
         catalog = catalog.AddItem(workspaceId, item);
 
         foreach (var link in prepared.LinkedIssues)
@@ -121,6 +121,11 @@ public sealed partial class ReviewWindow
         }
         return catalog;
     }
+
+    private static WorkspaceItem ApplyRememberedCheckout(WorkspaceItem item, RepositoryRecord? repository, string? remembered) =>
+        item.Checkout is null && remembered is not null
+            && Path.IsPathFullyQualified(remembered) && repository?.HasCheckout(remembered) == true
+            ? item with { Checkout = RepositoryRecord.NormalizePath(remembered) } : item;
 
     private sealed record PickerRow(string Detail, ItemTarget Target, object Item, ReviewWorkspace? Source = null);
 

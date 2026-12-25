@@ -26,6 +26,7 @@ public sealed partial class ReviewWindow
         _catalogEditsSealed = true;
         UpdateSettingsActions();
         Dock.IsEnabled = false;
+        SidebarToggle.IsEnabled = false;
         Track(FinishCloseAsync(_catalogEditFailures, Volatile.Read(ref _backgroundWriteFailures)));
     }
 
@@ -79,6 +80,7 @@ public sealed partial class ReviewWindow
         _catalogEditsSealed = false;
         _closing = false;
         Dock.IsEnabled = true;
+        SidebarToggle.IsEnabled = true;
         UpdateSettingsActions();
         if (error is not null)
             Status.Text = error;
