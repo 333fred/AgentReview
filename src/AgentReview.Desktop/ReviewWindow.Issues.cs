@@ -59,7 +59,6 @@ public sealed partial class ReviewWindow
             InvalidateCheckoutSearch();
         }
 
-        var status = CaptureStatus();
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
             : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
@@ -144,7 +143,8 @@ public sealed partial class ReviewWindow
 
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
-                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice), status.IsCurrent);
+                SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice),
+                    _issueStatusAuthority?.IsCurrent == true);
                 _issueNotice = null;
                 if (refresh)
                 {
@@ -164,7 +164,7 @@ public sealed partial class ReviewWindow
                 return;
             var notice = await MarkdownCodeFence.HighlightAsync(fences, load.Token, _reviews.Run);
             if (!load.Token.IsCancellationRequested && authority.IsCurrent && notice is not null)
-                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), status.IsCurrent);
+                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), _issueStatusAuthority?.IsCurrent == true);
         }, onFailure: () =>
             {
                 if (refresh || _shownIssue?.Number != issue.Number)
@@ -174,7 +174,7 @@ public sealed partial class ReviewWindow
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
             {
                 _shownIssueFailed = true;
-                SetIssueStatus(failure, status.IsCurrent);
+                SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
             });
     }
 

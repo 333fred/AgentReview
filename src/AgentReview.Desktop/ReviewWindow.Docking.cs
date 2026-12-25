@@ -201,9 +201,15 @@ public sealed partial class ReviewWindow
         if (ShownItem is { } item)
             SelectItemTab(item);
         if (issue && _shownIssueStatus is { } status)
+        {
+            if (_issueLoad.IsRunning)
+                RestoreStatusAuthority(_issueStatusAuthority);
             Status.Text = status;
+        }
         else if (DocumentShown)
         {
+            if (_load.IsRunning)
+                RestoreStatusAuthority(_reviewStatusAuthority);
             if (_shownReview is { Diff: not null } review)
                 UpdateDiffStatus(review);
             else if (_reviewLoadStatus is { } reviewStatus)

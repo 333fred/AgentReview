@@ -829,6 +829,182 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public Task PendingReviewPublishesStatusAfterForegroundIssueReturnsToReview(bool fail, bool settleWhileAway) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"review-after-issue-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var reviewWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReview = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseIssue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true, DetailsGate = releaseReview };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        {
+            ("gh", ["issue", "view", "7", ..]) => IssueDetails(),
+            ("gh", ["pr", "view", "42", ..]) when !args.Contains("closingIssuesReferences") =>
+                ReviewDetails(directory, program, args, token),
+            _ => inner.Run(directory, program, args, token),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var openingReview = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(review.DetailsWaiting.Task);
+
+            var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await WaitForSignal(issueWaiting.Task);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            if (settleWhileAway)
+            {
+                releaseReview.SetResult();
+                await WaitForSignal(openingReview);
+            }
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+
+            if (!settleWhileAway)
+            {
+                releaseReview.SetResult();
+                await WaitForSignal(openingReview);
+            }
+            await IdleAsync(window);
+            if (fail)
+                StringAssert.Contains(status.Text, "Review unavailable");
+            else
+            {
+                StringAssert.Contains(status.Text, "GitHub patch");
+                Assert.IsTrue(MovingPullRequest.Files(window).Contains("app.txt"));
+            }
+
+            releaseIssue.SetResult();
+            await WaitForSignal(openingIssue);
+        }
+        finally
+        {
+            releaseReview.TrySetResult();
+            releaseIssue.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> IssueDetails()
+        {
+            issueWaiting.TrySetResult();
+            await releaseIssue.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+        }
+
+        async Task<string> ReviewDetails(string directory, string program, IReadOnlyList<string> args, CancellationToken token)
+        {
+            var details = await inner.Run(directory, program, args, token);
+            if (fail)
+                throw new CommandException("Review unavailable");
+            return details;
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    public Task PendingIssuePublishesStatusAfterForegroundReviewReturnsToIssue(bool fail, bool settleWhileAway) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-after-review-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var issueWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseIssue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReview = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true, DetailsGate = releaseReview };
+        var inner = review.Service();
+        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        {
+            ("gh", ["issue", "view", "7", ..]) => IssueDetails(),
+            _ => inner.Run(directory, program, args, token),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            await WaitForSignal(issueWaiting.Task);
+
+            var openingReview = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(review.DetailsWaiting.Task);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            if (settleWhileAway)
+            {
+                releaseIssue.SetResult();
+                await WaitForSignal(openingIssue);
+            }
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+
+            if (!settleWhileAway)
+            {
+                releaseIssue.SetResult();
+                await WaitForSignal(openingIssue);
+            }
+            await IdleAsync(window);
+            if (fail)
+                StringAssert.Contains(status.Text, "Issue unavailable");
+            else
+                Assert.AreEqual($"Issue #7 · {repository}", status.Text);
+
+            releaseReview.SetResult();
+            await WaitForSignal(openingReview);
+        }
+        finally
+        {
+            releaseIssue.TrySetResult();
+            releaseReview.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string> IssueDetails()
+        {
+            issueWaiting.TrySetResult();
+            await releaseIssue.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("Issue unavailable");
+            return """{"number":7,"title":"Loaded","body":"Text","state":"OPEN","author":{"login":"dev"}}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("visit")]
     [DataRow("failure-active")]
     [DataRow("failure-issue")]

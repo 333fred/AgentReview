@@ -1050,6 +1050,8 @@ public sealed partial class ReviewWindow : Window
         var status = CaptureStatus();
         if (!issueSlot)
             _reviewStatusAuthority = status;
+        else
+            _issueStatusAuthority = status;
         if (status.IsCurrent && showStatus?.Invoke() != false)
             Status.Text = WithCheckoutNotice(message, checkoutNotice);
         SetLoading(true);
@@ -1097,14 +1099,29 @@ public sealed partial class ReviewWindow : Window
 
     private readonly LatestOnly _navigation = new();
     private readonly LatestOnly _statusNavigation = new();
-    private StatusAuthority _reviewStatusAuthority;
+    private StatusAuthority _reviewStatusAuthority = new(default, default);
+    private StatusAuthority? _issueStatusAuthority;
 
-    private readonly record struct StatusAuthority(LatestOnly.Stamp Navigation, LatestOnly.Stamp ItemChange)
+    private sealed class StatusAuthority(LatestOnly.Stamp navigation, LatestOnly.Stamp itemChange)
     {
+        private LatestOnly.Stamp Navigation { get; set; } = navigation;
+        private LatestOnly.Stamp ItemChange { get; } = itemChange;
+
+        public bool IsItemChangeCurrent => ItemChange.IsCurrent;
         public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent;
+
+        public void RestoreNavigation(LatestOnly.Stamp navigation) => Navigation = navigation;
     }
 
     private StatusAuthority CaptureStatus() => new(_statusNavigation.Capture(), _itemChangeStatus.Capture());
+
+    private void RestoreStatusAuthority(StatusAuthority? authority)
+    {
+        if (authority is null || !authority.IsItemChangeCurrent)
+            return;
+        using var request = _statusNavigation.Begin();
+        authority.RestoreNavigation(_statusNavigation.Capture());
+    }
 
     private LatestOnly.Stamp ReserveNavigation(bool paneSwitch = false)
     {
