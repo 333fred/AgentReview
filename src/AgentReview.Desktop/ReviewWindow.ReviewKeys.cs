@@ -268,6 +268,7 @@ public sealed partial class ReviewWindow
     private bool ToggleReviewReadOnly(ReviewDocument document)
     {
         document.IsReadOnly = Diff.IsReadOnly = !document.IsReadOnly;
+        InvalidateStatusAuthority();
         Status.Text = document.IsReadOnly ? "Review files are read-only. Press \\rt to edit them again."
             : "Review files are editable where they match the checkout.";
         return true;

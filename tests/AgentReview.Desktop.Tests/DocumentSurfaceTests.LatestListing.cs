@@ -1537,6 +1537,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("pin")]
     [DataRow("navigation")]
     [DataRow("viewed")]
+    [DataRow("readonly")]
     public Task ResumedCachedHighlightDoesNotReplaceNewerStatus(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
@@ -1600,6 +1601,12 @@ public sealed partial class DocumentSurfaceTests
                 KeyInput.Send(files, "\\rm");
                 expected = status.Text;
                 Assert.AreEqual("Marked app.txt viewed.", expected);
+            }
+            else if (scenario == "readonly")
+            {
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+                expected = status.Text;
+                Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", expected);
             }
 
             releaseResumedHighlight.SetResult();
@@ -1767,6 +1774,201 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => title.Text == "Main"
                 && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
             Assert.IsTrue(window.FindControl<Grid>("DiffPane")!.IsVisible, "Returning must restore the open review.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ManualRefreshKeepsPendingStartupListingFromCachingStaleReview() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"startup-refresh-cache-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(pins));
+        }
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+            cache.Save(checkout, new(checkout, "origin", repository,
+                [new PullRequest(42, "Cached A", "dev", false) { Repository = repository, HeadCommit = new string('2', 40) }], []),
+                DateTimeOffset.UtcNow);
+
+        var startupWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStartup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        review.HoldNextPullRequestList(startupWaiting, releaseStartup);
+        window.Show();
+        try
+        {
+            await WaitForSignal(startupWaiting.Task);
+            var startup = window.PrimaryListingTask!;
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var request = tabs.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                .Any(item => item.Path == "app.txt"), window);
+
+            review.HoldNextPullRequestList(refreshWaiting, releaseRefresh);
+            var refresh = window.GetVisualDescendants().OfType<Button>()
+                .Single(item => ToolTip.GetTip(item) as string == "Refresh workspace items");
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(refreshWaiting.Task);
+            var manualRefresh = window.PrimaryListingTask!;
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Pins", window);
+            releaseStartup.SetResult();
+            releaseRefresh.SetResult();
+            await WaitForSignal(startup);
+            await WaitForSignal(manualRefresh);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main", window);
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().SingleOrDefault()?.Title == "Iterate", window);
+            Assert.IsFalse(window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                .Any(item => item.Path == "app.txt"), "An unfinished startup listing must not cache its open review.");
+        }
+        finally
+        {
+            releaseStartup.TrySetResult();
+            releaseRefresh.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task OpeningAnotherWorkspaceDoesNotBlockCachedReviewSnapshot() => s_session.Dispatch<bool>(async () =>
+    {
+        const string mainRepository = "github.com/org/main";
+        var mainCheckout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-main-{Guid.NewGuid():N}")).FullName;
+        var betaCheckout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"opening-beta-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(mainCheckout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", mainCheckout));
+        (catalog, var beta) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "beta", betaCheckout));
+        var mainWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        var betaWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Beta", [WorkspaceItem.ForRepository(beta.Id)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(mainWorkspace).AddWorkspace(betaWorkspace).AddWorkspace(pins));
+        }
+
+        var mainReview = new MovingPullRequest { Checkout = mainCheckout, ListedHead = '3' };
+        var betaReview = new MovingPullRequest { Checkout = betaCheckout, ListedHead = '3' };
+        var betaWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBeta = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        betaReview.HoldNextPullRequestList(betaWaiting, releaseBeta);
+        var mainService = mainReview.Service();
+        var betaService = betaReview.Service();
+        var service = new ReviewService((directory, program, args, token) =>
+            WorkspaceStore.PathComparer.Equals(directory, betaCheckout)
+                ? betaService.Run(directory, program, args, token)
+                : mainService.Run(directory, program, args, token));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(mainCheckout, "origin", mainRepository, [], []), request);
+            await IdleAsync(window);
+
+            rail.SelectedIndex = 2;
+            await WaitFor(() => title.Text == "Pins", window);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main"
+                && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+
+            rail.SelectedIndex = 1;
+            await WaitForSignal(betaWaiting.Task);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main"
+                && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+            rail.SelectedIndex = 2;
+            await WaitFor(() => title.Text == "Pins", window);
+            releaseBeta.SetResult();
+            await IdleAsync(window);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main"
+                && window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+        }
+        finally
+        {
+            releaseBeta.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(mainCheckout, recursive: true);
+            Directory.Delete(betaCheckout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task FailedListingRefreshDoesNotReplaceViewedStatus() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"failed-refresh-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await IdleAsync(window);
+            review.HoldNextPullRequestList(waiting, release, new IOException("Gated list failed"));
+            var refresh = window.GetVisualDescendants().OfType<Button>()
+                .Single(item => ToolTip.GetTip(item) as string == "Refresh workspace items");
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(waiting.Task);
+
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            KeyInput.Send(files, "\\rm");
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("Marked app.txt viewed.", status.Text);
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual("Marked app.txt viewed.", status.Text);
         }
         finally
         {

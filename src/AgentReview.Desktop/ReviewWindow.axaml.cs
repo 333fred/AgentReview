@@ -159,8 +159,8 @@ public sealed partial class ReviewWindow : Window
 
         ReserveNavigation();
         // A cached listing that is still opening isn't kept, so returning lists the repository again.
-        if (_workspace is not null && _openingPrimaryTask?.IsCompleted != false
-            && _activeWorkspace is { Directory: { } currentDirectory } &&
+        if (_workspace is not null && _activeWorkspace is { Directory: { } currentDirectory }
+            && !IsOpeningPrimary(currentDirectory) &&
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
             _reviewCache[currentDirectory] = new(
@@ -281,11 +281,23 @@ public sealed partial class ReviewWindow : Window
 
     private Task RefreshRepositoryItemsAsync()
     {
+        var directory = _activeWorkspace?.Directory;
+        var opening = _openingPrimary;
+        var openingForActiveWorkspace = opening is { } current && !current.Task.IsCompleted
+            && directory is not null && current.Directory is { } openingDirectory
+            && WorkspaceStore.PathComparer.Equals(openingDirectory, directory);
+        var continuesOpening = _workspace is null || openingForActiveWorkspace;
         var task = RefreshRepositoryItemsCoreAsync();
         PrimaryListingTask = task;
-        _openingPrimaryTask = _workspace is null ? task : null;
+        if (continuesOpening)
+            _openingPrimary = new(directory, task);
         return task;
     }
+
+    private bool IsOpeningPrimary(string? directory) =>
+        directory is not null && _openingPrimary is { } opening && !opening.Task.IsCompleted
+            && opening.Directory is { } openingDirectory
+            && WorkspaceStore.PathComparer.Equals(openingDirectory, directory);
 
     private async Task RefreshRepositoryItemsCoreAsync()
     {
@@ -301,13 +313,14 @@ public sealed partial class ReviewWindow : Window
         using var load = _primary.Begin();
         var navigation = _navigation.Capture();
         var status = _itemChangeStatus.Capture();
+        var statusNavigation = _statusNavigation.Capture();
         try
         {
             await Task.WhenAll(
-                RefreshListAsync(load, navigation, status, "pull requests",
+                RefreshListAsync(load, navigation, status, statusNavigation, "pull requests",
                     (workspace, token) => _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token),
                     (workspace, items) => workspace with { PullRequests = items }),
-                RefreshListAsync(load, navigation, status, "issues",
+                RefreshListAsync(load, navigation, status, statusNavigation, "issues",
                     (workspace, token) => _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token),
                     (workspace, items) => workspace with { Issues = items }));
         }
@@ -332,7 +345,8 @@ public sealed partial class ReviewWindow : Window
     }
 
     /// <summary>Refreshes one sidebar list in the background, leaving the current items visible until it finishes.</summary>
-    private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status, string noun,
+    private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status,
+        LatestOnly.Stamp statusNavigation, string noun,
         Func<ReviewWorkspace, CancellationToken, Task<T>> fetch,
         Func<ReviewWorkspace, T, ReviewWorkspace> update)
     {
@@ -355,8 +369,9 @@ public sealed partial class ReviewWindow : Window
                 DisplayItemTabs();
                 if (!authority.IsCurrent)
                     return;
-                CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent && status.IsCurrent);
-                if (navigation.IsCurrent && status.IsCurrent && !ShowingDocumentStatus)
+                CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent
+                    && status.IsCurrent && statusNavigation.IsCurrent);
+                if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
                     UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
             });
@@ -373,7 +388,7 @@ public sealed partial class ReviewWindow : Window
                     : $"Couldn't refresh {noun}: {OneLine(error.Message)}";
                 var notice = _showingIssue ? _shownIssueCheckout?.Notice
                     : DocumentShown ? (_openingReview?.Checkout ?? _shownReview?.ItemCheckout)?.Notice : null;
-                if (navigation.IsCurrent && status.IsCurrent)
+                if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent)
                     Status.Text = WithCheckoutNotice(message, notice);
                 if (error is GitHubAuthException auth)
                 {

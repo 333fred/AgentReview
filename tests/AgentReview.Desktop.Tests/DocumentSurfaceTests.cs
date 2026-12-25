@@ -1743,7 +1743,7 @@ public sealed partial class DocumentSurfaceTests
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
-        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _pullRequestListGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestListGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestDiffGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _iterationGates = [];
@@ -1756,8 +1756,8 @@ public sealed partial class DocumentSurfaceTests
         public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
             _highlightGates.Enqueue((waiting, release));
 
-        public void HoldNextPullRequestList(TaskCompletionSource waiting, TaskCompletionSource release) =>
-            _pullRequestListGates.Enqueue((waiting, release));
+        public void HoldNextPullRequestList(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _pullRequestListGates.Enqueue((waiting, release, error));
 
         public void HoldNextPullRequestDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
             _pullRequestDiffGates.Enqueue((waiting, release, error));
@@ -1887,6 +1887,8 @@ public sealed partial class DocumentSurfaceTests
                     {
                         listGate.Waiting.TrySetResult();
                         await listGate.Release.Task;
+                        if (listGate.Error is { } listError)
+                            throw listError;
                     }
 
                     return $$"""[{"number":42,"title":"Iterate","author":{"login":"author"},"headRefOid":"{{Sha(listed)}}"}]""";
