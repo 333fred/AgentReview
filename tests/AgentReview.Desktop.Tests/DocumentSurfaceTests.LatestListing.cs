@@ -1209,6 +1209,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("failure-issue")]
     [DataRow("failure-return")]
     [DataRow("failure-review-key")]
+    [DataRow("reading-viewed-key")]
     [DataRow("goto-visit")]
     [DataRow("goto-failure")]
     public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
@@ -1258,10 +1259,22 @@ public sealed partial class DocumentSurfaceTests
             if (scenario.StartsWith("goto-", StringComparison.Ordinal))
                 await window.OpenCheckoutFileAsync(checkout, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
-            if (scenario == "failure-review-key")
+            if (scenario is "failure-review-key" or "reading-viewed-key")
             {
-                KeyInput.Send(window.FindControl<ListBox>("ReviewFiles")!, "\\rm");
-                Assert.AreEqual("Select a file or folder to mark it viewed.", status.Text);
+                var files = window.FindControl<ListBox>("ReviewFiles")!;
+                if (scenario == "reading-viewed-key")
+                {
+                    var app = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+                    files.SelectedItem = app;
+                    KeyInput.Send(files, "\\rm");
+                    Assert.AreEqual("Review state is still loading.", status.Text);
+                    Assert.IsFalse(app.IsViewed);
+                }
+                else
+                {
+                    KeyInput.Send(files, "\\rm");
+                    Assert.AreEqual("Select a file or folder to mark it viewed.", status.Text);
+                }
             }
             var previous = status.Text;
             release.SetResult();
@@ -1281,12 +1294,19 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
             else if (scenario == "failure-review-key")
                 Assert.AreEqual(previous, status.Text);
+            else if (scenario == "reading-viewed-key")
+            {
+                Assert.AreEqual(previous, status.Text);
+                Assert.IsFalse(window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                    .Single(item => item.Path == "app.txt").IsViewed);
+            }
             else
                 Assert.AreEqual(previous, status.Text);
         }
         finally
         {
             release.TrySetResult();
+            await IdleAsync(window);
             await CloseAsync(window);
             Directory.Delete(checkout, recursive: true);
         }

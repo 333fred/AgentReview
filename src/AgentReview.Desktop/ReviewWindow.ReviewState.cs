@@ -322,11 +322,19 @@ public sealed partial class ReviewWindow
     /// <summary>Toggles <paramref name="selected"/>, or every changed file under it when it's a folder.</summary>
     private bool ToggleViewed(ReviewBrowserItem? selected)
     {
-        if (_shownReview is not { } document || selected is null
-            || selected.IsOverview || StateKey(document) is not { } key)
+        if (_shownReview is not { } document || selected is null || selected.IsOverview)
         {
             return false;
         }
+
+        if (document.StateRead == ReviewStateRead.Reading)
+        {
+            SetReviewKeyStatus("Review state is still loading.");
+            return true;
+        }
+
+        if (StateKey(document) is not { } key)
+            return false;
 
         var paths = (selected.IsDirectory
                 ? document.Files.Where(file => file.Path.StartsWith(selected.Path + "/", StringComparison.Ordinal))
