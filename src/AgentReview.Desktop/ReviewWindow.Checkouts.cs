@@ -47,7 +47,6 @@ public sealed partial class ReviewWindow
             return;
 
         var statusAuthority = CaptureStatus(canPublishStatus);
-        bool CanPublishStatus() => statusAuthority.IsCurrent;
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
         // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
@@ -76,7 +75,7 @@ public sealed partial class ReviewWindow
                 document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
                 Track(EnsureAllFilesAsync(document));
                 UpdateHeaderControls();
-                await ApplyIterationSelectionAsync(document, CanPublishStatus);
-            }, onFailure: () => FailFileSet(document, document.Current), canPublishStatus: CanPublishStatus);
+                await ApplyIterationSelectionAsync(document, statusAuthority);
+            }, onFailure: () => FailFileSet(document, document.Current), statusAuthority: statusAuthority);
     }
 }

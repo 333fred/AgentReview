@@ -2169,6 +2169,86 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("whole", false, false)]
+    [DataRow("whole", true, false)]
+    [DataRow("selected-whole", false, false)]
+    [DataRow("selected-whole", true, false)]
+    [DataRow("selected-iteration", false, false)]
+    [DataRow("selected-iteration", true, false)]
+    [DataRow("whole", false, true)]
+    [DataRow("whole", true, true)]
+    [DataRow("selected-whole", false, true)]
+    [DataRow("selected-whole", true, true)]
+    [DataRow("selected-iteration", false, true)]
+    [DataRow("selected-iteration", true, true)]
+    public Task ReturningToPendingReviewRefreshRestoresStatus(string stage, bool fail, bool newerNotice) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("review-refresh-return-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await IdleAsync(window);
+            if (stage != "whole")
+            {
+                var selection = MovingPullRequest.IterationButtons(window)[0];
+                await Click(selection, () => MovingPullRequest.Files(window).Contains("a1.txt"));
+            }
+            if (stage == "selected-iteration")
+                review.HoldNextIterationDiff(waiting, release, fail ? new IOException("Refresh failed") : null);
+            else
+                review.HoldNextPullRequestDiff(waiting, release, fail ? new IOException("Refresh failed") : null);
+
+            var refresh = window.RefreshCurrentReviewFilesAsync();
+            await WaitForSignal(waiting.Task);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            var status = window.FindControl<TextBlock>("Status")!;
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            if (newerNotice)
+            {
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+                Assert.AreEqual(notice, status.Text);
+            }
+
+            release.SetResult();
+            await WaitForSignal(refresh);
+            await IdleAsync(window);
+            if (newerNotice)
+                Assert.AreEqual(notice, status.Text);
+            else
+                StringAssert.Contains(status.Text, fail ? "Refresh failed" : "1 changed files");
+            if (!fail)
+                CollectionAssert.Contains(MovingPullRequest.Files(window), stage == "selected-whole" ? "a1.txt" : "app.txt");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task SelectedIterationRefreshKeepsNewerReviewKeyStatus() => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
