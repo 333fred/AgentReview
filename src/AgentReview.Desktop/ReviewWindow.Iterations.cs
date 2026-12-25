@@ -142,7 +142,7 @@ public partial class ReviewWindow
         await ApplyIterationSelectionAsync(document);
     }
 
-    private Task ApplyIterationSelectionAsync(ReviewDocument document)
+    private Task ApplyIterationSelectionAsync(ReviewDocument document, Func<bool>? canPublishStatus = null)
     {
         // Every iteration together is the whole pull request, which is already loaded.
         if (document.SelectedIterations.Count == document.RangeIterations.Count)
@@ -150,7 +150,7 @@ public partial class ReviewWindow
             document.SelectedIterations.Clear();
         }
 
-        return SelectIterationsAsync(document);
+        return SelectIterationsAsync(document, canPublishStatus);
     }
 
     private async Task LoadViewerReviewAsync(ReviewWorkspace workspace, ReviewDocument document)
@@ -191,7 +191,7 @@ public partial class ReviewWindow
     }
 
     /// <summary>Shows the files changed in the selected iterations, loading each contiguous run's diff the first time.</summary>
-    private async Task SelectIterationsAsync(ReviewDocument document)
+    private async Task SelectIterationsAsync(ReviewDocument document, Func<bool>? canPublishStatus = null)
     {
         CancelLoad();
         SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
@@ -208,11 +208,11 @@ public partial class ReviewWindow
         UpdateIterationBar();
         if (set.Loaded)
         {
-            ShowFileSet(document, path);
+            ShowFileSet(document, path, canPublishStatus?.Invoke() != false);
             if (!set.Expanded || !set.Highlighted)
             {
                 await RunLoadAsync("Highlighting diff...", (load, authority) =>
-                    FinishFileSetAsync(document, set, load.Token, authority));
+                    FinishFileSetAsync(document, set, load.Token, authority), canPublishStatus: canPublishStatus);
             }
 
             return;
@@ -234,7 +234,7 @@ public partial class ReviewWindow
         {
             await RunLoadAsync("Loading changed files...", (load, authority) =>
                 LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true)),
-                onFailure: () => FailFileSet(document, set));
+                onFailure: () => FailFileSet(document, set), canPublishStatus: canPublishStatus);
             return;
         }
 
@@ -269,11 +269,11 @@ public partial class ReviewWindow
                 set.Files = ComposeIterationFiles(set);
                 set.State = FileSetState.Ready;
                 if (_shownReview == document && document.Current == set)
-                    ShowFileSet(document, path, _reviewStatusAuthority.IsCurrent);
+                    ShowFileSet(document, path, _reviewStatusAuthority.IsCurrent && canPublishStatus?.Invoke() != false);
             });
             if (applied && authority.IsCurrent)
                 await FinishFileSetAsync(document, set, load.Token, authority);
-        }, onFailure: () => FailFileSet(document, set));
+        }, onFailure: () => FailFileSet(document, set), canPublishStatus: canPublishStatus);
     }
 
     private void FailFileSet(ReviewDocument document, ReviewFileSet set)

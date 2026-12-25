@@ -249,17 +249,17 @@ public sealed partial class ReviewWindow : Window
                 var returnStatus = CaptureStatus();
                 if (document.FilesStale)
                 {
-                    await RefreshReviewFilesAsync(document);
+                    await RefreshReviewFilesAsync(document, CanPublishResumedStatus);
                 }
                 else if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
                     await RunLoadAsync("Highlighting diff...", (load, authority) =>
                         FinishFileSetAsync(document, document.Current, load.Token, authority),
-                        showStatus: CanPublishResumedStatus);
+                        canPublishStatus: CanPublishResumedStatus);
                 }
                 else if (!document.Current.Loaded && document.Diff is not null)
                 {
-                    await SelectIterationsAsync(document);
+                    await SelectIterationsAsync(document, CanPublishResumedStatus);
                 }
                 if (returnStatus.IsCurrent)
                     ShowReviewStateError(document);
@@ -1055,12 +1055,13 @@ public sealed partial class ReviewWindow : Window
     /// </summary>
     private async Task RunLoadAsync(string message, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
         Action? onFailure = null, bool issueSlot = false,
-        string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null)
+        string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null,
+        Func<bool>? canPublishStatus = null)
     {
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
         var authority = slot.Capture();
-        var status = CaptureStatus(showStatus);
+        var status = CaptureStatus(canPublishStatus);
         if (!issueSlot)
             _reviewStatusAuthority = status;
         else

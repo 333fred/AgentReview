@@ -38,7 +38,10 @@ public sealed partial class ReviewWindow
     /// Reloads the pull request's changed files and diffs from scratch, after its head or checkout moved, keeping the
     /// page shown and the selected iterations that still exist.
     /// </summary>
-    private async Task RefreshReviewFilesAsync(ReviewDocument document)
+    internal Task RefreshCurrentReviewFilesAsync() =>
+        _shownReview is { } document ? RefreshReviewFilesAsync(document) : Task.CompletedTask;
+
+    private async Task RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null)
     {
         if (document.Workspace is not { } workspace || _shownReview != document)
             return;
@@ -70,7 +73,7 @@ public sealed partial class ReviewWindow
                 document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
                 Track(EnsureAllFilesAsync(document));
                 UpdateHeaderControls();
-                await ApplyIterationSelectionAsync(document);
-            }, onFailure: () => FailFileSet(document, document.Current));
+                await ApplyIterationSelectionAsync(document, canPublishStatus);
+            }, onFailure: () => FailFileSet(document, document.Current), canPublishStatus: canPublishStatus);
     }
 }

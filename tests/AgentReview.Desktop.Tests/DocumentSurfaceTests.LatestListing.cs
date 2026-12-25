@@ -1609,6 +1609,103 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("stale", "pin")]
+    [DataRow("stale", "navigation")]
+    [DataRow("iteration", "pin")]
+    [DataRow("iteration", "navigation")]
+    public Task ResumedCachedReloadDoesNotReplaceNewerStatus(string resumeKind, string newerStatus) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-resume-status-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
+        var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(pins));
+        }
+
+        var firstGateWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumedGateWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResumedGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
+            await IdleAsync(window);
+
+            if (resumeKind == "stale")
+            {
+                review.HoldNextPullRequestDiff(firstGateWaiting, releaseFirstGate);
+                var interrupted = window.RefreshCurrentReviewFilesAsync();
+                await WaitForSignal(firstGateWaiting.Task);
+                rail.SelectedIndex = 1;
+                await WaitFor(() => title.Text == "Pins", window);
+                releaseFirstGate.SetResult();
+                await WaitForSignal(interrupted);
+            }
+            else
+            {
+                review.HoldNextIterationDiff(firstGateWaiting, releaseFirstGate);
+                var iteration = MovingPullRequest.IterationButtons(window)[0];
+                iteration.IsChecked = true;
+                iteration.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitForSignal(firstGateWaiting.Task);
+                rail.SelectedIndex = 1;
+                await WaitFor(() => title.Text == "Pins", window);
+                releaseFirstGate.SetResult();
+            }
+
+            await IdleAsync(window);
+            var notice = await window.SetWorkspaceItemAsync(first.Id,
+                window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            Assert.AreEqual(notice, status.Text);
+
+            if (resumeKind == "stale")
+                review.HoldNextPullRequestDiff(resumedGateWaiting, releaseResumedGate);
+            else
+                review.HoldNextIterationDiff(resumedGateWaiting, releaseResumedGate);
+            rail.SelectedIndex = 0;
+            await WaitFor(() => title.Text == "Main", window);
+            await WaitForSignal(resumedGateWaiting.Task);
+            Assert.AreEqual(notice, status.Text, "Resumed work must not replace the still-visible pin notice.");
+
+            var expected = notice;
+            if (newerStatus == "navigation")
+            {
+                await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+                expected = status.Text;
+                Assert.IsTrue(expected?.StartsWith("Couldn't open missing.txt:", StringComparison.Ordinal) == true);
+            }
+
+            releaseResumedGate.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(expected, status.Text, "Resumed work must not overwrite a newer navigation status.");
+        }
+        finally
+        {
+            releaseFirstGate.TrySetResult();
+            releaseResumedGate.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task ReturningToPendingIssueAfterPinIsSupersededRestoresLoadStatus(bool fail) => s_session.Dispatch<bool>(async () =>

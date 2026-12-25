@@ -1743,7 +1743,9 @@ public sealed partial class DocumentSurfaceTests
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _pullRequestDiffGates = [];
         private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _iterationGates = [];
 
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
@@ -1753,11 +1755,26 @@ public sealed partial class DocumentSurfaceTests
         public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
             _highlightGates.Enqueue((waiting, release));
 
+        public void HoldNextPullRequestDiff(TaskCompletionSource waiting, TaskCompletionSource release) =>
+            _pullRequestDiffGates.Enqueue((waiting, release));
+
+        public void HoldNextIterationDiff(TaskCompletionSource waiting, TaskCompletionSource release) =>
+            _iterationGates.Enqueue((waiting, release));
+
         private async Task<string> Run(string program, IReadOnlyList<string> args)
         {
             static string Sha(char c) => new(c, 40);
             static string Patch(string path, string @new) =>
                 $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{@new}\n";
+            if (program == "git" && args.FirstOrDefault() == "diff"
+                && args.Any(arg => arg.Contains("...", StringComparison.Ordinal))
+                && _iterationGates.TryDequeue(out var iterationGate))
+            {
+                iterationGate.Waiting.TrySetResult();
+                await iterationGate.Release.Task;
+                return Patch("app.txt", "iteration");
+            }
+
             if (program == "tree-sitter" && _highlightGates.TryDequeue(out var highlightGate))
             {
                 highlightGate.Waiting.TrySetResult();
@@ -1837,6 +1854,14 @@ public sealed partial class DocumentSurfaceTests
                         """;
                 case ("gh", ["pr", "diff", "42", ..]):
                     Interlocked.Increment(ref _diffs);
+                    if (_pullRequestDiffGates.TryDequeue(out var diffGate))
+                    {
+                        _held.Enqueue(diffGate.Release);
+                        diffGate.Waiting.TrySetResult();
+                        await diffGate.Release.Task;
+                        return Patch("app.txt", $"{Head}");
+                    }
+
                     if (Gate is { } gate)
                     {
                         _held.Enqueue(gate);
