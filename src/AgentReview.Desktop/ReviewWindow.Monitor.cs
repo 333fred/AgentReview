@@ -105,12 +105,14 @@ public sealed partial class ReviewWindow
             _monitors.Remove(root, out var previous);
             previous?.Dispose();
             _monitors[root] = monitor;
+            var recoveredGitDirectory = !gitDirectoryUnavailable && _gitDirectoryUnavailable.Remove(root);
             if (gitDirectoryUnavailable)
                 _gitDirectoryUnavailable.Add(root);
-            else
-                _gitDirectoryUnavailable.Remove(root);
 
-            Track(CatchUpOpenBuffersAsync(root));
+            if (recoveredGitDirectory)
+                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false), publishGitFailureStatus: false));
+            else
+                Track(CatchUpOpenBuffersAsync(root));
             // Buffers may have changed while Git-directory checks were failing.
             if (!gitDirectoryUnavailable)
                 ReconcileMonitors();
@@ -129,7 +131,7 @@ public sealed partial class ReviewWindow
 
     private static string NormalizeRoot(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    private async Task CheckoutChangedAsync(string root, CheckoutChanges changes)
+    private async Task CheckoutChangedAsync(string root, CheckoutChanges changes, bool publishGitFailureStatus = true)
     {
         if (_closed || !_monitors.ContainsKey(root))
             return;
@@ -144,7 +146,7 @@ public sealed partial class ReviewWindow
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
             || !diskChecks.TryGetValue(open, out var check)
             || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
-        await RefreshMovedCheckoutAsync(root, changes, externalFiles);
+        await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
 
         await ApplyOpenBufferChecksAsync(diskChecks);
     }
@@ -192,7 +194,8 @@ public sealed partial class ReviewWindow
     /// Reloads the shown pull request when its checkout's HEAD moved, its working tree gained or lost uncommitted
     /// changes, or a file the diff shows changed outside the app.
     /// </summary>
-    private async Task RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles)
+    private async Task RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
+        bool publishGitFailureStatus)
     {
         if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
             || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
@@ -207,7 +210,12 @@ public sealed partial class ReviewWindow
         catch (CommandException)
         {
             if (_shownReview == document && document.Diff == diff)
-                Status.Text = "Couldn't verify the checkout; keeping the current diff.";
+            {
+                if (publishGitFailureStatus)
+                    Status.Text = "Couldn't verify the checkout; keeping the current diff.";
+                else
+                    OutputChannels.Shared.Get("Git").Write("Couldn't verify the checkout; keeping the current diff.");
+            }
             return;
         }
 

@@ -93,6 +93,61 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task RecoveryCatchesUpGitStateChangesMadeDuringTheOutage() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-git-state-recovery-");
+        var root = Directory.CreateDirectory(Path.Combine(temporary.FullName, "checkout")).FullName;
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        var pullRequest = new MovingPullRequest { Checkout = root, Worktree = root, ListedHead = '3' };
+        var pullRequestService = pullRequest.Service();
+        var gitDirectoryChecks = 0;
+        var service = new ReviewService((directory, program, args, token) =>
+        {
+            if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
+                && Interlocked.Increment(ref gitDirectoryChecks) == 1)
+                return Task.FromException<string>(new CommandException("temporary Git failure"));
+            return pullRequestService.Run(directory, program, args, token);
+        });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", root));
+        var workspaceRecord = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspaceRecord));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(
+                new(root, "origin", "github.com/org/main", [], []),
+                requests.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            Assert.AreEqual(1, gitDirectoryChecks);
+            var previousDiffs = pullRequest.Diffs;
+
+            pullRequest.Head = '4';
+            window.Activate();
+            await IdleAsync(window);
+
+            Assert.IsGreaterThan(previousDiffs, pullRequest.Diffs,
+                "Re-registering the Git watcher must probe HEAD and refresh the shown diff.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task UnreadableUneditedBufferIsKeptWithoutAnExternalChangeWarning() => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-unreadable-buffer-");
