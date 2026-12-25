@@ -2468,6 +2468,59 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ReopeningActiveOverviewKeepsPendingInitialDiffStatus(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("overview-no-op-status-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout };
+        review.HoldNextPullRequestDiff(waiting, release, fail ? new IOException("Initial diff failed") : null);
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.IsOverview);
+            KeyInput.Send(files, "<CR>");
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("Loading pull request #42...", status.Text);
+            release.SetResult();
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            if (fail)
+                StringAssert.Contains(status.Text, "Initial diff failed");
+            else
+                Assert.IsTrue(status.Text?.Contains("1 changed files", StringComparison.Ordinal) == true
+                    || status.Text?.Contains("GitHub patch", StringComparison.Ordinal) == true,
+                    $"Unexpected success status: {status.Text}");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("whole", false, "none")]
     [DataRow("whole", true, "none")]
     [DataRow("selected-whole", false, "none")]

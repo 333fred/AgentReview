@@ -876,7 +876,20 @@ public sealed partial class ReviewWindow : Window
             return;
         }
 
+        var reopenActivePage = document.ActivePage == page;
+        var reviewNavigationWasCurrent = reopenActivePage && _reviewStatusAuthority.IsNavigationCurrent;
+        var stateReadNavigationWasCurrent = reopenActivePage
+            && document is { StateReadStatus: { } stateReadStatus, StateReadRestorable: true }
+            && stateReadStatus.IsNavigationCurrent;
         var focusDocument = RevealDocument();
+        if (reopenActivePage)
+        {
+            var statusNavigation = _statusNavigation.Capture();
+            if (reviewNavigationWasCurrent)
+                _reviewStatusAuthority.RestoreNavigation(statusNavigation);
+            if (stateReadNavigationWasCurrent)
+                document.StateReadStatus?.RestoreNavigation(statusNavigation);
+        }
         if (document.ActivePage != page)
         {
             document.ActivePage = page;
@@ -1166,6 +1179,7 @@ public sealed partial class ReviewWindow : Window
         private LatestOnly.Stamp StatusVersion { get; set; } = statusVersion;
 
         public bool IsItemChangeCurrent => ItemChange.IsCurrent;
+        public bool IsNavigationCurrent => Navigation.IsCurrent;
         public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent && StatusVersion.IsCurrent
             && canPublish?.Invoke() != false;
 
