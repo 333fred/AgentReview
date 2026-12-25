@@ -204,16 +204,20 @@ public sealed partial class ReviewWindow
         {
             if (_issueLoad.IsRunning)
                 RestoreStatusAuthority(_issueStatusAuthority);
-            Status.Text = status;
+            if (_issueStatusAuthority?.IsItemChangeCurrent != false)
+                Status.Text = status;
         }
         else if (DocumentShown)
         {
             if (_load.IsRunning)
                 RestoreStatusAuthority(_reviewStatusAuthority);
-            if (_shownReview is { Diff: not null } review)
-                UpdateDiffStatus(review);
-            else if (_reviewLoadStatus is { } reviewStatus)
-                Status.Text = reviewStatus;
+            if (_reviewStatusAuthority.IsItemChangeCurrent)
+            {
+                if (_shownReview is { Diff: not null } review)
+                    UpdateDiffStatus(review);
+                else if (_reviewLoadStatus is { } reviewStatus)
+                    Status.Text = reviewStatus;
+            }
         }
     }
 
