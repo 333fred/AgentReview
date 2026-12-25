@@ -275,6 +275,75 @@ public sealed partial class DocumentSurfaceTests
             }
         }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task UnreadableWorkingTreeFileKeepsNewerReviewStatusAndBuffer() =>
+        s_session.Dispatch(async Task<bool> () =>
+        {
+            var temporary = Directory.CreateTempSubdirectory("working-tree-status-authority-");
+            var root = temporary.FullName;
+            var path = Path.Combine(root, "local.txt");
+            File.WriteAllText(path, "two\n");
+            var pullRequest = new MovingPullRequest
+            {
+                History = "1", Checkout = root, Worktree = root, Dirty = true,
+                TrackedFiles = "local.txt\0", StatusPath = "local.txt",
+            };
+            var database = Path.Combine(root, "catalog.db");
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                store.Load();
+                store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(repository.Id)])));
+            }
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var output = OutputChannels.Shared.Get("Git");
+            output.Clear();
+            var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database),
+                sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            window.Show();
+            try
+            {
+                await IdleAsync(window);
+                await window.OpenCheckoutFileAsync(root, "local.txt");
+                var buffer = (CodeBlock)window.FindControl<DocumentSurface>("Diff")!.Blocks.Single();
+                await IdleAsync(window);
+                await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+                    new(42, "Iterate", "author", false));
+                await IdleAsync(window);
+                var document = CurrentReviewDocument(window);
+                var page = ReviewBrowserItem.ForFile("local.txt");
+                document.GetType().GetProperty("ActivePage")!.SetValue(document, page);
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                    stream.SetLength(WorkspaceFiles.MaximumFileBytes + 1);
+                window.BeforeCheckoutFileCheck = async () =>
+                {
+                    waiting.TrySetResult();
+                    await release.Task;
+                };
+                var load = (Task<bool>)typeof(ReviewWindow).GetMethod("ShowWorkingTreeFileAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(window, [document, page, root])!;
+                await WaitForSignal(waiting.Task);
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+                const string notice = "Review files are read-only. Press \\rt to edit them again.";
+                Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+                release.SetResult();
+                Assert.IsTrue(await load);
+                Assert.AreSame(buffer, window.FindControl<DocumentSurface>("Diff")!.Blocks.Single());
+                Assert.AreEqual("two", buffer.GetRow(0));
+                Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+                StringAssert.Contains(string.Join('\n', output.Lines), "Couldn't verify local.txt on disk:");
+                return true;
+            }
+            finally
+            {
+                release.TrySetResult();
+                await CloseAsync(window);
+                temporary.Delete(recursive: true);
+            }
+        }, TestContext.CancellationToken);
+
     private static Task StartCurrentEditableAttachment(ReviewWindow window)
     {
         var document = CurrentReviewDocument(window);

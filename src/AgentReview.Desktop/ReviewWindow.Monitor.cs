@@ -15,6 +15,7 @@ public sealed partial class ReviewWindow
     private readonly HashSet<string> _startingMonitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _gitDirectoryUnavailable = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _pendingMonitorRescans = new(WorkspaceStore.PathComparer);
+    internal Func<Task>? BeforeMonitorDiskCheck { get; set; }
 
     private void InitializeMonitoring()
     {
@@ -142,6 +143,7 @@ public sealed partial class ReviewWindow
         if (_closed || !_monitors.TryGetValue(root, out var monitor))
             return;
 
+        var status = CaptureStatus();
         // Decided before buffers reload: a file that matches its buffer was saved from here, and reloading would make
         // every external change look like that too.
         var buffers = _openFiles.Values.Where(block => block.File is { } file
@@ -157,28 +159,34 @@ public sealed partial class ReviewWindow
             && ReferenceEquals(monitor, currentMonitor))
             _pendingMonitorRescans.Remove(root);
 
-        await ApplyOpenBufferChecksAsync(diskChecks);
+        await ApplyOpenBufferChecksAsync(diskChecks, status);
     }
 
     private async Task CatchUpOpenBuffersAsync(string root)
     {
         if (_closed || !_monitors.ContainsKey(root))
             return;
+        var status = CaptureStatus();
         var buffers = _openFiles.Values.Where(block => block.File is { } file
             && WorkspaceStore.PathComparer.Equals(NormalizeRoot(file.Root), root)).ToArray();
-        await ApplyOpenBufferChecksAsync(await CheckOpenBuffersOnDiskAsync(buffers));
+        await ApplyOpenBufferChecksAsync(await CheckOpenBuffersOnDiskAsync(buffers), status);
     }
 
-    private static async Task<Dictionary<CodeBlock, LocalFileDiskCheck>> CheckOpenBuffersOnDiskAsync(
+    private async Task<Dictionary<CodeBlock, LocalFileDiskCheck>> CheckOpenBuffersOnDiskAsync(
         IReadOnlyCollection<CodeBlock> buffers)
     {
         var checks = new Dictionary<CodeBlock, LocalFileDiskCheck>();
         foreach (var block in buffers)
+        {
+            if (BeforeMonitorDiskCheck is { } beforeCheck)
+                await beforeCheck();
             checks[block] = await CheckFileOnDiskAsync(block);
+        }
         return checks;
     }
 
-    private async Task ApplyOpenBufferChecksAsync(IReadOnlyDictionary<CodeBlock, LocalFileDiskCheck> diskChecks)
+    private async Task ApplyOpenBufferChecksAsync(IReadOnlyDictionary<CodeBlock, LocalFileDiskCheck> diskChecks,
+        StatusAuthority status)
     {
         foreach (var (block, check) in diskChecks)
         {
@@ -187,7 +195,13 @@ public sealed partial class ReviewWindow
             if (check.State == LocalFileDiskState.Unreadable)
             {
                 if (IsBufferShown(block))
-                    Status.Text = $"Couldn't verify {block.File!.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.";
+                {
+                    var message = $"Couldn't verify {block.File!.Path} on disk: {OneLine(check.Error!.Message)}. Keeping the open buffer.";
+                    if (status.IsCurrent)
+                        Status.Text = message;
+                    else
+                        OutputChannels.Shared.Get("Git").Write(message);
+                }
             }
             else if ((check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing) && !block.IsDirty)
                 await ReloadAsync(block);

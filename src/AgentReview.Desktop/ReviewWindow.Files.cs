@@ -28,6 +28,7 @@ public sealed partial class ReviewWindow
     {
         using var load = new CancellationTokenSource();
         _fileLoad = load;
+        var status = CaptureStatus();
         CheckoutFileLoad loaded;
         try
         {
@@ -53,9 +54,14 @@ public sealed partial class ReviewWindow
             Diff.SetBlocks([loaded.Block]);
             UpdateFileTitle();
             ApplyPendingReveal(page.Path, loaded.Block);
-            UpdateDiffStatus(document);
-            if (loaded.Notice is not null)
-                Status.Text = loaded.Notice;
+            if (status.IsCurrent)
+            {
+                UpdateDiffStatus(document);
+                if (loaded.Notice is not null)
+                    Status.Text = loaded.Notice;
+            }
+            else if (loaded.DiskStateUnverified)
+                OutputChannels.Shared.Get("Git").Write(loaded.Notice!);
         }
 
         return true;

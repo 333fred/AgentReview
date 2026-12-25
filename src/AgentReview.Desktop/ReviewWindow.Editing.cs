@@ -20,6 +20,7 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _shownDiffHighlight;
     private bool _closed;
     private bool _discardUnsaved;
+    internal Func<Task>? BeforeCheckoutFileCheck { get; set; }
 
     internal IEnumerable<CodeBlock> UnsavedFiles => _openFiles.Values.Where(block => block.IsDirty);
 
@@ -70,6 +71,8 @@ public sealed partial class ReviewWindow
         var full = CheckoutPaths.Resolve(file.Root!, file.Path) ?? throw new IOException("The file is outside its checkout.");
         if (_openFiles.TryGetValue(full, out var open))
         {
+            if (BeforeCheckoutFileCheck is { } beforeCheck)
+                await beforeCheck();
             var check = await Task.Run(() => open.File!.CheckOnDiskAsync(WorkspaceFiles.MaximumFileBytes, cancellationToken),
                 cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();

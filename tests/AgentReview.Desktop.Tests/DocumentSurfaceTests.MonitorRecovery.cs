@@ -1,7 +1,9 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using AgentReview.Core;
+using AgentReview.Core.FileWatching;
 using AgentReview.Desktop.Editor;
+using System.Reflection;
 
 namespace AgentReview.Desktop.Tests;
 
@@ -292,6 +294,81 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
             StringAssert.Contains(string.Join('\n', output.Lines), "Couldn't verify the checkout; keeping the current diff.");
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task UnreadableMonitoredBufferKeepsNewerReviewStatus(bool catchUp) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-disk-status-");
+        var root = temporary.FullName;
+        var path = Path.Combine(root, "local.txt");
+        File.WriteAllText(path, "two\n");
+        var pullRequest = new MovingPullRequest
+        {
+            History = "1", Checkout = root, Worktree = root, Dirty = true,
+            TrackedFiles = "local.txt\0", StatusPath = "local.txt",
+        };
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = OutputChannels.Shared.Get("Git");
+        output.Clear();
+        var window = new ReviewWindow(null, pullRequest.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "local.txt");
+            var buffer = (CodeBlock)window.FindControl<DocumentSurface>("Diff")!.Blocks.Single();
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await IdleAsync(window);
+            await Click(MovingPullRequest.IterationButtons(window).Last(),
+                () => MovingPullRequest.Files(window).Contains("local.txt"));
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "local.txt");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+            var block = FocusSingleEditableDiffBlock(window, "local.txt", buffer);
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                stream.SetLength(WorkspaceFiles.MaximumFileBytes + 1);
+            window.BeforeMonitorDiskCheck = async () =>
+            {
+                waiting.TrySetResult();
+                await release.Task;
+            };
+            var method = typeof(ReviewWindow).GetMethod(catchUp ? "CatchUpOpenBuffersAsync" : "CheckoutChangedAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var check = (Task)method.Invoke(window, catchUp ? [root] : [root, new CheckoutChanges([], true, false), true])!;
+            await WaitForSignal(waiting.Task);
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+            release.SetResult();
+            await WaitForSignal(check);
+            Assert.AreSame(buffer, block.File);
+            Assert.AreEqual("two", buffer.GetRow(0));
+            Assert.AreEqual(notice, window.FindControl<TextBlock>("Status")!.Text);
+            StringAssert.Contains(string.Join('\n', output.Lines), "Couldn't verify local.txt on disk:");
             return true;
         }
         finally
