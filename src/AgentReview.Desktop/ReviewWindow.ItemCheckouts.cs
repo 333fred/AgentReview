@@ -238,8 +238,6 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    internal Func<Task>? BeforeItemCheckoutSave { get; set; }
-
     internal async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
@@ -249,8 +247,6 @@ public sealed partial class ReviewWindow
         Task? switching = null;
         var frontReloads = false;
         var statusMayFollowSwitch = false;
-        if (BeforeItemCheckoutSave is { } beforeSave)
-            await beforeSave();
         if (!await ReportSettingsErrorsAsync(async () =>
         {
             await EditCatalogAsync(catalog =>

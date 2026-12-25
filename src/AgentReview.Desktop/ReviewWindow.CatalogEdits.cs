@@ -6,6 +6,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private Task _catalogEdits = Task.CompletedTask;
+    internal Task CatalogEditsForTesting => _catalogEdits;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
     private string? _catalogEditFailure;

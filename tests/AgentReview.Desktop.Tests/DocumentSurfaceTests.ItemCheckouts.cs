@@ -1312,28 +1312,27 @@ public sealed partial class DocumentSurfaceTests
             store.Save(catalog.AddWorkspace(workspace));
         }
 
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
             new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
-        window.BeforeItemCheckoutSave = async () =>
-        {
-            waiting.TrySetResult();
-            await release.Task.WaitAsync(TestContext.CancellationToken);
-        };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await IdleAsync(window);
             await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []),
                 new PullRequest(42, "Review", "dev", false) { Repository = slug });
             await IdleAsync(window);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeSave = window.CatalogEditsForTesting;
             var target = new PullRequest(7, "Other", "dev", false) { Repository = slug };
             window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
                 .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitForSignal(waiting.Task);
+            await WaitFor(() => !ReferenceEquals(beforeSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
 
             var status = window.FindControl<TextBlock>("Status")!;
             string expected;
@@ -1349,7 +1348,8 @@ public sealed partial class DocumentSurfaceTests
             }
 
             Assert.AreEqual(expected, status.Text);
-            release.SetResult();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             await IdleAsync(window);
             using var saved = new WorkspaceCatalogStore(database);
             Assert.AreEqual(shared, saved.Load().Workspaces.Single().Items
@@ -1361,8 +1361,10 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            release.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1386,29 +1388,26 @@ public sealed partial class DocumentSurfaceTests
             store.Save(catalog.AddWorkspace(workspace).AddWorkspace(other));
         }
 
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
-            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time)
-        {
-            BeforeItemCheckoutSave = async () =>
-            {
-                waiting.TrySetResult();
-                await release.Task.WaitAsync(TestContext.CancellationToken);
-            },
-        };
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await IdleAsync(window);
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
             var entry = repositories.Items.OfType<RepositoryEntry>().Single();
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeSave = window.CatalogEditsForTesting;
             window.BuildItemMenu(window.DescribeItem(entry)!, pinnable: false, entry)
                 .OfType<MenuItem>().Single(item => Equals(item.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            await WaitForSignal(waiting.Task);
+            await WaitFor(() => !ReferenceEquals(beforeSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
 
             var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
             rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(item => item.Id == other.Id);
@@ -1421,7 +1420,8 @@ public sealed partial class DocumentSurfaceTests
             await window.OpenCheckoutFileAsync(primary, "visible.txt");
             await WaitFor(() => status.Text == navigationStatus, window);
 
-            release.SetResult();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             await IdleAsync(window);
 
             using var saved = new WorkspaceCatalogStore(database);
@@ -1435,8 +1435,10 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            release.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1462,8 +1464,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
             new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time)
         {
@@ -1472,30 +1472,35 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                checkoutWaiting.TrySetResult();
-                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             var target = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
             window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
                 .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
 
             await window.OpenCheckoutFileAsync(primary, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
             StringAssert.Contains(status.Text, "Couldn't open missing.txt");
             var goToFailure = status.Text;
 
-            releaseQuiet.SetResult();
-            await WaitForSignal(checkoutWaiting.Task);
-            releaseCheckout.SetResult();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             await IdleAsync(window);
 
             using var saved = new WorkspaceCatalogStore(database);
@@ -1507,8 +1512,10 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseCheckout.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1537,8 +1544,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
@@ -1559,13 +1564,10 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                checkoutWaiting.TrySetResult();
-                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
@@ -1576,24 +1578,30 @@ public sealed partial class DocumentSurfaceTests
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
 
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 42),
                 repository.Id, "pull request #42", "Iterate");
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
                     cancellationToken: TestContext.CancellationToken);
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            Assert.IsFalse(itemChange.IsCompleted);
             review.Head = '4';
             Volatile.Write(ref holdReload, true);
             KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
             var status = window.FindControl<TextBlock>("Status")!;
             Assert.AreEqual(notice, status.Text);
 
-            releaseQuiet.TrySetResult();
-            if (change == "checkout")
-            {
-                await WaitForSignal(checkoutWaiting.Task);
-                releaseCheckout.TrySetResult();
-            }
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
 
             await WaitForSignal(reloadWaiting.Task);
             Assert.AreEqual(notice, status.Text, "The queued change's blocked reload must not replace the newer notice.");
@@ -1618,9 +1626,11 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseCheckout.TrySetResult();
             releaseReload.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1661,8 +1671,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
@@ -1683,13 +1691,10 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                checkoutWaiting.TrySetResult();
-                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
@@ -1700,20 +1705,26 @@ public sealed partial class DocumentSurfaceTests
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
 
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 42),
                 repository.Id, "pull request #42", "Iterate");
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
                     cancellationToken: TestContext.CancellationToken);
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            Assert.IsFalse(itemChange.IsCompleted);
             review.Head = '4';
             Volatile.Write(ref holdReload, true);
-            releaseQuiet.TrySetResult();
-            if (change == "checkout")
-            {
-                await WaitForSignal(checkoutWaiting.Task);
-                releaseCheckout.TrySetResult();
-            }
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
 
             await WaitForSignal(reloadWaiting.Task);
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
@@ -1743,9 +1754,11 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseCheckout.TrySetResult();
             releaseReload.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1787,8 +1800,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
@@ -1808,13 +1819,10 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                checkoutWaiting.TrySetResult();
-                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
@@ -1824,22 +1832,28 @@ public sealed partial class DocumentSurfaceTests
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7),
                 repository.Id, "issue #7", "Issue");
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
                     cancellationToken: TestContext.CancellationToken);
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            Assert.IsFalse(itemChange.IsCompleted);
             Volatile.Write(ref holdReload, true);
             KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
             var status = window.FindControl<TextBlock>("Status")!;
             Assert.AreEqual("Review files are read-only. Press \\rt to edit them again.", status.Text);
-            releaseQuiet.TrySetResult();
-            if (change == "checkout")
-            {
-                await WaitForSignal(checkoutWaiting.Task);
-                releaseCheckout.TrySetResult();
-            }
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             await WaitForSignal(reloadWaiting.Task);
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
             var paneStatus = status.Text;
@@ -1852,13 +1866,21 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(paneStatus, status.Text, "A stale background reload must not regain status authority.");
             if (!fail)
                 Assert.AreEqual("#7 Reloaded", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            using var saved = new WorkspaceCatalogStore(database);
+            var items = saved.Load().Workspaces.Single().Items;
+            if (change == "checkout")
+                Assert.AreEqual(shared, items.Single(entry => entry.Id == item.Id).Checkout);
+            else
+                Assert.IsFalse(items.Any(entry => entry.Id == item.Id));
         }
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseCheckout.TrySetResult();
             releaseReload.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -1896,8 +1918,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
@@ -1918,13 +1938,10 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                checkoutWaiting.TrySetResult();
-                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
@@ -1932,12 +1949,21 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), request));
             await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "3")) == true, window);
 
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             var itemChange = window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared);
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            Assert.IsFalse(itemChange.IsCompleted);
             review.Head = '4';
             Volatile.Write(ref holdReload, true);
-            releaseQuiet.TrySetResult();
-            await WaitForSignal(checkoutWaiting.Task);
-            releaseCheckout.TrySetResult();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             await WaitForSignal(reloadWaiting.Task);
 
             var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug });
@@ -1959,9 +1985,11 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseCheckout.TrySetResult();
             releaseReload.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
         return true;
@@ -2005,8 +2033,6 @@ public sealed partial class DocumentSurfaceTests
 
         var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var itemWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseItem = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var listingWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((directory, program, args, _) => (program, args) switch
@@ -2018,7 +2044,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "list", ..]) when directory == other => ListOtherPullRequestsAsync(),
             ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["pr", "view", "43", .., "closingIssuesReferences"]) => LoadLinkedIssuesAsync(),
+            ("gh", ["pr", "view", "43", .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
@@ -2029,16 +2055,20 @@ public sealed partial class DocumentSurfaceTests
                 quietWaiting.TrySetResult();
                 await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
             },
-            BeforeItemCheckoutSave = async () =>
-            {
-                itemWaiting.TrySetResult();
-                await releaseItem.Task.WaitAsync(TestContext.CancellationToken);
-            },
         };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await WaitForSignal(quietWaiting.Task);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var beforeQuiet = window.CatalogEditsForTesting;
+            releaseQuiet.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
+            var quietSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(quietSave.IsCompleted);
             Task? itemChange = null;
             if (change == "pin")
             {
@@ -2052,6 +2082,10 @@ public sealed partial class DocumentSurfaceTests
                     primaryWorkspace.Items.Single(item => item.Kind == WorkspaceItemKind.PullRequest).Id, shared);
             }
 
+            await WaitFor(() => !ReferenceEquals(quietSave, window.CatalogEditsForTesting), window);
+            var itemSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(itemSave.IsCompleted);
+            Assert.IsFalse(itemChange.IsCompleted);
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(item => item.Id == otherWorkspace.Id);
             var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
@@ -2061,19 +2095,20 @@ public sealed partial class DocumentSurfaceTests
             var status = window.FindControl<TextBlock>("Status")!;
             await WaitFor(() => status.Text == "Loading pull requests and issues...", window);
 
-            releaseQuiet.SetResult();
-            await WaitForSignal(itemWaiting.Task);
             if (listingFinishesFirst)
             {
                 releaseListing.SetResult();
                 await WaitForSignal(listing);
                 Assert.AreEqual("0 open pull requests · 0 open issues", status.Text);
-                releaseItem.SetResult();
+                Assert.IsFalse(itemSave.IsCompleted);
+                blocker.ExecuteForTesting("COMMIT");
+                transaction = false;
                 await WaitForSignal(itemChange);
             }
             else
             {
-                releaseItem.SetResult();
+                blocker.ExecuteForTesting("COMMIT");
+                transaction = false;
                 await WaitForSignal(itemChange);
                 Assert.AreEqual("Loading pull requests and issues...", status.Text,
                     "The queued item change must leave the newer workspace's in-flight listing authoritative.");
@@ -2100,9 +2135,11 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseQuiet.TrySetResult();
-            releaseItem.TrySetResult();
             releaseListing.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(root, recursive: true);
         }
 
@@ -2115,11 +2152,5 @@ public sealed partial class DocumentSurfaceTests
             return "[]";
         }
 
-        async Task<string> LoadLinkedIssuesAsync()
-        {
-            itemWaiting.TrySetResult();
-            await releaseItem.Task.WaitAsync(TestContext.CancellationToken);
-            return """{"closingIssuesReferences":[]}""";
-        }
     }, TestContext.CancellationToken);
 }

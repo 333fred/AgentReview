@@ -483,9 +483,7 @@ public sealed partial class ReviewWindow
         var reloadStatusAuthority = CaptureStatus();
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
-        var status = ReserveItemChange(navigationAtStart, statusNavigation);
-        if (status is { } reservedStatus)
-            reloadStatusAuthority.RestoreItemChange(reservedStatus);
+        LatestOnly.Stamp? status = null;
 
         try
         {
@@ -505,6 +503,9 @@ public sealed partial class ReviewWindow
                     catalog = AddPreparedItem(catalog, workspaceId, target, prepared!);
                 else if (!include && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
+                status = ReserveItemChange(navigationAtStart, statusNavigation);
+                if (status is { } reservedStatus)
+                    reloadStatusAuthority.RestoreItemChange(reservedStatus);
                 return (catalog, true);
             }, changed =>
             {

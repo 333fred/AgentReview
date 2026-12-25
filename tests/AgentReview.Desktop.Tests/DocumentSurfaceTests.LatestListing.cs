@@ -2881,28 +2881,38 @@ public sealed partial class DocumentSurfaceTests
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await IdleAsync(window);
+            var beforeFirst = window.CatalogEditsForTesting;
             var first = window.SetWorkspaceItemAsync(primary.Id,
                 window.DescribeItem(new PullRequest(8, "First", "dev", false) { Repository = repository })!,
                 include: true, pin: true);
             await WaitForSignal(linkedWaiting.Task);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            releaseLinked.SetResult();
+            await WaitFor(() => !ReferenceEquals(beforeFirst, window.CatalogEditsForTesting), window);
+            var firstSave = window.CatalogEditsForTesting;
+            Assert.IsFalse(firstSave.IsCompleted);
             var queued = window.SetWorkspaceItemAsync(primary.Id,
                 window.DescribeItem(new PullRequest(7, "Queued", "dev", false) { Repository = repository })!,
                 include: true, pin: true);
-            await WaitForSignal(queued);
+            await WaitFor(() => !ReferenceEquals(firstSave, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(queued.IsCompleted);
 
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             rail.SelectedIndex = 1;
             var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
             await WaitFor(() => title.Text == "Pins", window);
             await WaitForSignal(window.PrimaryListingTask!);
-            await IdleAsync(window);
             var status = window.FindControl<TextBlock>("Status")!;
             var pinsStatus = status.Text;
 
-            releaseLinked.SetResult();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
             StringAssert.StartsWith(await WaitForSignal(first), "Pinned pull request #8 to Main.");
             var queuedResult = await WaitForSignal(queued);
             StringAssert.StartsWith(queuedResult, "Pinned pull request #7 to Main.");
@@ -2918,7 +2928,10 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             releaseLinked.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+            blocker.Dispose();
             Directory.Delete(checkout, recursive: true);
         }
         return true;

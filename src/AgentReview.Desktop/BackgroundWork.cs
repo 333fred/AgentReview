@@ -7,11 +7,12 @@ namespace AgentReview.Desktop;
 /// callbacks posted to the UI thread. Production never waits on it; tests wait until it's all done before asserting,
 /// rather than polling for its effects.
 /// </summary>
-internal sealed class BackgroundWork(Action<Action>? enqueue = null)
+internal sealed class BackgroundWork(Action<Action>? enqueue = null, TaskScheduler? continuationScheduler = null)
 {
     private const int MaximumRounds = 100;
 
     private readonly Action<Action> _enqueue = enqueue ?? (action => Dispatcher.UIThread.Post(action));
+    private readonly TaskScheduler _continuationScheduler = continuationScheduler ?? TaskScheduler.Default;
     private readonly Lock _gate = new();
     private readonly HashSet<Task> _pending = [];
     private int _handlers;
@@ -24,17 +25,19 @@ internal sealed class BackgroundWork(Action<Action>? enqueue = null)
 
     public void Track(Task task)
     {
+        bool pending;
         lock (_gate)
         {
             _generation++;
-            if (!task.IsCompleted)
+            pending = !task.IsCompleted;
+            if (pending)
                 _pending.Add(task);
+            else
+                RecordFault(task);
         }
 
-        if (task.IsCompleted)
-            Completed(task);
-        else
-            task.ContinueWith(Completed, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        if (pending)
+            task.ContinueWith(Completed, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, _continuationScheduler);
     }
 
     /// <summary>Counts an <c>async void</c> handler as running until the result is disposed.</summary>
@@ -161,6 +164,12 @@ internal sealed class BackgroundWork(Action<Action>? enqueue = null)
 
             lock (_gate)
             {
+                foreach (var task in _pending.Where(task => task.IsCompleted).ToArray())
+                {
+                    if (_pending.Remove(task))
+                        RecordFault(task);
+                }
+
                 if (_generation == generation && _pending.Count == 0 && _handlers == 0 && _posted == 0)
                     break;
             }
@@ -184,15 +193,20 @@ internal sealed class BackgroundWork(Action<Action>? enqueue = null)
     {
         lock (_gate)
         {
-            _pending.Remove(task);
-            if (task.IsFaulted)
-            {
-                if (_firstFault is null)
-                    _firstFault = task.Exception!.InnerExceptions.Count == 1 ? task.Exception.InnerException : task.Exception;
-                else
-                    _otherFaults++;
-            }
+            if (_pending.Remove(task))
+                RecordFault(task);
         }
+    }
+
+    private void RecordFault(Task task)
+    {
+        if (!task.IsFaulted)
+            return;
+
+        if (_firstFault is null)
+            _firstFault = task.Exception!.InnerExceptions.Count == 1 ? task.Exception.InnerException : task.Exception;
+        else
+            _otherFaults++;
     }
 
     private sealed class Handler(BackgroundWork owner) : IDisposable

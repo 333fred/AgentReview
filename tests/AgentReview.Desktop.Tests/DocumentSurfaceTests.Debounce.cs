@@ -114,6 +114,35 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task BackgroundWorkDoesNotExhaustRoundsWhileTaskCompletionContinuationIsQueued() =>
+        s_session.Dispatch<bool>(async () =>
+        {
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var continuationScheduler = new HeldTaskScheduler();
+            var work = new BackgroundWork(continuationScheduler: continuationScheduler);
+            work.Track(completion.Task);
+            try
+            {
+                var idle = work.IdleAsync();
+                completion.SetResult();
+                await WaitForSignal(continuationScheduler.Queued.Task);
+
+                for (var round = 0; round <= 105 && !idle.IsCompleted; round++)
+                    await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.SystemIdle);
+
+                Assert.IsFalse(idle.IsFaulted,
+                    $"IdleAsync exhausted its rounds while the task completion continuation was queued: {idle.Exception}");
+                await WaitForSignal(idle);
+            }
+            finally
+            {
+                continuationScheduler.RunQueuedTasks();
+            }
+
+            return true;
+        }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task DebounceIgnoresACallbackFromBeforeItsRestart() => s_session.Dispatch<bool>(async () =>
     {
         var time = new HeldTimers();
@@ -155,6 +184,41 @@ public sealed partial class DocumentSurfaceTests
             }
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class HeldTaskScheduler : TaskScheduler
+    {
+        private readonly Queue<Task> _queuedTasks = new();
+
+        public TaskCompletionSource Queued { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override IEnumerable<Task>? GetScheduledTasks()
+        {
+            lock (_queuedTasks)
+                return _queuedTasks.ToArray();
+        }
+
+        protected override void QueueTask(Task task)
+        {
+            lock (_queuedTasks)
+                _queuedTasks.Enqueue(task);
+            Queued.TrySetResult();
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+
+        public void RunQueuedTasks()
+        {
+            while (true)
+            {
+                Task? task;
+                lock (_queuedTasks)
+                    task = _queuedTasks.TryDequeue(out var queued) ? queued : null;
+                if (task is null)
+                    return;
+                TryExecuteTask(task);
+            }
         }
     }
 }
