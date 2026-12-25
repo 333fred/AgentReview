@@ -194,19 +194,33 @@ public sealed partial class ReviewWindow
     {
         if (chat == _showingChat && issue == _showingIssue)
             return;
+        ReserveNavigation(paneSwitch: true);
         _showingChat = chat;
         _showingIssue = issue;
         UpdateDocumentPane(activate: false);
         if (ShownItem is { } item)
             SelectItemTab(item);
         if (issue && _shownIssueStatus is { } status)
-            Status.Text = status;
+        {
+            RestoreStatusAuthority(_issueStatusRestorable ? _issueStatusAuthority : null, restoreStatusVersion: true);
+            if (_itemChangeStatusText != Status.Text)
+                Status.Text = status;
+        }
         else if (DocumentShown)
         {
-            if (_shownReview is { Diff: not null } review)
-                UpdateDiffStatus(review);
-            else if (_reviewLoadStatus is { } reviewStatus)
-                Status.Text = reviewStatus;
+            RestoreStatusAuthority(_reviewStatusRestorable ? _reviewStatusAuthority : null,
+                ReviewVisible && _shownReview is { StateReadRestorable: true } reviewWithState ? reviewWithState.StateReadStatus : null,
+                restoreStatusVersion: true);
+            if (_itemChangeStatusText != Status.Text)
+            {
+                if (_shownReview is not { } review || !ShowReviewStateError(review, requireCurrentAuthority: false))
+                {
+                    if (_shownReview is { Diff: not null } reviewWithDiff)
+                        UpdateDiffStatus(reviewWithDiff);
+                    else if (_reviewLoadStatus is { } reviewStatus)
+                        Status.Text = reviewStatus;
+                }
+            }
         }
     }
 
@@ -438,6 +452,7 @@ public sealed partial class ReviewWindow
     /// </summary>
     private bool RevealDocument()
     {
+        ReserveNavigation();
         SetCurrentItem(chat: false, issue: false);
         if (Dock.IsShown(Panes.Document))
             return false;

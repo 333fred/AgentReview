@@ -1743,17 +1743,53 @@ public sealed partial class DocumentSurfaceTests
         private int _threadLoads;
         public int ThreadLoads => Volatile.Read(ref _threadLoads);
         private readonly System.Collections.Concurrent.ConcurrentQueue<TaskCompletionSource> _held = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestListGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _pullRequestDiffGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _highlightGates = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Error)> _iterationGates = [];
 
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
 
         public ReviewService Service() => new((_, program, args, _) => Run(program, args));
 
+        public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
+            _highlightGates.Enqueue((waiting, release));
+
+        public void HoldNextPullRequestList(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _pullRequestListGates.Enqueue((waiting, release, error));
+
+        public void HoldNextPullRequestDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _pullRequestDiffGates.Enqueue((waiting, release, error));
+
+        public void HoldNextIterationDiff(TaskCompletionSource waiting, TaskCompletionSource release, Exception? error = null) =>
+            _iterationGates.Enqueue((waiting, release, error));
+
         private async Task<string> Run(string program, IReadOnlyList<string> args)
         {
             static string Sha(char c) => new(c, 40);
             static string Patch(string path, string @new) =>
                 $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+{@new}\n";
+            if (program == "git" && args.FirstOrDefault() == "diff"
+                && args.Any(arg => arg.Contains("...", StringComparison.Ordinal))
+                && _iterationGates.TryDequeue(out var iterationGate))
+            {
+                iterationGate.Waiting.TrySetResult();
+                await iterationGate.Release.Task;
+                if (iterationGate.Error is { } iterationError)
+                    throw iterationError;
+                return Patch("app.txt", "iteration");
+            }
+
+            if (program == "tree-sitter" && _highlightGates.TryDequeue(out var highlightGate))
+            {
+                highlightGate.Waiting.TrySetResult();
+                await highlightGate.Release.Task;
+                return "";
+            }
+
+            if (program == "tree-sitter")
+                return "";
             if (GraphQLCall.From(args) is { } call)
             {
                 if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
@@ -1824,6 +1860,16 @@ public sealed partial class DocumentSurfaceTests
                         """;
                 case ("gh", ["pr", "diff", "42", ..]):
                     Interlocked.Increment(ref _diffs);
+                    if (_pullRequestDiffGates.TryDequeue(out var diffGate))
+                    {
+                        _held.Enqueue(diffGate.Release);
+                        diffGate.Waiting.TrySetResult();
+                        await diffGate.Release.Task;
+                        if (diffGate.Error is { } diffError)
+                            throw diffError;
+                        return Patch("app.txt", $"{Head}");
+                    }
+
                     if (Gate is { } gate)
                     {
                         _held.Enqueue(gate);
@@ -1837,6 +1883,14 @@ public sealed partial class DocumentSurfaceTests
                 case ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]):
                     return "viewer\n";
                 case ("gh", ["pr", "list", ..]) when ListedHead is { } listed:
+                    if (_pullRequestListGates.TryDequeue(out var listGate))
+                    {
+                        listGate.Waiting.TrySetResult();
+                        await listGate.Release.Task;
+                        if (listGate.Error is { } listError)
+                            throw listError;
+                    }
+
                     return $$"""[{"number":42,"title":"Iterate","author":{"login":"author"},"headRefOid":"{{Sha(listed)}}"}]""";
                 case ("gh", ["issue", "list", ..]) when HasIssue:
                     return """[{"number":7,"title":"Rendering bug","author":{"login":"tester"}}]""";
@@ -2543,7 +2597,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 startupIssues.SetResult("[]");
                 await IdleAsync(window);
-                Assert.IsTrue(Listed()?.Title == "Startup title" && sidebar.ContainerFromIndex(0) is not null);
+                Assert.IsTrue(Listed()?.Title == "Manual title" && sidebar.ContainerFromIndex(0) is not null);
             }
             else
             {
@@ -3276,11 +3330,12 @@ public sealed partial class DocumentSurfaceTests
                     Assert.IsTrue(VisibleMark());
                     startupIssues.SetResult("[]");
                     await IdleAsync(window);
-                    Assert.IsTrue(Listed()?.Title == "Startup listing" && sidebar.ContainerFromIndex(0) is not null);
+                    Assert.IsTrue(Listed()?.Title == "Fetched pin" && sidebar.ContainerFromIndex(0) is not null);
                     Assert.AreEqual(Sha('d'), Listed()!.HeadCommit);
                     Assert.IsTrue(VisibleMark(), "A delayed startup listing must not hide the pinned push.");
                     await IdleAsync(window);
-                    Assert.IsTrue(CachedListing() == Sha('d'));
+                    Assert.IsNull(CachedListing(), "The older startup list must not repopulate the newer empty listing.");
+                    Assert.AreEqual(Sha('d'), CachedPin());
                     break;
             }
         }
@@ -4616,16 +4671,22 @@ public sealed partial class DocumentSurfaceTests
         }
 
         var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
-            ("gh", ["issue", "list", ..]) => listing.Task,
+            ("gh", ["issue", "list", ..]) => StartListing(),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
                 """{"number":3,"title":"First","html_url":"https://github.com/org/main/issues/3"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
                 """{"number":4,"title":"Second","html_url":"https://github.com/org/main/issues/4"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
+        Task<string> StartListing()
+        {
+            listingStarted.TrySetResult();
+            return listing.Task;
+        }
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
@@ -4654,7 +4715,7 @@ public sealed partial class DocumentSurfaceTests
                 "The workspace switches to its new repository while that repository's listing loads.");
 
             var status = window.FindControl<TextBlock>("Status")!;
-            await WaitFor(() => status.Text == "Loading pull requests and issues...", window);
+            await WaitForSignal(listingStarted.Task);
             // A second add while that listing still runs doesn't start one of its own, but the listing would still
             // replace its message.
             reference.Text = "org/main#4";
@@ -4664,7 +4725,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 listing.SetException(new CommandException("gh: listing failed"));
                 await window.ItemChangeMessage!;
-                Assert.Contains("listing failed", status.Text ?? "", "The listing's failure is newer than the add and stays.");
+                Assert.AreEqual("Added issue org/main#4 to Main.", status.Text,
+                    "The older listing's failure doesn't replace the newer add.");
             }
             else
             {

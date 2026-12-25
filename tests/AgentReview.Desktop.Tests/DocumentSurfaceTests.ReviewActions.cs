@@ -290,6 +290,95 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ReviewKeyWriteKeepsNewerStatusButStillRefreshesOrShowsAuth(bool authExpired) => s_session.Dispatch<bool>(async () =>
+    {
+        var mutationWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMutation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = "";
+        var pendingLoads = 0;
+        var checkout = Directory.CreateTempSubdirectory("review-key-write-").FullName;
+        var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout };
+        var inner = review.Service();
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+        var service = new ReviewService(async (directory, program, args, token) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref pendingLoads);
+                    return "{\"data\":{\"repository\":{\"pullRequest\":{\"reviews\":{\"nodes\":[" + pending + "]}}}}}";
+                }
+
+                if (call.Is("addPullRequestReview"))
+                {
+                    mutationWaiting.TrySetResult();
+                    await releaseMutation.Task.WaitAsync(token);
+                    if (authExpired)
+                        throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+                    pending = """{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":0}}""";
+                    return """{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""";
+                }
+            }
+
+            return await inner.Run(directory, program, args, token);
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        try
+        {
+            window.Show();
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []), request);
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            await FindButton(overview, "Approve");
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var priorPendingLoads = pendingLoads;
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rs");
+            await WaitForSignal(mutationWaiting.Task);
+
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, status.Text);
+            releaseMutation.SetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(notice, status.Text);
+            if (authExpired)
+            {
+                Assert.IsTrue(window.FindControl<Border>("AuthBar")!.IsVisible);
+            }
+            else
+            {
+                Assert.IsTrue(pendingLoads > priorPendingLoads, "An accepted review write still reloads the conversation.");
+                Assert.AreEqual("Pending review · no comments yet", window.FindControl<TextBlock>("PendingReviewText")!.Text);
+            }
+        }
+        finally
+        {
+            releaseMutation.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RebuiltReviewCommentStaysLockedDuringPost() => s_session.Dispatch(async Task<bool> () =>
     {
         var firstPost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);

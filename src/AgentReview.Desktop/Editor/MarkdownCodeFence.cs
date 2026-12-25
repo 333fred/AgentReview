@@ -20,6 +20,7 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
         string? notice = null;
         foreach (var fence in fences)
         {
+            token.ThrowIfCancellationRequested();
             if (RoslynHighlighting.Supports(fence.Path))
             {
                 fence.Apply(RoslynHighlighting.Highlight(fence.Path, fence.Source, token));

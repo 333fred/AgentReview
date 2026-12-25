@@ -374,6 +374,8 @@ public sealed partial class ReviewWindow
         SetWorkspaceLists(catalog, active, selected);
     }
 
+    internal Func<Task>? BeforeRepositoryIdentitySave { get; set; }
+
     /// <summary>
     /// Records the remote a checkout reviews against, so repositories imported from older settings gain the identity
     /// that pull request and issue items are keyed by.
@@ -391,6 +393,8 @@ public sealed partial class ReviewWindow
         await RunSettingsChangeAsync(async () =>
         {
             var (catalog, _) = _catalog.AddRepository(repository with { Host = host, Owner = owner, Name = name });
+            if (BeforeRepositoryIdentitySave is { } beforeSave)
+                await beforeSave();
             await Task.Run(() => _store.Save(catalog));
 
             // The user may have switched workspaces during the save, so keep whatever is selected now.

@@ -10,8 +10,10 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly MetadataCacheStore _metadataCache;
-    private CancellationTokenSource? _primaryRefresh;
-    private int _primaryGeneration;
+    private readonly LatestOnly _primary = new();
+    private OpeningPrimary? _openingPrimary;
+
+    private sealed record OpeningPrimary(string? Directory, Task Task);
 
     private async Task PruneCacheAsync()
     {
@@ -72,10 +74,11 @@ public sealed partial class ReviewWindow
     private void ForgetListing(string? checkout, string? repository) =>
         QueueBackgroundWrite(() => _metadataCache.Forget(checkout, repository), "Couldn't update the metadata cache");
 
-    private void CacheListing(string? checkout, ReviewWorkspace workspace)
+    private void CacheListing(string? checkout, ReviewWorkspace workspace, Func<bool>? mayReportFailure = null)
     {
         var fetched = _time.GetUtcNow();
-        QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache");
+        QueueBackgroundWrite(() => _metadataCache.Save(checkout, workspace, fetched), "Couldn't update the metadata cache",
+            mayReportFailure);
     }
 
     private static string Age(DateTimeOffset fetched, DateTimeOffset now)
@@ -90,11 +93,25 @@ public sealed partial class ReviewWindow
             $"{count.ToString(CultureInfo.CurrentCulture)} {unit}{(count == 1 ? "" : "s")} ago";
     }
 
+    internal Task? PrimaryListingTask { get; private set; }
+    internal Func<Task>? BeforePrimaryCacheApply { get; set; }
+
+    private Task StartPrimaryAsync(WorkspaceEntry target, bool publishStatus = true)
+    {
+        var task = LoadPrimaryAsync(target, publishStatus);
+        PrimaryListingTask = task;
+        _openingPrimary = new(target.Directory, task);
+        return task;
+    }
+
     /// <summary>Lists the repository a workspace opens, from its checkout or, without one, from GitHub.</summary>
-    private async Task LoadPrimaryAsync(WorkspaceEntry target)
+    private async Task LoadPrimaryAsync(WorkspaceEntry target, bool publishStatus = true)
     {
         ResetReview();
-        var generation = _primaryGeneration;
+        using var load = _primary.Begin();
+        var navigation = _navigation.Capture();
+        var status = _itemChangeStatus.Capture();
+        var statusNavigation = _statusNavigation.Capture();
         var directory = target.Directory;
         var slug = target.Repository?.Slug;
         if (directory is null && slug is null)
@@ -108,54 +125,58 @@ public sealed partial class ReviewWindow
             directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
 
         var cached = await ReadCacheAsync(directory, slug);
-        if (generation != _primaryGeneration)
-        {
-            return;
-        }
-
+        if (BeforePrimaryCacheApply is { } beforeApply)
+            await beforeApply();
         string? age = null;
-        if (cached is not null)
+        if (!load.TryApply(() =>
         {
-            DisplayReview(cached.Workspace);
-            age = Age(cached.FetchedAt, _time.GetUtcNow());
-        }
+            if (cached is not null)
+            {
+                DisplayReview(cached.Workspace, publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
+                age = Age(cached.FetchedAt, _time.GetUtcNow());
+            }
+        }))
+            return;
 
-        await RefreshPrimaryAsync(directory, Open, age);
+        await RefreshPrimaryAsync(directory, Open, age, load, navigation, status, statusNavigation, publishStatus);
     }
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
     private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
-        string? age)
+        string? age, LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status,
+        LatestOnly.Stamp statusNavigation, bool publishStatus)
     {
-        _primaryRefresh?.Cancel();
-        using var load = new CancellationTokenSource();
-        _primaryRefresh = load;
-        if (!ShowingDocumentStatus)
+        if (!load.TryApply(() =>
         {
-            Status.Text = WithCheckoutNotice(age is null ? "Loading pull requests and issues..."
-                : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotices());
-        }
-        SetLoading(true);
+            if (publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
+                Status.Text = WithCheckoutNotice(age is null ? "Loading pull requests and issues..."
+                    : $"Showing pull requests and issues listed {age}. Refreshing…", RepositoryCheckoutNotices());
+            SetLoading(true);
+        }))
+            return;
         try
         {
             var fresh = await Task.Run(() => open(load.Token), load.Token);
-            if (_primaryRefresh == load)
+            load.TryApply(() =>
             {
+                var authority = _primary.Capture();
                 fresh = Observe(fresh);
-                DisplayReview(fresh);
-                CacheListing(directory, fresh);
-            }
+                DisplayReview(fresh, publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
+                if (authority.IsCurrent)
+                    CacheListing(directory, fresh, () => authority.IsCurrent && navigation.IsCurrent
+                        && status.IsCurrent && statusNavigation.IsCurrent);
+            });
         }
-        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        catch (OperationCanceledException) when (load.Token.IsCancellationRequested)
         {
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (_primaryRefresh == load)
+            load.TryApply(() =>
             {
-                if (!ShowingDocumentStatus)
+                if (publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
                 {
                     Status.Text = WithCheckoutNotice(age is null
                         ? error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message)
@@ -174,25 +195,22 @@ public sealed partial class ReviewWindow
                 {
                     ShowAuthExpired(auth.Host);
                 }
-            }
+            });
         }
         finally
         {
-            if (_primaryRefresh == load)
+            load.TryApply(() =>
             {
-                _primaryRefresh = null;
-                SetLoading(_load is not null || _issueLoad is not null);
-            }
+                SetLoading(_load.IsRunning || _issueLoad.IsRunning);
+            });
         }
     }
 
-    private bool ShowingDocumentStatus => !_showDiffHint || _shownIssue is not null || _load is not null || _issueLoad is not null;
+    private bool ShowingDocumentStatus => !_showDiffHint || _shownIssue is not null || _load.IsRunning || _issueLoad.IsRunning;
 
     private void CancelPrimaryRefresh()
     {
-        _primaryGeneration++;
-        var previous = _primaryRefresh;
-        _primaryRefresh = null;
-        previous?.Cancel();
+        _openingPrimary = null;
+        _primary.Invalidate();
     }
 }

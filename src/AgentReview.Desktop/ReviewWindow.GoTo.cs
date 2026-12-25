@@ -579,8 +579,14 @@ public sealed partial class ReviewWindow
         }
     }
 
+    internal Func<Task>? BeforeGoToRead { get; set; }
+    internal Task? GoToOpenTask { get; private set; }
+
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
+        var navigation = ReserveNavigation();
+        var statusNavigation = _statusNavigation.Capture();
+        var status = _itemChangeStatus.Capture();
         if (file.Root is null)
         {
             OpenReviewFile(file, line);
@@ -594,11 +600,12 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var navigation = _navigation;
         SurfaceBlock block;
         string? notice = null;
         try
         {
+            if (BeforeGoToRead is { } beforeRead)
+                await beforeRead();
             (block, notice) = await LoadGoToBlockAsync(file, _goToLifetime.Token);
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
@@ -607,20 +614,21 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (navigation == _navigation)
+            if (navigation.IsCurrent)
             {
-                Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
+                if (status.IsCurrent && statusNavigation.IsCurrent)
+                    Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
             }
 
             return;
         }
 
-        if (navigation != _navigation)
+        if (!navigation.IsCurrent)
             return;
 
         CancelLoad();
-        SetLoading(_primaryRefresh is not null || _issueLoad is not null);
+        SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         ClearPullRequest();
         _showDiffHint = false;
         _activeItemTab = null;
@@ -635,9 +643,10 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
-            ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
-            : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
+        if (status.IsCurrent && statusNavigation.IsCurrent)
+            Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
+                ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
+                : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
         if (line is { } row2 && block is CodeBlock code)
             CenterSoon(code, row2);
         FocusPane(Panes.Document);
@@ -801,7 +810,8 @@ public sealed partial class ReviewWindow
         public Task<GoToPreview?> PreviewAsync(GoToItem item, CancellationToken cancellationToken) =>
             window.Tracked(window.GoToPreviewAsync(item, cancellationToken));
 
-        public Task OpenAsync(GoToItem item, GoToPlacement placement) => window.Tracked(window.OpenGoToItemAsync(item, placement));
+        public Task OpenAsync(GoToItem item, GoToPlacement placement) =>
+            window.GoToOpenTask = window.Tracked(window.OpenGoToItemAsync(item, placement));
 
         public IReadOnlyList<GoToItem> DocumentSymbols()
         {

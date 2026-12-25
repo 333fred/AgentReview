@@ -153,33 +153,41 @@ public sealed partial class ReviewWindow
 
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
+    internal Func<Task>? BeforeReviewStateRead { get; set; }
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
-    private async Task LoadReviewStateAsync(ReviewDocument document)
+    private async Task LoadReviewStateAsync(ReviewDocument document, StatusAuthority status)
     {
-        if (document.StateLoaded || StateKey(document) is not { } key)
+        if (document.StateRead != ReviewStateRead.NotStarted || StateKey(document) is not { } key)
         {
             return;
         }
 
-        document.StateLoaded = true;
+        document.StateRead = ReviewStateRead.Reading;
+        // A stale state read must not regain authority when its parent load returns to the pane.
+        status = status.Fork();
+        document.StateReadStatus = status;
+        document.StateReadRestorable = status.IsCurrent;
         PullRequestReviewState state;
         try
         {
             await _backgroundWrites;
+            if (BeforeReviewStateRead is { } beforeRead)
+                await beforeRead();
             state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            document.StateRead = true;
-            if (_shownReview == document)
+            document.StateRead = ReviewStateRead.Settled;
+            document.StateReadError = $"Couldn't read review state: {OneLine(error.Message)}";
+            if (ReviewVisible && _shownReview == document && status.IsCurrent)
             {
-                Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+                Status.Text = document.StateReadError;
             }
 
             return;
         }
 
-        document.StateRead = true;
+        document.StateRead = ReviewStateRead.Settled;
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
         // gh lists at most 100 commits, so the head comes from the pull request itself.
         var head = document.Details.Head;
@@ -202,7 +210,7 @@ public sealed partial class ReviewWindow
         {
             UpdateReviewFiles();
             UpdateIterationBar();
-            if (DiffPane.IsVisible)
+            if (DiffPane.IsVisible && status.IsCurrent)
             {
                 UpdateDiffStatus(document);
             }
@@ -232,6 +240,16 @@ public sealed partial class ReviewWindow
     }
 
     private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
+
+    private bool ShowReviewStateError(ReviewDocument document, bool requireCurrentAuthority = true)
+    {
+        if (!ReviewVisible || _shownReview != document || document.StateReadError is not { } error
+            || (requireCurrentAuthority && document.StateReadStatus?.IsCurrent != true)
+            || _itemChangeStatusText == Status.Text)
+            return false;
+        Status.Text = error;
+        return true;
+    }
 
     // Docking can refresh while a document is opening, and closing Settings can also switch workspaces.
     private void QueueCurrentVisit() => Dispatcher.UIThread.Post(RecordCurrentVisit, DispatcherPriority.Loaded);
@@ -266,7 +284,7 @@ public sealed partial class ReviewWindow
 
         RecordVisitHead(document, repository);
         // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
-        if (document.StateRead && StateKey(document) is { } key)
+        if (document.StateRead == ReviewStateRead.Settled && StateKey(document) is { } key)
         {
             var number = document.Request.Number;
             QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
@@ -288,7 +306,7 @@ public sealed partial class ReviewWindow
         }
 
         var changed = document.Files.Where(file => document.Fingerprints.ContainsKey(file.Path)).ToArray();
-        ViewedCount.Text = changed.Length == 0 || !document.StateLoaded ? ""
+        ViewedCount.Text = changed.Length == 0 || document.StateRead == ReviewStateRead.NotStarted ? ""
             : $"✓ {changed.Count(file => IsViewed(document, file.Path))}/{changed.Length}";
     }
 
@@ -297,7 +315,7 @@ public sealed partial class ReviewWindow
     {
         if (ReviewFiles.SelectedItem is ReviewBrowserItem { IsOverview: true })
         {
-            Status.Text = "Select a file or folder to mark it viewed.";
+            SetReviewKeyStatus("Select a file or folder to mark it viewed.");
             return true;
         }
 
@@ -307,11 +325,13 @@ public sealed partial class ReviewWindow
     /// <summary>Toggles <paramref name="selected"/>, or every changed file under it when it's a folder.</summary>
     private bool ToggleViewed(ReviewBrowserItem? selected)
     {
-        if (_shownReview is not { } document || selected is null
-            || selected.IsOverview || StateKey(document) is not { } key)
+        if (_shownReview is not { } document || selected is null || selected.IsOverview)
         {
             return false;
         }
+
+        if (StateKey(document) is not { } key)
+            return false;
 
         var paths = (selected.IsDirectory
                 ? document.Files.Where(file => file.Path.StartsWith(selected.Path + "/", StringComparison.Ordinal))
@@ -319,8 +339,8 @@ public sealed partial class ReviewWindow
             .Select(file => file.Path).Where(document.Fingerprints.ContainsKey).Distinct(StringComparer.Ordinal).ToArray();
         if (paths.Length == 0)
         {
-            Status.Text = selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
-                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.";
+            SetReviewKeyStatus(selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
+                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.");
             return true;
         }
 
@@ -338,11 +358,11 @@ public sealed partial class ReviewWindow
             }
         }
 
-        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
         var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
             : selected.Path;
-        Status.Text = $"Marked {subject} {(view ? "viewed" : "not viewed")}.";
+        SetReviewKeyStatus($"Marked {subject} {(view ? "viewed" : "not viewed")}.");
+        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         return true;
     }
 
@@ -351,7 +371,7 @@ public sealed partial class ReviewWindow
         QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
 
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueBackgroundWrite(Action write, string failure)
+    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
@@ -363,7 +383,11 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Dispatcher.UIThread.Post(() => Status.Text = $"{failure}: {OneLine(error.Message)}");
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                        Status.Text = $"{failure}: {OneLine(error.Message)}";
+                });
             }
         }));
     }
