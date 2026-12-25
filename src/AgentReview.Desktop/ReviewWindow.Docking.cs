@@ -214,10 +214,13 @@ public sealed partial class ReviewWindow
                     ReviewVisible && _shownReview?.StateRead == ReviewStateRead.Reading ? _shownReview.StateReadStatus : null);
             if (_itemChangeStatusText != Status.Text)
             {
-                if (_shownReview is { Diff: not null } review)
-                    UpdateDiffStatus(review);
-                else if (_reviewLoadStatus is { } reviewStatus)
-                    Status.Text = reviewStatus;
+                if (_shownReview is not { } review || !ShowReviewStateError(review))
+                {
+                    if (_shownReview is { Diff: not null } reviewWithDiff)
+                        UpdateDiffStatus(reviewWithDiff);
+                    else if (_reviewLoadStatus is { } reviewStatus)
+                        Status.Text = reviewStatus;
+                }
             }
         }
     }

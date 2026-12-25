@@ -176,9 +176,10 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
             document.StateRead = ReviewStateRead.Settled;
+            document.StateReadError = $"Couldn't read review state: {OneLine(error.Message)}";
             if (ReviewVisible && _shownReview == document && status.IsCurrent)
             {
-                Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+                Status.Text = document.StateReadError;
             }
 
             return;
@@ -237,6 +238,15 @@ public sealed partial class ReviewWindow
     }
 
     private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
+
+    private bool ShowReviewStateError(ReviewDocument document)
+    {
+        if (!ReviewVisible || _shownReview != document || document.StateReadError is not { } error
+            || _itemChangeStatusText == Status.Text)
+            return false;
+        Status.Text = error;
+        return true;
+    }
 
     // Docking can refresh while a document is opening, and closing Settings can also switch workspaces.
     private void QueueCurrentVisit() => Dispatcher.UIThread.Post(RecordCurrentVisit, DispatcherPriority.Loaded);

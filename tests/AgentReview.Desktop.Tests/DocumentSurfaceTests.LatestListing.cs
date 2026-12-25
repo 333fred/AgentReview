@@ -1286,6 +1286,87 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("return")]
+    [DataRow("pin-before")]
+    [DataRow("pin-after")]
+    [DataRow("goto")]
+    public Task FailedStateReadWhileIssueShownIsReportedOnReturn(string scenario) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"state-error-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.BeforeReviewStateRead = async () =>
+        {
+            Interlocked.Increment(ref reads);
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            throw new IOException("State read failed");
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            await WaitForSignal(waiting.Task);
+            await WaitForSignal(opening);
+            var issue = new Issue(7, "Issue", "dev", []) { Repository = repository };
+            await window.OpenIssueAsync(issue);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var expected = status.Text;
+            if (scenario == "pin-before")
+                expected = await PinAsync();
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(expected, status.Text, "The hidden review must not replace the current notice.");
+            if (scenario == "pin-after")
+                expected = await PinAsync();
+            if (scenario == "goto")
+            {
+                await window.OpenCheckoutFileAsync(checkout, "missing.txt");
+                Assert.IsFalse(status.Text?.Contains("Couldn't read review state", StringComparison.Ordinal) == true);
+                return true;
+            }
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            if (scenario.StartsWith("pin-", StringComparison.Ordinal))
+            {
+                Assert.AreEqual(expected, status.Text);
+                await window.OpenIssueAsync(issue);
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            }
+            StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
+            Assert.AreEqual(1, reads, "Returning should report the existing failure, not retry the read.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await IdleAsync(window);
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+
+        async Task<string?> PinAsync() => await window.SetWorkspaceItemAsync(workspace.Id,
+            window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("failure", false)]
     [DataRow("failure", true)]
     [DataRow("failure-pane", true)]
@@ -1293,6 +1374,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("pin", true)]
     [DataRow("goto", true)]
     [DataRow("hidden", true)]
+    [DataRow("settled-away", false)]
+    [DataRow("settled-away-pin", false)]
     public Task CachedReviewRestoresPendingStateReadStatus(string scenario, bool openOtherReview) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
@@ -1344,6 +1427,17 @@ public sealed partial class DocumentSurfaceTests
                     tabs.Items.OfType<PullRequest>().Single());
                 await WaitFor(() => Volatile.Read(ref reads) == 2, window);
             }
+            string? heldNotice = null;
+            if (scenario.StartsWith("settled-away", StringComparison.Ordinal))
+            {
+                var previousStatus = status.Text;
+                release.SetResult();
+                await IdleAsync(window);
+                Assert.AreEqual(previousStatus, status.Text);
+                if (scenario == "settled-away-pin")
+                    heldNotice = await window.SetWorkspaceItemAsync(first.Id,
+                        window.DescribeItem(new Issue(8, "New", "dev", []) { Repository = repository })!, include: true, pin: true);
+            }
             if (scenario != "hidden")
             {
                 rail.SelectedIndex = 0;
@@ -1368,12 +1462,14 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (scenario == "hidden")
                 previous = status.Text;
-            release.SetResult();
+            release.TrySetResult();
             await IdleAsync(window);
-            if (scenario is "failure" or "failure-pane")
+            if (scenario is "failure" or "failure-pane" or "settled-away")
                 StringAssert.Contains(status.Text, "Couldn't read review state: Cached read failed");
             else if (scenario == "success")
                 StringAssert.Contains(status.Text, "1 new iteration since your last visit");
+            else if (scenario == "settled-away-pin")
+                Assert.AreEqual(heldNotice, status.Text);
             else
                 Assert.AreEqual(previous, status.Text);
         }

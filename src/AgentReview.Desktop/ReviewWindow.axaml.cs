@@ -228,17 +228,19 @@ public sealed partial class ReviewWindow : Window
         Track(LoadSessionsAsync(SessionRoots()));
         if (_reviewCache.TryGetValue(directory, out var cached))
         {
-            DisplayReview(cached.Workspace);
+            var preserveNotice = _itemChangeStatusText is not null && _itemChangeStatusText == Status.Text;
+            DisplayReview(cached.Workspace, !preserveNotice);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
                 request.Number == cached.RequestNumber && ReviewFor(request.Repository) == cached.Workspace);
             if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout, document.CheckoutDirectory))
             {
-                DisplayPullRequest(document);
+                DisplayPullRequest(document, !preserveNotice);
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 RecordCurrentVisit();
                 if (document.StateRead == ReviewStateRead.Reading && ReviewVisible)
                     RestoreStatusAuthority(document.StateReadStatus);
+                var returnStatus = CaptureStatus();
                 if (document.FilesStale)
                 {
                     await RefreshReviewFilesAsync(document);
@@ -252,6 +254,8 @@ public sealed partial class ReviewWindow : Window
                 {
                     await SelectIterationsAsync(document);
                 }
+                if (returnStatus.IsCurrent)
+                    ShowReviewStateError(document);
             }
         }
         else
@@ -1241,6 +1245,7 @@ public sealed partial class ReviewWindow : Window
         public Dictionary<string, string> Viewed { get; set; } = new(StringComparer.Ordinal);
         public ReviewStateRead StateRead { get; set; }
         public StatusAuthority? StateReadStatus { get; set; }
+        public string? StateReadError { get; set; }
 
         /// <summary>The head last recorded as visited from this document.</summary>
         public string? VisitedHead { get; set; }
