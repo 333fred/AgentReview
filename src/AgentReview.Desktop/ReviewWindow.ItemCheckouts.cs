@@ -243,7 +243,7 @@ public sealed partial class ReviewWindow
     private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
-        LatestOnly.Stamp? statusNavigation = null;
+        var statusNavigation = _statusNavigation.Capture();
         var navigationAtStart = _navigation.Capture();
         if (!await RunSettingsChangeAsync(async () =>
         {
@@ -257,8 +257,6 @@ public sealed partial class ReviewWindow
                 throw new InvalidOperationException(error.Message, error);
             }
             status = ReserveItemChange();
-            statusNavigation = _statusNavigation.Capture();
-            navigationAtStart = _navigation.Capture();
             if (BeforeItemCheckoutSave is { } beforeSave)
                 await beforeSave();
             await Task.Run(() => _store.Save(updated));
@@ -266,7 +264,7 @@ public sealed partial class ReviewWindow
         }))
         {
             if ((status is null || status.Value.IsCurrent)
-                && (statusNavigation is null || statusNavigation.Value.IsCurrent) && navigationAtStart.IsCurrent)
+                && statusNavigation.IsCurrent && navigationAtStart.IsCurrent)
                 Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
             return;
         }

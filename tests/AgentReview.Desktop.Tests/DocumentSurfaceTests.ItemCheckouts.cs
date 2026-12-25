@@ -1356,4 +1356,76 @@ public sealed partial class DocumentSurfaceTests
         }
         return true;
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task QueuedItemCheckoutDoesNotReplaceNewerNavigationStatus() => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("queued-checkout-status-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
+            LocalPath: primary) { OtherCheckouts = [shared] });
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var quietWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCheckout = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, new MovingPullRequest { Checkout = primary }.Service(),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time)
+        {
+            BeforeRepositoryIdentitySave = async () =>
+            {
+                quietWaiting.TrySetResult();
+                await releaseQuiet.Task.WaitAsync(TestContext.CancellationToken);
+            },
+            BeforeItemCheckoutSave = async () =>
+            {
+                checkoutWaiting.TrySetResult();
+                await releaseCheckout.Task.WaitAsync(TestContext.CancellationToken);
+            },
+        };
+        window.Show();
+        try
+        {
+            await WaitForSignal(quietWaiting.Task);
+            var target = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
+            window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
+                .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
+                .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            await window.OpenCheckoutFileAsync(primary, "missing.txt");
+            var status = window.FindControl<TextBlock>("Status")!;
+            StringAssert.Contains(status.Text, "Couldn't open missing.txt");
+            var goToFailure = status.Text;
+
+            releaseQuiet.SetResult();
+            await WaitForSignal(checkoutWaiting.Task);
+            releaseCheckout.SetResult();
+            await IdleAsync(window);
+
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(shared, saved.Load().Workspaces.Single().Items
+                .Single(item => item.Kind == WorkspaceItemKind.PullRequest && item.Number == 42).Checkout);
+            Assert.AreEqual(goToFailure, status.Text,
+                "An item-checkout change queued before navigation must not publish its status after waiting for a quiet save.");
+        }
+        finally
+        {
+            releaseQuiet.TrySetResult();
+            releaseCheckout.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
 }
