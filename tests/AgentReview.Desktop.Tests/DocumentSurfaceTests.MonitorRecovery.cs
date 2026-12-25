@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using AgentReview.Core;
 using AgentReview.Desktop.Editor;
 
@@ -138,6 +139,89 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.IsGreaterThan(previousDiffs, pullRequest.Diffs,
                 "Re-registering the Git watcher must probe HEAD and refresh the shown diff.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-file-recovery-");
+        var root = temporary.FullName;
+        var path = Path.Combine(root, "local.txt");
+        File.WriteAllText(path, "before\n");
+        var pullRequest = new MovingPullRequest
+        {
+            History = "1",
+            Checkout = root,
+            Worktree = root,
+            Dirty = true,
+            TrackedFiles = "local.txt\0",
+            LocalChange = "before",
+            StatusPath = "local.txt",
+        };
+        var pullRequestService = pullRequest.Service();
+        var gitDirectoryChecks = 0;
+        var service = new ReviewService((directory, program, args, token) =>
+        {
+            if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
+                && Interlocked.Increment(ref gitDirectoryChecks) == 1)
+                return Task.FromException<string>(new CommandException("temporary Git failure"));
+            return pullRequestService.Run(directory, program, args, token);
+        });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", root));
+        var workspaceRecord = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspaceRecord));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(
+                new(root, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await IdleAsync(window);
+            Assert.AreEqual(1, gitDirectoryChecks);
+            await Click(MovingPullRequest.IterationButtons(window).Last(),
+                () => MovingPullRequest.Files(window).Contains("local.txt"));
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "local.txt");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            Assert.IsTrue(diff.Blocks.OfType<DiffBlock>().Any(block => block.Title == "local.txt"
+                && block.SourceLines.Last().Right == "before"));
+            var unchangedHead = pullRequest.Head;
+            var previousLocalDiffs = pullRequest.LocalDiffs;
+
+            File.WriteAllText(path, "after outage\n");
+            pullRequest.LocalChange = "after";
+            Watches.Raise(path);
+
+            window.Activate();
+            await IdleAsync(window);
+
+            Assert.IsGreaterThan(previousLocalDiffs, pullRequest.LocalDiffs,
+                "Recovering Git monitoring must fully rescan a tracked file edit even when HEAD and the dirty flag did not change.");
+            Assert.IsTrue(diff.Blocks.OfType<DiffBlock>().Any(block => block.Title == "local.txt"
+                && block.SourceLines.Last().Right == "after"),
+                "The refreshed working-tree diff must include the tracked file's new contents.");
+            Assert.AreEqual(unchangedHead, pullRequest.Head);
+            Assert.IsTrue(pullRequest.Dirty);
             return true;
         }
         finally

@@ -110,7 +110,7 @@ public sealed partial class ReviewWindow
                 _gitDirectoryUnavailable.Add(root);
 
             if (recoveredGitDirectory)
-                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: false), publishGitFailureStatus: false));
+                Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: true), publishGitFailureStatus: false));
             else
                 Track(CatchUpOpenBuffersAsync(root));
             // Buffers may have changed while Git-directory checks were failing.

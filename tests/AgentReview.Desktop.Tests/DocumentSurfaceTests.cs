@@ -1742,6 +1742,9 @@ public sealed partial class DocumentSurfaceTests
         public string? Worktree { get; init; }
         public bool Dirty { get; set; }
         public string TrackedFiles { get; set; } = "";
+        public string LocalPath { get; set; } = "local.txt";
+        public string StatusPath { get; set; } = "app.txt";
+        public string? LocalChange { get; set; }
 
         /// <summary>When set, the next whole-pull-request diff waits for it.</summary>
         public TaskCompletionSource? Gate { get; set; }
@@ -1833,7 +1836,7 @@ public sealed partial class DocumentSurfaceTests
                     case ["merge-base", _, _]:
                         return Sha('a');
                     case ["status", ..]:
-                        return Dirty ? " M app.txt\0" : "";
+                        return Dirty ? $" M {StatusPath}\0" : "";
                     case ["ls-files", ..]:
                         return TrackedFiles;
                     case ["diff", ..]:
@@ -1841,7 +1844,7 @@ public sealed partial class DocumentSurfaceTests
                         var shas = args.Where(arg => arg.Length == 40).ToArray();
                         return args.FirstOrDefault(arg => arg.Contains("...", StringComparison.Ordinal)) is { } range
                             ? Patch($"{range[0]}{range[^1]}.txt", "y")
-                            : Patch(shas.Length == 2 ? "app.txt" : "local.txt", $"{Head}");
+                            : Patch(shas.Length == 2 ? "app.txt" : LocalPath, LocalChange ?? $"{Head}");
                 }
             }
 
