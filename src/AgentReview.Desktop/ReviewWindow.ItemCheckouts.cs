@@ -241,7 +241,7 @@ public sealed partial class ReviewWindow
     private async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
-        LatestOnly.Stamp navigationAtStart = default;
+        var navigationAtStart = _navigation.Capture();
         if (!await RunSettingsChangeAsync(async () =>
         {
             WorkspaceCatalog updated;
@@ -259,7 +259,7 @@ public sealed partial class ReviewWindow
             SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
         }))
         {
-            if (status is null || status.Value.IsCurrent)
+            if ((status is null || status.Value.IsCurrent) && navigationAtStart.IsCurrent)
                 Status.Text = $"Couldn't change the item checkout: {SettingsStatus.Text}";
             return;
         }

@@ -465,7 +465,7 @@ public sealed partial class ReviewWindow
         string? linkWarning = null;
         WorkspaceEntry? previouslyShown = null;
         LatestOnly.Stamp? status = null;
-        LatestOnly.Stamp navigationAtStart = default;
+        var navigationAtStart = _navigation.Capture();
 
         // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
         if (!await RunSettingsChangeAsync(async () =>
@@ -496,7 +496,7 @@ public sealed partial class ReviewWindow
             }, wait: wait, cancellationToken: cancellationToken))
         {
             var failure = $"Couldn't update {name}: {SettingsStatus.Text}";
-            if (status is null || status.Value.IsCurrent)
+            if ((status is null || status.Value.IsCurrent) && navigationAtStart.IsCurrent)
                 Status.Text = failure;
             return failure;
         }
