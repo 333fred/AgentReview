@@ -212,15 +212,12 @@ public sealed partial class ReviewWindow
                 ReviewVisible ? _shownReview?.StateReadStatus : null);
             if (_itemChangeStatusText != Status.Text)
             {
-                if (_shownReview is not { } review || !ShowReviewStateError(review))
+                if (_shownReview is not { } review || !ShowReviewStateError(review, requireCurrentAuthority: false))
                 {
-                    if (_reviewStatusAuthority.IsCurrent)
-                    {
-                        if (_shownReview is { Diff: not null } reviewWithDiff)
-                            UpdateDiffStatus(reviewWithDiff);
-                        else if (_reviewLoadStatus is { } reviewStatus)
-                            Status.Text = reviewStatus;
-                    }
+                    if (_shownReview is { Diff: not null } reviewWithDiff)
+                        UpdateDiffStatus(reviewWithDiff);
+                    else if (_reviewLoadStatus is { } reviewStatus)
+                        Status.Text = reviewStatus;
                 }
             }
         }

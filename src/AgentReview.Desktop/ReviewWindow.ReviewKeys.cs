@@ -252,19 +252,16 @@ public sealed partial class ReviewWindow
         try
         {
             await write(status);
-            if (status.IsCurrent && _shownReview == document)
+            if (_shownReview == document)
                 await LoadConversationAsync(document, reloadDetails: true);
         }
         catch (Exception error) when (Editor.CommentSurface.IsExpected(error))
         {
-            if (status.IsCurrent)
-            {
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
-                PublishReviewKeyStatus(status, error is System.Text.Json.JsonException
-                    ? "GitHub's response couldn't be read, so the update may have been applied. Refresh to check."
-                    : OneLine(error.Message));
-            }
+            if (error is GitHubAuthException auth)
+                ShowAuthExpired(auth.Host);
+            PublishReviewKeyStatus(status, error is System.Text.Json.JsonException
+                ? "GitHub's response couldn't be read, so the update may have been applied. Refresh to check."
+                : OneLine(error.Message));
         }
         finally
         {

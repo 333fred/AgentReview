@@ -1209,7 +1209,6 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("failure-issue")]
     [DataRow("failure-return")]
     [DataRow("failure-review-key")]
-    [DataRow("reading-viewed-key")]
     [DataRow("goto-visit")]
     [DataRow("goto-failure")]
     public Task StateReadSettlesAfterNavigation(string scenario) => s_session.Dispatch<bool>(async () =>
@@ -1259,22 +1258,11 @@ public sealed partial class DocumentSurfaceTests
             if (scenario.StartsWith("goto-", StringComparison.Ordinal))
                 await window.OpenCheckoutFileAsync(checkout, "missing.txt");
             var status = window.FindControl<TextBlock>("Status")!;
-            if (scenario is "failure-review-key" or "reading-viewed-key")
+            if (scenario == "failure-review-key")
             {
                 var files = window.FindControl<ListBox>("ReviewFiles")!;
-                if (scenario == "reading-viewed-key")
-                {
-                    var app = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
-                    files.SelectedItem = app;
-                    KeyInput.Send(files, "\\rm");
-                    Assert.AreEqual("Review state is still loading.", status.Text);
-                    Assert.IsFalse(app.IsViewed);
-                }
-                else
-                {
-                    KeyInput.Send(files, "\\rm");
-                    Assert.AreEqual("Select a file or folder to mark it viewed.", status.Text);
-                }
+                KeyInput.Send(files, "\\rm");
+                Assert.AreEqual("Select a file or folder to mark it viewed.", status.Text);
             }
             var previous = status.Text;
             release.SetResult();
@@ -1294,12 +1282,6 @@ public sealed partial class DocumentSurfaceTests
                 StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
             else if (scenario == "failure-review-key")
                 Assert.AreEqual(previous, status.Text);
-            else if (scenario == "reading-viewed-key")
-            {
-                Assert.AreEqual(previous, status.Text);
-                Assert.IsFalse(window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
-                    .Single(item => item.Path == "app.txt").IsViewed);
-            }
             else
                 Assert.AreEqual(previous, status.Text);
         }
@@ -1316,121 +1298,70 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public Task CheckoutUpdateKeepsNewerReviewKeyNotice(bool failUpdate) => s_session.Dispatch<bool>(async () =>
+    public Task PaneReturnRestoresReviewStatusAfterNotice(bool stateReadFails) => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
-        var checkout = Directory.CreateTempSubdirectory("checkout-status-").FullName;
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-review-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
-        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
-            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
-            store.Save(catalog.AddWorkspace(workspace));
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
         }
-        using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
-            state.SetCheckout(repository, 42, checkout);
-
-        var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout, WorktreeHead = '1', ListedHead = '3' };
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var highlightWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseHighlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        review.HoldNextCheckoutUpdate(waiting, release, failUpdate ? new CommandException("Gated update failed.") : null);
+        var readWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout, HasIssue = true };
         var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
-        window.Show();
-        try
-        {
-            await IdleAsync(window);
-            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
-            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
-            await IdleAsync(window);
-            var update = window.FindControl<Button>("UpdateCheckoutButton")!;
-            Assert.IsTrue(update.IsVisible);
-            update.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await WaitForSignal(waiting.Task);
-            if (!failUpdate)
-                review.HoldNextHighlight(highlightWaiting, releaseHighlight);
-
-            var status = window.FindControl<TextBlock>("Status")!;
-            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
-            const string notice = "Review files are read-only. Press \\rt to edit them again.";
-            Assert.AreEqual(notice, status.Text);
-            release.SetResult();
-            if (!failUpdate)
-                await WaitForSignal(highlightWaiting.Task);
-            Assert.AreEqual(notice, status.Text);
-            releaseHighlight.SetResult();
-            await IdleAsync(window);
-
-            Assert.AreEqual(notice, status.Text);
-            Assert.AreEqual(failUpdate ? '1' : '3', review.WorktreeHead);
-        }
-        finally
-        {
-            release.TrySetResult();
-            releaseHighlight.TrySetResult();
-            await IdleAsync(window);
-            await CloseAsync(window);
-            Directory.Delete(checkout, recursive: true);
-        }
-        return true;
-    }, TestContext.CancellationToken);
-
-    [TestMethod]
-    public Task FailedReviewStateWriteDoesNotReplaceNewerNotice() => s_session.Dispatch<bool>(async () =>
-    {
-        const string repository = "github.com/org/main";
-        var checkout = Directory.CreateTempSubdirectory("review-state-write-").FullName;
-        var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
-        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
-            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
-        using (var store = new WorkspaceCatalogStore(database))
-        {
-            store.Load();
-            store.Save(catalog.AddWorkspace(workspace));
-        }
-
-        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
-        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
-            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
-        window.Show();
-        try
-        {
-            await IdleAsync(window);
-            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
-            await window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []), request);
-            await IdleAsync(window);
-
-            window.BeforeReviewStateWrite = async () =>
+        if (stateReadFails)
+            window.BeforeReviewStateRead = async () =>
             {
-                waiting.TrySetResult();
-                await release.Task.WaitAsync(TestContext.CancellationToken);
-                throw new IOException("Gated write failed.");
+                readWaiting.TrySetResult();
+                await releaseRead.Task.WaitAsync(TestContext.CancellationToken);
+                throw new IOException("State read failed");
             };
-            var files = window.FindControl<ListBox>("ReviewFiles")!;
-            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
-            KeyInput.Send(files, "\\rm");
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", repository, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = repository });
+            if (stateReadFails)
+            {
+                await WaitForSignal(readWaiting.Task);
+                await WaitForSignal(opening);
+            }
+            else
+            {
+                await WaitForSignal(opening);
+            }
             var status = window.FindControl<TextBlock>("Status")!;
-            Assert.AreEqual("Marked app.txt viewed.", status.Text);
-            await WaitForSignal(waiting.Task);
 
-            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rt");
             const string notice = "Review files are read-only. Press \\rt to edit them again.";
             Assert.AreEqual(notice, status.Text);
-            release.SetResult();
-            await IdleAsync(window);
-            Assert.AreEqual(notice, status.Text);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository });
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            StringAssert.Contains(status.Text, "Issue #7");
+            if (stateReadFails)
+            {
+                releaseRead.SetResult();
+                await IdleAsync(window);
+                StringAssert.Contains(status.Text, "Issue #7", "A background state-read failure must not replace the issue status.");
+            }
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+
+            if (stateReadFails)
+                StringAssert.Contains(status.Text, "Couldn't read review state: State read failed");
+            else
+                StringAssert.Contains(status.Text, "GitHub patch");
         }
         finally
         {
-            release.TrySetResult();
-            await IdleAsync(window);
+            releaseRead.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(checkout, recursive: true);
         }

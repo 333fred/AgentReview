@@ -154,8 +154,6 @@ public sealed partial class ReviewWindow
     private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
 
     internal Func<Task>? BeforeReviewStateRead { get; set; }
-    internal Func<Task>? BeforeReviewStateWrite { get; set; }
-
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
     private async Task LoadReviewStateAsync(ReviewDocument document, StatusAuthority status)
     {
@@ -240,10 +238,11 @@ public sealed partial class ReviewWindow
 
     private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
 
-    private bool ShowReviewStateError(ReviewDocument document)
+    private bool ShowReviewStateError(ReviewDocument document, bool requireCurrentAuthority = true)
     {
         if (!ReviewVisible || _shownReview != document || document.StateReadError is not { } error
-            || document.StateReadStatus?.IsCurrent != true || _itemChangeStatusText == Status.Text)
+            || (requireCurrentAuthority && document.StateReadStatus?.IsCurrent != true)
+            || _itemChangeStatusText == Status.Text)
             return false;
         Status.Text = error;
         return true;
@@ -328,12 +327,6 @@ public sealed partial class ReviewWindow
             return false;
         }
 
-        if (document.StateRead == ReviewStateRead.Reading)
-        {
-            SetReviewKeyStatus("Review state is still loading.");
-            return true;
-        }
-
         if (StateKey(document) is not { } key)
             return false;
 
@@ -371,16 +364,11 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Runs review state writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueReviewStateWrite(Action<ReviewStateStore> write)
-    {
-        var status = CaptureStatus();
-        QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state", () => status.IsCurrent,
-            BeforeReviewStateWrite);
-    }
+    private void QueueReviewStateWrite(Action<ReviewStateStore> write) =>
+        QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
 
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null,
-        Func<Task>? beforeWrite = null)
+    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
@@ -388,8 +376,6 @@ public sealed partial class ReviewWindow
             await previous;
             try
             {
-                if (beforeWrite is { } before)
-                    await before().ConfigureAwait(false);
                 write();
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
