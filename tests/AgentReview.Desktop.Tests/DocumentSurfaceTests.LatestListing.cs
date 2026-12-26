@@ -1757,6 +1757,7 @@ public sealed partial class DocumentSurfaceTests
             string? previous = null;
             if (scenario == "failure-pane")
             {
+                await WaitForSignal(window.PrimaryListingTask!);
                 await window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = repository, RepositoryIdentity = FixtureIdentity(repository) });
                 var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
                 Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));

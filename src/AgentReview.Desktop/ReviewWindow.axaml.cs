@@ -232,9 +232,12 @@ public sealed partial class ReviewWindow : Window
                 || _itemChangeStatusWorkspace != target.Id
                 || _itemChangeStatusText != preservedNotice
                 || Status.Text != preservedNotice);
-            DisplayReview(cached.Workspace, !preserveNotice);
+            DisplayReview(cached.Workspace with { IsLive = false }, !preserveNotice);
+            var revalidation = RefreshRepositoryItemsAsync(publishSuccess: !preserveNotice);
+            Track(revalidation);
             ItemTabs.SelectedItem = ItemTabs.Items.OfType<PullRequest>().FirstOrDefault(request =>
-                request.Number == cached.RequestNumber && ReviewFor(request.RepositoryIdentity) == cached.Workspace);
+                request.Number == cached.RequestNumber
+                && request.RepositoryIdentity == cached.Workspace.RepositoryIdentity);
             if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout, document.CheckoutDirectory))
             {
                 DisplayPullRequest(document, !preserveNotice);
@@ -249,6 +252,14 @@ public sealed partial class ReviewWindow : Window
                         UpdateDiffStatus(document);
                 }
                 var returnStatus = CaptureStatus();
+                if (document.FilesStale || document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted)
+                    || !document.Current.Loaded && document.Diff is not null)
+                {
+                    await revalidation;
+                    if (_shownReview != document || _activeWorkspaceId != target.Id
+                        || ReviewFor(document.Workspace?.RepositoryIdentity) is not { IsLive: true })
+                        return;
+                }
                 if (document.FilesStale)
                 {
                     await RefreshReviewFilesAsync(document, CanPublishResumedStatus);
@@ -280,7 +291,7 @@ public sealed partial class ReviewWindow : Window
             await Task.WhenAll(RefreshRepositoryItemsAsync(), LoadSessionsAsync(SessionRoots()));
     }
 
-    private Task RefreshRepositoryItemsAsync()
+    private Task RefreshRepositoryItemsAsync(bool publishSuccess = true)
     {
         var directory = _activeWorkspace?.Directory;
         var opening = _openingPrimary;
@@ -288,7 +299,7 @@ public sealed partial class ReviewWindow : Window
             && directory is not null && current.Directory is { } openingDirectory
             && WorkspaceStore.PathComparer.Equals(openingDirectory, directory);
         var continuesOpening = _workspace is null || openingForActiveWorkspace;
-        var task = RefreshRepositoryItemsCoreAsync();
+        var task = RefreshRepositoryItemsCoreAsync(publishSuccess);
         PrimaryListingTask = task;
         if (continuesOpening)
             _openingPrimary = new(directory, task);
@@ -300,7 +311,7 @@ public sealed partial class ReviewWindow : Window
             && opening.Directory is { } openingDirectory
             && WorkspaceStore.PathComparer.Equals(openingDirectory, directory);
 
-    private async Task RefreshRepositoryItemsCoreAsync()
+    private async Task RefreshRepositoryItemsCoreAsync(bool publishSuccess)
     {
         MarkPinnedDetailsForRefresh();
         RefreshOtherRepositories();
@@ -337,11 +348,11 @@ public sealed partial class ReviewWindow : Window
                 return;
 
             await Task.WhenAll(
-                RefreshListAsync(load, navigation, status, statusNavigation, source, "pull requests",
+                RefreshListAsync(load, navigation, status, statusNavigation, source, "pull requests", publishSuccess,
                     async (workspace, token) => (await _reviews.ListPullRequestsAsync(workspace.Directory, workspace.Repository, token))
                         .Select(item => item with { RepositoryIdentity = workspace.RepositoryIdentity }).ToArray(),
                     (workspace, items) => workspace with { PullRequests = items }),
-                RefreshListAsync(load, navigation, status, statusNavigation, source, "issues",
+                RefreshListAsync(load, navigation, status, statusNavigation, source, "issues", publishSuccess,
                     async (workspace, token) => (await _reviews.ListIssuesAsync(workspace.Directory, workspace.Repository, token))
                         .Select(item => item with { RepositoryIdentity = workspace.RepositoryIdentity }).ToArray(),
                     (workspace, items) => workspace with { Issues = items }));
@@ -366,7 +377,7 @@ public sealed partial class ReviewWindow : Window
     }
 
     private async Task RefreshListAsync<T>(LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status,
-        LatestOnly.Stamp statusNavigation, ReviewWorkspace source, string noun,
+        LatestOnly.Stamp statusNavigation, ReviewWorkspace source, string noun, bool publishSuccess,
         Func<ReviewWorkspace, CancellationToken, Task<T>> fetch, Func<ReviewWorkspace, T, ReviewWorkspace> update)
     {
         try
@@ -384,7 +395,7 @@ public sealed partial class ReviewWindow : Window
                     return;
                 CacheListing(_activeWorkspace?.Directory, _workspace, () => authority.IsCurrent && navigation.IsCurrent
                     && status.IsCurrent && statusNavigation.IsCurrent);
-                if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
+                if (publishSuccess && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent && !ShowingDocumentStatus)
                     UpdateReviewStatus();
                 ClearAuthExpired(current.Repository);
             });

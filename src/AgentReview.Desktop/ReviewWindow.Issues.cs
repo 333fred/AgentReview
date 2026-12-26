@@ -325,9 +325,12 @@ public sealed partial class ReviewWindow
 
     private async Task OpenIssueReferenceAsync(string slug, int number)
     {
+        var navigation = ReserveNavigation();
         try
         {
             var repository = await Task.Run(() => _reviews.ResolveRepositoryAsync(slug, CancellationToken.None));
+            if (!navigation.IsCurrent)
+                return;
             var source = new ReviewWorkspace(Path.GetTempPath(), "", repository.Slug!, [], [], false)
             {
                 RepositoryIdentity = repository.GitHubIdentity,
@@ -341,7 +344,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
-            Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+            if (navigation.IsCurrent)
+                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
         }
     }
 

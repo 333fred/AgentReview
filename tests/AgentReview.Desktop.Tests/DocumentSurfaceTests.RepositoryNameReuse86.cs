@@ -9,6 +9,176 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    public Task SlowIssueReferenceDoesNotReplaceNewerNavigation() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("issue-reference-navigation-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        await File.WriteAllTextAsync(Path.Combine(root, "newer.txt"), "newer");
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueLoads = 0;
+        var service = FixtureService((_, program, args, _) =>
+        {
+            if (program == "gh" && args is ["issue", "view", ..])
+                Interlocked.Increment(ref issueLoads);
+            return Task.FromException<string>(new CommandException("Unexpected command"));
+        }, (endpoint, _) =>
+        {
+            if (endpoint != "repos/org/docs")
+                return null;
+            waiting.TrySetResult();
+            return release.Task;
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var open = (Task)typeof(ReviewWindow)
+                .GetMethod("OpenIssueReferenceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(window, ["github.com/org/docs", 7])!;
+            await WaitForSignal(waiting.Task);
+            await window.OpenCheckoutFileAsync(root, "newer.txt");
+            release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
+            await WaitForSignal(open);
+            Assert.AreEqual(0, Volatile.Read(ref issueLoads));
+            StringAssert.Contains(window.FindControl<TextBlock>("DiffTitle")!.Text!, "newer.txt");
+        }
+        finally
+        {
+            release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReferenceToNewRepositoryAddsItsLinkedIssue() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("reference-linked-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
+        }
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/42"]) =>
+                Task.FromResult("""{"number":42,"title":"Fix","html_url":"https://github.com/org/main/pull/42","pull_request":{}}"""),
+            ("gh", ["pr", "view", "42", .., "closingIssuesReferences"]) =>
+                Task.FromResult("""{"closingIssuesReferences":[{"url":"https://github.com/org/docs/issues/7"}]}"""),
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "42", ..]) => Task.FromResult("""{"number":42,"title":"Fix","author":{"login":"dev"}}"""),
+            ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Issue","author":{"login":"dev"}}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var result = await window.AddReferenceAsync(workspace.Id, "org/main#42", TestContext.CancellationToken);
+            Assert.IsTrue(result.Added, result.Message);
+            await IdleAsync(window);
+            using var store = new WorkspaceCatalogStore(database);
+            var saved = store.Load();
+            var linked = saved.FindRepositoryByIdentity("github.com", 102)!;
+            Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
+                item.Kind == WorkspaceItemKind.Issue && item.Number == 7 && item.RepositoryId == linked.Id));
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReturningToCachedWorkspaceRevalidatesBeforeOpeningItems() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("cached-identity-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]))
+                .AddWorkspace(new(Guid.NewGuid(), "Other", [])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renamed = false;
+        var commands = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var service = new ReviewService(async (_, program, args, _) =>
+        {
+            commands.Enqueue($"{program} {string.Join(' ', args)}");
+            switch (program, args)
+            {
+                case ("gh", ["api", "--hostname", "github.com", "repositories/101"]):
+                    if (renamed)
+                    {
+                        waiting.TrySetResult();
+                        await release.Task;
+                    }
+                    return renamed ? """{"id":101,"full_name":"org/renamed"}""" : """{"id":101,"full_name":"org/main"}""";
+                case ("gh", ["api", "--hostname", "github.com", "repos/org/main" or "repos/org/renamed"]):
+                    return renamed ? """{"id":101,"full_name":"org/renamed"}""" : """{"id":101,"full_name":"org/main"}""";
+                case ("git", ["rev-parse", "--show-toplevel"]):
+                    return root;
+                case ("git", ["remote"]):
+                    return "origin\n";
+                case ("git", ["remote", "get-url", "origin"]):
+                    return renamed ? "https://github.com/org/renamed.git\n" : "https://github.com/org/main.git\n";
+                case ("gh", ["pr", "list", ..]):
+                    return """[{"number":42,"title":"First PR","author":{"login":"dev"}}]""";
+                case ("gh", ["issue", "list", ..]):
+                    return "[]";
+                default:
+                    throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+            }
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Other", window);
+            renamed = true;
+            commands.Clear();
+            rail.SelectedIndex = 0;
+            await WaitForSignal(waiting.Task);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await OpenFixturePullRequestAsync(window, new(root, "origin", "github.com/org/main", [], []), request);
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Refresh this repository");
+            Assert.IsFalse(commands.Any(command => command.StartsWith("gh pr view", StringComparison.Ordinal)));
+            release.TrySetResult();
+            await IdleAsync(window);
+            Assert.IsTrue(commands.Any(command => command.Contains("pr list --repo github.com/org/renamed", StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.Contains("pr list --repo github.com/org/main", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RenamedRepositoryAndReusedNameKeepTheirOwnItemsAcrossRestart() => s_session.Dispatch<bool>(async () =>
     {
         const string firstIdentity = "github.com/101";

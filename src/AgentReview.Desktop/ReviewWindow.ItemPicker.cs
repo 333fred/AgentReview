@@ -39,8 +39,8 @@ public sealed partial class ReviewWindow
 
     private async Task<PreparedItem> PrepareItemAsync(ItemTarget target, CancellationToken cancellationToken = default)
     {
-        var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id)
-            : target.NewRepository is { Host: { } host, GitHubId: { } githubId } added
+        var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
+        knownRepository ??= target.NewRepository is { Host: { } host, GitHubId: { } githubId } added
                 ? _catalog.FindRepositoryByIdentity(host, githubId) ?? added
                 : target.NewRepository;
         var identity = knownRepository?.GitHubIdentity;
