@@ -195,4 +195,66 @@ public sealed partial class DocumentSurfaceTests
             return await reference.Task.WaitAsync(TestContext.CancellationToken);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task StalePaletteReferenceAuthFailureDoesNotShowBanner() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => FailReferenceAsync(),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#3";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                .Any(item => item.Text == "Add org/main#3 to Main"), window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitForSignal(waiting.Task);
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == second.Id);
+            await WaitFor(() => ((WorkspaceEntry)rail.SelectedItem!).Id == second.Id
+                && window.FindControl<TextBlock>("Status")!.Text?.Contains("open pull requests", StringComparison.Ordinal) == true, window);
+            var newerStatus = window.FindControl<TextBlock>("Status")!.Text;
+
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible);
+            Assert.AreEqual(newerStatus, window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+        }
+        return true;
+
+        async Task<string> FailReferenceAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+        }
+    }, TestContext.CancellationToken);
 }

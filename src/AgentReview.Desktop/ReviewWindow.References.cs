@@ -36,7 +36,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth)
+            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth)
+            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
