@@ -11,6 +11,217 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    public Task HiddenCrossWorkspaceReloadPersistsObservedHeadForCachedStartup() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("hidden-observed-head-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var statePath = Path.ChangeExtension(database, ".review-state.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [])));
+        }
+
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var releaseDetails = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listingWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ReviewWindow? window = null;
+        try
+        {
+            window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+                watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            window.Show();
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var workspace = new ReviewWorkspace(checkout, "origin", repository, [], []);
+            await OpenFixturePullRequestAsync(window, workspace, tabs.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            using (var state = new ReviewStateStore(statePath))
+                Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            review.Head = '4';
+            review.DetailsGate = releaseDetails;
+            var threads = review.ThreadLoads;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Refresh";
+            Click(await FindButton(overview, "Comment"));
+            await WaitForSignal(review.DetailsWaiting.Task);
+            window.FindControl<ListBox>("WorkspaceRail")!.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+            releaseDetails.SetResult();
+            await IdleAsync(window);
+            Assert.IsGreaterThan(threads, review.ThreadLoads, "The hidden details reload must finish.");
+            using (var state = new ReviewStateStore(statePath))
+                Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead,
+                    "A head fetched in another workspace was not visited.");
+            await CloseAsync(window);
+            window = null;
+
+            // Hold revalidation so the assertion can only be satisfied by the persisted cached listing.
+            review.HoldNextPullRequestList(listingWaiting, releaseListing);
+            window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+                watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            window.Show();
+            await WaitForSignal(listingWaiting.Task);
+            tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => tabs.Items.OfType<PullRequest>().Any() && tabs.ContainerFromIndex(0) is not null, window);
+            var listed = tabs.Items.OfType<PullRequest>().Single();
+            Assert.AreEqual(new string('4', 40), listed.HeadCommit, "The cached listing must retain the observed push.");
+            Assert.IsTrue(listed.HasNewPushes);
+            Assert.IsTrue(tabs.ContainerFromIndex(0)!.GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.IsVisible && text.Text == "New pushes"));
+        }
+        finally
+        {
+            releaseDetails.TrySetResult();
+            releaseListing.TrySetResult();
+            if (window is not null)
+                await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task FreshForcePushVisitSupersedesEarlierVisitInEitherCompletionOrder(bool newerFirst) => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("force-push-visit-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var statePath = Path.ChangeExtension(database, ".review-state.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldCompleted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newWaiting = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdNextDetails = 0;
+        var inner = review.Service();
+        var service = FixtureService(async (directory, program, args, token) =>
+        {
+            var held = program == "gh" && args is ["pr", "view", "42", ..] && review.DetailsGate == releaseOld;
+            var holdNew = program == "gh" && args is ["pr", "view", "42", .., "--json", var fields]
+                && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref holdNextDetails, 0) == 1;
+            var result = await inner.Run(directory, program, args, token);
+            if (held)
+                oldCompleted.TrySetResult(result);
+            if (holdNew)
+            {
+                newWaiting.TrySetResult(result);
+                await releaseNew.Task;
+            }
+            return result;
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var workspace = new ReviewWorkspace(checkout, "origin", repository, [], []);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            using var state = new ReviewStateStore(statePath);
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window, workspace, tabs.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            // This reload captures A before the other workspace fetches B.
+            review.DetailsGate = releaseOld;
+            var oldThreads = review.ThreadLoads;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Refresh";
+            Click(await FindButton(overview, "Comment"));
+            await WaitForSignal(review.DetailsWaiting.Task);
+            review.Head = '4';
+            review.ListedHead = '4';
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Other"
+                && tabs.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40), window);
+
+            Interlocked.Exchange(ref holdNextDetails, 1);
+            var opening = OpenFixturePullRequestAsync(window, workspace, tabs.Items.OfType<PullRequest>().Single());
+            StringAssert.Contains(await WaitForSignal(newWaiting.Task), $"\"headRefOid\":\"{new string('4', 40)}\"");
+            Assert.IsFalse(oldCompleted.Task.IsCompleted, "Both A and B details requests must be in flight.");
+            Assert.IsFalse(opening.IsCompleted);
+
+            if (!newerFirst)
+            {
+                releaseOld.SetResult();
+                StringAssert.Contains(await WaitForSignal(oldCompleted.Task), $"\"headRefOid\":\"{new string('3', 40)}\"");
+                await WaitFor(() => review.ThreadLoads > oldThreads, window);
+                Assert.IsFalse(opening.IsCompleted, "B remains held while A finishes.");
+                Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+                Assert.IsTrue(tabs.Items.OfType<PullRequest>().Single().HasNewPushes);
+            }
+
+            releaseNew.SetResult();
+            await WaitForSignal(opening);
+            await WaitFor(() => state.Load(FixtureIdentity(repository), 42).SeenHead == new string('4', 40), window);
+            if (newerFirst)
+            {
+                Assert.IsFalse(oldCompleted.Task.IsCompleted, "A remains held until B is visited.");
+                var visited = tabs.Items.OfType<PullRequest>().Single();
+                Assert.AreEqual(new string('4', 40), visited.HeadCommit);
+                Assert.IsFalse(visited.HasNewPushes);
+                releaseOld.SetResult();
+                StringAssert.Contains(await WaitForSignal(oldCompleted.Task), $"\"headRefOid\":\"{new string('3', 40)}\"");
+            }
+            await IdleAsync(window);
+            Assert.AreEqual(new string('4', 40), state.Load(FixtureIdentity(repository), 42).SeenHead,
+                "The old A reload cannot undo the newer B visit.");
+            var afterRace = tabs.Items.OfType<PullRequest>().Single();
+            Assert.AreEqual(new string('4', 40), afterRace.HeadCommit);
+            Assert.IsFalse(afterRace.HasNewPushes);
+
+            rail.SelectedIndex = 0;
+            await IdleAsync(window);
+            Assert.AreEqual("Main", title.Text);
+            Assert.AreEqual(new string('4', 40), tabs.Items.OfType<PullRequest>().Single().HeadCommit);
+            Assert.AreEqual(new string('4', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            // A fresh details response really returns to A, even though this document visited A before B.
+            review.Head = '3';
+            var threads = review.ThreadLoads;
+            await review.CommentAsync(window, "Force push");
+            await IdleAsync(window);
+            Assert.IsGreaterThan(threads, review.ThreadLoads, "The fresh details reload must finish.");
+            var listed = tabs.Items.OfType<PullRequest>().Single();
+            Assert.AreEqual(new string('3', 40), listed.HeadCommit);
+            Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead,
+                "Showing the freshly fetched force-push must record A as the latest visit.");
+            Assert.IsFalse(listed.HasNewPushes);
+            Assert.IsFalse(tabs.ContainerFromIndex(0)!.GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.IsVisible && text.Text == "New pushes"));
+        }
+        finally
+        {
+            releaseOld.TrySetResult();
+            releaseNew.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task NewerRefreshSupersedesPendingCacheRead(bool newerFirst) => s_session.Dispatch<bool>(async () =>
