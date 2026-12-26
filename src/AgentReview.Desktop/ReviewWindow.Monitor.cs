@@ -15,6 +15,7 @@ public sealed partial class ReviewWindow
     private readonly HashSet<string> _startingMonitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _gitDirectoryUnavailable = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _pendingMonitorRescans = new(WorkspaceStore.PathComparer);
+    private readonly Dictionary<string, ReviewDocument> _pendingMonitorRescanReviews = new(WorkspaceStore.PathComparer);
     internal Func<Task>? BeforeMonitorDiskCheck { get; set; }
 
     private void InitializeMonitoring()
@@ -36,6 +37,7 @@ public sealed partial class ReviewWindow
             _monitors.Clear();
             _gitDirectoryUnavailable.Clear();
             _pendingMonitorRescans.Clear();
+            _pendingMonitorRescanReviews.Clear();
         };
     }
 
@@ -44,6 +46,13 @@ public sealed partial class ReviewWindow
     {
         if (_closed)
             return;
+        foreach (var (root, document) in _pendingMonitorRescanReviews.ToArray())
+        {
+            if (_shownReview == document)
+                continue;
+            _pendingMonitorRescans.Remove(root);
+            _pendingMonitorRescanReviews.Remove(root);
+        }
         var roots = GetMonitorRoots();
 
         foreach (var root in _monitors.Keys.Where(root => !roots.Contains(root)).ToArray())
@@ -51,6 +60,7 @@ public sealed partial class ReviewWindow
             _monitors.Remove(root, out var monitor);
             _gitDirectoryUnavailable.Remove(root);
             _pendingMonitorRescans.Remove(root);
+            _pendingMonitorRescanReviews.Remove(root);
             monitor!.Dispose();
         }
 
@@ -71,6 +81,7 @@ public sealed partial class ReviewWindow
             if (block.File is { } file)
                 roots.Add(NormalizeRoot(file.Root));
         }
+        roots.UnionWith(_pendingMonitorRescans);
 
         return roots;
     }
@@ -116,6 +127,9 @@ public sealed partial class ReviewWindow
             if (recoveredGitDirectory)
             {
                 _pendingMonitorRescans.Add(root);
+                if (_shownReview is { Diff.Checkout: { } checkout } document
+                    && WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root))
+                    _pendingMonitorRescanReviews[root] = document;
                 Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: true), publishGitFailureStatus: false));
             }
             else
@@ -157,7 +171,10 @@ public sealed partial class ReviewWindow
         var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus, status);
         if (checkoutChecked && changes.Overflowed && _monitors.TryGetValue(root, out var currentMonitor)
             && ReferenceEquals(monitor, currentMonitor))
+        {
             _pendingMonitorRescans.Remove(root);
+            _pendingMonitorRescanReviews.Remove(root);
+        }
 
         await ApplyOpenBufferChecksAsync(diskChecks, status);
     }
@@ -220,8 +237,20 @@ public sealed partial class ReviewWindow
     private async Task<bool> RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
         bool publishGitFailureStatus, StatusAuthority status)
     {
-        if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
-            || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
+        if (_shownReview is not { } document)
+            return false;
+        if (document.Diff?.Checkout is not { } checkout)
+        {
+            if (!changes.Overflowed || !_pendingMonitorRescanReviews.TryGetValue(root, out var pendingReview)
+                || pendingReview != document)
+                return false;
+
+            var recovered = await RefreshReviewFilesAsync(document, statusAuthority: status);
+            return recovered && HasVerifiedCheckout(document);
+        }
+
+        var diff = document.Diff!;
+        if (!WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
             || (!diff.IsWorkingTree && !changes.GitState && !changes.Overflowed))
             return false;
 
@@ -261,8 +290,11 @@ public sealed partial class ReviewWindow
         if (refresh)
         {
             var refreshed = await RefreshReviewFilesAsync(document, statusAuthority: status);
-            return refreshed && (!changes.Overflowed || document.Diff is { IsWorkingTree: true });
+            return refreshed && (!changes.Overflowed || HasVerifiedCheckout(document));
         }
         return true;
     }
+
+    private static bool HasVerifiedCheckout(ReviewDocument document) =>
+        document.Diff?.Checkout is { } checkout && document.Diff.IsWorkingTree == checkout.IsLocal;
 }
