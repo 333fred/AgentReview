@@ -138,7 +138,7 @@ public sealed partial class ReviewWindow
     }
 
     private async Task<string> CreateWorkspaceItemWorktreeAsync(Guid workspaceId, ItemTarget target, ReviewWorkspace source,
-        string path, CancellationToken token, WorkspaceItem? unassignedItem = null)
+        string path, CancellationToken token, WorkspaceItem? unassignedItem = null, bool alreadyAdded = false)
     {
         if (target.Item is not { Number: { } number, RepositoryId: { } id,
             Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue })
@@ -161,13 +161,15 @@ public sealed partial class ReviewWindow
         await Task.Run(() => _reviews.CreateWorktreeAsync(source, path, number, isPr, token), token);
         try
         {
-            var prepared = unassignedItem is null ? await PrepareItemAsync(target, token) : null;
+            var prepared = unassignedItem is null && !alreadyAdded ? await PrepareItemAsync(target, token) : null;
             token.ThrowIfCancellationRequested();
             await EditCatalogAsync(catalog =>
             {
                 var workspace = catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
                     ?? throw new InvalidOperationException("The workspace was removed.");
                 var existing = CurrentItem(workspace);
+                if (existing is null && prepared is null)
+                    throw new InvalidOperationException("The item was removed.");
                 var repository = catalog.FindRepository(id)
                     ?? throw new InvalidOperationException("The repository was removed.");
                 var fullPath = RepositoryRecord.NormalizePath(path);
@@ -491,10 +493,12 @@ public sealed partial class ReviewWindow
         {
             if (rows.SelectedItem is not PickerRow { Source: { } source } row)
                 return;
+            var alreadyAdded = Contains(Current(), row.Target.Item);
             var path = await PickWorkspaceItemWorktreePathAsync(dialog, row.Target);
             if (path is null)
                 return;
-            hint.Text = await CreateWorkspaceItemWorktreeAsync(workspaceId, row.Target, source, path, lifetime.Token);
+            hint.Text = await CreateWorkspaceItemWorktreeAsync(workspaceId, row.Target, source, path, lifetime.Token,
+                alreadyAdded: alreadyAdded);
             chatDirectory = path;
         });
         chat.Click += async (_, _) => await ApplyAsync(async () =>

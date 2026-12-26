@@ -13,6 +13,125 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PickerWorktreeForExistingPrSkipsAddPreparation(bool removeFirst) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/main";
+        var root = Directory.CreateTempSubdirectory("picker-existing-pr-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var created = Path.Combine(root, "pr-42");
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var item = WorkspaceItem.ForPullRequest(repository.Id, 42);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id), item]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var linkedLookups = 0;
+        var worktreeCreated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult($"https://{slug}.git\n"),
+            ("git", ["fetch", ..]) => Task.FromResult(""),
+            ("git", ["worktree", "add", "--detach", "--", var destination, "refs/agent-review/pull/42"])
+                when destination == created => CreateWorktree(),
+            ("git", ["worktree", "list", "--porcelain", "-z"]) => Task.FromResult(""),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":42,"title":"Fix rendering"}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "42", .., "closingIssuesReferences"]) => Linked(),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time)
+        {
+            PickWorkspaceItemFolder = (_, _) => Task.FromResult<string?>(root),
+        };
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            window.FindControl<Button>("AddWorkspaceItemsButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            var picker = window.WorkspaceItemPicker!;
+            picker.FindControl<ListBox>("PickerKind")!.SelectedItem = "Pull requests";
+            await IdleAsync(window);
+            var worktree = picker.FindControl<Button>("PickerWorktree")!;
+            Assert.IsTrue(worktree.IsEnabled);
+
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var priorTarget = removeFirst
+                ? new ReviewWindow.ItemTarget(item, repository.Id, "PR #42", "Pull request")
+                : new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7), repository.Id, "issue #7", "Issue");
+            var prior = window.SetWorkspaceItemAsync(workspace.Id, priorTarget, include: !removeFirst);
+            Assert.IsFalse(prior.IsCompleted);
+            var before = window.CatalogEditsForTesting;
+            worktree.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(worktreeCreated.Task);
+            await WaitFor(() => !ReferenceEquals(before, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            Assert.AreEqual(0, Volatile.Read(ref linkedLookups));
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(prior);
+            await IdleAsync(window);
+            Assert.AreEqual(0, Volatile.Read(ref linkedLookups));
+            var hint = picker.FindControl<TextBlock>("PickerHint")!.Text!;
+            using var saved = new WorkspaceCatalogStore(database);
+            var committed = saved.Load();
+            var savedItem = committed.Workspaces.Single().Items.FirstOrDefault(entry => entry.Id == item.Id);
+            if (removeFirst)
+            {
+                Assert.IsNull(savedItem);
+                Assert.IsFalse(committed.FindRepository(repository.Id)!.HasCheckout(created));
+                StringAssert.Contains(hint, "worktree created", StringComparison.OrdinalIgnoreCase);
+                StringAssert.Contains(hint, "wasn't added");
+                StringAssert.Contains(hint, "item was removed");
+            }
+            else
+            {
+                Assert.IsNotNull(savedItem);
+                Assert.AreEqual(created, savedItem.Checkout);
+                Assert.IsTrue(committed.FindRepository(repository.Id)!.HasCheckout(created));
+                StringAssert.StartsWith(hint, "Worktree created at");
+            }
+        }
+        finally
+        {
+            if (transaction)
+            {
+                blocker.ExecuteForTesting("ROLLBACK");
+                await IdleAsync(window);
+            }
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+
+        Task<string> CreateWorktree()
+        {
+            Directory.CreateDirectory(created);
+            worktreeCreated.TrySetResult();
+            return Task.FromResult(created);
+        }
+
+        Task<string> Linked()
+        {
+            Interlocked.Increment(ref linkedLookups);
+            return Task.FromResult("""{"closingIssuesReferences":[]}""");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("legacy PR")]
     [DataRow("add open PR")]
     [DataRow("add open PR, reload fails")]
