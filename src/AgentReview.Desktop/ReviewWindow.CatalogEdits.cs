@@ -87,12 +87,8 @@ public sealed partial class ReviewWindow
         Dock.IsEnabled = true;
         SidebarToggle.IsEnabled = true;
         UpdateSettingsActions();
-        if (_workspaceSwitchDeferred)
-        {
-            _workspaceSwitchDeferred = false;
-            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                preserveStatusAuthority: true, publishStatus: false));
-        }
+        _startupWorkspacePending = false;
+        ResumeDeferredWorkspaceSwitch();
         if (error is not null)
             Status.Text = error;
     }
@@ -101,7 +97,9 @@ public sealed partial class ReviewWindow
         Func<WorkspaceCatalog, (WorkspaceCatalog Next, T Result)> edit,
         Action<T>? committed = null,
         Func<T, (Guid? Active, Guid? Selected)>? selection = null,
-        bool keepName = false)
+        bool keepName = false,
+        StatusAuthority? reloadStatusAuthority = null,
+        Func<bool>? switchMayPublish = null)
     {
         if (!_settingsReady || _catalogEditsSealed)
             throw new InvalidOperationException("Workspace settings are not available for editing.");
@@ -117,23 +115,49 @@ public sealed partial class ReviewWindow
             try
             {
                 await previous;
-                var (next, result) = edit(_catalog);
-                if (!SameCatalog(next, _catalog))
+                WorkspaceCatalog next;
+                T result;
+                bool changed;
+                try
                 {
-                    await Task.Run(() => _store.Save(next));
-                    var chosen = selection?.Invoke(result)
-                        ?? (_activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-                    SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName);
+                    (next, result) = edit(_catalog);
+                    changed = !SameCatalog(next, _catalog);
+                    if (changed)
+                        await Task.Run(() => _store.Save(next));
+                }
+                catch (Exception error)
+                {
+                    _catalogEditFailures++;
+                    _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
+                    throw;
                 }
 
-                committed?.Invoke(result);
+                _catalogWorkspaceSwitch = null;
+                _catalogItemReload = null;
+                try
+                {
+                    if (changed)
+                    {
+                        var chosen = selection?.Invoke(result)
+                            ?? (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+                        SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName, reloadStatusAuthority, switchMayPublish);
+                    }
+
+                    committed?.Invoke(result);
+                }
+                catch (Exception error)
+                {
+                    if (changed)
+                    {
+                        _catalog = next;
+                        if (!_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
+                            _activeWorkspaceId = _catalog.Workspaces.FirstOrDefault()?.Id;
+                    }
+                    SettingsStatus.Text = changed
+                        ? $"Workspace settings were saved, but the window couldn't be updated: {error.Message}"
+                        : $"The window couldn't be updated: {error.Message}";
+                }
                 return result;
-            }
-            catch (Exception error)
-            {
-                _catalogEditFailures++;
-                _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
-                throw;
             }
             finally
             {

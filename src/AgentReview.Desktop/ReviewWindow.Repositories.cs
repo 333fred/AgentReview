@@ -70,8 +70,6 @@ public sealed partial class ReviewWindow
             SettingsStatus.Text = result.Item2 ? $"{RepositoryTitle(result.Item1)} is already in the app."
                 : result.Item1.Id == repository.Id ? $"Added {RepositoryTitle(result.Item1)}."
                 : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(result.Item1)}.";
-            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                preserveStatusAuthority: true, publishStatus: false));
         });
     }
 
@@ -120,8 +118,6 @@ public sealed partial class ReviewWindow
             }
             SelectRepository(id);
             SettingsStatus.Text = $"{RepositoryTitle(result.located)} now reviews from {result.located.LocalPath}.";
-            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                preserveStatusAuthority: true, publishStatus: false));
         });
     }
     private async void RemoveRepository(object? sender, RoutedEventArgs args)
@@ -160,8 +156,6 @@ public sealed partial class ReviewWindow
                     _reviewCache.Remove(directory);
                 ForgetListing(current.LocalPath, current.Slug);
                 SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
-                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                    preserveStatusAuthority: true, publishStatus: false));
             });
         });
     }
@@ -228,8 +222,6 @@ public sealed partial class ReviewWindow
                 SelectRepository(id);
                 SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
                     : $"Forgot {checkout} as a checkout of {RepositoryTitle(current)}. The folder was not changed.";
-                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                    preserveStatusAuthority: true, publishStatus: false));
             });
         });
     }

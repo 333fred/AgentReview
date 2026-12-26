@@ -134,8 +134,8 @@ public sealed partial class ReviewWindow : Window
         return debounce;
     }
 
-    private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true,
-        StatusAuthority? reloadStatusAuthority = null)
+    private async Task SwitchWorkspaceAsync(WorkspaceEntry? previous, WorkspaceEntry? target,
+        bool preserveStatusAuthority = false, bool publishStatus = true)
     {
         if (_closing)
         {
@@ -144,27 +144,9 @@ public sealed partial class ReviewWindow : Window
         }
         if (_closed)
             return;
-        if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
-            && shown.Repository?.Id == target.Repository?.Id
-            && WorkspaceStore.PathComparer.Equals(shown.Directory, target.Directory))
-        {
-            _activeWorkspace = target;
-            WorkspaceTitle.Text = target.Name;
-            if (target.Directory is null)
-            {
-                RepositoryLabel.Text = target.Detail;
-            }
-
-            // The workspace's other repositories may have changed.
-            RefreshShownItems();
-            await ReloadChangedItemCheckoutAsync(reloadStatusAuthority);
-            InvalidateCheckoutSearch();
-            return;
-        }
-
         ReserveNavigation(preserveStatusAuthority);
         // A cached listing that is still opening isn't kept, so returning lists the repository again.
-        if (_workspace is not null && _activeWorkspace is { Directory: { } currentDirectory }
+        if (_workspace is not null && previous is { Directory: { } currentDirectory }
             && !IsOpeningPrimary(currentDirectory) &&
             _savedWorkspaces.Any(workspace => WorkspaceStore.PathComparer.Equals(workspace.Directory, currentDirectory)))
         {
@@ -202,7 +184,6 @@ public sealed partial class ReviewWindow : Window
         ItemTabs.ItemsSource = null;
         UpdateDocumentPane();
         LoadLayout(target?.Id);
-        _activeWorkspace = target;
         UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
         WorkspacePage.IsVisible = target is not null;
         Welcome.IsVisible = target is null;

@@ -292,8 +292,6 @@ public sealed partial class ReviewWindow
                     : (catalog.UpdateWorkspace(shown.Id, workspace => workspace with { HideFinishedItems = hide }), true);
             }, _ =>
             {
-                var active = _activeWorkspace?.Id;
-                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
                 DisplayItemTabs();
             });
         }
@@ -490,6 +488,7 @@ public sealed partial class ReviewWindow
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
         LatestOnly.Stamp? status = null;
+        var statusMayFollowSwitch = false;
         var reservation = (Workspace: workspaceId, Item: target.Item);
         var reserved = false;
 
@@ -538,8 +537,11 @@ public sealed partial class ReviewWindow
                     (true, false) => $"Added {target.Label} to {name}.",
                     (false, false) => $"Removed {target.Label} from {name}.",
                 }) + (added ? prepared?.Warning : null);
-                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority);
-            });
+                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority,
+                    statusMayFollowSwitch);
+            }, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && navigationAtStart.IsCurrent);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -564,25 +566,16 @@ public sealed partial class ReviewWindow
     }
 
     private void PublishItemChange(string message, Guid workspaceId, LatestOnly.Stamp? status,
-        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority)
+        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority,
+        bool statusMayFollowSwitch)
     {
-        var previouslyShown = _activeWorkspace;
-        var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
-        Task? switching = null;
-        // A switch this change starts reloads the workspace, including any item whose checkout changed.
-        var reloadCheckouts = false;
-        if (updated is not null && updated.Id == workspaceId
-            && (previouslyShown!.Repository?.Id != updated.Repository?.Id
-                || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
+        if (_closing || _closed)
+            return;
+
+        var switching = _activeWorkspaceId == workspaceId ? _catalogWorkspaceSwitch : null;
+        var reloadCheckouts = _activeWorkspaceId == workspaceId && switching is null;
+        if (switching is not null)
         {
-            // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
-            // The item is saved by now, so whoever asked for it doesn't wait for the repository to list.
-            var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
-                && navigationAtStart.IsCurrent;
-            _activeWorkspace = previouslyShown;
-            switching = SwitchWorkspaceAsync(updated, preserveStatusAuthority: !statusMayFollowSwitch,
-                publishStatus: statusMayFollowSwitch);
-            Track(switching);
             if (statusMayFollowSwitch)
             {
                 statusNavigation = _statusNavigation.Capture();
@@ -595,13 +588,6 @@ public sealed partial class ReviewWindow
         }
         else
         {
-            _activeWorkspace = updated;
-            if (updated?.Id == workspaceId)
-            {
-                RefreshShownItems();
-                reloadCheckouts = true;
-            }
-
             // A listing an earlier change started would still replace this change's message.
             if (_itemSwitch is { } earlier && earlier.Workspace == workspaceId && !earlier.Switching.IsCompleted)
             {
@@ -611,14 +597,9 @@ public sealed partial class ReviewWindow
 
         // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
         var (reload, frontReloads) = reloadCheckouts
-            ? ReloadChangedItemCheckouts(reloadStatusAuthority)
+            ? _catalogItemReload ?? (Task.CompletedTask, false)
             : (Task.CompletedTask, false);
-        Track(reload);
         var navigation = _navigation.Capture();
-        if (reloadCheckouts)
-        {
-            InvalidateCheckoutSearch();
-        }
 
         var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
             && navigationAtStart.IsCurrent;
@@ -723,12 +704,14 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
     {
+        var id = Guid.NewGuid();
         try
         {
+            var selectionVersion = _workspaceSelectionVersion;
             var prepared = target is not null ? await PrepareItemAsync(target) : null;
-            var id = Guid.NewGuid();
+            var creationOwnsSelection = false;
             await EditCatalogAsync(catalog =>
             {
                 var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
@@ -741,15 +724,24 @@ public sealed partial class ReviewWindow
                 return (catalog, name);
             }, name =>
             {
-                SettingsStatus.Text = Status.Text = $"Created {name}." + prepared?.Warning;
-                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry));
-            }, _ => (id, id));
+                var message = $"Created {name}." + prepared?.Warning;
+                SettingsStatus.Text = message;
+                if (creationOwnsSelection && _activeWorkspaceId == id)
+                    Status.Text = message;
+            }, _ =>
+            {
+                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                return creationOwnsSelection
+                    ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
+            return id;
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
             Status.Text = $"Couldn't create a workspace: {error.Message}";
+            return null;
         }
     }
 

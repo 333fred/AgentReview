@@ -262,23 +262,23 @@ public sealed partial class ReviewWindow
                 return (updated, true);
             }, changed =>
             {
-                if (!changed || _activeWorkspace?.Id != workspaceId
-                    || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
+                if (!changed || _closing || _closed || _activeWorkspaceId != workspaceId)
                     return;
                 frontReloads = ChangedItemCheckouts() is var (review, issue)
                     && ((DocumentShown && review) || (_showingIssue && issue));
-                statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
-                    && navigationAtStart.IsCurrent;
-                switching = SwitchWorkspaceAsync(workspace, preserveStatusAuthority: !statusMayFollowSwitch,
-                    publishStatus: statusMayFollowSwitch, reloadStatusAuthority);
-                if (statusMayFollowSwitch)
+                switching = _catalogWorkspaceSwitch;
+                if (switching is not null && statusMayFollowSwitch)
                 {
                     statusNavigation = _statusNavigation.Capture();
                     navigationAtStart = _navigation.Capture();
                     reloadStatusAuthority.RestoreNavigation(statusNavigation);
                     reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
                 }
-            });
+                if (switching is null)
+                    (switching, frontReloads) = _catalogItemReload ?? (Task.CompletedTask, false);
+            }, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && navigationAtStart.IsCurrent);
         }))
         {
             if ((status is null || status.Value.IsCurrent)
@@ -331,9 +331,6 @@ public sealed partial class ReviewWindow
     private bool FrontPaneShowsItsOwnStatus() => DocumentShown
         ? _shownReview is { } document && DiffStatusText(document) is { } shown && Status.Text == shown
         : _showingIssue && !_issueLoad.IsRunning && !_shownIssueFailed && _shownIssueStatus is { } issue && Status.Text == issue;
-
-    private Task ReloadChangedItemCheckoutAsync(StatusAuthority? reloadStatusAuthority = null) =>
-        ReloadChangedItemCheckouts(reloadStatusAuthority).Reload;
 
     /// <summary>
     /// Reloads the open review and issue whose checkouts changed. Only a reload of the pane in front reports progress in

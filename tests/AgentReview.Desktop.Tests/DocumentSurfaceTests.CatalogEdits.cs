@@ -1,5 +1,6 @@
 using AgentReview.Core;
 using AgentReview.Core.Layout;
+using AgentReview.Desktop.Editor;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
@@ -703,6 +704,547 @@ public sealed partial class DocumentSurfaceTests
             if (transaction)
                 blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task QueuedActiveRemovalShowsFirstRemainingWorkspaceSource() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("queued-open-").FullName;
+        var secondCheckout = Directory.CreateDirectory(Path.Combine(root, "second")).FullName;
+        var alternateCheckout = Directory.CreateDirectory(Path.Combine(root, "alternate")).FullName;
+        var thirdCheckout = Directory.CreateDirectory(Path.Combine(root, "third")).FullName;
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, firstRepository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first"));
+        (catalog, var secondRepository) = catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second", secondCheckout)
+                { OtherCheckouts = [alternateCheckout] });
+        (catalog, var thirdRepository) = catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third", thirdCheckout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First",
+            [WorkspaceItem.ForRepository(firstRepository.Id), WorkspaceItem.ForPullRequest(firstRepository.Id, 1)]);
+        var secondItem = WorkspaceItem.ForRepository(secondRepository.Id);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second",
+            [secondItem, WorkspaceItem.ForPullRequest(secondRepository.Id, 2)]);
+        var third = new WorkspaceRecord(Guid.NewGuid(), "Third", [WorkspaceItem.ForRepository(thirdRepository.Id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(first).AddWorkspace(second).AddWorkspace(third));
+        }
+        var lists = 0;
+        var alternateLists = 0;
+        var diffs = 0;
+        var diffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDiff = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        {
+            ("gh", ["pr", "list", "--repo", "github.com/org/first", ..]) =>
+                Task.FromResult("""[{"number":1,"title":"First review","author":{"login":"dev"}}]"""),
+            ("gh", ["pr", "list", "--repo", "github.com/org/second", ..]) =>
+                SecondList(directory),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "2", ..]) => Task.FromResult("""
+                {"number":2,"title":"Second review","author":{"login":"dev"},
+                 "baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                 "headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                 "baseRefName":"main","headRefName":"topic","state":"OPEN","body":""}
+                """),
+            ("gh", ["pr", "diff", "2", ..]) => Diff(token),
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult(
+                WorkspaceStore.PathComparer.Equals(directory, thirdCheckout)
+                    ? "https://github.com/org/third.git\n" : "https://github.com/org/second.git\n"),
+            ("git", ["worktree", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var saved = window.FindControl<ListBox>("SavedWorkspaces")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            Assert.AreEqual("github.com/org/first", tabs.Items.OfType<PullRequest>().Single().Repository);
+
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var reorder = window.MoveWorkspaceAsync(entries["Second"], entries["First"], after: false);
+            Assert.IsFalse(reorder.IsCompleted);
+            var firstTail = window.CatalogEditsForTesting;
+            var opening = window.AddCheckoutAsync(thirdCheckout);
+            await WaitFor(() => !ReferenceEquals(firstTail, window.CatalogEditsForTesting), window);
+            var openingTail = window.CatalogEditsForTesting;
+            Assert.IsFalse(openingTail.IsCompleted);
+            rail.SelectedItem = entries["Second"];
+            rail.SelectedItem = entries["First"];
+            saved.SelectedItem = saved.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == first.Id);
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var removalTail = window.CatalogEditsForTesting;
+            Assert.AreNotSame(openingTail, removalTail);
+            Assert.IsFalse(removalTail.IsCompleted);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(reorder);
+            await WaitForSignal(opening);
+            await WaitForSignal(removalTail);
+            await IdleAsync(window);
+
+            using var committed = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new[] { second.Id, third.Id }, committed.Load().Workspaces.Select(item => item.Id).ToArray());
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Second", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            var review = tabs.Items.OfType<PullRequest>().Single();
+            Assert.AreEqual("github.com/org/second", review.Repository);
+            Assert.AreEqual("Second review", review.Title);
+            var openingReview = window.OpenPullRequestAsync(new(secondCheckout, "origin", "github.com/org/second", [], []), review);
+            await WaitForSignal(diffStarted.Task);
+            var originalLists = Volatile.Read(ref lists);
+            var originalDiffs = Volatile.Read(ref diffs);
+            Assert.IsGreaterThan(0, originalLists);
+            Assert.IsGreaterThan(0, originalDiffs);
+            entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            await window.MoveWorkspaceAsync(entries["Third"], entries["Second"], after: false);
+            rail.RaiseEvent(new SelectionChangedEventArgs(SelectingItemsControl.SelectionChangedEvent,
+                Array.Empty<object>(), Array.Empty<object>()));
+            releaseDiff.TrySetResult("");
+            await WaitForSignal(openingReview);
+            await IdleAsync(window);
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            Assert.IsTrue(overview.IsVisible);
+            Assert.AreEqual("github.com/org/second", overview.FindControl<SelectableTextBlock>("RepositoryText")!.Text);
+            Assert.AreEqual(originalLists, Volatile.Read(ref lists));
+            Assert.AreEqual(originalDiffs, Volatile.Read(ref diffs));
+
+            await window.ChangeItemCheckoutAsync(second.Id, secondItem.Id, alternateCheckout);
+            await IdleAsync(window);
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Alternate review", tabs.Items.OfType<PullRequest>().Single().Title);
+            Assert.IsGreaterThan(0, Volatile.Read(ref alternateLists));
+        }
+        finally
+        {
+            releaseDiff.TrySetResult("");
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+        return true;
+
+        Task<string> SecondList(string directory)
+        {
+            Interlocked.Increment(ref lists);
+            var alternate = WorkspaceStore.PathComparer.Equals(directory, alternateCheckout);
+            if (alternate)
+                Interlocked.Increment(ref alternateLists);
+            var title = alternate ? "Alternate review" : "Second review";
+            return Task.FromResult($$$"""[{"number":2,"title":"{{{title}}}","author":{"login":"dev"}}]""");
+        }
+
+        Task<string> Diff(CancellationToken token)
+        {
+            Interlocked.Increment(ref diffs);
+            diffStarted.TrySetResult();
+            return releaseDiff.Task.WaitAsync(token);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task QueuedRailCreationKeepsNewerWorkspaceStatusAndDoesNotOpenPicker() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var createButton = window.FindControl<Button>("CreateWorkspaceButton")!;
+            var initialTail = window.CatalogEditsForTesting;
+            createButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(initialTail, window.CatalogEditsForTesting), window);
+            var createTail = window.CatalogEditsForTesting;
+            Assert.IsFalse(createTail.IsCompleted);
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == second.Id);
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Second", window);
+            await WaitForSignal(window.PrimaryListingTask!);
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("gh: listing failed", status.Text);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitFor(() => window.FindControl<TextBlock>("SettingsStatus")!.Text?.StartsWith(
+                "Created New workspace.", StringComparison.Ordinal) == true, window);
+            await WaitForSignal(createTail);
+            await IdleAsync(window);
+
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Second", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.AreEqual("gh: listing failed", status.Text);
+            Assert.IsNull(window.WorkspaceItemPicker);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SameWorkspaceSelectionEchoDoesNotCancelQueuedRailCreation() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var initialTail = window.CatalogEditsForTesting;
+            window.FindControl<Button>("CreateWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(initialTail, window.CatalogEditsForTesting), window);
+            var createTail = window.CatalogEditsForTesting;
+            Assert.IsFalse(createTail.IsCompleted);
+
+            rail.RaiseEvent(new SelectionChangedEventArgs(SelectingItemsControl.SelectionChangedEvent,
+                Array.Empty<object>(), Array.Empty<object>()));
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(createTail);
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+
+            Assert.AreEqual(2, rail.ItemCount);
+            Assert.AreNotEqual(workspace.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task QueuedActiveRemovalDoesNotInvalidateLaterRailCreation() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(WorkspaceCatalog.Empty.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            Assert.AreEqual(first.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+
+            var beforeRemoval = window.CatalogEditsForTesting;
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(beforeRemoval, window.CatalogEditsForTesting), window);
+            var removal = window.CatalogEditsForTesting;
+            Assert.IsFalse(removal.IsCompleted);
+
+            var beforeCreation = window.CatalogEditsForTesting;
+            window.FindControl<Button>("CreateWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(beforeCreation, window.CatalogEditsForTesting), window);
+            var creation = window.CatalogEditsForTesting;
+            Assert.IsFalse(creation.IsCompleted);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(creation);
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+            Assert.AreNotEqual(first.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            using var committed = new WorkspaceCatalogStore(database);
+            var saved = committed.Load();
+            CollectionAssert.AreEqual(new[] { second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id },
+                saved.Workspaces.Select(item => item.Id).ToArray());
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CreatingWorkspaceFromItemPublishesPrimaryListingFailure() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var existing = new WorkspaceRecord(Guid.NewGuid(), "Existing", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(existing));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var target = new ReviewWindow.ItemTarget(
+                WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "From issue");
+            var createdId = await window.CreateWorkspaceAsync(target);
+            Assert.IsNotNull(createdId);
+            await WaitForSignal(window.PrimaryListingTask!);
+            await IdleAsync(window);
+
+            Assert.AreEqual(createdId, ((WorkspaceEntry)window.FindControl<ListBox>("WorkspaceRail")!.SelectedItem!).Id);
+            Assert.IsTrue(window.FindControl<TextBlock>("SettingsStatus")!.Text?.StartsWith(
+                "Created From issue.", StringComparison.Ordinal) == true);
+            Assert.AreEqual("gh: listing failed", window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task OpeningKnownCheckoutDoesNotOverrideNewerWorkspaceSelection() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("known-workspace-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", [WorkspaceItem.ForRepository(repository.Id)]);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(first).AddWorkspace(second));
+        }
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["worktree", ..]) => Task.FromResult(""),
+            ("gh", ["pr", "list", ..] or ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            rail.SelectedItem = entries["Second"];
+            await IdleAsync(window);
+            await window.AddCheckoutAsync(checkout);
+            await IdleAsync(window);
+            Assert.AreEqual(first.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+
+            entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var reorder = window.MoveWorkspaceAsync(entries["Second"], entries["First"], after: false);
+            var firstTail = window.CatalogEditsForTesting;
+            var opening = window.AddCheckoutAsync(checkout);
+            await WaitFor(() => !ReferenceEquals(firstTail, window.CatalogEditsForTesting), window);
+            Assert.IsFalse(window.CatalogEditsForTesting.IsCompleted);
+            rail.SelectedItem = entries["Second"];
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(reorder);
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Second", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task FailedCloseReconcilesActiveRemovalAcrossLaterQueuedEdit() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, firstRepository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first"));
+        (catalog, var secondRepository) = catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second"));
+        (catalog, var thirdRepository) = catalog.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third"));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", [WorkspaceItem.ForRepository(firstRepository.Id)]);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", [WorkspaceItem.ForRepository(secondRepository.Id)]);
+        var third = new WorkspaceRecord(Guid.NewGuid(), "Third",
+            [WorkspaceItem.ForRepository(thirdRepository.Id), WorkspaceItem.ForPullRequest(thirdRepository.Id, 3)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(first).AddWorkspace(second).AddWorkspace(third));
+        }
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", "--repo", "github.com/org/third", ..]) =>
+                Task.FromResult("""[{"number":3,"title":"Third review","author":{"login":"dev"}}]"""),
+            ("gh", ["pr", "list", ..] or ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var layouts = new WorkspaceLayoutStore(Path.ChangeExtension(database, ".layouts.db"));
+        var layoutWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseLayout = new ManualResetEventSlim();
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, layouts: layouts, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            layouts.BeforeSaveForTesting = () =>
+            {
+                layoutWaiting.TrySetResult();
+                if (!releaseLayout.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Layout save was not released.");
+                throw new IOException("Layout write failed.");
+            };
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            dock.Commit(dock.Layout.Equalize());
+            Time.Advance(TimeSpan.FromSeconds(1));
+            await WaitForSignal(layoutWaiting.Task);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var saved = window.FindControl<ListBox>("SavedWorkspaces")!;
+            var entries = rail.Items.OfType<WorkspaceEntry>().ToDictionary(entry => entry.Name);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var reorder = window.MoveWorkspaceAsync(entries["Third"], entries["Second"], after: false);
+            var prior = window.CatalogEditsForTesting;
+            saved.SelectedItem = saved.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == first.Id);
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.AreNotSame(prior, window.CatalogEditsForTesting);
+            prior = window.CatalogEditsForTesting;
+            var laterReorder = window.MoveWorkspaceAsync(entries["Second"], entries["Third"], after: false);
+            var last = window.CatalogEditsForTesting;
+            Assert.AreNotSame(prior, last);
+            Assert.IsFalse(last.IsCompleted);
+            window.Close();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(reorder);
+            await WaitForSignal(last);
+            await WaitForSignal(laterReorder);
+            Assert.IsFalse(dock.IsEnabled);
+            releaseLayout.Set();
+            await IdleAsync(window);
+            Assert.IsTrue(window.IsVisible);
+            Assert.IsTrue(dock.IsEnabled);
+            Assert.AreEqual(third.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Third", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.AreEqual("github.com/org/third", window.FindControl<ListBox>("ItemTabs")!
+                .Items.OfType<PullRequest>().Single().Repository);
+            using var committed = new WorkspaceCatalogStore(database);
+            CollectionAssert.AreEqual(new[] { second.Id, third.Id }, committed.Load().Workspaces.Select(item => item.Id).ToArray());
+        }
+        finally
+        {
+            releaseLayout.Set();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            layouts.BeforeSaveForTesting = null;
+            if (window.IsVisible)
+                await CloseAsync(window);
         }
         return true;
     }, TestContext.CancellationToken);
