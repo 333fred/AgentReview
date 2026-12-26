@@ -7,14 +7,26 @@ namespace AgentReview.Desktop;
 /// <summary>Adds pull requests and issues to a workspace from a pasted URL or <c>owner/repo#123</c>.</summary>
 public sealed partial class ReviewWindow
 {
+    private readonly LatestOnly _paletteReferenceStatus = new();
+
+    private LatestOnly.Stamp ReservePaletteReferenceStatus()
+    {
+        InvalidateStatusAuthority();
+        using var request = _paletteReferenceStatus.Begin();
+        return _paletteReferenceStatus.Capture();
+    }
+
     /// <summary>
     /// Resolves the reference through gh and adds the item, with its repository, to the workspace. A repository the
     /// catalog doesn't know joins it as remote-only.
     /// </summary>
     /// <returns>Whether the item was added, and what to tell the user either way.</returns>
     internal async Task<(bool Added, string Message)> AddReferenceAsync(Guid workspaceId, string text,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
+        LatestOnly.Stamp? statusNavigation = null, Func<bool>? canShowAuth = null)
     {
+        statusAuthority ??= CaptureStatus();
+        statusNavigation ??= _statusNavigation.Capture();
         if (!ItemReference.TryParse(text, out var reference, out var error))
             return (false, error);
 
@@ -32,7 +44,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth)
+            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
@@ -45,7 +57,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth)
+            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
@@ -65,7 +77,8 @@ public sealed partial class ReviewWindow
             return (false, "The workspace was removed.");
         var result = await SetWorkspaceItemResultAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             repository, resolved.Repository), include: true, pin: false,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken, statusAuthority: statusAuthority,
+            capturedStatusNavigation: statusNavigation);
         return (result.Changed, result.Message ?? $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
     }
 
@@ -110,10 +123,19 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        Status.Text = $"Looking up {reference.Reference!.Display}…";
+        var referenceStatus = ReservePaletteReferenceStatus();
+        var lookupStatus = $"Looking up {reference.Reference!.Display}…";
+        Status.Text = lookupStatus;
+        var statusAuthority = CaptureStatus(() => referenceStatus.IsCurrent);
+        var statusNavigation = _statusNavigation.Capture();
+        var selectionVersion = _workspaceSelectionVersion;
         try
         {
-            Status.Text = (await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token)).Message;
+            var result = await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token,
+                statusAuthority, statusNavigation, () => referenceStatus.IsCurrent && Status.Text == lookupStatus
+                    && _activeWorkspaceId == workspace.Id && _workspaceSelectionVersion == selectionVersion);
+            if (referenceStatus.IsCurrent && Status.Text == lookupStatus)
+                Status.Text = result.Message;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {

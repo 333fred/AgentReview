@@ -709,6 +709,65 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task QueuedPinsKeepStatusAndFinalPinState() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("queued-pins-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForSession("chat-b")]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
+        }
+
+        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var repositoryId = workspace.Items.Single().RepositoryId;
+            var chatA = new ReviewWindow.ItemTarget(
+                WorkspaceItem.ForSession("chat-a", repositoryId), repositoryId, "chat a", "Chat A");
+            var chatB = new ReviewWindow.ItemTarget(
+                WorkspaceItem.ForSession("chat-b", repositoryId), repositoryId, "chat b", "Chat B");
+            var pinA = window.SetWorkspaceItemAsync(workspace.Id, chatA, include: true, pin: true);
+            var unpinB = window.SetWorkspaceItemAsync(workspace.Id, chatB, include: false, pin: true);
+            var pinB = window.SetWorkspaceItemAsync(workspace.Id, chatB, include: true, pin: true);
+            Assert.IsFalse(pinA.IsCompleted);
+            Assert.IsFalse(unpinB.IsCompleted);
+            Assert.IsFalse(pinB.IsCompleted);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(pinA);
+            await WaitForSignal(unpinB);
+            await WaitForSignal(pinB);
+            await IdleAsync(window);
+
+            string?[] pinned;
+            using (var saved = new WorkspaceCatalogStore(database))
+                pinned = saved.Load().Workspaces.Single().Items
+                    .Where(item => item.Kind == WorkspaceItemKind.Session).Select(item => item.SessionId).ToArray();
+            CollectionAssert.AreEquivalent(new[] { "chat-a", "chat-b" }, pinned);
+            Assert.AreEqual("Pinned chat b to Main.", window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+            blocker.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task QueuedActiveRemovalShowsFirstRemainingWorkspaceSource() => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("queued-open-").FullName;
