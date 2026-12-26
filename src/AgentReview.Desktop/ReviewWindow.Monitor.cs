@@ -76,6 +76,12 @@ public sealed partial class ReviewWindow
         var roots = new HashSet<string>(WorkspaceStore.PathComparer);
         if (_shownReview?.Diff?.Checkout?.Path is { } checkout)
             roots.Add(NormalizeRoot(checkout));
+        if (_shownReview?.CheckoutDirectory is { } reviewDirectory)
+        {
+            var root = NormalizeRoot(reviewDirectory);
+            if (_gitDirectoryUnavailable.Contains(root))
+                roots.Add(root);
+        }
         foreach (var block in _openFiles.Values)
         {
             if (block.File is { } file)
@@ -127,8 +133,7 @@ public sealed partial class ReviewWindow
             if (recoveredGitDirectory)
             {
                 _pendingMonitorRescans.Add(root);
-                if (_shownReview is { Diff.Checkout: { } checkout } document
-                    && WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root))
+                if (_shownReview is { } document && IsReviewMonitorRoot(document, root))
                 {
                     _pendingMonitorRescanReviews[root] = document;
                     _pendingMonitorRescanFiles[root] = document.FileSets.GetValueOrDefault("")?.Files
@@ -310,6 +315,12 @@ public sealed partial class ReviewWindow
 
     private static bool HasVerifiedCheckout(ReviewDocument document) =>
         document.Diff?.Checkout is { } checkout && document.Diff.IsWorkingTree == checkout.IsLocal;
+
+    private static bool IsReviewMonitorRoot(ReviewDocument document, string root) =>
+        document.Diff?.Checkout?.Path is { } checkout
+            && WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout), root)
+        || document.CheckoutDirectory is { } directory
+            && WorkspaceStore.PathComparer.Equals(NormalizeRoot(directory), root);
 
     private bool IsPendingRecoveryFileEvent(string root, IReadOnlyCollection<string> files)
     {

@@ -157,6 +157,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("superseded")]
     [DataRow("ignored")]
     [DataRow("tracked")]
+    [DataRow("fallback-before-recovery")]
     [DataRow("fallback")]
     [DataRow("iteration")]
     [DataRow("discovery")]
@@ -220,7 +221,8 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromException<string>(new CommandException("temporary Git failure"));
             if (program == "git" && args is ["rev-parse", "HEAD"] && Interlocked.Exchange(ref failProbe, 0) == 1)
                 return Task.FromException<string>(new CommandException("temporary checkout probe failure"));
-            if (Volatile.Read(ref interceptReload) && (failure is "discovery" or "tracked")
+            if (Volatile.Read(ref interceptReload)
+                && (failure is "discovery" or "tracked" or "fallback-before-recovery")
                 && program == "git" && args is ["worktree", "list", "--porcelain", "-z"]
                 && Interlocked.Exchange(ref failWorktreeDiscovery, 0) == 1)
             {
@@ -300,14 +302,23 @@ public sealed partial class DocumentSurfaceTests
 
             if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
-            if (failure is "reload" or "superseded" or "ignored" or "tracked" or "fallback" or "iteration" or "discovery")
+            if (failure is "reload" or "superseded" or "ignored" or "tracked" or "fallback"
+                or "iteration" or "discovery" or "fallback-before-recovery")
                 Volatile.Write(ref interceptReload, true);
             if (failure == "fallback")
                 Interlocked.Exchange(ref failReviewMergeBase, 1);
             if (failure == "iteration")
                 Interlocked.Exchange(ref failIterationMergeBase, 1);
-            if (failure is "discovery" or "tracked")
+            if (failure is "discovery" or "tracked" or "fallback-before-recovery")
                 Interlocked.Exchange(ref failWorktreeDiscovery, 1);
+            if (failure == "fallback-before-recovery")
+            {
+                await window.RefreshCurrentReviewFilesAsync();
+                await IdleAsync(window);
+                Assert.AreEqual(1, failedWorktreeDiscoveries);
+                Assert.IsTrue(CurrentReviewIsWorkingTree(window),
+                    "Monitoring must recover and reload the shown review after discovery temporarily falls back to GitHub.");
+            }
             if (failure == "discovery")
             {
                 typeof(ReviewWindow).GetMethod("ReconcileMonitors", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -389,7 +400,7 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsTrue(currentDiff.Rows.Any(row => row.IsAdded && row.Text == "+after"),
                     "A tracked file event during recovery must not leave the refreshed pull request on the earlier diff.");
             }
-            if (failure is "fallback" or "iteration" or "discovery" or "tracked")
+            if (failure is "fallback" or "iteration" or "discovery" or "tracked" or "fallback-before-recovery")
             {
                 Assert.IsTrue(CurrentReviewIsWorkingTree(window),
                     "The retry must refresh the local working-tree diff after the failed/fallback attempt.");
