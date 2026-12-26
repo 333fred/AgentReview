@@ -98,7 +98,8 @@ public sealed partial class ReviewWindow
         Action<T>? committed = null,
         Func<T, (Guid? Active, Guid? Selected)>? selection = null,
         bool keepName = false,
-        StatusAuthority? reloadStatusAuthority = null)
+        StatusAuthority? reloadStatusAuthority = null,
+        Func<bool>? switchMayPublish = null)
     {
         if (!_settingsReady || _catalogEditsSealed)
             throw new InvalidOperationException("Workspace settings are not available for editing.");
@@ -139,7 +140,7 @@ public sealed partial class ReviewWindow
                     {
                         var chosen = selection?.Invoke(result)
                             ?? (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-                        SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName, reloadStatusAuthority);
+                        SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName, reloadStatusAuthority, switchMayPublish);
                     }
 
                     committed?.Invoke(result);

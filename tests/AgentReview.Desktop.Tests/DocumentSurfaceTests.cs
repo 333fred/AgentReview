@@ -4741,9 +4741,10 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing(bool listingFails) => s_session.Dispatch<bool>(async () =>
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    [DataRow(true, false)]
+    public Task PickerReferenceToEmptyWorkspaceDoesNotWaitForTheListing(bool listingFails, bool secondAdd) => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         using (var store = new WorkspaceCatalogStore(database))
@@ -4800,15 +4801,19 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(listingStarted.Task);
             // A second add while that listing still runs doesn't start one of its own, but the listing would still
             // replace its message.
-            reference.Text = "org/main#4";
-            add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-            await WaitFor(() => hint.Text == "Added issue org/main#4 to Main." && reference.Text == "", window);
+            if (secondAdd)
+            {
+                reference.Text = "org/main#4";
+                add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => hint.Text == "Added issue org/main#4 to Main." && reference.Text == "", window);
+            }
             if (listingFails)
             {
                 listing.SetException(new CommandException("gh: listing failed"));
-                await window.ItemChangeMessage!;
-                Assert.AreEqual("Added issue org/main#4 to Main.", status.Text,
-                    "The older listing's failure doesn't replace the newer add.");
+                await WaitForSignal(window.PrimaryListingTask!);
+                await IdleAsync(window);
+                Assert.AreEqual(secondAdd ? "Added issue org/main#4 to Main." : "gh: listing failed", status.Text,
+                    "A listing failure is shown unless a newer add has claimed the status.");
             }
             else
             {

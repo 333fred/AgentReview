@@ -83,7 +83,7 @@ public sealed partial class ReviewWindow
     }
 
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false,
-        StatusAuthority? reloadStatusAuthority = null)
+        StatusAuthority? reloadStatusAuthority = null, Func<bool>? switchMayPublish = null)
     {
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
@@ -116,7 +116,7 @@ public sealed partial class ReviewWindow
         {
             UpdateNameField();
         }
-        ReconcileWorkspace(previous, reloadStatusAuthority: reloadStatusAuthority);
+        ReconcileWorkspace(previous, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: switchMayPublish);
     }
 
     private static bool SameWorkspaceSource(WorkspaceEntry? left, WorkspaceEntry? right) =>
@@ -128,7 +128,8 @@ public sealed partial class ReviewWindow
     private Task? _catalogWorkspaceSwitch;
     private (Task Reload, bool FrontReloads)? _catalogItemReload;
 
-    private void ReconcileWorkspace(WorkspaceEntry? previous, bool initial = false, StatusAuthority? reloadStatusAuthority = null)
+    private void ReconcileWorkspace(WorkspaceEntry? previous, bool initial = false, StatusAuthority? reloadStatusAuthority = null,
+        Func<bool>? switchMayPublish = null)
     {
         var current = _activeWorkspace;
         if (_closing || _startupWorkspacePending)
@@ -149,8 +150,9 @@ public sealed partial class ReviewWindow
                 && WorkspaceStore.PathComparer.Equals(oldDirectory, newDirectory)
                 && previous.Repository?.Id != current.Repository?.Id)
                 _reviewCache.Remove(oldDirectory);
+            var publishStatus = initial || switchMayPublish?.Invoke() == true;
             _catalogWorkspaceSwitch = SwitchWorkspaceAsync(previous, current,
-                preserveStatusAuthority: !initial, publishStatus: initial);
+                preserveStatusAuthority: !publishStatus, publishStatus: publishStatus);
             Track(_catalogWorkspaceSwitch);
         }
         else if (current is not null)

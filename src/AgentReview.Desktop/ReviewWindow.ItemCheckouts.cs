@@ -266,8 +266,6 @@ public sealed partial class ReviewWindow
                     return;
                 frontReloads = ChangedItemCheckouts() is var (review, issue)
                     && ((DocumentShown && review) || (_showingIssue && issue));
-                statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
-                    && (navigationAtStart.IsCurrent || _catalogWorkspaceSwitch is not null);
                 switching = _catalogWorkspaceSwitch;
                 if (switching is not null && statusMayFollowSwitch)
                 {
@@ -278,7 +276,9 @@ public sealed partial class ReviewWindow
                 }
                 if (switching is null)
                     (switching, frontReloads) = _catalogItemReload ?? (Task.CompletedTask, false);
-            }, reloadStatusAuthority: reloadStatusAuthority);
+            }, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && navigationAtStart.IsCurrent);
         }))
         {
             if ((status is null || status.Value.IsCurrent)

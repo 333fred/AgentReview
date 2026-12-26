@@ -488,6 +488,7 @@ public sealed partial class ReviewWindow
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
         LatestOnly.Stamp? status = null;
+        var statusMayFollowSwitch = false;
         var reservation = (Workspace: workspaceId, Item: target.Item);
         var reserved = false;
 
@@ -536,8 +537,11 @@ public sealed partial class ReviewWindow
                     (true, false) => $"Added {target.Label} to {name}.",
                     (false, false) => $"Removed {target.Label} from {name}.",
                 }) + (added ? prepared?.Warning : null);
-                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority);
-            }, reloadStatusAuthority: reloadStatusAuthority);
+                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority,
+                    statusMayFollowSwitch);
+            }, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && navigationAtStart.IsCurrent);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -562,7 +566,8 @@ public sealed partial class ReviewWindow
     }
 
     private void PublishItemChange(string message, Guid workspaceId, LatestOnly.Stamp? status,
-        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority)
+        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority,
+        bool statusMayFollowSwitch)
     {
         if (_closing || _closed)
             return;
@@ -571,8 +576,6 @@ public sealed partial class ReviewWindow
         var reloadCheckouts = _activeWorkspaceId == workspaceId && switching is null;
         if (switching is not null)
         {
-            var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
-                && _activeWorkspaceId == workspaceId;
             if (statusMayFollowSwitch)
             {
                 statusNavigation = _statusNavigation.Capture();
