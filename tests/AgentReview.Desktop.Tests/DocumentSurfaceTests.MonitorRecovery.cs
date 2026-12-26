@@ -584,6 +584,281 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task PendingFileEventStillRefreshesAfterRecoveryFinishes() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-recovery-event-");
+        var root = temporary.FullName;
+        var path = Path.Combine(root, "local.txt");
+        File.WriteAllText(path, "before\n");
+        var pullRequest = new MovingPullRequest
+        {
+            History = "1", Checkout = root, Worktree = root, ListedHead = '1', Dirty = true,
+            TrackedFiles = "local.txt\0", StatusPath = "local.txt", LocalChange = "before",
+        };
+        var pullRequestService = pullRequest.Service();
+        var allowRecovery = 0;
+        var failRecoveryDiscovery = 0;
+        var service = FixtureService((directory, program, args, token) =>
+        {
+            if (program == "git" && args is ["rev-parse", "--absolute-git-dir"])
+            {
+                if (Volatile.Read(ref allowRecovery) == 0)
+                    return Task.FromException<string>(new CommandException("temporary Git directory failure"));
+            }
+            if (program == "git" && args is ["worktree", "list", "--porcelain", "-z"]
+                && Interlocked.Exchange(ref failRecoveryDiscovery, 0) == 1)
+                return Task.FromException<string>(new CommandException("temporary worktree discovery failure"));
+            return pullRequestService.Run(directory, program, args, token);
+        });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        var database = Path.Combine(root, "catalog.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "local.txt");
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window,
+                new(root, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await IdleAsync(window);
+            await Click(MovingPullRequest.IterationButtons(window).Last(),
+                () => MovingPullRequest.Files(window).Contains("local.txt"));
+
+            Interlocked.Exchange(ref failRecoveryDiscovery, 1);
+            Volatile.Write(ref allowRecovery, 1);
+            window.Activate();
+            await IdleAsync(window);
+            Assert.IsFalse(CurrentReviewHasCheckout(window));
+            var pendingRoots = (HashSet<string>)typeof(ReviewWindow)
+                .GetField("_pendingMonitorRescans", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(window)!;
+            Assert.IsTrue(pendingRoots.Contains(root));
+
+            var diskChecks = 0;
+            window.BeforeMonitorDiskCheck = async () =>
+            {
+                if (Interlocked.Increment(ref diskChecks) == 1)
+                {
+                    waiting.TrySetResult();
+                    await release.Task;
+                }
+            };
+            var check = (Task)typeof(ReviewWindow).GetMethod("CheckoutChangedAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, [root, new CheckoutChanges([path], false, false), true])!;
+            await WaitForSignal(waiting.Task);
+
+            window.Activate();
+            await IdleAsync(window);
+            Assert.IsFalse(check.IsCompleted);
+            Assert.IsTrue(CurrentReviewHasCheckout(window));
+            Assert.IsFalse(pendingRoots.Contains(root), "The overflow rescan must finish before the file changes.");
+            var recoveredDiffs = pullRequest.LocalDiffs;
+
+            File.WriteAllText(path, "after\n");
+            pullRequest.LocalChange = "after";
+            release.TrySetResult();
+            await WaitForSignal(check);
+            await IdleAsync(window);
+
+            Assert.IsGreaterThan(recoveredDiffs, pullRequest.LocalDiffs,
+                "A listed file event must still refresh the review after another rescan completes.");
+            var currentDiff = (PullRequestDiff)CurrentReviewDocument(window).GetType()
+                .GetProperty("Diff")!.GetValue(CurrentReviewDocument(window))!;
+            Assert.IsTrue(currentDiff.Rows.Any(row => row.IsAdded && row.Text == "+after"));
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task PendingRecoveryDiskCheckDoesNotRestartOtherWorkspaceReview() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-recovery-owner-");
+        var rootA = Directory.CreateDirectory(Path.Combine(temporary.FullName, "root-a")).FullName;
+        var rootB = Directory.CreateDirectory(Path.Combine(temporary.FullName, "root-b")).FullName;
+        var pathA = Path.Combine(rootA, "local.txt");
+        var pathB = Path.Combine(rootB, "local.txt");
+        File.WriteAllText(pathA, "root-a\n");
+        File.WriteAllText(pathB, "root-b\n");
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+
+        var reviewA = new MovingPullRequest
+        {
+            History = "1", Checkout = rootA, Worktree = rootA, ListedHead = '1', Dirty = true,
+            TrackedFiles = "local.txt\0", StatusPath = "local.txt", LocalChange = "root-a",
+        };
+        var reviewB = new MovingPullRequest
+        {
+            History = "1", Checkout = rootB, Worktree = rootB, ListedHead = '1', Dirty = true,
+            TrackedFiles = "local.txt\0", StatusPath = "local.txt", LocalChange = "root-b",
+        };
+        var serviceA = reviewA.Service();
+        var serviceB = reviewB.Service();
+        var gitDirectoryChecks = 0;
+        var allowRecovery = 0;
+        var failRecoveryDiscovery = 0;
+        var failedRecoveryDiscoveries = 0;
+        var service = FixtureService((directory, program, args, token) =>
+        {
+            if (WorkspaceStore.PathComparer.Equals(directory, rootA) && program == "git"
+                && args is ["rev-parse", "--absolute-git-dir"])
+            {
+                Interlocked.Increment(ref gitDirectoryChecks);
+                if (Volatile.Read(ref allowRecovery) == 0)
+                    return Task.FromException<string>(new CommandException("temporary Git directory failure"));
+            }
+            if (WorkspaceStore.PathComparer.Equals(directory, rootA) && program == "git"
+                && args is ["worktree", "list", "--porcelain", "-z"]
+                && Interlocked.Exchange(ref failRecoveryDiscovery, 0) == 1)
+            {
+                Interlocked.Increment(ref failedRecoveryDiscoveries);
+                return Task.FromException<string>(new CommandException("temporary worktree discovery failure"));
+            }
+            if (WorkspaceStore.PathComparer.Equals(directory, rootB) && program == "git"
+                && args is ["remote", "get-url", "origin"])
+                return Task.FromResult("https://github.com/org/beta.git\n");
+            return WorkspaceStore.PathComparer.Equals(directory, rootB)
+                ? serviceB.Run(directory, program, args, token)
+                : serviceA.Run(directory, program, args, token);
+        });
+
+        var (catalog, repositoryA) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", rootA, GitHubId: 101));
+        (catalog, var repositoryB) = catalog.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "beta", rootB, GitHubId: 110));
+        var workspaceA = new WorkspaceRecord(Guid.NewGuid(), "Root A",
+            [WorkspaceItem.ForRepository(repositoryA.Id), WorkspaceItem.ForPullRequest(repositoryA.Id, 42)]);
+        var workspaceB = new WorkspaceRecord(Guid.NewGuid(), "Root B",
+            [WorkspaceItem.ForRepository(repositoryB.Id), WorkspaceItem.ForPullRequest(repositoryB.Id, 42)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspaceA).AddWorkspace(workspaceB));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await window.OpenCheckoutFileAsync(rootA, "local.txt");
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window,
+                new(rootA, "origin", "github.com/org/main", [], []),
+                new(42, "Root A review", "author", false));
+            await IdleAsync(window);
+            Assert.IsGreaterThan(0, gitDirectoryChecks);
+            await Click(MovingPullRequest.IterationButtons(window).Last(),
+                () => MovingPullRequest.Files(window).Contains("local.txt"));
+            var documentA = CurrentReviewDocument(window);
+
+            Interlocked.Exchange(ref failRecoveryDiscovery, 1);
+            Volatile.Write(ref allowRecovery, 1);
+            window.Activate();
+            await IdleAsync(window);
+            Assert.IsGreaterThan(1, gitDirectoryChecks);
+            Assert.AreEqual(1, failedRecoveryDiscoveries);
+            Assert.IsFalse(CurrentReviewHasCheckout(window),
+                "The failed recovery discovery must leave the rescan pending.");
+
+            var pendingRoots = (HashSet<string>)typeof(ReviewWindow)
+                .GetField("_pendingMonitorRescans", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(window)!;
+            var pendingReviews = (System.Collections.IDictionary)typeof(ReviewWindow)
+                .GetField("_pendingMonitorRescanReviews", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(window)!;
+            var pendingFiles = (Dictionary<string, HashSet<string>>)
+                typeof(ReviewWindow).GetField("_pendingMonitorRescanFiles", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(window)!;
+            Assert.IsTrue(pendingRoots.Contains(rootA));
+            Assert.AreSame(documentA, pendingReviews[rootA]);
+            Assert.IsTrue(pendingFiles[rootA].Contains("local.txt"));
+
+            window.BeforeMonitorDiskCheck = async () =>
+            {
+                waiting.TrySetResult();
+                await release.Task;
+            };
+            File.WriteAllText(pathA, "root-a changed\n");
+            var check = (Task)typeof(ReviewWindow).GetMethod("CheckoutChangedAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, [rootA, new CheckoutChanges([pathA], false, false), true])!;
+            await WaitForSignal(waiting.Task);
+
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == workspaceB.Id);
+            await WaitFor(() => ((WorkspaceEntry)rail.SelectedItem!).Id == workspaceB.Id
+                && window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Root B", window);
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window,
+                new(rootB, "origin", "github.com/org/beta", [], []),
+                window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>()
+                    .Single(request => request.Number == 42));
+            await IdleAsync(window);
+            var documentB = CurrentReviewDocument(window);
+            Assert.IsNotNull(documentB, "Review B must actually be shown.");
+            Assert.AreNotSame(documentA, documentB);
+            await Click(MovingPullRequest.IterationButtons(window).Last(),
+                () => MovingPullRequest.Files(window).Contains("local.txt"));
+            var filesets = (System.Collections.IDictionary)documentB.GetType().GetProperty("FileSets")!.GetValue(documentB)!;
+            var wholeFileset = filesets[""];
+            var currentFileset = documentB.GetType().GetProperty("Current")!.GetValue(documentB);
+            Assert.IsNotNull(wholeFileset);
+            Assert.IsNotNull(currentFileset);
+            Assert.IsGreaterThan(0, reviewB.LocalDiffs);
+            Assert.IsFalse(check.IsCompleted, "The root A event must still be held while review B loads.");
+
+            var diffsBeforeRelease = reviewB.Diffs;
+            var localDiffsBeforeRelease = reviewB.LocalDiffs;
+            var filesBeforeRelease = window.FindControl<ListBox>("ReviewFiles")!.Items
+                .OfType<ReviewBrowserItem>().Select(item => item.Path).ToArray();
+
+            release.SetResult();
+            await WaitForSignal(check);
+            await IdleAsync(window);
+
+            Assert.AreSame(documentB, CurrentReviewDocument(window));
+            Assert.AreSame(wholeFileset, filesets[""], "Review B's whole-review fileset must not be replaced.");
+            Assert.AreSame(currentFileset, documentB.GetType().GetProperty("Current")!.GetValue(documentB),
+                "Review B's selected fileset must not be replaced.");
+            Assert.AreEqual(diffsBeforeRelease, reviewB.Diffs,
+                "Releasing Root A's pending recovery disk check must not restart Root B's pull-request diff load.");
+            Assert.AreEqual(localDiffsBeforeRelease, reviewB.LocalDiffs,
+                "Releasing Root A's pending recovery disk check must not restart Root B's local diff load.");
+            CollectionAssert.AreEqual(filesBeforeRelease, window.FindControl<ListBox>("ReviewFiles")!.Items
+                .OfType<ReviewBrowserItem>().Select(item => item.Path).ToArray(),
+                "Releasing Root A's pending recovery disk check must not replace Root B's fileset.");
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task FailedMonitorProbeKeepsNewerReviewStatus(bool holdDiskCheck) => s_session.Dispatch(async Task<bool> () =>

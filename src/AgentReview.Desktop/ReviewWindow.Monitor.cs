@@ -256,7 +256,11 @@ public sealed partial class ReviewWindow
     {
         if (_shownReview is not { } document)
             return false;
-        if (pendingRecoveryFileEvent)
+        if (pendingRecoveryFileEvent
+            && _pendingMonitorRescans.Contains(root)
+            && _pendingMonitorRescanReviews.TryGetValue(root, out var owner)
+            && owner == document
+            && IsReviewMonitorRoot(document, root))
         {
             var recovered = await RefreshReviewFilesAsync(document, statusAuthority: status);
             return recovered && HasVerifiedCheckout(document);
