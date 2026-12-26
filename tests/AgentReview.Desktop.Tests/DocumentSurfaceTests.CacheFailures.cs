@@ -14,7 +14,7 @@ public sealed partial class DocumentSurfaceTests
         var database = Path.Combine(temporary.FullName, "catalog.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "docs"));
+            new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -29,7 +29,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 seed.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/docs",
                     [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [],
-                    HasCheckout: false), Time.GetUtcNow());
+                    HasCheckout: false) { RepositoryIdentity = "github.com/102" }, Time.GetUtcNow());
             }
 
             cache = new(cachePath, _ => throw new IOException("Storage inspection failed."));
@@ -41,7 +41,7 @@ public sealed partial class DocumentSurfaceTests
 
         var cacheOutput = OutputChannels.Shared.Get("Metadata cache");
         cacheOutput.Clear();
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("offline")),
             ("gh", ["issue", "list", ..]) => Task.FromException<string>(new CommandException("offline")),

@@ -182,9 +182,9 @@ public sealed partial class ReviewWindow
     /// repository's listing directory, which a repository item's checkout can change.
     /// </summary>
     private string? CheckoutDirectory(object row, ItemCheckout? checkout) => checkout is not null ? checkout.Directory
-        : (row switch { PullRequest request => request.Repository, Issue issue => issue.Repository, _ => null }) is { } slug
-            ? ReviewFor(slug) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
-                : _catalog.FindRepositoryBySlug(slug)?.LocalPath
+        : (row switch { PullRequest request => request.RepositoryIdentity, Issue issue => issue.RepositoryIdentity, _ => null }) is { } identity
+            ? ReviewFor(identity) is { HasCheckout: true } source ? RepositoryRecord.NormalizePath(source.Directory)
+                : _catalog.Repositories.FirstOrDefault(repository => repository.GitHubIdentity == identity)?.LocalPath
             : null;
 
     /// <summary>
@@ -342,7 +342,7 @@ public sealed partial class ReviewWindow
         var (reloadReview, reloadIssue) = ChangedItemCheckouts();
         var issue = _shownIssue;
         var frontReloads = (DocumentShown && reloadReview) || (_showingIssue && reloadIssue);
-        var reviewSource = reloadReview ? ReviewFor(review!.Request.Repository) : null;
+        var reviewSource = reloadReview ? ReviewFor(review!.Request.RepositoryIdentity) : null;
         if (reloadReview && reviewSource is null)
         {
             CancelLoad();
@@ -357,10 +357,40 @@ public sealed partial class ReviewWindow
         }
 
         return (Task.WhenAll(
-            reviewSource is not null ? OpenPullRequestAsync(reviewSource, review!.Request, activate: DocumentShown, foreground: false,
-                statusAuthority: reloadStatusAuthority) : Task.CompletedTask,
-            reloadIssue ? ShowIssueAsync(issue!, refresh: false, activate: _showingIssue, foreground: false,
-                statusAuthority: reloadStatusAuthority) : Task.CompletedTask), frontReloads);
+            reviewSource is not null ? ReloadReviewAsync(review!, reviewSource) : Task.CompletedTask,
+            reloadIssue ? ReloadIssueAsync(issue!) : Task.CompletedTask), frontReloads);
+
+        async Task ReloadReviewAsync(OpeningReview opening, ReviewWorkspace source)
+        {
+            var workspaceId = _activeWorkspace?.Id;
+            var repositoryId = RepositoryIdFor(source.RepositoryIdentity);
+            if (!source.IsLive && repositoryId is { } id && _otherLoading.TryGetValue(id, out var pending))
+            {
+                if (!await pending.Verified.Task || _activeWorkspace?.Id != workspaceId
+                    || OpenReview()?.Request != opening.Request)
+                    return;
+                source = ReviewFor(source.RepositoryIdentity) ?? source;
+            }
+
+            await OpenPullRequestAsync(source, opening.Request, activate: DocumentShown, foreground: false,
+                statusAuthority: reloadStatusAuthority);
+        }
+
+        async Task ReloadIssueAsync(Issue current)
+        {
+            var workspaceId = _activeWorkspace?.Id;
+            var identity = current.RepositoryIdentity;
+            var repositoryId = RepositoryIdFor(identity);
+            if (ReviewFor(identity) is not { IsLive: true } && repositoryId is { } id
+                && _otherLoading.TryGetValue(id, out var pending))
+            {
+                if (!await pending.Verified.Task || _activeWorkspace?.Id != workspaceId || _shownIssue != current)
+                    return;
+            }
+
+            await ShowIssueAsync(current, refresh: false, activate: _showingIssue, foreground: false,
+                statusAuthority: reloadStatusAuthority);
+        }
     }
 
     private void InvalidateCheckoutSearch()

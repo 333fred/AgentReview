@@ -123,7 +123,7 @@ public sealed partial class ReviewWindow
     private static bool SameWorkspaceSource(WorkspaceEntry? left, WorkspaceEntry? right) =>
         left?.Id == right?.Id && left?.Repository?.Id == right?.Repository?.Id
         && WorkspaceStore.PathComparer.Equals(left?.Directory, right?.Directory)
-        && (left?.Directory is not null || string.Equals(left?.Repository?.Slug, right?.Repository?.Slug,
+        && (left?.Directory is not null || string.Equals(left?.Repository?.GitHubIdentity, right?.Repository?.GitHubIdentity,
             StringComparison.OrdinalIgnoreCase));
 
     private Task? _catalogWorkspaceSwitch;
@@ -150,7 +150,7 @@ public sealed partial class ReviewWindow
             if (previous?.Directory is { } oldDirectory && current?.Directory is { } newDirectory
                 && WorkspaceStore.PathComparer.Equals(oldDirectory, newDirectory)
                 && previous.Repository?.Id != current.Repository?.Id)
-                _reviewCache.Remove(oldDirectory);
+                ForgetReviewCache(previous.Repository, oldDirectory);
             var publishStatus = initial || switchMayPublish?.Invoke() == true;
             _catalogWorkspaceSwitch = SwitchWorkspaceAsync(previous, current,
                 preserveStatusAuthority: !publishStatus, publishStatus: publishStatus);
@@ -456,7 +456,7 @@ public sealed partial class ReviewWindow
             }, _ =>
             {
                 if (selected.Directory is { } directory)
-                    _reviewCache.Remove(directory);
+                    ForgetReviewCache(selected.Repository, directory);
                 SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
             }, result =>
             {
@@ -473,19 +473,10 @@ public sealed partial class ReviewWindow
 
     internal Func<Task>? BeforeRepositoryIdentitySave { get; set; }
 
-    /// <summary>
-    /// Records the remote a checkout reviews against, so repositories imported from older settings gain the identity
-    /// that pull request and issue items are keyed by.
-    /// </summary>
-    private async Task RecordRepositoryIdentityAsync(ReviewWorkspace review)
+    private async Task RecordRepositoryNameAsync(Guid id, ReviewWorkspace review)
     {
-        if (_activeWorkspace is not { Repository: { Slug: null, LocalPath: { } local } repository }
-            || !WorkspaceStore.PathComparer.Equals(local, RepositoryRecord.NormalizePath(review.Directory))
-            || review.Repository.Split('/') is not [var host, var owner, var name]
-            || _catalog.FindRepositoryBySlug(review.Repository) is not null)
-        {
+        if (review.RepositoryIdentity is null || review.Repository.Split('/') is not [_, var owner, var name])
             return;
-        }
 
         if (BeforeRepositoryIdentitySave is { } beforeSave)
             await beforeSave();
@@ -493,12 +484,10 @@ public sealed partial class ReviewWindow
         {
             await EditCatalogAsync(catalog =>
             {
-                var current = catalog.FindRepository(repository.Id);
-                if (current is null || current.Slug is not null || !current.HasCheckout(local)
-                    || catalog.FindRepositoryBySlug(review.Repository) is not null)
+                var current = catalog.FindRepository(id);
+                if (current is null || current.GitHubIdentity != review.RepositoryIdentity)
                     return (catalog, false);
-                var (next, _) = catalog.AddRepository(current with { Host = host, Owner = owner, Name = name });
-                return (next, true);
+                return (catalog.ReplaceRepository(current with { Owner = owner, Name = name }), true);
             }, keepName: true);
         });
     }

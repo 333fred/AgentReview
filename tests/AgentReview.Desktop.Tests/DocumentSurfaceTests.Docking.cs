@@ -111,7 +111,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         seed = seed.AddWorkspace(workspace);
         using (var store = new WorkspaceCatalogStore(database))
@@ -120,7 +120,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),

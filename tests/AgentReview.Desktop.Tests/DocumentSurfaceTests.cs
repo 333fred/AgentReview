@@ -29,6 +29,75 @@ public sealed partial class DocumentSurfaceTests
 {
     private static HeadlessUnitTestSession s_session = null!;
 
+    private static string FixtureIdentity(string name) => name.ToLowerInvariant() switch
+    {
+        "github.com/org/main" or "github.com/org/renamed" => "github.com/101",
+        "github.com/org/docs" => "github.com/102",
+        "github.com/org/cache" => "github.com/103",
+        "github.com/org/queue" => "github.com/104",
+        "github.com/org/first" => "github.com/105",
+        "github.com/org/second" => "github.com/106",
+        "github.com/org/third" => "github.com/107",
+        "github.com/fixture/finished-pins" => "github.com/108",
+        "github.com/fixture/failed-filter" => "github.com/109",
+        "github.com/org/beta" => "github.com/110",
+        "github.com/org/other" => "github.com/111",
+        "github.com/org/removed" => "github.com/112",
+        "github.com/org/dest" => "github.com/113",
+        _ => throw new ArgumentException($"Unknown fixture repository {name}.", nameof(name)),
+    };
+
+    private static Task OpenFixturePullRequestAsync(ReviewWindow window, ReviewWorkspace workspace, PullRequest request)
+    {
+        var identity = FixtureIdentity(workspace.Repository);
+        workspace = workspace with { RepositoryIdentity = identity, IsLive = true };
+        var catalogField = typeof(ReviewWindow).GetField("_catalog", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var workspaceField = typeof(ReviewWindow).GetField("_workspace", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        if (catalogField.GetValue(window) is WorkspaceCatalog { Repositories.Length: 0 }
+            && workspaceField.GetValue(window) is null)
+            workspaceField.SetValue(window, workspace);
+        return window.OpenPullRequestAsync(workspace,
+            request with { RepositoryIdentity = identity });
+    }
+
+    private static ReviewService FixtureService(RunCommand run, Func<string, CancellationToken, Task<string>?>? resolve = null) => new((directory, program, args, token) =>
+    {
+        if (program == "gh" && args is ["api", "--hostname", "github.com", var endpoint])
+        {
+            if (resolve?.Invoke(endpoint, token) is { } response)
+                return response;
+            var name = endpoint.ToLowerInvariant() switch
+            {
+                "repositories/101" or "repos/org/main" => "org/main",
+                "repositories/102" or "repos/org/docs" => "org/docs",
+                "repositories/103" or "repos/org/cache" => "org/cache",
+                "repositories/104" or "repos/org/queue" => "org/queue",
+                "repositories/105" or "repos/org/first" => "org/first",
+                "repositories/106" or "repos/org/second" => "org/second",
+                "repositories/107" or "repos/org/third" => "org/third",
+                "repositories/108" or "repos/fixture/finished-pins" => "fixture/finished-pins",
+                "repositories/109" or "repos/fixture/failed-filter" => "fixture/failed-filter",
+                "repositories/110" or "repos/org/beta" => "org/beta",
+                "repositories/111" or "repos/org/other" => "org/other",
+                "repositories/113" or "repos/org/dest" => "org/dest",
+                _ => null,
+            };
+            if (name is not null)
+            {
+                var id = name switch
+                {
+                    "org/main" => 101, "org/docs" => 102, "org/cache" => 103, "org/queue" => 104,
+                    "org/first" => 105, "org/second" => 106, "org/third" => 107,
+                    "fixture/finished-pins" => 108, "fixture/failed-filter" => 109, "org/beta" => 110,
+                    "org/other" => 111, _ => 113,
+                };
+                return Task.FromResult($$"""{"id":{{id}},"full_name":"{{name}}"}""");
+            }
+        }
+
+        return run(directory, program, args, token);
+    });
+
     [ClassCleanup]
     public static async Task Cleanup() => await s_session.DisposeAsync();
 
@@ -700,7 +769,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow(false)]
     public Task PullRequestOpensOnOverviewAndSearchKeepsItReachable(bool patchAvailable) => s_session.Dispatch<bool>(async () =>
     {
-        var service = new ReviewService((_, program, args, _) => Task.FromResult((program, args) switch
+        var service = FixtureService((_, program, args, _) => Task.FromResult((program, args) switch
         {
             ("gh", ["pr", "view", "42", "--repo", "github.com/org/main", "--json", ..]) => """
                 {
@@ -748,7 +817,7 @@ public sealed partial class DocumentSurfaceTests
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
             var browser = window.FindControl<ListBox>("ReviewFiles")!;
             var search = window.FindControl<TextBox>("ReviewFileSearch")!;
@@ -862,7 +931,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(file, "notes\n");
         var head = new string('b', 40);
         var baseRevision = new string('a', 40);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{baseRevision}}","headRefOid":"{{head}}","state":"OPEN","body":""}
@@ -886,7 +955,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Review", "author", false));
             var browser = window.FindControl<ListBox>("ReviewFiles")!;
             var surface = window.FindControl<DocumentSurface>("Diff")!;
@@ -966,7 +1035,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-iteration-edit-");
         var file = Path.Combine(checkout.FullName, "app.txt");
         File.WriteAllText(file, "two\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('2')}}","baseRefName":"main","headRefName":"topic",
@@ -996,7 +1065,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             var latest = window.FindControl<StackPanel>("IterationButtons")!.Children
                 .OfType<Avalonia.Controls.Primitives.ToggleButton>().Last();
@@ -1047,7 +1116,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-recreated-");
         var file = Path.Combine(checkout.FullName, "app.txt");
         File.WriteAllText(file, "three\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
@@ -1079,7 +1148,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
                 .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
@@ -1131,7 +1200,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-recreated-all-");
         var file = Path.Combine(checkout.FullName, "app.txt");
         File.WriteAllText(file, "three\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
@@ -1165,7 +1234,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
                 .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
@@ -1219,7 +1288,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-line-break-");
         var file = Path.Combine(checkout.FullName, Name);
         File.WriteAllText(file, "two\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('1')}}","baseRefName":"main","headRefName":"topic",
@@ -1244,7 +1313,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Line break", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(Row() is not null);
@@ -1290,7 +1359,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-separator-");
         var file = Path.Combine(checkout.FullName, Name);
         File.WriteAllText(file, "two\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('2')}}","baseRefName":"main","headRefName":"topic",
@@ -1319,7 +1388,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Line break", "author", false));
             var latest = window.FindControl<StackPanel>("IterationButtons")!.Children
                 .OfType<Avalonia.Controls.Primitives.ToggleButton>().Last();
@@ -1365,7 +1434,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-rename-");
         var file = Path.Combine(checkout.FullName, "new.txt");
         File.WriteAllText(file, "same\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('1')}}","baseRefName":"main","headRefName":"topic",
@@ -1390,7 +1459,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Rename", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(Row() is { Change: FileChange.Renamed });
@@ -1438,7 +1507,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("review-rename-separator-");
         var file = Path.Combine(checkout.FullName, Name);
         File.WriteAllText(file, "same\n");
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('1')}}","baseRefName":"main","headRefName":"topic",
@@ -1465,7 +1534,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Rename", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(Row() is { Change: FileChange.Renamed });
@@ -1513,7 +1582,7 @@ public sealed partial class DocumentSurfaceTests
         string Sha(char c) => new(c, 40);
         string Patch(string path, string old, string @new) =>
             $"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{@new}\n";
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('3')}}","baseRefName":"main","headRefName":"topic",
@@ -1552,7 +1621,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             var buttons = window.FindControl<StackPanel>("IterationButtons")!.Children
                 .OfType<Avalonia.Controls.Primitives.ToggleButton>().ToArray();
@@ -1629,7 +1698,7 @@ public sealed partial class DocumentSurfaceTests
         string Patch(string path, string old, string @new, int line = 1) =>
             $"diff --git a/{path} b/{path}\nindex {old}..{@new} 100644\n--- a/{path}\n+++ b/{path}\n@@ -{line} +{line} @@\n-{old}\n+{@new}\n";
         var head = '2';
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "view", "42", ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha(head)}}","baseRefName":"main","headRefName":"topic",
@@ -1657,7 +1726,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
-            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await OpenFixturePullRequestAsync(window, workspace, new(42, "Iterate", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(count.Text == "✓ 0/2");
             Press(Row("app.txt"));
@@ -1685,7 +1754,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
-            await window.OpenPullRequestAsync(workspace, new(42, "Iterate", "author", false));
+            await OpenFixturePullRequestAsync(window, workspace, new(42, "Iterate", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(count.Text == "✓ 1/2");
             Assert.IsFalse(Row("app.txt").IsViewed, "A file whose change differs since it was viewed needs another look.");
@@ -1765,7 +1834,7 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>Whether a gate is set or a request is waiting on one, so the window can't finish its work yet.</summary>
         public bool Holding => Gate is not null || DetailsGate is not null || _held.Any(gate => !gate.Task.IsCompleted);
 
-        public ReviewService Service() => new((_, program, args, _) => Run(program, args));
+        public ReviewService Service() => FixtureService((_, program, args, _) => Run(program, args));
 
         public void HoldNextHighlight(TaskCompletionSource waiting, TaskCompletionSource release) =>
             _highlightGates.Enqueue((waiting, release));
@@ -1998,7 +2067,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await MovingPullRequest.SelectFirstAndThirdAsync(window);
 
@@ -2034,7 +2103,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await MovingPullRequest.SelectFirstAndThirdAsync(window);
 
@@ -2084,7 +2153,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "interrupted-refresh");
         var pullRequest = new MovingPullRequest { Checkout = checkout };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2102,7 +2171,7 @@ public sealed partial class DocumentSurfaceTests
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             await MovingPullRequest.SelectFirstAndThirdAsync(window);
 
@@ -2143,7 +2212,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new(checkout.FullName, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await IdleAsync(window);
             Assert.IsTrue(MovingPullRequest.IterationButtons(window) is [_, _, { Name: "UncommittedIteration" }]
@@ -2179,7 +2248,7 @@ public sealed partial class DocumentSurfaceTests
     public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2192,13 +2261,14 @@ public sealed partial class DocumentSurfaceTests
         using (var cache = new MetadataCacheStore(cachePath))
         {
             cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", "github.com/org/docs",
-                [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [], HasCheckout: false),
+                [new(5, "Cached guide", "octocat", false) { Repository = "github.com/org/docs" }], [], HasCheckout: false)
+                { RepositoryIdentity = "github.com/102" },
                 Time.GetUtcNow().AddHours(-3));
-            cache.SaveDetails("github.com/org/docs", [new(3, "Old fix", "monalisa", false, "MERGED")], []);
+            cache.SaveDetails("github.com/102", [new(3, "Old fix", "monalisa", false, "MERGED")], []);
         }
 
         var online = false;
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) when online => Task.FromResult("""[{"number":6,"title":"Fresh guide","author":{"login":"hubot"},"isDraft":false}]"""),
             ("gh", ["issue", "list", ..]) when online => Task.FromResult("[]"),
@@ -2244,8 +2314,8 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var refreshed = new MetadataCacheStore(cachePath);
-        Assert.AreEqual("Fresh guide", refreshed.Load(null, "github.com/org/docs")!.Workspace.PullRequests.Single().Title);
-        Assert.AreEqual("Old fix, renamed", refreshed.LoadPullRequestDetails("github.com/org/docs", [3, 4])[3].Title);
+        Assert.AreEqual("Fresh guide", refreshed.Load(null, "github.com/102")!.Workspace.PullRequests.Single().Title);
+        Assert.AreEqual("Old fix, renamed", refreshed.LoadPullRequestDetails("github.com/102", [3, 4])[3].Title);
         return true;
     }, TestContext.CancellationToken);
 
@@ -2263,7 +2333,7 @@ public sealed partial class DocumentSurfaceTests
         var expectedHead = visitHead;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2274,8 +2344,8 @@ public sealed partial class DocumentSurfaceTests
 
         using (var state = new ReviewStateStore(statePath))
         {
-            state.SetSeenHead(repository, 42, oldHead);
-            state.SetSeenHead(repository, 43, oldHead);
+            state.SetSeenHead(FixtureIdentity(repository), 42, oldHead);
+            state.SetSeenHead(FixtureIdentity(repository), 43, oldHead);
         }
 
         var refreshWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2285,7 +2355,7 @@ public sealed partial class DocumentSurfaceTests
         var list = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var refreshedList = $$"""[{"number":42,"title":"Refreshed title","headRefOid":"{{newHead}}"}]""";
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) when scenario == "stale list" => Hold(refreshWaiting, list, token),
             ("gh", ["pr", "list", ..]) when scenario != "offline" => Task.FromResult(refreshedList),
@@ -2296,7 +2366,7 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["pr", "diff", "42", ..]) => Task.FromResult(""),
             _ => Task.FromException<string>(new CommandException("offline")),
         });
-        var listingService = new ReviewService((_, program, args, _) => (program, args) switch
+        var listingService = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", .., "--json", var fields]) when fields.Split(',').Contains("headRefOid") =>
                 Task.FromResult($$"""
@@ -2309,7 +2379,8 @@ public sealed partial class DocumentSurfaceTests
         using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
         {
             var requests = await listingService.ListPullRequestsAsync(Path.GetTempPath(), repository, TestContext.CancellationToken);
-            cache.Save(null, new(Path.GetTempPath(), "", repository, requests, [], HasCheckout: false), DateTimeOffset.UtcNow);
+            cache.Save(null, new(Path.GetTempPath(), "", repository, requests, [], HasCheckout: false)
+                { RepositoryIdentity = FixtureIdentity(repository) }, DateTimeOffset.UtcNow);
         }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
@@ -2364,7 +2435,7 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsFalse(VisibleMark(), "A late refresh must not restore the superseded mark.");
                 await IdleAsync(window);
                 using (var stateAfterFirstVisit = new ReviewStateStore(statePath))
-                    Assert.IsTrue(stateAfterFirstVisit.Load(repository, 42).SeenHead == visitHead);
+                    Assert.IsTrue(stateAfterFirstVisit.Load(FixtureIdentity(repository), 42).SeenHead == visitHead);
 
                 expectedHead = new string('d', 40);
                 details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{expectedHead}}","state":"OPEN","body":""}""";
@@ -2374,7 +2445,7 @@ public sealed partial class DocumentSurfaceTests
 
             using var persisted = new ReviewStateStore(statePath);
             await IdleAsync(window);
-            Assert.IsTrue(persisted.Load(repository, 42).SeenHead == expectedHead);
+            Assert.IsTrue(persisted.Load(FixtureIdentity(repository), 42).SeenHead == expectedHead);
         }
         finally
         {
@@ -2382,7 +2453,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var refreshed = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-        Assert.AreEqual(expectedHead, refreshed.Load(null, repository)!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
+        Assert.AreEqual(expectedHead, refreshed.Load(null, FixtureIdentity(repository))!.Workspace.PullRequests.Single(pr => pr.Number == 42).HeadCommit,
             "Restarting offline must not restore the superseded mark.");
         return true;
 
@@ -2436,7 +2507,7 @@ public sealed partial class DocumentSurfaceTests
         var newHead = new string('d', 40);
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
                 [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
@@ -2447,12 +2518,12 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using (var state = new ReviewStateStore(statePath))
-            state.SetSeenHead(repository, 42, oldHead);
+            state.SetSeenHead(FixtureIdentity(repository), 42, oldHead);
 
         var listHead = oldHead;
         var listsOnline = true;
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) when listsOnline =>
                 Task.FromResult($$"""[{"number":42,"title":"Revise the guide","headRefOid":"{{listHead}}"}]"""),
@@ -2478,7 +2549,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(sidebar, "<CR>");
             await IdleAsync(window);
             using (var persisted = new ReviewStateStore(statePath))
-                Assert.IsTrue(persisted.Load(repository, 42).SeenHead == visitHead);
+                Assert.IsTrue(persisted.Load(FixtureIdentity(repository), 42).SeenHead == visitHead);
 
             listHead = newHead;
             await RefreshAsync(() => sidebar.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == newHead);
@@ -2498,7 +2569,7 @@ public sealed partial class DocumentSurfaceTests
             DateTimeOffset Fetched()
             {
                 using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-                return cache.Load(null, repository)!.FetchedAt;
+                return cache.Load(null, FixtureIdentity(repository))!.FetchedAt;
             }
 
             var before = Fetched();
@@ -2512,7 +2583,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-        Assert.AreEqual(newHead, cache.Load(null, repository)!.Workspace.PullRequests.Single().HeadCommit,
+        Assert.AreEqual(newHead, cache.Load(null, FixtureIdentity(repository))!.Workspace.PullRequests.Single().HeadCommit,
             "A later refresh must not save the visit's older head over the newer one.");
         return true;
 
@@ -2540,7 +2611,7 @@ public sealed partial class DocumentSurfaceTests
         var newHead = new string('d', 40);
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2550,12 +2621,12 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using (var state = new ReviewStateStore(statePath))
-            state.SetSeenHead(repository, 42, oldHead);
+            state.SetSeenHead(FixtureIdentity(repository), 42, oldHead);
 
         using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
             cache.Save(null, new(Path.GetTempPath(), "", repository,
                 [new PullRequest(42, "Cached title", "dev", false) { Repository = repository, HeadCommit = oldHead }], [],
-                HasCheckout: false), DateTimeOffset.UtcNow);
+                HasCheckout: false) { RepositoryIdentity = FixtureIdentity(repository) }, DateTimeOffset.UtcNow);
 
         var listHead = scenario == "startup refresh" ? startupHead : oldHead;
         var listTitle = "Startup title";
@@ -2565,7 +2636,7 @@ public sealed partial class DocumentSurfaceTests
         var visitWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var visit = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var details = $$"""{"baseRefOid":"{{oldHead}}","headRefOid":"{{visitHead}}","state":"OPEN","body":""}""";
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) =>
                 Task.FromResult($$"""[{"number":42,"title":"{{listTitle}}","headRefOid":"{{listHead}}"}]"""),
@@ -2640,13 +2711,13 @@ public sealed partial class DocumentSurfaceTests
         string? CachedHead()
         {
             using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-            return cache.Load(null, repository)?.Workspace.PullRequests.SingleOrDefault()?.HeadCommit;
+            return cache.Load(null, FixtureIdentity(repository))?.Workspace.PullRequests.SingleOrDefault()?.HeadCommit;
         }
 
         async Task SeenHeadIs(string head)
         {
             using var persisted = new ReviewStateStore(statePath);
-            await Expect(() => persisted.Load(repository, 42).SeenHead == head);
+            await Expect(() => persisted.Load(FixtureIdentity(repository), 42).SeenHead == head);
         }
 
         // Whether a request the scenario holds is still unanswered, so the window can't finish its work yet.
@@ -2678,7 +2749,7 @@ public sealed partial class DocumentSurfaceTests
     public Task StartupPrunesOnlyStaleCacheRows() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2695,21 +2766,22 @@ public sealed partial class DocumentSurfaceTests
             foreach (var repository in new[] { retained, removed })
             {
                 cache.Save(null, new ReviewWorkspace(Path.GetTempPath(), "", repository,
-                    [new(5, "Cached guide", "octocat", false) { Repository = repository }], [], HasCheckout: false),
+                    [new(5, "Cached guide", "octocat", false) { Repository = repository }], [], HasCheckout: false)
+                    { RepositoryIdentity = FixtureIdentity(repository) },
                     Time.GetUtcNow().AddHours(-3));
-                cache.SaveDetails(repository,
+                cache.SaveDetails(FixtureIdentity(repository),
                     [new(3, "Pinned fix", "monalisa", false, "MERGED"), new(4, "Unpinned", "monalisa", false)], []);
             }
         }
 
-        var service = new ReviewService((_, _, _, _) => Task.FromException<string>(new CommandException("offline")));
+        var service = FixtureService((_, _, _, _) => Task.FromException<string>(new CommandException("offline")));
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
             window.Show();
             await IdleAsync(window);
             using (var cache = new MetadataCacheStore(cachePath))
-                Assert.IsNull(cache.Load(null, removed));
+                Assert.IsNull(cache.Load(null, FixtureIdentity(removed)));
         }
         finally
         {
@@ -2717,9 +2789,9 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using var pruned = new MetadataCacheStore(cachePath);
-        Assert.AreEqual(5, pruned.Load(null, retained)!.Workspace.PullRequests.Single().Number);
-        CollectionAssert.AreEqual(new[] { 3 }, pruned.LoadPullRequestDetails(retained, [3, 4]).Keys.ToArray());
-        Assert.IsEmpty(pruned.LoadPullRequestDetails(removed, [3, 4]));
+        Assert.AreEqual(5, pruned.Load(null, FixtureIdentity(retained))!.Workspace.PullRequests.Single().Number);
+        CollectionAssert.AreEqual(new[] { 3 }, pruned.LoadPullRequestDetails(FixtureIdentity(retained), [3, 4]).Keys.ToArray());
+        Assert.IsEmpty(pruned.LoadPullRequestDetails(FixtureIdentity(removed), [3, 4]));
         return true;
     }, TestContext.CancellationToken);
 
@@ -2729,7 +2801,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "moved-visit");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -2744,18 +2816,18 @@ public sealed partial class DocumentSurfaceTests
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             await IdleAsync(window);
             Assert.IsTrue(requests.Items.OfType<PullRequest>().Any() && requests.ContainerFromIndex(0) is not null);
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40));
 
             // Posting reloads the open pull request, which moves it to the new push.
             pullRequest.Head = '4';
             pullRequest.ListedHead = '4';
             await pullRequest.CommentAsync(window, "Pushed");
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('4', 40));
 
             window.GetVisualDescendants().OfType<Button>().Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
@@ -2778,7 +2850,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "left-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2796,11 +2868,11 @@ public sealed partial class DocumentSurfaceTests
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40));
             await IdleAsync(window);
             Assert.IsTrue(pullRequest.ThreadLoads > 0);
 
@@ -2820,13 +2892,13 @@ public sealed partial class DocumentSurfaceTests
             gate.SetResult();
             await IdleAsync(window);
             Assert.IsTrue(pullRequest.ThreadLoads > loads);
-            Assert.AreEqual(new string('3', 40), state.Load("github.com/org/main", 42).SeenHead,
+            Assert.AreEqual(new string('3', 40), state.Load("github.com/101", 42).SeenHead,
                 "A reload that finishes after leaving doesn't show the new head.");
             Assert.IsTrue(Marked());
 
             rail.SelectedIndex = 0;
             await IdleAsync(window);
-            Assert.IsTrue(title.Text == "Main" && state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+            Assert.IsTrue(title.Text == "Main" && state.Load("github.com/101", 42).SeenHead == new string('4', 40));
             return true;
 
             bool Marked() => requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } request
@@ -2845,7 +2917,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "issue-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42), WorkspaceItem.ForIssue(main.Id, 7)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2862,11 +2934,11 @@ public sealed partial class DocumentSurfaceTests
             var status = window.FindControl<TextBlock>("Status")!;
             await IdleAsync(window);
             Assert.IsTrue(requests.Items.OfType<PullRequest>().Any() && requests.Items.OfType<Issue>().Any());
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
 
             // Posting reloads the pull request, which has moved, but the reviewer turns to the issue before it finishes.
             pullRequest.Head = '4';
@@ -2887,7 +2959,7 @@ public sealed partial class DocumentSurfaceTests
 
             await IdleAsync(window);
             Assert.IsTrue(requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40) && Marked());
-            Assert.AreEqual(new string('3', 40), state.Load("github.com/org/main", 42).SeenHead,
+            Assert.AreEqual(new string('3', 40), state.Load("github.com/101", 42).SeenHead,
                 "The push found behind the issue isn't visited.");
             return true;
 
@@ -2913,7 +2985,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "hidden-review");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
@@ -2934,12 +3006,12 @@ public sealed partial class DocumentSurfaceTests
             var workspace = new ReviewWorkspace(checkout, "origin", repository, [], []);
             await IdleAsync(window);
             Assert.IsTrue(requests.Items.OfType<PullRequest>().Any());
-            await window.OpenPullRequestAsync(workspace, Listed());
+            await OpenFixturePullRequestAsync(window, workspace, Listed());
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             var previousHead = new string('3', 40);
             var nextHead = new string('4', 40);
             await IdleAsync(window);
-            Assert.IsTrue(state.Load(repository, 42).SeenHead == previousHead && pullRequest.ThreadLoads > 0);
+            Assert.IsTrue(state.Load(FixtureIdentity(repository), 42).SeenHead == previousHead && pullRequest.ThreadLoads > 0);
 
             var reverted = scenario == "settings force-push";
             if (reverted)
@@ -2960,7 +3032,7 @@ public sealed partial class DocumentSurfaceTests
             pullRequest.DetailsGate = gate;
             var diffs = pullRequest.Diffs;
             var reload = scenario == "settings reopen"
-                ? window.OpenPullRequestAsync(workspace, Listed()) : pullRequest.CommentAsync(window, "Refresh");
+                ? OpenFixturePullRequestAsync(window, workspace, Listed()) : pullRequest.CommentAsync(window, "Refresh");
             await pullRequest.DetailsWaiting.Task.WaitAsync(TestContext.CancellationToken);
 
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
@@ -2993,7 +3065,7 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsTrue(Listed().HeadCommit == nextHead && pullRequest.Diffs > diffs && iterationBar.IsEnabled);
                 Assert.IsTrue(Listed().HasNewPushes, "The new head is still unseen while the review is hidden.");
             }
-            Assert.AreEqual(previousHead, state.Load(repository, 42).SeenHead);
+            Assert.AreEqual(previousHead, state.Load(FixtureIdentity(repository), 42).SeenHead);
 
             if (scenario == "maximized items")
                 dock.ToggleMaximized(itemsGroup);
@@ -3006,7 +3078,7 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual("Other", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
                 Assert.AreEqual(nextHead, requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit);
                 Assert.IsTrue(Listed().HasNewPushes);
-                Assert.AreEqual(previousHead, state.Load(repository, 42).SeenHead, "Switching from Settings does not visit the outgoing review.");
+                Assert.AreEqual(previousHead, state.Load(FixtureIdentity(repository), 42).SeenHead, "Switching from Settings does not visit the outgoing review.");
                 rail.SelectedIndex = 0;
             }
             else
@@ -3014,7 +3086,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(diff.IsEffectivelyVisible && dock.IsShown(ReviewWindow.Panes.Document)
                 && requests.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: false }
-                && state.Load(repository, 42).SeenHead == (reverted ? previousHead : nextHead));
+                && state.Load(FixtureIdentity(repository), 42).SeenHead == (reverted ? previousHead : nextHead));
             return true;
 
             PullRequest Listed() => requests.Items.OfType<PullRequest>().Single();
@@ -3033,7 +3105,7 @@ public sealed partial class DocumentSurfaceTests
         var pullRequest = new MovingPullRequest { Checkout = checkout.FullName, Worktree = checkout.FullName, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout.FullName));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout.FullName, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3053,9 +3125,9 @@ public sealed partial class DocumentSurfaceTests
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
-            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await OpenFixturePullRequestAsync(window, workspace, requests.Items.OfType<PullRequest>().Single());
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40)
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40)
                 && window.FindControl<Border>("IterationBar")!.IsEnabled);
 
             // The pull request is visited at a newer push from another workspace.
@@ -3064,9 +3136,9 @@ public sealed partial class DocumentSurfaceTests
             rail.SelectedIndex = 1;
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Pins" && requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40));
-            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await OpenFixturePullRequestAsync(window, workspace, requests.Items.OfType<PullRequest>().Single());
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('4', 40));
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('4', 40));
 
             // Back in the first workspace, a working-tree change reloads the files of the document still at the older head.
             rail.SelectedIndex = 0;
@@ -3078,7 +3150,7 @@ public sealed partial class DocumentSurfaceTests
             Watches.Raise(Path.Combine(checkout.FullName, "app.txt"));
             await AdvanceAsync(window, TimeSpan.FromMilliseconds(400));
             Assert.IsTrue(pullRequest.Diffs > diffs && window.FindControl<Border>("IterationBar")!.IsEnabled);
-            Assert.AreEqual(new string('4', 40), state.Load("github.com/org/main", 42).SeenHead,
+            Assert.AreEqual(new string('4', 40), state.Load("github.com/101", 42).SeenHead,
                 "Reloading files at an unchanged head doesn't roll back the seen head.");
             Assert.IsFalse(requests.Items.OfType<PullRequest>().Single().HasNewPushes);
             return true;
@@ -3105,7 +3177,7 @@ public sealed partial class DocumentSurfaceTests
             TrackedFiles = "local.txt\0",
         };
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
-            Guid.NewGuid(), "github.com", "org", "main", checkout.FullName));
+            Guid.NewGuid(), "github.com", "org", "main", checkout.FullName, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -3128,7 +3200,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "<Esc>");
             Assert.IsTrue(buffer.IsDirty);
 
-            await window.OpenPullRequestAsync(
+            await OpenFixturePullRequestAsync(window,
                 new(checkout.FullName, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false) { Repository = "github.com/org/main" });
             await IdleAsync(window);
@@ -3163,7 +3235,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "older-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3183,9 +3255,9 @@ public sealed partial class DocumentSurfaceTests
             using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
-            await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+            await OpenFixturePullRequestAsync(window, workspace, requests.Items.OfType<PullRequest>().Single());
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40) && pullRequest.ThreadLoads > 0);
 
             // Posting reloads the pull request at 4, which finishes after the reviewer has left it.
             pullRequest.Head = '4';
@@ -3211,9 +3283,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(requests.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('5', 40));
             if (visited)
             {
-                await window.OpenPullRequestAsync(workspace, requests.Items.OfType<PullRequest>().Single());
+                await OpenFixturePullRequestAsync(window, workspace, requests.Items.OfType<PullRequest>().Single());
                 await IdleAsync(window);
-                Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('5', 40));
+                Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('5', 40));
             }
 
             if (listedAfter)
@@ -3233,8 +3305,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(title.Text == "Main" && pullRequest.Diffs > diffs && requests.ContainerFromIndex(0) is not null
                 && window.FindControl<Border>("IterationBar")!.IsEnabled);
             await IdleAsync(window);
-            Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string(visited ? '5' : '4', 40));
-            Assert.AreEqual(new string(visited ? '5' : '4', 40), state.Load("github.com/org/main", 42).SeenHead,
+            Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string(visited ? '5' : '4', 40));
+            Assert.AreEqual(new string(visited ? '5' : '4', 40), state.Load("github.com/101", 42).SeenHead,
                 "Showing an older reload records it as seen unless a newer head was seen.");
             Assert.AreEqual(!visited || listedAfter, requests.Items.OfType<PullRequest>().Single().HasNewPushes);
             return true;
@@ -3251,7 +3323,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "restored-pushes");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3269,11 +3341,11 @@ public sealed partial class DocumentSurfaceTests
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             await IdleAsync(window);
             Assert.IsTrue(title.Text == "Main" && requests.Items.OfType<PullRequest>().Any() && rail.IsEnabled);
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             await IdleAsync(window);
             using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
-                Assert.IsTrue(state.Load("github.com/org/main", 42).SeenHead == new string('3', 40));
+                Assert.IsTrue(state.Load("github.com/101", 42).SeenHead == new string('3', 40));
 
             pullRequest.Head = '4';
             pullRequest.ListedHead = '4';
@@ -3309,7 +3381,7 @@ public sealed partial class DocumentSurfaceTests
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3319,13 +3391,14 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using (var state = new ReviewStateStore(statePath))
-            state.SetSeenHead(repository, 42, Sha(scenario == "late pin" ? 'a' : 'b'));
+            state.SetSeenHead(FixtureIdentity(repository), 42, Sha(scenario == "late pin" ? 'a' : 'b'));
         using (var cache = new MetadataCacheStore(cachePath))
         {
             if (scenario == "startup listing")
-                cache.Save(null, new(Path.GetTempPath(), "", repository, [], [], HasCheckout: false), DateTimeOffset.UtcNow);
+                cache.Save(null, new(Path.GetTempPath(), "", repository, [], [], HasCheckout: false)
+                    { RepositoryIdentity = FixtureIdentity(repository) }, DateTimeOffset.UtcNow);
             else
-                cache.SaveDetails(repository, [new PullRequest(42, "Cached pin", "dev", false, "OPEN")
+                cache.SaveDetails(FixtureIdentity(repository), [new PullRequest(42, "Cached pin", "dev", false, "OPEN")
                     { HeadCommit = Sha(scenario == "late pin" ? 'a' : 'b') }], []);
         }
 
@@ -3338,7 +3411,7 @@ public sealed partial class DocumentSurfaceTests
         var pinWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pin = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var details = $$"""{"baseRefOid":"{{Sha('a')}}","headRefOid":"{{Sha('c')}}","state":"OPEN","body":""}""";
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult(Listing(Interlocked.Increment(ref listCalls))),
             ("gh", ["issue", "list", ..]) when Interlocked.Increment(ref issueCalls) == 1 && scenario == "startup listing" =>
@@ -3442,25 +3515,25 @@ public sealed partial class DocumentSurfaceTests
         string? CachedPin()
         {
             using var cache = new MetadataCacheStore(cachePath);
-            return cache.LoadPullRequestDetails(repository, [42]).GetValueOrDefault(42)?.HeadCommit;
+            return cache.LoadPullRequestDetails(FixtureIdentity(repository), [42]).GetValueOrDefault(42)?.HeadCommit;
         }
 
         string? CachedTitle()
         {
             using var cache = new MetadataCacheStore(cachePath);
-            return cache.LoadPullRequestDetails(repository, [42]).GetValueOrDefault(42)?.Title;
+            return cache.LoadPullRequestDetails(FixtureIdentity(repository), [42]).GetValueOrDefault(42)?.Title;
         }
 
         string? CachedListing()
         {
             using var cache = new MetadataCacheStore(cachePath);
-            return cache.Load(null, repository)?.Workspace.PullRequests.SingleOrDefault()?.HeadCommit;
+            return cache.Load(null, FixtureIdentity(repository))?.Workspace.PullRequests.SingleOrDefault()?.HeadCommit;
         }
 
         async Task SeenHeadIs(string head)
         {
             using var persisted = new ReviewStateStore(statePath);
-            await Expect(() => persisted.Load(repository, 42).SeenHead == head);
+            await Expect(() => persisted.Load(FixtureIdentity(repository), 42).SeenHead == head);
         }
 
         async Task RefreshAsync(Func<bool> done)
@@ -3515,8 +3588,8 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-checkout");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var seed = WorkspaceCatalog.Empty;
-        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: checkout));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         var mainId = Guid.NewGuid();
         var docsId = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(mainId, "Main", [WorkspaceItem.ForRepository(main.Id)]))
@@ -3527,7 +3600,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -3592,7 +3665,7 @@ public sealed partial class DocumentSurfaceTests
         var second = Path.Combine(Path.GetTempPath(), "catalog-second");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         var legacy = Path.Combine(Path.GetTempPath(), "catalog-legacy");
         (seed, var local) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: legacy));
@@ -3603,7 +3676,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -3676,8 +3749,8 @@ public sealed partial class DocumentSurfaceTests
         var root = Path.Combine(Path.GetTempPath(), "catalog-repos");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", Path.Combine(root, "main")));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", Path.Combine(root, "main"), GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
         var docsWorkspace = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]))
             .AddWorkspace(new WorkspaceRecord(docsWorkspace, "Docs",
@@ -3689,7 +3762,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         // Each checkout's folder name says which remote it reviews: main, main-moved, docs, or other.
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -3756,8 +3829,8 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-groups");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null, GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both", [
             WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id),
             WorkspaceItem.ForPullRequest(main.Id, 1), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
@@ -3767,7 +3840,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -3813,7 +3886,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("github.com/org/docs", window.FindControl<ReviewOverviewView>("ReviewOverview")!
                 .FindControl<SelectableTextBlock>("RepositoryText")!.Text, "The pull request opens against its own repository.");
 
-            var available = new PullRequest(9, "Docs open", "c", false) { Repository = "github.com/org/docs" };
+            var available = new PullRequest(9, "Docs open", "c", false)
+                { Repository = "github.com/org/docs", RepositoryIdentity = "github.com/102" };
             var nine = window.DescribeItem(available)!;
             Assert.AreEqual(docs.Id, nine.Repository);
             await window.TogglePinnedAsync(available);
@@ -3864,7 +3938,7 @@ public sealed partial class DocumentSurfaceTests
             "Improve empty states", "Update release defaults"];
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "finished-pins"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "finished-pins", GitHubId: 108));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Feature work", [
             WorkspaceItem.ForRepository(repository.Id),
             WorkspaceItem.ForPullRequest(repository.Id, 1),
@@ -3886,7 +3960,7 @@ public sealed partial class DocumentSurfaceTests
         var updatedDetail = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueRefetchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueListing = 0;
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
                 [{"number":2,"title":"Add keyboard shortcuts","author":{"login":"dev"},"isDraft":false}]
@@ -4056,7 +4130,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         var workspaceId = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(workspaceId, "Main", [
             WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5), WorkspaceItem.ForIssue(main.Id, 4)]));
@@ -4066,7 +4140,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -4097,7 +4171,8 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.EndsWith(requests.Items.OfType<PullRequest>().First().Summary, "· Merged");
             CollectionAssert.AreEqual(new[] { 4 }, requests.Items.OfType<Issue>().Select(issue => issue.Number).ToArray());
 
-            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false) { Repository = "github.com/org/main" });
+            await window.TogglePinnedAsync(new PullRequest(2, "Two", "b", false)
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" });
             CollectionAssert.AreEqual(new[] { 5, 2 }, requests.Items.OfType<PullRequest>().Select(pr => pr.Number).ToArray());
             Assert.AreEqual("Pinned pull request #2 to Main.", window.FindControl<TextBlock>("Status")!.Text);
 
@@ -4125,7 +4200,8 @@ public sealed partial class DocumentSurfaceTests
                 "Right-clicking a row builds its menu from the row's item.");
             row.ContextMenu.Close();
 
-            var one = window.DescribeItem(new PullRequest(1, "One", "a", false) { Repository = "github.com/org/main" })!;
+            var one = window.DescribeItem(new PullRequest(1, "One", "a", false)
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" })!;
             var menu = window.BuildItemMenu(one, pinnable: true).OfType<MenuItem>().ToArray();
             CollectionAssert.AreEqual(new[] { "Pin to workspace", "Add to workspace" }, menu.Select(item => item.Header).ToArray());
             CollectionAssert.AreEqual(new[] { "New workspace from this item…" },
@@ -4146,7 +4222,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Also in New workspace", menu[^1].Header);
             Assert.IsTrue(menu[1].Items.OfType<MenuItem>().First().IsChecked);
 
-            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", []) { Repository = "github.com/org/main" }));
+            await window.CreateWorkspaceAsync(window.DescribeItem(new Issue(3, "Three", "c", [])
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" }));
             Assert.AreEqual("Three", ((WorkspaceEntry)rail.SelectedItem!).Name);
 
             await window.CreateWorkspaceAsync(null);
@@ -4213,7 +4290,7 @@ public sealed partial class DocumentSurfaceTests
                 $"id: {id}\ncwd: {checkout}\nbranch: {branch}\nrepository: {repository}\nname: Session {id}\n");
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -4230,7 +4307,7 @@ public sealed partial class DocumentSurfaceTests
         {
             store.Load();
             var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
             store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Links",
                 [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
                     WorkspaceItem.ForPullRequest(repository.Id, 2), WorkspaceItem.ForSession("topic", repository.Id),
@@ -4286,14 +4363,14 @@ public sealed partial class DocumentSurfaceTests
         const string slug = "github.com/org/main";
         const string issueUrl = "https://github.com/org/docs/issues/7";
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
             store.Save(catalog);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", "--repo", slug, ..]) => Task.FromResult("""
                 [{"number":2,"title":"Fix rendering","author":{"login":"dev"}},
@@ -4362,7 +4439,7 @@ public sealed partial class DocumentSurfaceTests
                 var items = saved.Workspaces.Single().Items;
                 CollectionAssert.AreEqual(new int?[] { null, 2, null, 7 }, items.Select(item => item.Number).ToArray());
                 Assert.AreEqual(repository.Id, items.Single(item => item.Number == 2).RepositoryId);
-                Assert.AreEqual(saved.FindRepositoryBySlug("github.com/org/docs")!.Id, items.Single(item => item.Number == 7).RepositoryId);
+                Assert.AreEqual(saved.Repositories.Single(r => r.Slug == "github.com/org/docs").Id, items.Single(item => item.Number == 7).RepositoryId);
             }
 
             picker = await ReopenPicker();
@@ -4430,7 +4507,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerAndPaletteAddItemsByReference() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -4440,7 +4517,7 @@ public sealed partial class DocumentSurfaceTests
 
         var mainName = "org/main";
         var asked = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var service = new ReviewService((_, program, args, _) => { asked.Enqueue(string.Join(' ', args)); return (program, args) switch
+        var service = FixtureService((_, program, args, _) => { asked.Enqueue(string.Join(' ', args)); return (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult("""
@@ -4476,7 +4553,13 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
                 """{"number":7,"title":"Rendering bug","author":{"login":"dev"},"labels":[],"state":"OPEN"}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
-        }; });
+        }; }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+        {
+            "repositories/101" or "repos/org/main" => Task.FromResult($$"""{"id":101,"full_name":"{{mainName}}"}"""),
+            "repos/org/renamed" when mainName == "org/third" => Task.FromResult("""{"id":114,"full_name":"org/renamed"}"""),
+            "repos/org/renamed" => Task.FromResult($$"""{"id":101,"full_name":"{{mainName}}"}"""),
+            _ => null,
+        });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
@@ -4513,7 +4596,7 @@ public sealed partial class DocumentSurfaceTests
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
-                var docs = saved.FindRepositoryBySlug("github.com/org/docs");
+                var docs = saved.Repositories.SingleOrDefault(r => r.Slug == "github.com/org/docs");
                 Assert.IsNotNull(docs, "An unknown repository joins the catalog.");
                 Assert.IsNull(docs.LocalPath, "It's added as remote-only.");
                 CollectionAssert.AreEqual(new[] { (main.Id, (int?)null), (docs.Id, null), (docs.Id, 7) },
@@ -4556,7 +4639,7 @@ public sealed partial class DocumentSurfaceTests
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
-                var dest = saved.FindRepositoryBySlug("github.com/org/dest");
+                var dest = saved.Repositories.SingleOrDefault(r => r.Slug == "github.com/org/dest");
                 Assert.IsNotNull(dest, "An issue transferred out of a known repository joins its new repository.");
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.Issue, Number: 34 } && item.RepositoryId == dest.Id));
@@ -4569,12 +4652,12 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => FirstRow()?.Text == "Add org/renamed#11 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Added issue org/main#11 to Main.");
+            Assert.IsTrue(status.Text == "Added issue org/renamed#11 to Main.");
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
                 Assert.HasCount(3, saved.Repositories, "The new name of a repository GitHub renamed finds the record the catalog knows it by.");
-                Assert.AreEqual("github.com/org/main", saved.FindRepository(main.Id)!.Slug, "The record keeps the name its review state is under.");
+                Assert.AreEqual("github.com/org/renamed", saved.FindRepository(main.Id)!.Slug);
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                     item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == main.Id));
             }
@@ -4585,7 +4668,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => FirstRow()?.Text == "Add org/main#11 to Main", window);
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Issue org/main#11 is already in Main.");
+            Assert.IsTrue(status.Text == "Issue org/renamed#11 is already in Main.");
             await AssertFocusReturned();
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.HasCount(3, store.Load().Repositories, "The old name finds the renamed record too.");
@@ -4617,7 +4700,7 @@ public sealed partial class DocumentSurfaceTests
             using (var store = new WorkspaceCatalogStore(database))
             {
                 var saved = store.Load();
-                var taken = saved.FindRepositoryBySlug("github.com/org/renamed");
+                var taken = saved.Repositories.SingleOrDefault(r => r.GitHubId == 114);
                 Assert.IsNotNull(taken, "The repository that took the name joins the catalog.");
                 Assert.AreNotEqual(main.Id, taken.Id);
                 Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
@@ -4662,7 +4745,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerReferenceKeepsNewPasteAndResultDuringSlowWork() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -4674,7 +4757,7 @@ public sealed partial class DocumentSurfaceTests
         var lookup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         static string Issue(int number) =>
             $$"""{"number":{{number}},"title":"Issue {{number}}","html_url":"https://github.com/org/main/issues/{{number}}"}""";
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
             ("gh", ["issue", "list", ..]) => listing.Task,
@@ -4755,7 +4838,7 @@ public sealed partial class DocumentSurfaceTests
 
         var listing = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => listing.Task.ContinueWith(_ => "[]", TaskScheduler.Default),
             ("gh", ["issue", "list", ..]) => StartListing(),
@@ -4836,7 +4919,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerReferenceSaysWhyRenameCheckFailedAndCanBeAbandoned() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -4849,19 +4932,19 @@ public sealed partial class DocumentSurfaceTests
         // Answers only when the test says so, as gh might if it finished just as the dialog closed.
         var linksAsked = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
         var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/docs/issues/7"]) => Task.FromResult(
                 """{"number":7,"title":"Docs","html_url":"https://github.com/org/docs/issues/7"}"""),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) when limited =>
-                Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)")),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) => Hold(token),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
                 """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
             ("gh", ["pr", "view", "2", .., "closingIssuesReferences"]) => HoldLinks(token),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
-        });
+        }, (endpoint, token) => endpoint == "repos/org/docs"
+            ? limited ? Task.FromException<string>(new CommandException("gh: API rate limit exceeded (HTTP 403)"))
+                : Hold(token)
+            : null);
 
         Task<string> Hold(CancellationToken token)
         {
@@ -4902,9 +4985,8 @@ public sealed partial class DocumentSurfaceTests
             reference.Text = "org/docs#7";
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await IdleAsync(window);
-            Assert.IsTrue(hint.Text == "Couldn't add org/docs#7: Couldn't check whether org/main is a renamed repository: "
-                + "gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled);
-            AssertNotAdded("A failed rename check doesn't guess that the repository is new.");
+            Assert.IsTrue(hint.Text == "Couldn't add org/docs#7: gh: API rate limit exceeded (HTTP 403)" && add.IsEnabled);
+            AssertNotAdded("A failed identity lookup doesn't guess that the repository is new.");
 
             limited = false;
             add.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
@@ -4947,7 +5029,7 @@ public sealed partial class DocumentSurfaceTests
         {
             using var store = new WorkspaceCatalogStore(database);
             var saved = store.Load();
-            Assert.IsNull(saved.FindRepositoryBySlug("github.com/org/docs"), message);
+            Assert.IsNull(saved.Repositories.SingleOrDefault(r => r.Slug == "github.com/org/docs"), message);
             Assert.HasCount(1, saved.Workspaces.Single().Items, message);
         }
     }, TestContext.CancellationToken);
@@ -4956,7 +5038,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PaletteReferenceWaitsForAnAddStillSaving() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -4966,7 +5048,7 @@ public sealed partial class DocumentSurfaceTests
 
         var linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, token) => (program, args) switch
+        var service = FixtureService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(

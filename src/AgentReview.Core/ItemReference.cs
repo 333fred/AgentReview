@@ -110,7 +110,7 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
     private static ItemReference? Create(string host, string owner, string name, string number, WorkspaceItemKind? kind,
         out string error)
     {
-        if (!new RepositoryRecord(Guid.Empty, host, owner, name).HasValidIdentity)
+        if (!new RepositoryRecord(Guid.Empty, host, owner, name).HasValidName)
         {
             error = $"'{owner}/{name}' isn't a valid GitHub repository name.";
             return null;

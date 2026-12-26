@@ -33,14 +33,19 @@ public sealed partial class ReviewWindow
             await ShowItemPickerAsync(workspace.Id);
     }
 
-    private sealed record PreparedLink(string Slug, int Number, Guid RepositoryId, Guid RepositoryItemId, Guid IssueId);
-    private sealed record PreparedItem(Guid ItemId, Guid RepositoryItemId, string? SourceSlug, string? RememberedCheckout,
+    private sealed record PreparedLink(RepositoryRecord Repository, int Number, Guid RepositoryItemId, Guid IssueId);
+    private sealed record PreparedItem(Guid ItemId, Guid RepositoryItemId, string? SourceIdentity, string? RememberedCheckout,
         PreparedLink[] LinkedIssues, string? Warning);
 
     private async Task<PreparedItem> PrepareItemAsync(ItemTarget target, CancellationToken cancellationToken = default)
     {
-        var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id) ?? target.NewRepository : null;
-        var repository = knownRepository?.Slug ?? _workspace?.Repository;
+        var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
+        knownRepository ??= target.NewRepository is { Host: { } host, GitHubId: { } githubId } added
+                ? _catalog.FindRepositoryByIdentity(host, githubId) ?? added
+                : target.NewRepository;
+        var identity = knownRepository?.GitHubIdentity;
+        var live = identity is null ? null : ReviewFor(identity);
+        var repository = live is { IsLive: true } ? live.Repository : null;
         var itemId = Guid.NewGuid();
         var repositoryItemId = Guid.NewGuid();
         string? remembered = null;
@@ -48,17 +53,20 @@ public sealed partial class ReviewWindow
             && knownRepository is not null)
         {
             await _backgroundWrites;
-            remembered = await Task.Run(() => RememberedCheckout(repository, prNumber), cancellationToken);
+            remembered = await Task.Run(() => RememberedCheckout(identity, prNumber), cancellationToken);
         }
 
-        if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, Number: { } number } || repository is null)
-            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [], null);
+        if (target.Item is not { Kind: WorkspaceItemKind.PullRequest, Number: { } number }
+            || knownRepository is null || identity is null)
+            return new(itemId, repositoryItemId, identity, remembered, [], null);
 
         var preparedItem = ApplyRememberedCheckout(target.Item, knownRepository, remembered);
         try
         {
+            repository ??= (await _reviews.ReadRepositoryAsync(knownRepository, cancellationToken)).Slug
+                ?? throw new InvalidOperationException("The repository has no GitHub name.");
             var linked = _shownReview is { } review && review.Request.Number == number
-                && string.Equals(review.Workspace?.Repository, repository, StringComparison.OrdinalIgnoreCase)
+                && review.Workspace?.RepositoryIdentity == identity
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
@@ -67,14 +75,17 @@ public sealed partial class ReviewWindow
             var issues = new List<PreparedLink>();
             foreach (var reference in linked)
                 if (TryIssueReference(reference.Url, repository, out var slug, out var issue))
-                    issues.Add(new(slug, issue, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()));
-            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [.. issues], null);
+                {
+                    var linkedRepository = await _reviews.ResolveRepositoryAsync(slug, cancellationToken);
+                    issues.Add(new(linkedRepository, issue, Guid.NewGuid(), Guid.NewGuid()));
+                }
+            return new(itemId, repositoryItemId, identity, remembered, [.. issues], null);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
-            return new(itemId, repositoryItemId, knownRepository?.Slug, remembered, [],
+            return new(itemId, repositoryItemId, identity, remembered, [],
                 $" Couldn't add linked issues: {OneLine(error.Message)}");
         }
     }
@@ -91,7 +102,7 @@ public sealed partial class ReviewWindow
         if (target.Repository is { } repositoryId)
         {
             var current = catalog.FindRepository(repositoryId) ?? throw new InvalidOperationException("The repository was removed.");
-            if (prepared.SourceSlug is { } source && !string.Equals(current.Slug, source, StringComparison.OrdinalIgnoreCase))
+            if (prepared.SourceIdentity is { } source && current.GitHubIdentity != source)
                 throw new InvalidOperationException("The repository changed while preparing the item.");
         }
         if (target.Item.Kind != WorkspaceItemKind.Repository && target.Repository is { } id)
@@ -104,16 +115,8 @@ public sealed partial class ReviewWindow
 
         foreach (var link in prepared.LinkedIssues)
         {
-            Guid issueRepository;
-            if (string.Equals(link.Slug, target.CurrentName, StringComparison.OrdinalIgnoreCase)
-                && target.Repository is { } current)
-                issueRepository = current;
-            else
-            {
-                var parts = link.Slug.Split('/');
-                (catalog, var record) = catalog.AddRepository(new RepositoryRecord(link.RepositoryId, parts[0], parts[1], parts[2]));
-                issueRepository = record.Id;
-            }
+            (catalog, var record) = catalog.AddRepository(link.Repository);
+            var issueRepository = record.Id;
             catalog = catalog.AddItem(workspaceId, new WorkspaceItem(link.RepositoryItemId, WorkspaceItemKind.Repository, issueRepository))
                 .AddItem(workspaceId, new WorkspaceItem(link.IssueId, WorkspaceItemKind.Issue, issueRepository, link.Number));
         }
@@ -141,6 +144,8 @@ public sealed partial class ReviewWindow
         if (target.Item is not { Number: { } number, RepositoryId: { } id,
             Kind: WorkspaceItemKind.PullRequest or WorkspaceItemKind.Issue })
             throw new ArgumentException("Only a pull request or issue can start a worktree.", nameof(target));
+        var identity = source.RepositoryIdentity
+            ?? throw new InvalidOperationException("The repository has no GitHub identity.");
         WorkspaceRecord CurrentWorkspace() => _catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
             ?? throw new InvalidOperationException("The workspace was removed.");
 
@@ -182,7 +187,7 @@ public sealed partial class ReviewWindow
             }, _ =>
             {
                 if (isPr)
-                    QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
+                    QueueReviewStateWrite(store => store.SetCheckout(identity, number, path));
             });
             return $"Worktree created at {path}." + prepared?.Warning;
         }
@@ -329,8 +334,6 @@ public sealed partial class ReviewWindow
                     candidates = [.. sessions.Select(session =>
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
-                        if (sessionRepository is null && session.Repository is { } name)
-                            sessionRepository = _catalog.FindRepositoryBySlug("github.com/" + name)?.Id;
                         return new PickerRow(session.Directory,
                             new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
                     })];
@@ -340,12 +343,14 @@ public sealed partial class ReviewWindow
                     candidates = [.. repositories.Select(entry => new PickerRow(entry.Repository.Slug ?? entry.Repository.LocalPath ?? "",
                         new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title), entry.Repository))];
                 }
-                else if (selected is not null)
+                else if (selected is { GitHubIdentity: not null })
                 {
-                    var listing = ListingFor(selected.Id) ?? await Task.Run(() => selected.LocalPath is { } local
-                        ? _reviews.OpenAsync(local, load.Token)
-                        : _reviews.OpenRemoteAsync(selected.Slug!, load.Token), load.Token);
+                    var listingReady = selected.Id == _activeWorkspace?.Repository?.Id
+                        ? !_primary.IsRunning : !_otherLoading.ContainsKey(selected.Id);
+                    var listing = listingReady && ListingFor(selected.Id) is { IsLive: true } listed ? listed
+                        : await Task.Run(() => _reviews.OpenRepositoryAsync(selected, selected.LocalPath, load.Token), load.Token);
                     load.Token.ThrowIfCancellationRequested();
+                    Track(RecordRepositoryNameAsync(selected.Id, listing));
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(
                             pr.PushNotice is { } notice ? $"{notice} · {pr.Summary}" : pr.Summary,

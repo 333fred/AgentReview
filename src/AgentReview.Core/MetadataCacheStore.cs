@@ -14,7 +14,7 @@ public sealed record CachedReview(ReviewWorkspace Workspace, DateTimeOffset Fetc
 /// </summary>
 public sealed class MetadataCacheStore : IDisposable
 {
-    private const int SchemaVersion = 4;
+    private const int SchemaVersion = 5;
 
     private const string Schema = """
         CREATE TABLE sources (
@@ -23,6 +23,7 @@ public sealed class MetadataCacheStore : IDisposable
             directory TEXT NOT NULL,
             remote TEXT NOT NULL,
             repository TEXT NOT NULL,
+            repository_identity TEXT,
             has_checkout INTEGER NOT NULL,
             fetched_at INTEGER NOT NULL
         );
@@ -56,7 +57,7 @@ public sealed class MetadataCacheStore : IDisposable
             head_commit TEXT,
             PRIMARY KEY (repository, kind, number)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 4;
+        PRAGMA user_version = 5;
         """;
 
     // Label names are free text; the unit separator can't be typed into one.
@@ -104,12 +105,15 @@ public sealed class MetadataCacheStore : IDisposable
                 long? source = null;
                 ReviewWorkspace? workspace = null;
                 var fetchedAt = DateTimeOffset.MinValue;
-                db.Query("SELECT id, directory, remote, repository, has_checkout, fetched_at FROM sources WHERE key = ?1",
+                db.Query("SELECT id, directory, remote, repository, has_checkout, fetched_at, repository_identity FROM sources WHERE key = ?1",
                     statement =>
                     {
                         source = raw.sqlite3_column_int64(statement, 0);
                         workspace = new(db.ReadText(statement, 1)!, db.ReadText(statement, 2)!, db.ReadText(statement, 3)!,
-                            [], [], raw.sqlite3_column_int(statement, 4) != 0);
+                            [], [], raw.sqlite3_column_int(statement, 4) != 0)
+                        {
+                            RepositoryIdentity = db.ReadText(statement, 6),
+                        };
                         fetchedAt = DateTimeOffset.FromUnixTimeMilliseconds(raw.sqlite3_column_int64(statement, 5));
                     }, key);
                 if (source is null)
@@ -134,6 +138,7 @@ public sealed class MetadataCacheStore : IDisposable
                         requests.Add(new(number, title, author, raw.sqlite3_column_int(statement, 4) != 0)
                         {
                             Repository = repositoryName,
+                            RepositoryIdentity = workspace.RepositoryIdentity,
                             HeadBranch = db.ReadText(statement, 6),
                             HeadOwner = db.ReadText(statement, 7),
                             HeadCommit = db.ReadText(statement, 8),
@@ -145,6 +150,7 @@ public sealed class MetadataCacheStore : IDisposable
                             db.ReadText(statement, 5) is { Length: > 0 } labels ? labels.Split(LabelSeparator) : [])
                         {
                             Repository = repositoryName,
+                            RepositoryIdentity = workspace.RepositoryIdentity,
                         });
                     }
                 }, source.Value);
@@ -160,7 +166,7 @@ public sealed class MetadataCacheStore : IDisposable
     /// <summary>Replaces the cached listing of a checkout, or of a repository without one.</summary>
     public void Save(string? checkout, ReviewWorkspace workspace, DateTimeOffset fetchedAt)
     {
-        var key = Key(checkout, checkout is null ? workspace.Repository : null);
+        var key = Key(checkout, workspace.RepositoryIdentity);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -172,10 +178,10 @@ public sealed class MetadataCacheStore : IDisposable
                 EnsureSchema(create: true);
                 _database.Run("DELETE FROM sources WHERE key = ?1", key);
                 _database.Run("""
-                    INSERT INTO sources (key, directory, remote, repository, has_checkout, fetched_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    INSERT INTO sources (key, directory, remote, repository, has_checkout, fetched_at, repository_identity)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                     """, key, workspace.Directory, workspace.Remote, workspace.Repository, workspace.HasCheckout ? 1 : 0,
-                    fetchedAt.ToUnixTimeMilliseconds());
+                    fetchedAt.ToUnixTimeMilliseconds(), workspace.RepositoryIdentity);
                 const string insert = """
                     INSERT INTO items (source, kind, position, number, title, author, is_draft, labels, head_branch, head_owner, head_commit)
                     VALUES ((SELECT id FROM sources WHERE key = ?1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -207,25 +213,27 @@ public sealed class MetadataCacheStore : IDisposable
     }
 
     /// <summary>The cached details of a repository's pull requests among <paramref name="numbers"/>.</summary>
-    public Dictionary<int, PullRequest> LoadPullRequestDetails(string repository, IEnumerable<int> numbers) =>
+    public Dictionary<int, PullRequest> LoadPullRequestDetails(string repository, IEnumerable<int> numbers, string? name = null) =>
         LoadDetails(repository, WorkspaceItemKind.PullRequest, numbers, (statement, number) =>
             new PullRequest(number, _database.ReadText(statement, 0)!, _database.ReadText(statement, 1)!,
                 raw.sqlite3_column_int(statement, 2) != 0, _database.ReadText(statement, 4))
             {
-                Repository = repository,
+                Repository = name,
+                RepositoryIdentity = repository,
                 HeadBranch = _database.ReadText(statement, 5),
                 HeadOwner = _database.ReadText(statement, 6),
                 HeadCommit = _database.ReadText(statement, 7),
             });
 
     /// <summary>The cached details of a repository's issues among <paramref name="numbers"/>.</summary>
-    public Dictionary<int, Issue> LoadIssueDetails(string repository, IEnumerable<int> numbers) =>
+    public Dictionary<int, Issue> LoadIssueDetails(string repository, IEnumerable<int> numbers, string? name = null) =>
         LoadDetails(repository, WorkspaceItemKind.Issue, numbers, (statement, number) =>
             new Issue(number, _database.ReadText(statement, 0)!, _database.ReadText(statement, 1)!,
                 _database.ReadText(statement, 3) is { Length: > 0 } labels ? labels.Split(LabelSeparator) : [],
                 _database.ReadText(statement, 4))
             {
-                Repository = repository,
+                Repository = name,
+                RepositoryIdentity = repository,
             });
 
     /// <summary>Records the newest known heads of a repository's pull requests in every cached listing and detail.</summary>
@@ -244,7 +252,7 @@ public sealed class MetadataCacheStore : IDisposable
                 {
                     _database.Run("""
                         UPDATE items SET head_commit = ?1
-                        WHERE source IN (SELECT id FROM sources WHERE repository = ?2 COLLATE NOCASE)
+                        WHERE source IN (SELECT id FROM sources WHERE repository_identity = ?2 COLLATE NOCASE)
                           AND kind = ?3 AND number = ?4 AND head_commit IS NOT NULL
                         """, head, repository, (int)WorkspaceItemKind.PullRequest, number);
                     _database.Run("""
@@ -320,29 +328,18 @@ public sealed class MetadataCacheStore : IDisposable
             {
                 // Read the catalog after reserving the cache writer slot, so a newer cache write can't outrun it.
                 var catalog = loadCatalog();
-                var checkouts = catalog.Repositories
-                    .SelectMany(repository => repository.Checkouts.Select(path => (Key: Key(path, null), repository.Id)))
-                    .ToDictionary(checkout => checkout.Key, checkout => checkout.Id, WorkspaceStore.PathComparer);
-                var repositories = catalog.Repositories.Where(repository => repository.Slug is not null)
-                    .ToDictionary(repository => repository.Id, repository => repository.Slug!.ToLowerInvariant());
-                var listings = repositories.Values.Select(repository => Key(null, repository)).ToHashSet(StringComparer.Ordinal);
-                var checkoutRemotes = new Dictionary<Guid, HashSet<string>>();
+                var repositories = catalog.Repositories.Where(repository => repository.GitHubIdentity is not null)
+                    .ToDictionary(repository => repository.Id, repository => repository.GitHubIdentity!);
+                var listings = repositories.Values.Select(repository => Key(null, repository))
+                    .Concat(catalog.Repositories.Where(repository => repository.GitHubIdentity is null)
+                        .SelectMany(repository => repository.Checkouts.Select(path => Key(path, null))))
+                    .ToHashSet(WorkspaceStore.PathComparer);
                 var staleListings = new List<long>();
-                _database.Query("SELECT id, key, repository FROM sources", statement =>
+                _database.Query("SELECT id, key FROM sources", statement =>
                 {
                     var key = _database.ReadText(statement, 1)!;
-                    if (checkouts.TryGetValue(key, out var id))
-                    {
-                        if (!checkoutRemotes.TryGetValue(id, out var remotes))
-                        {
-                            checkoutRemotes.Add(id, remotes = new(StringComparer.Ordinal));
-                        }
-                        remotes.Add(_database.ReadText(statement, 2)!.ToLowerInvariant());
-                    }
-                    else if (!listings.Contains(key))
-                    {
+                    if (!listings.Contains(key))
                         staleListings.Add(raw.sqlite3_column_int64(statement, 0));
-                    }
                 });
 
                 var pinned = new HashSet<(string Repository, int Kind, long Number)>();
@@ -359,15 +356,6 @@ public sealed class MetadataCacheStore : IDisposable
                         pinned.Add((repository, (int)item.Kind, number));
                     }
 
-                    // Details are saved under the checkout's listed remote, which can differ from its catalog
-                    // identity or be its only one.
-                    if (checkoutRemotes.TryGetValue(id, out var remotes))
-                    {
-                        foreach (var remote in remotes)
-                        {
-                            pinned.Add((remote, (int)item.Kind, number));
-                        }
-                    }
                 }
 
                 foreach (var id in staleListings)
@@ -514,7 +502,7 @@ public sealed class MetadataCacheStore : IDisposable
     }
 
     private static string Key(string? checkout, string? repository) =>
-        checkout is not null ? "path:" + RepositoryRecord.NormalizePath(checkout)
-        : repository is not null ? "repo:" + repository.ToLowerInvariant()
+        repository is not null ? "repo:" + repository.ToLowerInvariant()
+        : checkout is not null ? "path:" + RepositoryRecord.NormalizePath(checkout)
         : throw new ArgumentException("A cached listing needs a checkout or a repository.");
 }

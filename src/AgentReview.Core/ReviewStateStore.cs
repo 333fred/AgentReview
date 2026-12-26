@@ -18,7 +18,7 @@ public sealed record PullRequestReviewState(string? SeenHead, IReadOnlyDictionar
 /// </summary>
 public sealed class ReviewStateStore(string filePath) : IDisposable
 {
-    private const int SchemaVersion = 2;
+    private const int SchemaVersion = 3;
 
     private const string Schema = """
         CREATE TABLE pull_requests (
@@ -36,12 +36,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             fingerprint TEXT NOT NULL,
             PRIMARY KEY (pull_request, path)
         ) WITHOUT ROWID;
-        PRAGMA user_version = 2;
-        """;
-
-    private const string Upgrade1 = """
-        ALTER TABLE pull_requests ADD COLUMN checkout TEXT;
-        PRAGMA user_version = 2;
+        PRAGMA user_version = 3;
         """;
 
     private readonly Lock _gate = new();
@@ -55,7 +50,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
     public static ReviewStateStore CreateDefault() =>
         new(Path.Combine(WorkspaceCatalogStore.DefaultDirectory, "review-state.db"));
 
-    /// <param name="repository">The pull request's repository as host/owner/name.</param>
+    /// <param name="repository">The pull request's repository as host/numeric GitHub ID.</param>
     public PullRequestReviewState Load(string repository, int number)
     {
         var key = Key(repository, number);
@@ -217,29 +212,12 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
             version = SchemaVersion;
         }
 
-        if (version == 1)
+        if (version is 1 or 2)
         {
-            if (create)
-            {
-                // Writes already hold the write lock.
-                _database.Exec(Upgrade1);
-            }
-            else
-            {
-                _database.Exec("BEGIN IMMEDIATE");
-                try
-                {
-                    if (_database.Scalar("PRAGMA user_version") == 1)
-                        _database.Exec(Upgrade1);
-                    _database.Exec("COMMIT");
-                }
-                catch
-                {
-                    _database.Rollback();
-                    throw;
-                }
-            }
-
+            if (!create)
+                return false;
+            _database.Exec("DROP TABLE IF EXISTS viewed_files; DROP TABLE IF EXISTS pull_requests;");
+            _database.Exec(Schema);
             version = SchemaVersion;
         }
 
@@ -255,8 +233,11 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
     private static string Key(string repository, int number)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(number);
-        return repository.Count(c => c == '/') == 2 && !repository.Contains('\0')
-            ? repository.ToLowerInvariant()
-            : throw new ArgumentException("Repositories are identified as host/owner/name.", nameof(repository));
+        var parts = repository.Split('/');
+        return parts is [var host, var id] && Uri.CheckHostName(host) == UriHostNameType.Dns
+            && long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out var repositoryId) && repositoryId > 0 && id[0] != '0'
+            ? $"{host.ToLowerInvariant()}/{id}"
+            : throw new ArgumentException("Repositories are identified as host/numeric GitHub ID.", nameof(repository));
     }
 }

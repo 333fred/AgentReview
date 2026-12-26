@@ -192,14 +192,14 @@ public sealed partial class ReviewWindow
         if (ActiveEditor.CaretInCode() is not { } caret)
             return null;
         if (caret.File is { File: { } local } buffer)
-            return new(caret, local.Path.Replace('\\', '/'), local.Root, local.FullPath, buffer, _shownReview?.Workspace?.Repository) { Surface = ActiveEditor };
+            return new(caret, local.Path.Replace('\\', '/'), local.Root, local.FullPath, buffer, _shownReview?.Workspace?.RepositoryIdentity) { Surface = ActiveEditor };
         var path = caret.Block switch
         {
             DiffBlock diff => ReviewDiffPaths.SidePath(diff, right: true),
             CodeBlock code => code.LanguagePath,
             _ => null,
         };
-        return path is null ? null : new(caret, path, null, path, null, _shownReview?.Workspace?.Repository) { Surface = ActiveEditor };
+        return path is null ? null : new(caret, path, null, path, null, _shownReview?.Workspace?.RepositoryIdentity) { Surface = ActiveEditor };
     }
 
     private bool StillAt(CodeTarget target) => (target.Surface is null || target.Surface == ActiveEditor)
@@ -400,7 +400,7 @@ public sealed partial class ReviewWindow
         if (target.Caret.Block is DiffBlock { File: null } diff && HasGaps(diff) && _shownReview?.Workspace is { } review)
         {
             // Only changed lines are shown; the head has the rest if it's the revision on screen.
-            var head = await LoadGoToTextAsync(new GoToFile(null, target.Path, review.Repository), token);
+            var head = await LoadGoToTextAsync(new GoToFile(null, target.Path, review.RepositoryIdentity), token);
             var headLines = head.Split('\n');
             if (diff.Lines.All(row => row.RightNumber is not { } number || number < 1
                 || number <= headLines.Length && headLines[number - 1].TrimEnd('\r') == row.Right))
@@ -692,7 +692,7 @@ public sealed partial class ReviewWindow
 
         var roots = GoToRoots().Select(root => (root.Root, root.Repository)).ToList();
         if (_shownReview?.Diff?.Worktree is { } worktree)
-            roots.Add((worktree, _shownReview.Workspace?.Repository));
+            roots.Add((worktree, _shownReview.Workspace?.RepositoryIdentity));
         if (target?.Root is { } own)
             roots.Insert(0, (own, target.Repository));
         foreach (var (root, repository) in roots)

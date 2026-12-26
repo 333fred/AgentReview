@@ -348,7 +348,7 @@ public sealed partial class ReviewWindow
         int? line = surface.CaretInCode()?.Line;
         GoToFile? file = CheckoutFileIn(surface)?.File;
         if (file is null && surface == Diff && DocumentShown && CurrentLocalFile() is { } local)
-            (file, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
+            (file, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.RepositoryIdentity), local.Line - 1);
         if (file is not { Root: not null })
             return false;
         Track(OpenBesideAsync(file, line, side));

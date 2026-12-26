@@ -22,7 +22,7 @@ public sealed partial class DocumentSurfaceTests
         const string slug = "github.com/org/cache";
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "cache"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "cache", GitHubId: 103));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var seed = new WorkspaceCatalogStore(database))
         {
@@ -31,7 +31,7 @@ public sealed partial class DocumentSurfaceTests
         }
         var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
         cache.SaveDetails(slug, [], [new Issue(88, "Cached", "dev", []) { Repository = slug }]);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
@@ -135,14 +135,14 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-reader-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         using (var seed = new WorkspaceCatalogStore(database))
         {
             seed.Load();
             seed.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)])));
         }
         var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
-        state.SetSeenHead("github.com/org/main", 42, "old");
+        state.SetSeenHead("github.com/101", 42, "old");
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var review = new MovingPullRequest { Checkout = checkout };
@@ -162,7 +162,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            var opening = window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            var opening = OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 new PullRequest(42, "Review", "dev", false) { Repository = "github.com/org/main" });
             await WaitForSignal(waiting.Task);
             var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -192,7 +192,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-state-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         using (var seed = new WorkspaceCatalogStore(database))
         {
             seed.Load();
@@ -212,7 +212,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
                 new PullRequest(42, "Review", "dev", false) { Repository = "github.com/org/main" });
             await WaitForSignal(readWaiting.Task);
             var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -244,7 +244,7 @@ public sealed partial class DocumentSurfaceTests
         }
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService(async (_, program, args, _) =>
+        var service = FixtureService(async (_, program, args, _) =>
         {
             if (program == "git" && args is ["rev-parse", "--show-toplevel"])
             {
@@ -379,7 +379,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue", GitHubId: 104));
         WorkspaceRecord Workspace(string name) => new(Guid.NewGuid(), name,
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 3)]);
         var main = Workspace("Main");
@@ -397,7 +397,7 @@ public sealed partial class DocumentSurfaceTests
 
         var unexpectedLookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finishLookup = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
                 [{"number":3,"title":"Fix","author":{"login":"dev"},"isDraft":false}]
@@ -491,7 +491,7 @@ public sealed partial class DocumentSurfaceTests
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue", primary) { OtherCheckouts = [remembered] });
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue", primary, GitHubId: 104) { OtherCheckouts = [remembered] });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var seed = new WorkspaceCatalogStore(database))
         {
@@ -499,10 +499,10 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(catalog.AddWorkspace(workspace));
         }
         using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
-            state.SetCheckout("github.com/org/queue", 3, remembered);
+            state.SetCheckout("github.com/104", 3, remembered);
 
         var linkedDirectory = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["api", "--hostname", "github.com", "repos/org/queue/issues/3"]) => Task.FromResult("""
@@ -553,7 +553,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "queue", GitHubId: 104));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 1),
              WorkspaceItem.ForIssue(repository.Id, 2), command == "pull-request-toggle"
@@ -565,7 +565,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(catalog.AddWorkspace(workspace).AddWorkspace(other));
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["issue", "list", ..]) => Task.FromResult("""
                 [{"number":1,"title":"One","author":{"login":"dev"},"labels":[]},
@@ -717,12 +717,12 @@ public sealed partial class DocumentSurfaceTests
         var thirdCheckout = Directory.CreateDirectory(Path.Combine(root, "third")).FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, firstRepository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first", GitHubId: 105));
         (catalog, var secondRepository) = catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second", secondCheckout)
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second", secondCheckout, GitHubId: 106)
                 { OtherCheckouts = [alternateCheckout] });
         (catalog, var thirdRepository) = catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third", thirdCheckout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third", thirdCheckout, GitHubId: 107));
         var first = new WorkspaceRecord(Guid.NewGuid(), "First",
             [WorkspaceItem.ForRepository(firstRepository.Id), WorkspaceItem.ForPullRequest(firstRepository.Id, 1)]);
         var secondItem = WorkspaceItem.ForRepository(secondRepository.Id);
@@ -739,7 +739,7 @@ public sealed partial class DocumentSurfaceTests
         var diffs = 0;
         var diffStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseDiff = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        var service = FixtureService((directory, program, args, token) => (program, args) switch
         {
             ("gh", ["pr", "list", "--repo", "github.com/org/first", ..]) =>
                 Task.FromResult("""[{"number":1,"title":"First review","author":{"login":"dev"}}]"""),
@@ -807,7 +807,7 @@ public sealed partial class DocumentSurfaceTests
             var review = tabs.Items.OfType<PullRequest>().Single();
             Assert.AreEqual("github.com/org/second", review.Repository);
             Assert.AreEqual("Second review", review.Title);
-            var openingReview = window.OpenPullRequestAsync(new(secondCheckout, "origin", "github.com/org/second", [], []), review);
+            var openingReview = OpenFixturePullRequestAsync(window, new(secondCheckout, "origin", "github.com/org/second", [], []), review);
             await WaitForSignal(diffStarted.Task);
             var originalLists = Volatile.Read(ref lists);
             var originalDiffs = Volatile.Read(ref diffs);
@@ -865,7 +865,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Second", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var seed = new WorkspaceCatalogStore(database))
@@ -874,7 +874,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(catalog.AddWorkspace(first).AddWorkspace(second));
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
@@ -937,7 +937,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
@@ -994,7 +994,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(WorkspaceCatalog.Empty.AddWorkspace(first).AddWorkspace(second));
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
@@ -1052,7 +1052,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         var existing = new WorkspaceRecord(Guid.NewGuid(), "Existing", []);
         using (var seed = new WorkspaceCatalogStore(database))
         {
@@ -1060,7 +1060,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Save(catalog.AddWorkspace(existing));
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
@@ -1097,7 +1097,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("known-workspace-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", [WorkspaceItem.ForRepository(repository.Id)]);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
         using (var seed = new WorkspaceCatalogStore(database))
@@ -1105,7 +1105,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Load();
             seed.Save(catalog.AddWorkspace(first).AddWorkspace(second));
         }
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -1161,11 +1161,11 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, firstRepository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "first", GitHubId: 105));
         (catalog, var secondRepository) = catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "second", GitHubId: 106));
         (catalog, var thirdRepository) = catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "third", GitHubId: 107));
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", [WorkspaceItem.ForRepository(firstRepository.Id)]);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Second", [WorkspaceItem.ForRepository(secondRepository.Id)]);
         var third = new WorkspaceRecord(Guid.NewGuid(), "Third",
@@ -1175,7 +1175,7 @@ public sealed partial class DocumentSurfaceTests
             seed.Load();
             seed.Save(catalog.AddWorkspace(first).AddWorkspace(second).AddWorkspace(third));
         }
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", "--repo", "github.com/org/third", ..]) =>
                 Task.FromResult("""[{"number":3,"title":"Third review","author":{"login":"dev"}}]"""),
@@ -1410,7 +1410,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "failed-filter"));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "failed-filter", GitHubId: 109));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1)]);
         using (var seed = new WorkspaceCatalogStore(database))
@@ -1426,7 +1426,7 @@ public sealed partial class DocumentSurfaceTests
                 """);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""
                 [{"number":1,"title":"Finished item","author":{"login":"dev"},"isDraft":false}]
@@ -1525,7 +1525,7 @@ public sealed partial class DocumentSurfaceTests
     public Task CloseRejectsAnItemStillPreparingAndDrainsAcceptedEdits() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var seed = new WorkspaceCatalogStore(database))
         {
@@ -1535,7 +1535,7 @@ public sealed partial class DocumentSurfaceTests
 
         var linksWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseLinks = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService(async (_, program, args, token) =>
+        var service = FixtureService(async (_, program, args, token) =>
         {
             if (program == "gh" && args is ["pr", "view", "7", .., "closingIssuesReferences"])
             {
