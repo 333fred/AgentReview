@@ -240,7 +240,7 @@ public sealed partial class ReviewWindow : Window
                 && request.RepositoryIdentity == cached.Workspace.RepositoryIdentity);
             if (cached.Document is { } document && UsesSameCheckout(document.Request, document.ItemCheckout, document.CheckoutDirectory))
             {
-                DisplayPullRequest(document, !preserveNotice);
+                DisplayPullRequest(document, !preserveNotice, deferConversationUntilVerified: true);
                 SelectItemTab(document.Request);
                 Diff.RestoreCursor(cached.Cursor);
                 RecordCurrentVisit();
@@ -342,6 +342,7 @@ public sealed partial class ReviewWindow : Window
                     _workspace = source with { PullRequests = current.PullRequests, Issues = current.Issues };
                     DisplayItemTabs();
                     UpdateVerifiedRepositoryDisplay(source);
+                    ResumeVerifiedConversation(source);
                     Track(RecordRepositoryNameAsync(repository.Id, source));
                     applied = true;
                 }
@@ -825,6 +826,7 @@ public sealed partial class ReviewWindow : Window
 
     private void ClearPullRequest()
     {
+        _deferredConversation = null;
         _openingReview = null;
         _reviewLoadStatus = null;
         _viewerReviewLoad?.Cancel();
@@ -840,7 +842,7 @@ public sealed partial class ReviewWindow : Window
         DiffScroll.IsVisible = true;
     }
 
-    private void DisplayPullRequest(ReviewDocument document, bool updateStatus = true)
+    private void DisplayPullRequest(ReviewDocument document, bool updateStatus = true, bool deferConversationUntilVerified = false)
     {
         _shownReview = document;
         _showDiffHint = false;
@@ -851,7 +853,17 @@ public sealed partial class ReviewWindow : Window
         UpdateReviewBrowserHeading(document);
         Track(EnsureAllFilesAsync(document));
         ShowOverview(document);
-        Track(LoadConversationAsync(document));
+        if (deferConversationUntilVerified && ReviewFor(document.Request.RepositoryIdentity) is not { IsLive: true })
+        {
+            _conversationLoad?.Cancel();
+            _conversationLoad = null;
+            _deferredConversation = (document, _activeWorkspaceId);
+        }
+        else
+        {
+            _deferredConversation = null;
+            Track(LoadConversationAsync(document));
+        }
         UpdateReviewFiles();
         DisplayReviewPage(document, updateStatus);
         UpdateItemMenuButton();

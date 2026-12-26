@@ -121,6 +121,7 @@ public sealed partial class ReviewWindow
                             _otherSources[repository.Id] = (repository, directory);
                             DisplayItemTabs();
                             UpdateVerifiedRepositoryDisplay(source);
+                            ResumeVerifiedConversation(source);
                             loading.Verified.TrySetResult(true);
                         }
                     });
