@@ -115,15 +115,17 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var statusAuthority = CaptureStatus();
+        var lookupStatus = $"Looking up {reference.Reference!.Display}…";
+        Status.Text = lookupStatus;
+        var statusAuthority = CaptureStatus(() => Status.Text == lookupStatus
+            || _itemChangeStatusWorkspace == workspace.Id && _itemChangeStatusText == Status.Text);
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
-        Status.Text = $"Looking up {reference.Reference!.Display}…";
         try
         {
             var result = await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token,
                 statusAuthority, navigationAtStart, statusNavigation);
-            if (statusAuthority.IsCurrent && navigationAtStart.IsCurrent && statusNavigation.IsCurrent)
+            if (statusAuthority.IsCurrent && Status.Text == lookupStatus)
                 Status.Text = result.Message;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)

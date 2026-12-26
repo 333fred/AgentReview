@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
 using AgentReview.Core;
 using AgentReview.Desktop.Palette;
 
@@ -195,6 +196,216 @@ public sealed partial class DocumentSurfaceTests
             return await reference.Task.WaitAsync(TestContext.CancellationToken);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PaletteReferenceCompletesAfterPaneOnlyNavigation(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("reference-pane-status-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "view", "42", ..]) => Task.FromResult(
+                """{"number":42,"title":"Review","body":"","state":"OPEN","author":{"login":"dev"}}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => ResolveReferenceAsync(),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) =>
+                Task.FromResult("org/main\n"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+        {
+            "repositories/101" or "repos/org/main" =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            _ => null,
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(42, "Review", "dev", [])
+            {
+                Repository = "github.com/org/main",
+                RepositoryIdentity = FixtureIdentity("github.com/org/main"),
+            });
+            await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.StartsWith("Issue #42 · ", StringComparison.Ordinal) == true, window);
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#3";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                .Any(item => item.Text == "Add org/main#3 to Main"), window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitForSignal(waiting.Task);
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.StartsWith("Looking up org/main#3", status.Text);
+
+            Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            var lookup = status.Text;
+            release.SetResult();
+            var result = fail
+                ? "Couldn't add org/main#3: org/main#3 doesn't exist on github.com, or you don't have access to it."
+                : "Added issue org/main#3 to Main.";
+            await WaitFor(() => status.Text == result, window);
+            await IdleAsync(window);
+            Assert.AreNotEqual(lookup, status.Text, "Pane-only navigation must not leave the lookup placeholder behind.");
+            using (var saved = new WorkspaceCatalogStore(database))
+            {
+                var added = saved.Load().Workspaces.Single(item => item.Id == workspace.Id).Items
+                    .Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 });
+                Assert.AreEqual(!fail, added);
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> ResolveReferenceAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("gh: Not Found (HTTP 404)");
+            return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PickerReferenceKeepsNewerIssueStatusAcrossLookupAndSave(bool issueBeforeLookupCompletes) =>
+        s_session.Dispatch<bool>(async () =>
+        {
+            var root = Directory.CreateTempSubdirectory("picker-reference-status-").FullName;
+            var database = Path.Combine(root, "catalog.db");
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+                new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+            using (var store = new WorkspaceCatalogStore(database))
+            {
+                store.Load();
+                store.Save(catalog.AddWorkspace(workspace));
+            }
+
+            var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var service = FixtureService((_, program, args, _) => (program, args) switch
+            {
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                ("gh", ["issue", "view", "42", ..]) => Task.FromResult(
+                    """{"number":42,"title":"Review","body":"","state":"OPEN","author":{"login":"dev"}}"""),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => ResolveReferenceAsync(),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+            {
+                "repositories/101" or "repos/org/main" =>
+                    Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+                _ => null,
+            });
+            var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+                watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+            window.Show();
+            var blocker = new WorkspaceCatalogStore(database);
+            var transaction = false;
+            try
+            {
+                await IdleAsync(window);
+                var addItems = window.FindControl<Button>("AddWorkspaceItemsButton")!;
+                await WaitFor(() => addItems.IsEnabled, window);
+                addItems.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+                var picker = window.WorkspaceItemPicker!;
+                T Find<T>(string name) where T : Control =>
+                    picker.GetVisualDescendants().OfType<T>().Single(control => control.Name == name);
+                var reference = Find<TextBox>("PickerReference");
+                var add = Find<Button>("PickerReferenceAdd");
+                var hint = Find<SelectableTextBlock>("PickerHint");
+                reference.Text = "org/main#3";
+                add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitForSignal(waiting.Task);
+
+                blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+                transaction = true;
+                var currentEdit = window.CatalogEditsForTesting;
+                Task pendingSave;
+                if (issueBeforeLookupCompletes)
+                {
+                    await OpenIssueAndWait();
+                    release.SetResult();
+                    await WaitFor(() => !ReferenceEquals(currentEdit, window.CatalogEditsForTesting), window);
+                    pendingSave = window.CatalogEditsForTesting;
+                    Assert.IsFalse(pendingSave.IsCompleted);
+                }
+                else
+                {
+                    release.SetResult();
+                    await WaitFor(() => !ReferenceEquals(currentEdit, window.CatalogEditsForTesting), window);
+                    pendingSave = window.CatalogEditsForTesting;
+                    Assert.IsFalse(pendingSave.IsCompleted);
+                    await OpenIssueAndWait();
+                }
+
+                var status = window.FindControl<TextBlock>("Status")!;
+                var issueStatus = status.Text;
+                Assert.StartsWith("Issue #42 · ", issueStatus);
+                blocker.ExecuteForTesting("COMMIT");
+                transaction = false;
+                await WaitForSignal(pendingSave);
+                await WaitFor(() => hint.Text == "Added issue org/main#3 to Main.", window);
+                Assert.AreEqual(issueStatus, status.Text, "The dialog add must not replace newer issue status.");
+                using (var saved = new WorkspaceCatalogStore(database))
+                    Assert.IsTrue(saved.Load().Workspaces.Single(item => item.Id == workspace.Id).Items
+                        .Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }));
+            }
+            finally
+            {
+                release.TrySetResult();
+                if (transaction)
+                    blocker.ExecuteForTesting("ROLLBACK");
+                window.WorkspaceItemPicker?.Close();
+                await CloseAsync(window);
+                blocker.Dispose();
+                Directory.Delete(root, recursive: true);
+            }
+            return true;
+
+            async Task OpenIssueAndWait()
+            {
+                await window.OpenIssueAsync(new Issue(42, "Review", "dev", [])
+                {
+                    Repository = "github.com/org/main",
+                    RepositoryIdentity = FixtureIdentity("github.com/org/main"),
+                });
+                await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text?.StartsWith(
+                    "Issue #42 · ", StringComparison.Ordinal) == true, window);
+            }
+
+            async Task<string> ResolveReferenceAsync()
+            {
+                waiting.TrySetResult();
+                await release.Task.WaitAsync(TestContext.CancellationToken);
+                return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
+            }
+        }, TestContext.CancellationToken);
 
     [TestMethod]
     public Task StalePaletteReferenceAuthFailureDoesNotShowBanner() => s_session.Dispatch<bool>(async () =>
