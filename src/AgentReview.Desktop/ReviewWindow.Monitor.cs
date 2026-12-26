@@ -258,6 +258,12 @@ public sealed partial class ReviewWindow
             return false;
         if (pendingRecoveryFileEvent)
         {
+            if (!_pendingMonitorRescans.Contains(root)
+                || !_pendingMonitorRescanReviews.TryGetValue(root, out var pendingReview)
+                || pendingReview != document
+                || !IsReviewMonitorRoot(document, root))
+                return false;
+
             var recovered = await RefreshReviewFilesAsync(document, statusAuthority: status);
             return recovered && HasVerifiedCheckout(document);
         }
