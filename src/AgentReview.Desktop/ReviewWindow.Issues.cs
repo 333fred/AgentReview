@@ -27,10 +27,17 @@ public sealed partial class ReviewWindow
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
 
     private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
-        StatusAuthority? statusAuthority = null)
+        StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
-        if (issue.Repository is not { } repository)
+        if (issue.RepositoryIdentity is not { } identity
+            || (_catalog.Repositories.Any(repository => repository.GitHubIdentity == identity)
+                ? ReviewFor(identity) : referenceSource) is not { IsLive: true } source
+            || source.RepositoryIdentity != identity)
+        {
+            Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
+        }
+        var repository = source.Repository;
 
         var checkout = ResolveItemCheckout(issue);
         var checkoutDirectory = CheckoutDirectory(issue, checkout);
@@ -63,7 +70,7 @@ public sealed partial class ReviewWindow
 
         List<MarkdownCodeFence> fences = [];
         var directory = checkout is not null ? checkout.Directory ?? Path.GetTempPath()
-            : ReviewFor(repository)?.Directory ?? _catalog.FindRepositoryBySlug(repository)?.LocalPath ?? Path.GetTempPath();
+            : source.Directory;
         async Task<IssueView> Fetch(CancellationToken token)
         {
             var details = await _reviews.LoadIssueDocumentAsync(directory, repository, issue.Number, token);
@@ -73,7 +80,7 @@ public sealed partial class ReviewWindow
 
         Action<IssueView> display = view =>
             {
-                if (_shownIssue?.Number != issue.Number || _shownIssue.Repository != repository)
+                if (_shownIssue?.Number != issue.Number || _shownIssue.RepositoryIdentity != identity)
                     return;
 
                 var details = view.Details;
@@ -92,7 +99,7 @@ public sealed partial class ReviewWindow
                 };
                 open[!Avalonia.Controls.Primitives.TemplatedControl.ForegroundProperty] = new DynamicResourceExtension("Base03");
                 ToolTip.SetTip(open, "Open this issue in your browser");
-                open.Click += OpenIssueOnGitHub;
+                open.Click += async (_, _) => await OpenIssueOnGitHubAsync(identity, issue.Number, referenceSource);
                 var top = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 16 };
                 top.Children.Add(heading);
                 Grid.SetColumn(open, 1);
@@ -125,13 +132,14 @@ public sealed partial class ReviewWindow
                 var refreshIssue = () =>
                 {
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
-                    if (_shownIssue?.Number == issue.Number && _shownIssue.Repository == repository
+                    if (_shownIssue?.Number == issue.Number && _shownIssue.RepositoryIdentity == identity
                         && UsesSameCheckout(issue, checkout, checkoutDirectory))
-                        return ShowIssueAsync(issue, refresh: true);
+                        return ShowIssueAsync(issue, refresh: true, referenceSource: referenceSource);
                     _issueNotice = null;
                     return Task.CompletedTask;
                 };
-                var surface = Comments(directory, repository, refreshIssue, href => IssueLink(href, repository), fences);
+                var surface = Comments(directory, repository, identity, refreshIssue, href => IssueLink(href, repository), fences,
+                    referenceSource);
                 IssueContent.Children.Add(surface.Card(new(
                     PostHeading(details.Author?.Login, "opened this issue", details.CreatedAt, null, false),
                     details.Body, details.Id, ReactionsFor(view.Reactions, details.Id, details.Reactions))));
@@ -144,7 +152,7 @@ public sealed partial class ReviewWindow
                 }
 
                 if (details.Id is { } subject)
-                    IssueContent.Children.Add(IssueComposer(surface, directory, repository, subject, details.State == "OPEN"));
+                    IssueContent.Children.Add(IssueComposer(surface, directory, identity, subject, details.State == "OPEN", referenceSource));
                 SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice),
                     _issueStatusAuthority?.IsCurrent == true);
                 _issueNotice = null;
@@ -187,11 +195,12 @@ public sealed partial class ReviewWindow
             Status.Text = message;
     }
 
-    private Border IssueComposer(CommentSurface surface, string directory, string repository, string subject, bool open)
+    private Border IssueComposer(CommentSurface surface, string directory, string identity, string subject, bool open,
+        ReviewWorkspace? referenceSource)
     {
-        var key = $"issue:{repository}:{subject}";
+        var key = $"issue:{identity}:{subject}";
         List<ComposerAction> actions = [new("Comment",
-            text => _reviews.AddCommentAsync(directory, repository, subject, text, CancellationToken.None),
+            text => _reviews.AddCommentAsync(directory, CurrentLiveName(identity, referenceSource), subject, text, CancellationToken.None),
             Accent: true, Tip: "Post this comment (Ctrl+Enter)")];
         if (open)
         {
@@ -216,16 +225,16 @@ public sealed partial class ReviewWindow
         {
             if (string.IsNullOrWhiteSpace(text))
             {
-                await _reviews.SetIssueStateAsync(directory, repository, subject, reason, CancellationToken.None);
+                await _reviews.SetIssueStateAsync(directory, CurrentLiveName(identity, referenceSource), subject, reason, CancellationToken.None);
                 return;
             }
 
-            await _reviews.AddCommentAsync(directory, repository, subject, text, CancellationToken.None);
+            await _reviews.AddCommentAsync(directory, CurrentLiveName(identity, referenceSource), subject, text, CancellationToken.None);
             // The comment is posted, so retrying must not post it again; report a state failure in the status bar.
             _drafts.Text.Remove(key);
             try
             {
-                await _reviews.SetIssueStateAsync(directory, repository, subject, reason, CancellationToken.None);
+                await _reviews.SetIssueStateAsync(directory, CurrentLiveName(identity, referenceSource), subject, reason, CancellationToken.None);
             }
             catch (CommandException error)
             {
@@ -235,18 +244,29 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates the comment surface for one GitHub conversation; every write refreshes it afterward.</summary>
-    private CommentSurface Comments(string directory, string repository, Func<Task> refresh,
-        Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences) =>
+    private CommentSurface Comments(string directory, string repository, string? identity, Func<Task> refresh,
+        Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences, ReviewWorkspace? referenceSource = null) =>
         new(message => Status.Text = message, _drafts, _work)
         {
             ResolveLink = resolveLink,
             Fences = fences,
             Refresh = refresh,
             React = (subject, content, add) =>
-                _reviews.SetReactionAsync(directory, repository, subject, content, add, CancellationToken.None),
-            Edit = (comment, body) => _reviews.UpdateCommentAsync(directory, repository, comment, body, CancellationToken.None),
-            Delete = comment => _reviews.DeleteCommentAsync(directory, repository, comment, CancellationToken.None),
+                _reviews.SetReactionAsync(directory, CurrentLiveName(identity, referenceSource), subject, content, add, CancellationToken.None),
+            Edit = (comment, body) => _reviews.UpdateCommentAsync(directory, CurrentLiveName(identity, referenceSource), comment, body, CancellationToken.None),
+            Delete = comment => _reviews.DeleteCommentAsync(directory, CurrentLiveName(identity, referenceSource), comment, CancellationToken.None),
         };
+
+    private string CurrentLiveName(string? identity, ReviewWorkspace? referenceSource)
+    {
+        if (identity is null)
+            throw new CommandException("The repository identity is unavailable.");
+        if (_catalog.Repositories.Any(repository => repository.GitHubIdentity == identity))
+            return ReviewFor(identity) is { IsLive: true } live ? live.Repository
+                : throw new CommandException("Refresh this repository successfully before using its GitHub items.");
+        return referenceSource is { IsLive: true } source && source.RepositoryIdentity == identity ? source.Repository
+            : throw new CommandException("The repository is no longer available.");
+    }
 
     /// <summary>Reactions are secondary, so failing to read the viewer's own reactions shouldn't hide the conversation.</summary>
     private async Task<IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>?> TryLoadReactionsAsync(string directory,
@@ -279,12 +299,19 @@ public sealed partial class ReviewWindow
 
     private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
 
-    private async void OpenIssueOnGitHub(object? sender, RoutedEventArgs args)
+    private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource)
     {
         using var busy = _work.Begin();
-        if (_shownIssue is { Repository: { } repository } issue
-            && !await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{issue.Number}")))
-            Status.Text = "Couldn't open the issue in your browser.";
+        try
+        {
+            var repository = CurrentLiveName(identity, referenceSource);
+            if (!await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{number}")))
+                Status.Text = "Couldn't open the issue in your browser.";
+        }
+        catch (CommandException error)
+        {
+            Status.Text = OneLine(error.Message);
+        }
     }
 
     private static SelectableTextBlock IssueText(string text, double size = 13) =>
@@ -293,8 +320,30 @@ public sealed partial class ReviewWindow
     // Links are clicked in controls outside the window, which don't count the work they start.
     private Func<Task>? IssueLink(string href, string repository) =>
         TryIssueReference(href, repository, out var target, out var number)
-            ? () => Tracked(OpenIssueAsync(new Issue(number, "Issue", "", []) { Repository = target }))
+            ? () => Tracked(OpenIssueReferenceAsync(target, number))
             : null;
+
+    private async Task OpenIssueReferenceAsync(string slug, int number)
+    {
+        try
+        {
+            var repository = await Task.Run(() => _reviews.ResolveRepositoryAsync(slug, CancellationToken.None));
+            var source = new ReviewWorkspace(Path.GetTempPath(), "", repository.Slug!, [], [], false)
+            {
+                RepositoryIdentity = repository.GitHubIdentity,
+                IsLive = true,
+            };
+            await ShowIssueAsync(new Issue(number, "Issue", "", [])
+            {
+                Repository = repository.Slug,
+                RepositoryIdentity = repository.GitHubIdentity,
+            }, refresh: false, referenceSource: source);
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException)
+        {
+            Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+        }
+    }
 
     internal static bool TryIssueReference(string? href, string context, out string repository, out int number)
     {
@@ -306,7 +355,7 @@ public sealed partial class ReviewWindow
             || !string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase)
             || uri.AbsolutePath.Trim('/').Split('/') is not [var owner, var name, "issues", var item]
             || !int.TryParse(item, NumberStyles.None, CultureInfo.InvariantCulture, out number) || number <= 0
-            || !new RepositoryRecord(Guid.Empty, uri.Host, owner, name).HasValidIdentity)
+            || !new RepositoryRecord(Guid.Empty, uri.Host, owner, name).HasValidName)
             return false;
 
         repository = $"{uri.Host}/{owner}/{name}";

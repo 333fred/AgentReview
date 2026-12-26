@@ -47,8 +47,10 @@ public sealed partial class DocumentSurfaceTests
         var failNextComment = true;
         var failState = false;
         var state = "OPEN";
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
+            if (program == "gh" && args is ["pr" or "issue", "list", ..])
+                return Task.FromResult("[]");
             if (program == "gh" && args is ["issue", "view", "7", ..])
             {
                 return Task.FromResult($$"""
@@ -83,10 +85,20 @@ public sealed partial class DocumentSurfaceTests
 
             return Task.FromResult("""{"data":{"closeIssue":{"issue":{"id":"I_7"}}}}""");
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
         try
         {
-            await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", []) { Repository = "github.com/org/docs" });
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", [])
+                { Repository = "github.com/org/docs", RepositoryIdentity = FixtureIdentity("github.com/org/docs") });
             var content = window.FindControl<StackPanel>("IssueContent")!;
             var composer = await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)");
             composer.Text = "Thanks";
@@ -181,7 +193,7 @@ public sealed partial class DocumentSurfaceTests
         var head = new string('b', 40);
         var writes = new List<GraphQLCall>();
         var pending = "";
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -232,7 +244,7 @@ public sealed partial class DocumentSurfaceTests
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");
@@ -302,14 +314,14 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout };
         var inner = review.Service();
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
             store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
                 [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
         }
-        var service = new ReviewService(async (directory, program, args, token) =>
+        var service = FixtureService(async (directory, program, args, token) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -339,7 +351,7 @@ public sealed partial class DocumentSurfaceTests
             window.Show();
             await IdleAsync(window);
             var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
-            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []), request);
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []), request);
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");
             var files = window.FindControl<ListBox>("ReviewFiles")!;
@@ -383,7 +395,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var firstPost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var posts = 0;
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -440,7 +452,7 @@ public sealed partial class DocumentSurfaceTests
             window.Show();
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");

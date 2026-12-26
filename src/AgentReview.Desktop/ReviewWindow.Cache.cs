@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Avalonia.Threading;
 using AgentReview.Core;
 
 namespace AgentReview.Desktop;
@@ -79,6 +80,9 @@ public sealed partial class ReviewWindow
                     return cached is null ? CacheRead<CachedReview>.Miss()
                         : CacheRead<CachedReview>.Hit(cached with { Workspace = cached.Workspace with
                         {
+                            Directory = checkout ?? Path.GetTempPath(),
+                            Remote = "",
+                            HasCheckout = checkout is not null,
                             PullRequests = cached.Workspace.PullRequests.Select(Cached).ToArray(),
                         } });
                 }
@@ -93,8 +97,8 @@ public sealed partial class ReviewWindow
 
     private static PullRequest Cached(PullRequest request) => request with { HeadIsCached = true };
 
-    private async Task<CacheRead<Dictionary<int, object>>> ReadPinnedCacheAsync(string repository, WorkspaceItemKind kind,
-        IReadOnlyList<int> numbers)
+    private async Task<CacheRead<Dictionary<int, object>>> ReadPinnedCacheAsync(string repository, string name,
+        WorkspaceItemKind kind, IReadOnlyList<int> numbers)
     {
         try
         {
@@ -107,9 +111,9 @@ public sealed partial class ReviewWindow
                     if (Volatile.Read(ref _closed))
                         return CacheRead<Dictionary<int, object>>.Closed();
                     var cached = kind == WorkspaceItemKind.PullRequest
-                        ? _metadataCache.LoadPullRequestDetails(repository, numbers)
+                        ? _metadataCache.LoadPullRequestDetails(repository, numbers, name)
                             .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
-                        : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
+                        : _metadataCache.LoadIssueDetails(repository, numbers, name).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
                     return cached.Count == 0 ? CacheRead<Dictionary<int, object>>.Miss()
                         : CacheRead<Dictionary<int, object>>.Hit(cached);
                 }
@@ -164,8 +168,8 @@ public sealed partial class ReviewWindow
         var status = _itemChangeStatus.Capture();
         var statusNavigation = _statusNavigation.Capture();
         var directory = target.Directory;
-        var slug = target.Repository?.Slug;
-        if (directory is null && slug is null)
+        var repository = target.Repository;
+        if (repository?.GitHubIdentity is null)
         {
             LoadOtherRepositories();
             DisplayItemTabs();
@@ -173,9 +177,9 @@ public sealed partial class ReviewWindow
         }
 
         Task<ReviewWorkspace> Open(CancellationToken token) =>
-            directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
+            _reviews.OpenRepositoryAsync(repository, directory, token, source => VerifiedPrimaryAsync(source, load));
 
-        var cacheRead = await ReadCacheAsync(directory, slug);
+        var cacheRead = await ReadCacheAsync(directory, repository.GitHubIdentity);
         if (cacheRead.State == CacheReadState.Closed)
             return;
         var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
@@ -192,13 +196,13 @@ public sealed partial class ReviewWindow
         }))
             return;
 
-        await RefreshPrimaryAsync(directory, Open, age, load, navigation, status, statusNavigation, publishStatus);
+        await RefreshPrimaryAsync(repository.Id, directory, Open, age, load, navigation, status, statusNavigation, publishStatus);
     }
 
     /// <summary>
     /// Fetches the primary lists in their own slot so listing and opening documents can't cancel one another.
     /// </summary>
-    private async Task RefreshPrimaryAsync(string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
+    private async Task RefreshPrimaryAsync(Guid repositoryId, string? directory, Func<CancellationToken, Task<ReviewWorkspace>> open,
         string? age, LatestOnly.Lease load, LatestOnly.Stamp navigation, LatestOnly.Stamp status,
         LatestOnly.Stamp statusNavigation, bool publishStatus)
     {
@@ -218,6 +222,7 @@ public sealed partial class ReviewWindow
                 var authority = _primary.Capture();
                 fresh = Observe(fresh);
                 DisplayReview(fresh, publishStatus && navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent);
+                Track(RecordRepositoryNameAsync(repositoryId, fresh));
                 if (authority.IsCurrent)
                     CacheListing(directory, fresh, () => authority.IsCurrent && navigation.IsCurrent
                         && status.IsCurrent && statusNavigation.IsCurrent);
@@ -258,6 +263,22 @@ public sealed partial class ReviewWindow
                 SetLoading(_load.IsRunning || _issueLoad.IsRunning);
             });
         }
+    }
+
+    private async Task VerifiedPrimaryAsync(ReviewWorkspace source, LatestOnly.Lease load)
+    {
+        await Dispatcher.UIThread.InvokeAsync(() => load.TryApply(() =>
+        {
+            if (_workspace is { } cached && cached.RepositoryIdentity == source.RepositoryIdentity)
+            {
+                _workspace = source with { PullRequests = cached.PullRequests, Issues = cached.Issues };
+                DisplayItemTabs();
+            }
+            else if (_workspace is null)
+            {
+                DisplayReview(source, updateStatus: false);
+            }
+        }));
     }
 
     private bool ShowingDocumentStatus => !_showDiffHint || _shownIssue is not null || _load.IsRunning || _issueLoad.IsRunning;

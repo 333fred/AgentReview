@@ -269,7 +269,7 @@ public sealed partial class ReviewWindow
         }
     }
     private string ReviewSummaryKey(ReviewDocument document) =>
-        $"review:{document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request"}#{document.Request.Number}";
+        $"review:{document.Workspace?.RepositoryIdentity ?? _workspace?.RepositoryIdentity ?? "Pull request"}#{document.Request.Number}";
 
     private bool ToggleReviewReadOnly(ReviewDocument document)
     {

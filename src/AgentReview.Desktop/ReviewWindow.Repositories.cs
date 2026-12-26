@@ -28,7 +28,7 @@ public sealed partial class ReviewWindow
         {
             repository = await _reviews.IdentifyRepositoryAsync(root, CancellationToken.None);
         }
-        catch (Exception error) when (error is CommandException or FormatException)
+        catch (NoReviewRemoteException)
         {
             repository = new RepositoryRecord(Guid.NewGuid(), LocalPath: root);
         }
@@ -60,10 +60,9 @@ public sealed partial class ReviewWindow
         var repository = await IdentifyCheckoutAsync(path);
         await EditCatalogAsync(catalog =>
         {
-            if (catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing)
-                return (catalog, (existing, true));
+            var existing = catalog.FindRepositoryByPath(repository.LocalPath!);
             var (next, added) = catalog.AddRepository(repository);
-            return (next, (added, false));
+            return (next, (added, existing is not null));
         }, result =>
         {
             SelectRepository(result.Item1.Id);
@@ -98,12 +97,11 @@ public sealed partial class ReviewWindow
             var current = catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
             if (catalog.FindRepositoryByPath(found.LocalPath!) is { } owner && owner.Id != id)
                 throw new InvalidOperationException($"{found.LocalPath} is already the checkout for {RepositoryTitle(owner)}.");
-            if (current.Slug is { } slug && !string.Equals(found.Slug, slug, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {slug}.");
+            if (current.GitHubIdentity != found.GitHubIdentity)
+                throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {current.Slug ?? "this local repository"}. "
+                    + "Choose a checkout of the same repository or remove and add the repository again.");
 
-            var located = current.Slug is not null || found.Slug is null || catalog.FindRepositoryBySlug(found.Slug) is not null
-                ? current with { LocalPath = found.LocalPath }
-                : current with { Host = found.Host, Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
+            var located = current with { LocalPath = found.LocalPath, Owner = found.Owner, Name = found.Name };
             located = located with
             {
                 OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
@@ -113,7 +111,7 @@ public sealed partial class ReviewWindow
         {
             if (result.current.LocalPath is { } previous)
             {
-                _reviewCache.Remove(previous);
+                ForgetReviewCache(result.current, previous);
                 ForgetListing(previous, null);
             }
             SelectRepository(id);
@@ -153,8 +151,8 @@ public sealed partial class ReviewWindow
             }, current =>
             {
                 if (current.LocalPath is { } directory)
-                    _reviewCache.Remove(directory);
-                ForgetListing(current.LocalPath, current.Slug);
+                    ForgetReviewCache(current, directory);
+                ForgetListing(current.LocalPath, current.GitHubIdentity);
                 SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
             });
         });
@@ -218,7 +216,7 @@ public sealed partial class ReviewWindow
             }, current =>
             {
                 if (current.LocalPath is { } previous)
-                    _reviewCache.Remove(previous);
+                    ForgetReviewCache(current, previous);
                 SelectRepository(id);
                 SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
                     : $"Forgot {checkout} as a checkout of {RepositoryTitle(current)}. The folder was not changed.";

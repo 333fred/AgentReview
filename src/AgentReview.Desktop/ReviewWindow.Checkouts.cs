@@ -16,6 +16,7 @@ public sealed partial class ReviewWindow
         Status.Text = $"Updating {checkout.Path}...";
         try
         {
+            workspace = CurrentLive(workspace);
             await Task.Run(() => _reviews.UpdatePullRequestCheckoutAsync(workspace, document.Request.Number, document.Details,
                 checkout, CancellationToken.None));
         }

@@ -23,7 +23,7 @@ public sealed partial class ReviewWindow
 
     private WorkspaceFiles? _workspaceFiles;
     private readonly Dictionary<string, GoToIndex> _goToIndexes = new(WorkspaceStore.PathComparer);
-    private readonly Dictionary<(string Repository, int Number), Task<string>> _goToBodies = [];
+    private readonly Dictionary<(string Repository, bool PullRequest, int Number), Task<string>> _goToBodies = [];
     private readonly CancellationTokenSource _goToLifetime = new();
     private GoToProvider? _goTo;
     private Debounce? _symbolSearchDelay;
@@ -104,13 +104,13 @@ public sealed partial class ReviewWindow
             var label = selectedRepository.Name ?? Path.GetFileName(selected);
             var repositoryDirectory = OtherRepositoryDirectory(selectedRepository);
             if (!WorkspaceStore.PathComparer.Equals(selected, repositoryDirectory) && seen.Add(selected))
-                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.Slug));
+                roots.Add((selected, $"{label} ({Path.GetFileName(selected)})", selectedRepository.GitHubIdentity));
         }
 
         foreach (var repository in (RepositoryRecord?[])[_activeWorkspace?.Repository, .. OtherRepositories()])
         {
             if (repository is not null && OtherRepositoryDirectory(repository) is { } root && seen.Add(root))
-                roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.Slug));
+                roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.GitHubIdentity));
         }
 
         return roots;
@@ -247,7 +247,7 @@ public sealed partial class ReviewWindow
                 ?? [.. document.Files.Where(file => file.Change != FileChange.Deleted).Select(file => file.Path)];
             var label = ShortRepository(review.Repository);
             foreach (var path in paths)
-                items.Add(new(GoToSources.Files, path, label, new GoToFile(null, path, review.Repository), icon));
+                items.Add(new(GoToSources.Files, path, label, new GoToFile(null, path, review.RepositoryIdentity), icon));
         }
 
         return items;
@@ -384,7 +384,7 @@ public sealed partial class ReviewWindow
             return null;
         if (_shownReview is { ActivePage: { IsOverview: false, IsDirectory: false } page, Workspace: { } review } document
             && document.Diff is not null)
-            return page.Change == FileChange.Deleted ? null : new GoToFile(null, page.Path, review.Repository);
+            return page.Change == FileChange.Deleted ? null : new GoToFile(null, page.Path, review.RepositoryIdentity);
         if (_shownCheckoutFile is { } file && _shownCheckoutBlock is { } block && Diff.Blocks.Contains(block))
             return file;
         return null;
@@ -401,11 +401,12 @@ public sealed partial class ReviewWindow
         }
 
         if (_shownReview is not { Workspace: { } review, Diff: { } diff } document
-            || !string.Equals(review.Repository, file.Repository, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(review.RepositoryIdentity, file.Repository, StringComparison.Ordinal))
             throw new IOException("Open the pull request to read its files.");
         if (document.FileContents.TryGetValue(file.Path, out var cached) && cached is CodeBlock code)
             return code.Document.Text;
 
+        review = CurrentLive(review);
         var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(review, diff, file.Path, cancellationToken),
             cancellationToken);
         return text.Length > WorkspaceFiles.MaximumFileBytes ? throw new IOException("This file is too large to show.") : text;
@@ -422,11 +423,11 @@ public sealed partial class ReviewWindow
             case GoToLocation location:
                 return await CodePreviewAsync(location.File, location.Line, cancellationToken);
             case PullRequest request:
-                return ItemPreview(item.Text, request.Repository, request.Number, true,
+                return ItemPreview(item.Text, request.Repository, request.RepositoryIdentity, request.Number, true,
                     [request.IsDraft ? "Draft" : StateLabel(request.State), request.Author,
                         request.HeadBranch is { } branch ? $"from {branch}" : null]);
             case Issue issue:
-                return ItemPreview(item.Text, issue.Repository, issue.Number, false,
+                return ItemPreview(item.Text, issue.Repository, issue.RepositoryIdentity, issue.Number, false,
                     [StateLabel(issue.State), issue.Author, issue.Labels.Count > 0 ? string.Join(", ", issue.Labels) : null]);
             case CopilotSession session:
                 return new GoToControlPreview(session.Title, () => PreviewCard(session.Title,
@@ -462,7 +463,7 @@ public sealed partial class ReviewWindow
             : new GoToCodePreview(file.Path, text.ReplaceLineEndings("\n").TrimEnd('\n'), line);
     }
 
-    private GoToControlPreview ItemPreview(string title, string? repository, int number, bool pullRequest,
+    private GoToControlPreview ItemPreview(string title, string? repository, string? identity, int number, bool pullRequest,
         string?[] details)
     {
         var slug = repository ?? _workspace?.Repository;
@@ -471,13 +472,13 @@ public sealed partial class ReviewWindow
         {
             var body = new StackPanel { Spacing = 8 };
             var card = PreviewCard(title, details, body);
-            if (slug is null || ReviewFor(slug) is not { } review)
+            if (identity is null || ReviewFor(identity) is not { IsLive: true } review)
                 return card;
 
             body.Children.Add(new SelectableTextBlock { Text = "Loading description…", Foreground = ThemeBrush("Base03") });
-            if (!_goToBodies.TryGetValue((slug, number), out var load) || load.IsFaulted || load.IsCanceled)
-                _goToBodies[(slug, number)] = load = Task.Run(() =>
-                    _reviews.LoadBodyAsync(review.Directory, slug, pullRequest, number, _goToLifetime.Token));
+            if (!_goToBodies.TryGetValue((identity, pullRequest, number), out var load) || load.IsFaulted || load.IsCanceled)
+                _goToBodies[(identity, pullRequest, number)] = load = Task.Run(() =>
+                    _reviews.LoadBodyAsync(review.Directory, review.Repository, pullRequest, number, _goToLifetime.Token));
             Track(ShowBodyAsync(load, body));
             return card;
         });
@@ -567,7 +568,7 @@ public sealed partial class ReviewWindow
                 PushJump();
                 await OpenLocationAsync(location);
                 break;
-            case PullRequest request when ReviewFor(request.Repository) is null:
+            case PullRequest request when ReviewFor(request.RepositoryIdentity) is null:
                 Status.Text = $"Couldn't find the repository for pull request #{request.Number}.";
                 break;
             case GoToReference reference:
@@ -656,7 +657,7 @@ public sealed partial class ReviewWindow
     private void OpenReviewFile(GoToFile file, int? line)
     {
         if (_shownReview is not { Workspace: { } review } document
-            || !string.Equals(review.Repository, file.Repository, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(review.RepositoryIdentity, file.Repository, StringComparison.Ordinal))
         {
             Status.Text = "Open the pull request again to go to its files.";
             return;

@@ -104,7 +104,7 @@ public sealed partial class DocumentSurfaceTests
         var pullRequest = new MovingPullRequest { Checkout = root, Worktree = root, ListedHead = '3' };
         var pullRequestService = pullRequest.Service();
         var gitDirectoryChecks = 0;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
         {
             if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
                 && Interlocked.Increment(ref gitDirectoryChecks) == 1)
@@ -112,7 +112,7 @@ public sealed partial class DocumentSurfaceTests
             return pullRequestService.Run(directory, program, args, token);
         });
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", root));
+            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
         var workspaceRecord = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -128,7 +128,7 @@ public sealed partial class DocumentSurfaceTests
         {
             var requests = window.FindControl<ListBox>("ItemTabs")!;
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(
+            await OpenFixturePullRequestAsync(window,
                 new(root, "origin", "github.com/org/main", [], []),
                 requests.Items.OfType<PullRequest>().Single());
             await IdleAsync(window);
@@ -172,7 +172,7 @@ public sealed partial class DocumentSurfaceTests
         var pullRequestService = pullRequest.Service();
         var gitDirectoryChecks = 0;
         var failProbe = 0;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
         {
             if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
                 && Interlocked.Increment(ref gitDirectoryChecks) == 1)
@@ -182,7 +182,7 @@ public sealed partial class DocumentSurfaceTests
             return pullRequestService.Run(directory, program, args, token);
         });
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", root));
+            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
         var workspaceRecord = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
         var database = Path.Combine(temporary.FullName, "catalog.db");
@@ -198,7 +198,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(
+            await OpenFixturePullRequestAsync(window,
                 new(root, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await IdleAsync(window);
@@ -262,10 +262,10 @@ public sealed partial class DocumentSurfaceTests
             await release.Task;
             throw new CommandException("checkout probe failed");
         }
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
             Volatile.Read(ref hold) && program == "git" && args is ["rev-parse", "HEAD"]
                 ? FailAsync() : inner.Run(directory, program, args, token));
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
         var database = Path.Combine(root, "catalog.db");
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -281,7 +281,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(root, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await IdleAsync(window);
             Volatile.Write(ref hold, true);
@@ -319,7 +319,7 @@ public sealed partial class DocumentSurfaceTests
             TrackedFiles = "local.txt\0", StatusPath = "local.txt",
         };
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -339,7 +339,7 @@ public sealed partial class DocumentSurfaceTests
             await window.OpenCheckoutFileAsync(root, "local.txt");
             var buffer = (CodeBlock)window.FindControl<DocumentSurface>("Diff")!.Blocks.Single();
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(new(root, "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new(root, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await IdleAsync(window);
             await Click(MovingPullRequest.IterationButtons(window).Last(),
@@ -423,7 +423,7 @@ public sealed partial class DocumentSurfaceTests
     private ReviewWindow CreateMonitoringWindow(string root, string database, ReviewService service)
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(
-            Guid.NewGuid(), "github.com", "org", "main", root));
+            Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();

@@ -134,6 +134,7 @@ public sealed partial class ReviewWindow
         document.AllFilesLoad = load;
         try
         {
+            workspace = CurrentLive(workspace);
             var (paths, truncated) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
                 load.Token);
             document.AllPathsTruncated = truncated;
@@ -199,6 +200,7 @@ public sealed partial class ReviewWindow
         Status.Text = $"Loading {page.Path}...";
         try
         {
+            workspace = CurrentLive(workspace);
             var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(workspace, diff, page.Path, load.Token),
                 load.Token);
             SurfaceBlock block = text.Contains('\0') ? new ProseBlock(page.Path, "Binary file.")

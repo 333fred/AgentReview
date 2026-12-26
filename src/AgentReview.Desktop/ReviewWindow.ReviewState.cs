@@ -41,7 +41,7 @@ public sealed partial class ReviewWindow
     private PullRequest WithPushNotice(PullRequest request)
     {
         request = WithLatestHead(request);
-        var changed = request.Repository is { } repository && request.HeadCommit is { Length: > 0 } head
+        var changed = request.RepositoryIdentity is { } repository && request.HeadCommit is { Length: > 0 } head
             && _seenHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var seen)
             && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
         return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
@@ -50,7 +50,7 @@ public sealed partial class ReviewWindow
     /// <summary>The request with the newest head observed for it; cached heads are never newer than an observed one.</summary>
     private PullRequest WithLatestHead(PullRequest request)
     {
-        if (request.Repository is { } repository
+        if (request.RepositoryIdentity is { } repository
             && _latestHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var latest)
             && (request.HeadIsCached || latest.Observation > request.HeadObservation))
             return request with { HeadCommit = latest.Head, HeadObservation = latest.Observation, HeadIsCached = false };
@@ -67,7 +67,7 @@ public sealed partial class ReviewWindow
         var changed = new List<(int Number, string Head)>();
         var observed = requests.Select(request =>
         {
-            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, Repository: { } name }
+            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, RepositoryIdentity: { } name }
                 && ObserveHead(name, request.Number, head, request.HeadObservation))
                 changed.Add((request.Number, head));
             return WithLatestHead(request);
@@ -77,7 +77,8 @@ public sealed partial class ReviewWindow
     }
 
     private ReviewWorkspace Observe(ReviewWorkspace fresh) =>
-        fresh with { PullRequests = Observe(fresh.Repository, fresh.PullRequests) };
+        fresh.RepositoryIdentity is { } identity
+            ? fresh with { PullRequests = Observe(identity, fresh.PullRequests) } : fresh;
 
     private bool ObserveHead(string repository, int number, string head, long observation)
     {
@@ -154,7 +155,7 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
+    private static string? StateKey(ReviewDocument document) => document.Request.RepositoryIdentity ?? document.Workspace?.RepositoryIdentity;
 
     internal Func<Task>? BeforeReviewStateRead { get; set; }
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
@@ -210,7 +211,8 @@ public sealed partial class ReviewWindow
 
         // A visit before the state was read left saving its head to here; a hidden review waits until it's shown.
         if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
-            && _seenHeads.GetValueOrDefault((workspace.Repository.ToLowerInvariant(), document.Request.Number)) == head)
+            && workspace.RepositoryIdentity is { } identity
+            && _seenHeads.GetValueOrDefault((identity, document.Request.Number)) == head)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
@@ -266,8 +268,9 @@ public sealed partial class ReviewWindow
     /// <summary>Records the current pull request's head as visited once its review is visible.</summary>
     private void RecordCurrentVisit()
     {
-        if (ReviewVisible && _shownReview is { Workspace: { } workspace } document && document.VisitedHead != document.Details.Head)
-            RecordMovedHead(document, workspace.Repository);
+        if (ReviewVisible && _shownReview is { Workspace.RepositoryIdentity: { } identity } document
+            && document.VisitedHead != document.Details.Head)
+            RecordMovedHead(document, identity);
     }
 
     /// <summary>

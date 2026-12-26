@@ -160,6 +160,7 @@ public partial class ReviewWindow
         var token = load.Token;
         try
         {
+            workspace = CurrentLive(workspace);
             var review = await Task.Run(() => _reviews.FindViewerReviewAsync(workspace, document.Details, token), token);
             token.ThrowIfCancellationRequested();
             if (_shownReview != document)
@@ -245,6 +246,7 @@ public partial class ReviewWindow
         var localCheckout = document.Diff?.Checkout;
         await RunLoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async (load, authority) =>
         {
+            workspace = CurrentLive(workspace);
             var (applied, _) = await FetchAsync(load, async token =>
             {
                 return await Task.WhenAll(ranges.Select(async range =>

@@ -22,7 +22,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var created = Path.Combine(root, "pr-42");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var seed = new WorkspaceCatalogStore(database))
@@ -33,7 +33,7 @@ public sealed partial class DocumentSurfaceTests
 
         var linkedLookups = 0;
         var worktreeCreated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -194,7 +194,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", catalogName, primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", catalogName, primary, GitHubId: 101));
         if (addsOpenPr || changesCheckout || changedAssignment)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" || scenario.StartsWith("check out open issue", StringComparison.Ordinal)
@@ -222,7 +222,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using (var state = new ReviewStateStore(Path.ChangeExtension(path, ".review-state.db")))
-            state.SetCheckout(slug, 42, remembered);
+            state.SetCheckout("github.com/101", 42, remembered);
 
         var @base = new string('a', 40);
         var head = new string('b', 40);
@@ -246,7 +246,7 @@ public sealed partial class DocumentSurfaceTests
         var worktreeUpdated = 0;
         const string fetchError = "Could not fetch the pull request head.";
         const string patch = "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-old\n+new\n";
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["rev-parse", "HEAD"]) when refreshDiff => Task.FromResult(@base),
@@ -300,7 +300,8 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "view", "7", ..]) => Task.FromResult("""{"number":7,"title":"Rendering bug"}"""),
             ("gh", ["pr", "diff", ..]) => Task.FromResult(gitHubPatch ? patch : ""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
-        });
+        }, (endpoint, _) => renamedRepository && endpoint is "repositories/101" or "repos/org/renamed"
+            ? Task.FromResult("""{"id":101,"full_name":"org/renamed"}""") : null);
         Func<Window, string, Task<string?>> pickFolder = (_, _) => Task.FromResult<string?>(root);
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(path),
             sessions: new SessionCatalog(sessionState, _ => false), watchers: Watches.Service, time: Time)
@@ -316,8 +317,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(status.Text?.Contains(missingListing ? "GitHub is unavailable" : "1 open pull requests",
                 StringComparison.Ordinal) == true);
             object row = item.Kind == WorkspaceItemKind.PullRequest
-                ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug }
-                : new Issue(7, "Rendering bug", "dev", []) { Repository = slug };
+                ? new PullRequest(42, "Fix rendering", "dev", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) }
+                : new Issue(7, "Rendering bug", "dev", []) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
             if (refreshBehindPicker || failingLoad || resumedDiff || reloadFails)
             {
                 const string takenReason = "The worktree destination already exists";
@@ -345,7 +346,7 @@ public sealed partial class DocumentSurfaceTests
                 {
                     var rail = window.FindControl<ListBox>("WorkspaceRail")!;
                     var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
-                    _ = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                    _ = OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
                     await WaitForSignal(expansionStarted.Task);
                     rail.SelectedIndex = 1;
                     await IdleAsync(window);
@@ -439,7 +440,7 @@ public sealed partial class DocumentSurfaceTests
                 tabs.SelectedItem = tabs.Items.Cast<object>().Single(entry => entry.GetType() == row.GetType());
                 Task opening = Task.CompletedTask;
                 if (fetchFails)
-                    opening = window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                    opening = OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
                 else
                     KeyInput.Send(tabs, "<CR>");
                 var openStatus = initialDiff ? "Loading pull request" : fetchFails || refreshDiff ? "GitHub patch"
@@ -619,7 +620,7 @@ public sealed partial class DocumentSurfaceTests
 
             if (addsOpenPr)
             {
-                await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                await OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
             }
             else
             {
@@ -738,7 +739,7 @@ public sealed partial class DocumentSurfaceTests
                 if (scenario == "add open PR, reopened during reload")
                 {
                     Volatile.Write(ref holdReviews, null);
-                    await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), (PullRequest)row);
+                    await OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
                 }
 
                 hold.SetResult();
@@ -885,7 +886,7 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared checkout")).FullName;
         File.WriteAllText(Path.Combine(shared, "SharedOnly.txt"), "shared checkout");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review and triage",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 7)]);
@@ -896,7 +897,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         using (var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")))
-            state.SetCheckout(slug, 42, shared);
+            state.SetCheckout(FixtureIdentity(slug), 42, shared);
 
         var commands = new ConcurrentQueue<(string Directory, string Command)>();
         var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -905,7 +906,7 @@ public sealed partial class DocumentSurfaceTests
         var refreshed = 0;
         var head = new string('b', 40);
         var @base = new string('a', 40);
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
         {
             return (program, args) switch
             {
@@ -962,7 +963,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(StatusOf(window).StartsWith("Item checkout:", StringComparison.Ordinal));
             await window.SetWorkspaceItemAsync(workspace.Id, window.DescribeItem(new PullRequest(42, "Fix rendering", "dev", false)
-                { Repository = slug })!, include: true);
+                { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) })!, include: true);
         }
         finally
         {
@@ -1101,7 +1102,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42), WorkspaceItem.ForIssue(repository.Id, 7)]);
@@ -1114,7 +1115,7 @@ public sealed partial class DocumentSurfaceTests
         var commands = new ConcurrentQueue<(string Directory, string Command)>();
         var head = Sha('1');
         var @base = Sha('a');
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -1150,7 +1151,7 @@ public sealed partial class DocumentSurfaceTests
             tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
             KeyInput.Send(tabs, "<CR>");
             await IdleAsync(window);
-            Assert.IsTrue(state.Load(slug, 42).SeenHead == Sha('1') && commands.Contains((primary, "diff")));
+            Assert.IsTrue(state.Load(FixtureIdentity(slug), 42).SeenHead == Sha('1') && commands.Contains((primary, "diff")));
 
             Volatile.Write(ref head, Sha('2'));
             window.GetVisualDescendants().OfType<Button>().Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"))
@@ -1175,13 +1176,13 @@ public sealed partial class DocumentSurfaceTests
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             await IdleAsync(window);
             Assert.IsTrue(commands.Contains((shared, "review")) && commands.Contains((shared, "diff")));
-            Assert.AreEqual(Sha('1'), state.Load(slug, 42).SeenHead, "Reloading behind the issue doesn't visit the new push.");
+            Assert.AreEqual(Sha('1'), state.Load(FixtureIdentity(slug), 42).SeenHead, "Reloading behind the issue doesn't visit the new push.");
             Assert.IsTrue(Marked(), "The push stays marked until the pull request is shown.");
 
             // Returning to the pull request's loaded pane shows the push.
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
             await IdleAsync(window);
-            Assert.IsTrue(state.Load(slug, 42).SeenHead == Sha('2') && !Marked());
+            Assert.IsTrue(state.Load(FixtureIdentity(slug), 42).SeenHead == Sha('2') && !Marked());
             return true;
 
             bool Marked() => tabs.Items.OfType<PullRequest>().SingleOrDefault() is { HasNewPushes: true } listed
@@ -1220,8 +1221,8 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "docs shared")).FullName;
         File.WriteAllText(Path.Combine(shared, "SharedOnly.txt"), "shared checkout\n");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", main));
-        (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", docs));
+        var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", main, GitHubId: 101));
+        (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", docs, GitHubId: 102));
         (catalog, docsRepository) = catalog.AddRepository(docsRepository with { LocalPath = shared });
         var pinned = searchesFiles ? WorkspaceItem.ForIssue(docsRepository.Id, 7) : WorkspaceItem.ForPullRequest(docsRepository.Id, 9);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(mainRepository.Id),
@@ -1241,7 +1242,8 @@ public sealed partial class DocumentSurfaceTests
         if (scenario == "unsaved, cached listing during refresh")
         {
             using var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
-            cache.Save(docs, new ReviewWorkspace(docs, "origin", slug, [], []), DateTimeOffset.UtcNow);
+            cache.Save(docs, new ReviewWorkspace(docs, "origin", slug, [], [])
+                { RepositoryIdentity = FixtureIdentity(slug) }, DateTimeOffset.UtcNow);
         }
         else
         {
@@ -1261,7 +1263,7 @@ public sealed partial class DocumentSurfaceTests
             _ => $"worktree {docs}\0HEAD {new string('d', 40)}\0branch refs/heads/main\0\0worktree {shared}\0HEAD {stacked}\0\0",
         };
         var @base = new string('a', 40);
-        var service = new ReviewService((directory, program, args, token) => (program, args) switch
+        var service = FixtureService((directory, program, args, token) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -1299,7 +1301,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await Expect(() => commands.Contains((docs, "list")));
-            var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug };
+            var request = new PullRequest(9, "Docs fix", "dev", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
             if (searchesFiles)
             {
                 // An issue's file from its own checkout, then a pull request without one: searching must not stay in the issue's.
@@ -1318,7 +1320,7 @@ public sealed partial class DocumentSurfaceTests
                 await IdleAsync(window);
                 Assert.IsTrue(status.Text?.Contains(Path.Combine(shared, "SharedOnly.txt"), StringComparison.Ordinal) == true);
 
-                await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
+                await OpenFixturePullRequestAsync(window, new ReviewWorkspace(docs, "origin", slug, [], []), request);
                 await Expect(() => commands.Any(command => command.Command is "diff" or "remote diff"));
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 palette.Query.Text = "";
@@ -1331,7 +1333,7 @@ public sealed partial class DocumentSurfaceTests
                 return true;
             }
 
-            await window.OpenPullRequestAsync(new ReviewWorkspace(docs, "origin", slug, [], []), request);
+            await OpenFixturePullRequestAsync(window, new ReviewWorkspace(docs, "origin", slug, [], []), request);
             if (scenario == "failed open, then another checkout")
             {
                 var status = window.FindControl<TextBlock>("Status")!;
@@ -1421,7 +1423,7 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 7)]);
@@ -1439,13 +1441,13 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            await window.OpenPullRequestAsync(new(primary, "origin", slug, [], []),
-                new PullRequest(42, "Review", "dev", false) { Repository = slug });
+            await OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) });
             await IdleAsync(window);
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
             transaction = true;
             var beforeSave = window.CatalogEditsForTesting;
-            var target = new PullRequest(7, "Other", "dev", false) { Repository = slug };
+            var target = new PullRequest(7, "Other", "dev", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
             window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
                 .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
@@ -1498,7 +1500,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
-            Guid.NewGuid(), "github.com", "org", "main", primary) { OtherCheckouts = [shared] });
+            Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1571,8 +1573,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-            LocalPath: primary) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1605,7 +1606,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => !ReferenceEquals(beforeQuiet, window.CatalogEditsForTesting), window);
             var quietSave = window.CatalogEditsForTesting;
             Assert.IsFalse(quietSave.IsCompleted);
-            var target = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
+            var target = new PullRequest(42, "Iterate", "author", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
             window.BuildItemMenu(window.DescribeItem(target)!, pinnable: true, target)
                 .OfType<MenuItem>().Single(entry => Equals(entry.Header, "Item checkout"))
                 .Items.OfType<MenuItem>().Single(choice => Equals(ToolTip.GetTip(choice), shared))
@@ -1651,8 +1652,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-            LocalPath: primary) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1668,7 +1668,7 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
         var inner = review.Service();
         var holdReload = false;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
             Volatile.Read(ref holdReload) && program == "gh" && args is ["pr", "view", "42", .., "--json", var fields]
                 && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal)
                 ? HoldReloadAsync(directory, program, args, token)
@@ -1690,9 +1690,9 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitForSignal(quietWaiting.Task);
-            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug }));
-            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
-            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), request));
+            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) }));
+            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
+            await WaitForSignal(OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), request));
             await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "3")) == true, window);
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
@@ -1778,8 +1778,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-            LocalPath: primary) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1795,7 +1794,7 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
         var inner = review.Service();
         var holdReload = false;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
             Volatile.Read(ref holdReload) && program == "gh" && args is ["pr", "view", "42", .., "--json", var fields]
                 && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal)
                 ? HoldReloadAsync(directory, program, args, token)
@@ -1817,10 +1816,10 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitForSignal(quietWaiting.Task);
-            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
-            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), request));
+            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
+            await WaitForSignal(OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), request));
             await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "3")) == true, window);
-            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug }));
+            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) }));
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
 
@@ -1907,8 +1906,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-            LocalPath: primary) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForIssue(repository.Id, 7) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1924,7 +1922,7 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
         var inner = review.Service();
         var holdReload = false;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
             program == "gh" && args is ["issue", "view", "7", ..]
                 ? Volatile.Read(ref holdReload) ? LoadIssue() : Task.FromResult(IssueJson("Original"))
                 : inner.Run(directory, program, args, token));
@@ -1945,9 +1943,9 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitForSignal(quietWaiting.Task);
-            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug }));
-            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []),
-                new PullRequest(42, "Review", "dev", false) { Repository = slug }));
+            await WaitForSignal(window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) }));
+            await WaitForSignal(OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) }));
             var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
             Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
@@ -2025,8 +2023,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(),
-            LocalPath: primary) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2042,7 +2039,7 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = primary, HasIssue = true };
         var inner = review.Service();
         var holdReload = false;
-        var service = new ReviewService((directory, program, args, token) =>
+        var service = FixtureService((directory, program, args, token) =>
             Volatile.Read(ref holdReload) && program == "gh" && args is ["pr", "view", "42", .., "--json", var fields]
                 && fields.StartsWith("id,baseRefOid,", StringComparison.Ordinal)
                 ? HoldReloadAsync(directory, program, args, token)
@@ -2064,8 +2061,8 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await WaitForSignal(quietWaiting.Task);
-            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug };
-            await WaitForSignal(window.OpenPullRequestAsync(new(primary, "origin", slug, [], []), request));
+            var request = new PullRequest(42, "Iterate", "author", false) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) };
+            await WaitForSignal(OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), request));
             await WaitFor(() => App()?.Blocks.Any(block => block.Lines.Any(line => line.Right == "3")) == true, window);
 
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
@@ -2085,7 +2082,7 @@ public sealed partial class DocumentSurfaceTests
             transaction = false;
             await WaitForSignal(reloadWaiting.Task);
 
-            var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug });
+            var openingIssue = window.OpenIssueAsync(new Issue(7, "Issue", "dev", []) { Repository = slug, RepositoryIdentity = FixtureIdentity(slug) });
             await WaitForSignal(openingIssue);
             var status = window.FindControl<TextBlock>("Status")!;
             StringAssert.Contains(status.Text, "Issue #7");
@@ -2138,9 +2135,9 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: primary)
+        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101)
             { OtherCheckouts = [shared] });
-        (catalog, var otherRecord) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "other", other));
+        (catalog, var otherRecord) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "other", other, GitHubId: 111));
         var primaryWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(record.Id), WorkspaceItem.ForPullRequest(record.Id, 42)]);
         var otherWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(otherRecord.Id)]);
@@ -2154,7 +2151,7 @@ public sealed partial class DocumentSurfaceTests
         var releaseQuiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var listingWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((directory, program, args, _) => (program, args) switch
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -2192,7 +2189,7 @@ public sealed partial class DocumentSurfaceTests
             if (change == "pin")
             {
                 var target = window.DescribeItem(new PullRequest(43, "Queued", "dev", false)
-                    { Repository = repository })!;
+                    { Repository = repository, RepositoryIdentity = FixtureIdentity(repository) })!;
                 itemChange = window.SetWorkspaceItemAsync(primaryWorkspace.Id, target, include: true, pin: true);
             }
             else

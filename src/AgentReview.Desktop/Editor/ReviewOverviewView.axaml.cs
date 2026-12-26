@@ -131,10 +131,10 @@ public sealed partial class ReviewOverviewView : UserControl
         TimelineItems.Children.Add(new Border
         {
             Classes = { "composer-card" },
-            Child = surface.Composer($"pr:{repository}#{request.Number}", "Leave a comment (Markdown)",
+            Child = surface.Composer($"pr:{request.RepositoryIdentity}#{request.Number}", "Leave a comment (Markdown)",
                 [new("Comment", actions.Comment, Accent: true, Tip: "Post this comment to the conversation (Ctrl+Enter)")]),
         });
-        TimelineItems.Children.Add(ReviewCard(surface, actions, $"review:{repository}#{request.Number}",
+        TimelineItems.Children.Add(ReviewCard(surface, actions, $"review:{request.RepositoryIdentity}#{request.Number}",
             allThreads.Where(thread => thread.Comments.Any(comment => comment.IsPending)).ToArray(), Context,
             thread => Location(thread, thread.Comments[0].IsPending ? "" : "Reply on ")));
 
