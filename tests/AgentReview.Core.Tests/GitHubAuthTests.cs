@@ -6,6 +6,32 @@ namespace AgentReview.Core.Tests;
 public sealed class GitHubAuthTests
 {
     [TestMethod]
+    public async Task CheckoutIdentityLookupPreservesAuthenticationFailure()
+    {
+        var commands = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            commands.Add($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout"),
+                ("git", ["remote"]) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+                ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                    Task.FromException<string>(new CommandException("gh: HTTP 401: Bad credentials")),
+                _ => Task.FromException<string>(new CommandException("Unexpected command")),
+            };
+        });
+        var workspace = new ReviewWorkspace("checkout", "", "github.com/org/main", [], [], true)
+            { RepositoryIdentity = "github.com/101" };
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubAuthException>(() =>
+            service.UseCheckoutAsync(workspace, "checkout", TestContext.CancellationToken));
+        Assert.AreEqual("github.com", error.Host);
+        Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task ExpiredTokenBecomesAnAuthErrorForTheRepositoryHost()
     {
         var service = new ReviewService((_, _, _, _) => throw new CommandException(

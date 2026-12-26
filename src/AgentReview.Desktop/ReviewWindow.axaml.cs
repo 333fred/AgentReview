@@ -507,7 +507,8 @@ public sealed partial class ReviewWindow : Window
         if (request.RepositoryIdentity != workspace.RepositoryIdentity
             || ReviewFor(workspace.RepositoryIdentity) is not { IsLive: true } current)
         {
-            Status.Text = "Refresh this repository successfully before opening its cached pull requests.";
+            if (statusAuthority?.IsCurrent != false && (activate || DocumentShown))
+                Status.Text = "Refresh this repository successfully before opening its cached pull requests.";
             return;
         }
         workspace = workspace with

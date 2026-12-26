@@ -184,7 +184,8 @@ public sealed partial class ReviewService(RunCommand run)
                 throw new CommandException($"The '{remote}' remote identifies {found.Slug}, not {workspace.Repository}.");
             return workspace with { Directory = root, Remote = remote, HasCheckout = true };
         }
-        catch (Exception error) when (!token.IsCancellationRequested && error is CommandException or JsonException)
+        catch (Exception error) when (!token.IsCancellationRequested
+            && error is not GitHubAuthException && (error is CommandException or JsonException))
         {
             throw new CommandException($"Cannot verify the checkout at {directory}: {error.Message} "
                 + $"Set its upstream or origin remote to {workspace.Repository}, or choose another checkout.", error);

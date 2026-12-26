@@ -12,6 +12,90 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task FailedBackgroundReloadDoesNotReplaceNewerStatus(bool issue) => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("background-verification-status-").FullName;
+        var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
+            Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var item = issue ? WorkspaceItem.ForIssue(repository.Id, 7) : WorkspaceItem.ForPullRequest(repository.Id, 42);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id), item]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hold = false;
+        var inner = new MovingPullRequest { Checkout = primary, HasIssue = true, ListedHead = '3' }.Service();
+        var service = FixtureService((directory, program, args, token) => inner.Run(directory, program, args, token),
+            (endpoint, _) => endpoint == "repositories/101" && Volatile.Read(ref hold) ? HoldAsync() : null);
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "dev", [])
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" });
+            await OpenFixturePullRequestAsync(window, new(primary, "origin", "github.com/org/main", [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = "github.com/org/main" });
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            if (!issue)
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+            await IdleAsync(window);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var before = window.CatalogEditsForTesting;
+            var change = window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared);
+            await WaitFor(() => !ReferenceEquals(before, window.CatalogEditsForTesting), window);
+            Volatile.Write(ref hold, true);
+            window.GetVisualDescendants().OfType<Button>()
+                .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(waiting.Task);
+            var status = window.FindControl<TextBlock>("Status")!;
+            string expected;
+            if (issue)
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            else
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+            KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            expected = issue ? "Review files are editable where they match the checkout."
+                : "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(expected, status.Text);
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(change);
+            Assert.AreEqual(expected, status.Text);
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+            blocker.Dispose();
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> HoldAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task;
+            throw new CommandException("offline");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task LinkedIssueInCatalogButOutsideWorkspaceUsesItsVerifiedReference() => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("off-workspace-issue-").FullName;

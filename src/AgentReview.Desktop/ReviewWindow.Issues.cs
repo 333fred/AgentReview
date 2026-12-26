@@ -31,7 +31,8 @@ public sealed partial class ReviewWindow
     {
         if (issue.RepositoryIdentity is not { } identity)
         {
-            Status.Text = "Refresh this repository successfully before opening its cached issues.";
+            if (statusAuthority?.IsCurrent != false && (activate || _showingIssue))
+                Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
         }
         var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
@@ -42,7 +43,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent)
+            if (navigation.IsCurrent && statusAuthority?.IsCurrent != false && (activate || _showingIssue))
                 Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
             return;
         }
@@ -50,7 +51,8 @@ public sealed partial class ReviewWindow
             return;
         if (source is null)
         {
-            Status.Text = "Refresh this repository successfully before opening its cached issues.";
+            if (statusAuthority?.IsCurrent != false && (activate || _showingIssue))
+                Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
         }
         referenceSource = source;
