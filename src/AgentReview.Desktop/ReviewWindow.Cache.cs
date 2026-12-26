@@ -18,6 +18,7 @@ public sealed partial class ReviewWindow
         Hit,
         Miss,
         Failed,
+        Closed,
     }
 
     private sealed record CacheRead<T>(CacheReadState State, T? Value, Exception? Error) where T : class
@@ -25,6 +26,8 @@ public sealed partial class ReviewWindow
         public static CacheRead<T> Hit(T value) => new(CacheReadState.Hit, value, null);
 
         public static CacheRead<T> Miss() => new(CacheReadState.Miss, null, null);
+
+        public static CacheRead<T> Closed() => new(CacheReadState.Closed, null, null);
 
         public static CacheRead<T> Failed(Exception error)
         {
@@ -35,6 +38,7 @@ public sealed partial class ReviewWindow
     }
 
     private sealed record OpeningPrimary(string? Directory, Task Task);
+    internal Func<Task>? BeforeCacheReadForTesting { get; set; }
 
     private async Task PruneCacheAsync()
     {
@@ -63,12 +67,23 @@ public sealed partial class ReviewWindow
 
         try
         {
-            var cached = await Task.Run(() => _metadataCache.Load(checkout, repository));
-            return cached is null ? CacheRead<CachedReview>.Miss()
-                : CacheRead<CachedReview>.Hit(cached with { Workspace = cached.Workspace with
+            if (BeforeCacheReadForTesting is { } beforeRead)
+                await beforeRead();
+            var result = await Task.Run(() =>
+            {
+                lock (_metadataCache)
                 {
-                    PullRequests = cached.Workspace.PullRequests.Select(Cached).ToArray(),
-                } });
+                    if (Volatile.Read(ref _closed))
+                        return CacheRead<CachedReview>.Closed();
+                    var cached = _metadataCache.Load(checkout, repository);
+                    return cached is null ? CacheRead<CachedReview>.Miss()
+                        : CacheRead<CachedReview>.Hit(cached with { Workspace = cached.Workspace with
+                        {
+                            PullRequests = cached.Workspace.PullRequests.Select(Cached).ToArray(),
+                        } });
+                }
+            });
+            return _closed ? CacheRead<CachedReview>.Closed() : result;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -83,12 +98,23 @@ public sealed partial class ReviewWindow
     {
         try
         {
-            var cached = await Task.Run(() => kind == WorkspaceItemKind.PullRequest
-                ? _metadataCache.LoadPullRequestDetails(repository, numbers)
-                    .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
-                : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value));
-            return cached.Count == 0 ? CacheRead<Dictionary<int, object>>.Miss()
-                : CacheRead<Dictionary<int, object>>.Hit(cached);
+            if (BeforeCacheReadForTesting is { } beforeRead)
+                await beforeRead();
+            var result = await Task.Run(() =>
+            {
+                lock (_metadataCache)
+                {
+                    if (Volatile.Read(ref _closed))
+                        return CacheRead<Dictionary<int, object>>.Closed();
+                    var cached = kind == WorkspaceItemKind.PullRequest
+                        ? _metadataCache.LoadPullRequestDetails(repository, numbers)
+                            .ToDictionary(pair => pair.Key, pair => (object)Cached(pair.Value))
+                        : _metadataCache.LoadIssueDetails(repository, numbers).ToDictionary(pair => pair.Key, pair => (object)pair.Value);
+                    return cached.Count == 0 ? CacheRead<Dictionary<int, object>>.Miss()
+                        : CacheRead<Dictionary<int, object>>.Hit(cached);
+                }
+            });
+            return _closed ? CacheRead<Dictionary<int, object>>.Closed() : result;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
@@ -150,6 +176,8 @@ public sealed partial class ReviewWindow
             directory is not null ? _reviews.OpenAsync(directory, token) : _reviews.OpenRemoteAsync(slug!, token);
 
         var cacheRead = await ReadCacheAsync(directory, slug);
+        if (cacheRead.State == CacheReadState.Closed)
+            return;
         var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
         if (BeforePrimaryCacheApply is { } beforeApply)
             await beforeApply();

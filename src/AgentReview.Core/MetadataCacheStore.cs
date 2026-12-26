@@ -67,6 +67,7 @@ public sealed class MetadataCacheStore : IDisposable
     private readonly Func<string, FileAttributes> _getAttributes;
     private bool _hasSchema;
     private bool _disposed;
+    internal Action? BeforeReadForTesting { get; set; }
 
     public MetadataCacheStore(string filePath) : this(filePath, File.GetAttributes)
     {
@@ -95,6 +96,7 @@ public sealed class MetadataCacheStore : IDisposable
                 return null;
             }
 
+            BeforeReadForTesting?.Invoke();
             var db = _database;
             _database.Exec("BEGIN");
             try
@@ -413,6 +415,7 @@ public sealed class MetadataCacheStore : IDisposable
                 return found;
             }
 
+            BeforeReadForTesting?.Invoke();
             _database.Exec("BEGIN");
             try
             {

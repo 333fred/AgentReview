@@ -125,6 +125,8 @@ public sealed partial class ReviewWindow
         })).ToArray();
 
         var cacheRead = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
+        if (cacheRead.State == CacheReadState.Closed)
+            return;
         var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
         if (cached is not null)
         {

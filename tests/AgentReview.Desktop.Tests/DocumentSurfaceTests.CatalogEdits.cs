@@ -12,6 +12,123 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow("listing", false)]
+    [DataRow("listing", true)]
+    [DataRow("pin", false)]
+    [DataRow("pin", true)]
+    public Task CloseCoordinatesMetadataCacheReads(string path, bool heldInStore) => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/cache";
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "cache"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(workspace));
+        }
+        var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db"));
+        cache.SaveDetails(slug, [], [new Issue(88, "Cached", "dev", []) { Repository = slug }]);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), metadataCache: cache,
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelayed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseHeld = new ManualResetEventSlim();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        if (path == "listing")
+            ArmRead();
+        window.Show();
+        try
+        {
+            Task<string?>? pin = null;
+            if (path == "pin")
+            {
+                await IdleAsync(window);
+                ArmRead();
+                blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+                transaction = true;
+                var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7), repository.Id,
+                    "issue #7", "Issue");
+                pin = window.SetWorkspaceItemAsync(workspace.Id, target, include: true, pin: true);
+                Assert.IsFalse(pin.IsCompleted);
+            }
+            else
+                await WaitForSignal(waiting.Task);
+
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            if (transaction)
+            {
+                blocker.ExecuteForTesting("COMMIT");
+                transaction = false;
+                Assert.AreEqual("Pinned issue #7 to Main.", await WaitForSignal(pin!));
+                await WaitForSignal(waiting.Task);
+            }
+            if (heldInStore)
+            {
+                var responsive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Dispatcher.UIThread.Post(() => responsive.TrySetResult());
+                await WaitForSignal(responsive.Task);
+                Assert.IsFalse(closed.Task.IsCompleted);
+                releaseHeld.Set();
+                await WaitForSignal(closed.Task);
+            }
+            else
+            {
+                await WaitForSignal(closed.Task);
+                releaseDelayed.SetResult();
+            }
+            await IdleAsync(window);
+            if (pin is not null)
+            {
+                using var saved = new WorkspaceCatalogStore(database);
+                Assert.IsTrue(saved.Load().Workspaces.Single().Items
+                    .Any(item => item.Kind == WorkspaceItemKind.Issue && item.Number == 7));
+            }
+        }
+        finally
+        {
+            releaseDelayed.TrySetResult();
+            releaseHeld.Set();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            if (window.IsVisible)
+                await CloseAsync(window);
+        }
+        return true;
+
+        void ArmRead()
+        {
+            if (heldInStore)
+            {
+                cache.BeforeReadForTesting = () =>
+                {
+                    waiting.TrySetResult();
+                    if (!releaseHeld.Wait(TimeSpan.FromSeconds(10)))
+                        throw new TimeoutException("Metadata read was not released.");
+                };
+            }
+            else
+            {
+                window.BeforeCacheReadForTesting = async () =>
+                {
+                    waiting.TrySetResult();
+                    await releaseDelayed.Task.WaitAsync(TestContext.CancellationToken);
+                };
+            }
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task CloseWaitsForAnActiveReviewStateReadWithoutBlockingUi() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-reader-{Guid.NewGuid():N}")).FullName;

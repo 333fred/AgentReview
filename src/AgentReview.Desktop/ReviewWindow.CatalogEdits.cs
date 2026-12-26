@@ -65,12 +65,14 @@ public sealed partial class ReviewWindow
         IsEnabled = false;
         Volatile.Write(ref _closed, true);
         CancelLoad();
+        CancelPrimaryRefresh();
         await Task.Run(() =>
         {
             _store.Dispose();
             lock (_reviewState)
                 _reviewState.Dispose();
-            _metadataCache.Dispose();
+            lock (_metadataCache)
+                _metadataCache.Dispose();
             _layouts.Dispose();
         });
         _closeAllowed = true;
