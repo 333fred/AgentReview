@@ -155,6 +155,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("probe")]
     [DataRow("reload")]
     [DataRow("superseded")]
+    [DataRow("ignored")]
     public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage(string failure) => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-file-recovery-");
@@ -181,12 +182,14 @@ public sealed partial class DocumentSurfaceTests
         async Task<string> InterruptReloadAsync(int attempt, string directory, string program,
             IReadOnlyList<string> args, CancellationToken token)
         {
-            if (failure == "superseded" && attempt == 1)
+            if (failure is "superseded" or "ignored" && attempt == 1)
             {
                 reloadWaiting.TrySetResult();
                 await releaseReload.Task;
                 return await pullRequestService.Run(directory, program, args, token);
             }
+            if (failure == "ignored")
+                return await pullRequestService.Run(directory, program, args, token);
             throw new CommandException("temporary local diff failure");
         }
         var service = FixtureService((directory, program, args, token) =>
@@ -242,7 +245,7 @@ public sealed partial class DocumentSurfaceTests
 
             if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
-            if (failure is "reload" or "superseded")
+            if (failure is "reload" or "superseded" or "ignored")
                 Volatile.Write(ref interceptReload, true);
             window.Activate();
             if (failure == "superseded")
@@ -251,8 +254,19 @@ public sealed partial class DocumentSurfaceTests
                 await window.RefreshCurrentReviewFilesAsync();
                 releaseReload.TrySetResult();
             }
+            if (failure == "ignored")
+            {
+                await WaitForSignal(reloadWaiting.Task);
+                var ignored = Path.Combine(root, "bin", "out.dll");
+                var method = typeof(ReviewWindow).GetMethod("CheckoutChangedAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                await WaitForSignal((Task)method.Invoke(window,
+                    [root, new CheckoutChanges([ignored], false, false), true])!);
+                Assert.AreEqual(1, reloadAttempts, "Ignored build output must not replace the held recovery reload.");
+                releaseReload.TrySetResult();
+            }
             await IdleAsync(window);
-            if (failure != "none")
+            if (failure is not ("none" or "ignored"))
             {
                 if (failure is "reload" or "superseded")
                     Assert.AreEqual(failure == "reload" ? 1 : 2, reloadAttempts);

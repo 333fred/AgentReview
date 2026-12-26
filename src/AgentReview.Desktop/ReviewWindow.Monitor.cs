@@ -244,7 +244,7 @@ public sealed partial class ReviewWindow
 
         if (_shownReview != document || document.Diff != diff)
             return false;
-        var refresh = document.FilesStale || !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
+        var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
             refresh = changes.Overflowed || probe.Changed.Count > 0 != diff.HasUncommittedChanges;
