@@ -15,7 +15,12 @@ public sealed partial class ReviewWindow
     private readonly HashSet<string> _startingMonitors = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _gitDirectoryUnavailable = new(WorkspaceStore.PathComparer);
     private readonly HashSet<string> _pendingMonitorRescans = new(WorkspaceStore.PathComparer);
+    private readonly Dictionary<string, ReviewDocument> _pendingMonitorRescanReviews = new(WorkspaceStore.PathComparer);
+    private readonly Dictionary<string, HashSet<string>> _pendingMonitorRescanFiles = new(WorkspaceStore.PathComparer);
+    private readonly Dictionary<string, long> _pendingMonitorRescanProbeFailures = new(WorkspaceStore.PathComparer);
     internal Func<Task>? BeforeMonitorDiskCheck { get; set; }
+
+    private enum PendingRecoveryFileEvent { None, Relevant, Unverified }
 
     private void InitializeMonitoring()
     {
@@ -36,6 +41,9 @@ public sealed partial class ReviewWindow
             _monitors.Clear();
             _gitDirectoryUnavailable.Clear();
             _pendingMonitorRescans.Clear();
+            _pendingMonitorRescanReviews.Clear();
+            _pendingMonitorRescanFiles.Clear();
+            _pendingMonitorRescanProbeFailures.Clear();
         };
     }
 
@@ -44,13 +52,19 @@ public sealed partial class ReviewWindow
     {
         if (_closed)
             return;
+        foreach (var (root, document) in _pendingMonitorRescanReviews.ToArray())
+        {
+            if (_shownReview == document)
+                continue;
+            ClearPendingMonitorRescan(root);
+        }
         var roots = GetMonitorRoots();
 
         foreach (var root in _monitors.Keys.Where(root => !roots.Contains(root)).ToArray())
         {
             _monitors.Remove(root, out var monitor);
             _gitDirectoryUnavailable.Remove(root);
-            _pendingMonitorRescans.Remove(root);
+            ClearPendingMonitorRescan(root);
             monitor!.Dispose();
         }
 
@@ -66,11 +80,18 @@ public sealed partial class ReviewWindow
         var roots = new HashSet<string>(WorkspaceStore.PathComparer);
         if (_shownReview?.Diff?.Checkout?.Path is { } checkout)
             roots.Add(NormalizeRoot(checkout));
+        if (_shownReview?.CheckoutDirectory is { } reviewDirectory)
+        {
+            var root = NormalizeRoot(reviewDirectory);
+            if (_gitDirectoryUnavailable.Contains(root))
+                roots.Add(root);
+        }
         foreach (var block in _openFiles.Values)
         {
             if (block.File is { } file)
                 roots.Add(NormalizeRoot(file.Root));
         }
+        roots.UnionWith(_pendingMonitorRescanReviews.Keys);
 
         return roots;
     }
@@ -115,7 +136,13 @@ public sealed partial class ReviewWindow
 
             if (recoveredGitDirectory)
             {
-                _pendingMonitorRescans.Add(root);
+                if (_shownReview is { } document && IsReviewMonitorRoot(document, root))
+                {
+                    _pendingMonitorRescans.Add(root);
+                    _pendingMonitorRescanReviews[root] = document;
+                    _pendingMonitorRescanFiles[root] = document.FileSets.GetValueOrDefault("")?.Files
+                        .Select(file => file.Path).ToHashSet(StringComparer.Ordinal) ?? [];
+                }
                 Track(CheckoutChangedAsync(root, new([], GitState: true, Overflowed: true), publishGitFailureStatus: false));
             }
             else
@@ -144,6 +171,8 @@ public sealed partial class ReviewWindow
             return;
 
         var status = CaptureStatus();
+        var probeFailureVersion = _pendingMonitorRescanProbeFailures.GetValueOrDefault(root);
+        var pendingRecoveryFileEvent = await IsPendingRecoveryFileEventAsync(root, changes.Files);
         // Decided before buffers reload: a file that matches its buffer was saved from here, and reloading would make
         // every external change look like that too.
         var buffers = _openFiles.Values.Where(block => block.File is { } file
@@ -154,10 +183,15 @@ public sealed partial class ReviewWindow
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
             || !diskChecks.TryGetValue(open, out var check)
             || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
-        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
-        if (checkoutChecked && changes.Overflowed && _monitors.TryGetValue(root, out var currentMonitor)
-            && ReferenceEquals(monitor, currentMonitor))
-            _pendingMonitorRescans.Remove(root);
+        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus, status,
+            pendingRecoveryFileEvent == PendingRecoveryFileEvent.Relevant);
+        if (checkoutChecked && (changes.Overflowed || pendingRecoveryFileEvent == PendingRecoveryFileEvent.Relevant)
+            && _monitors.TryGetValue(root, out var currentMonitor)
+            && ReferenceEquals(monitor, currentMonitor)
+            && probeFailureVersion == _pendingMonitorRescanProbeFailures.GetValueOrDefault(root))
+        {
+            ClearPendingMonitorRescan(root);
+        }
 
         await ApplyOpenBufferChecksAsync(diskChecks, status);
     }
@@ -218,14 +252,32 @@ public sealed partial class ReviewWindow
     /// changes, or a file the diff shows changed outside the app.
     /// </summary>
     private async Task<bool> RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
-        bool publishGitFailureStatus)
+        bool publishGitFailureStatus, StatusAuthority status, bool pendingRecoveryFileEvent)
     {
-        if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
-            || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
+        if (_shownReview is not { } document)
+            return false;
+        if (pendingRecoveryFileEvent)
+        {
+            var recovered = await RefreshReviewFilesAsync(document, statusAuthority: status);
+            return recovered && HasVerifiedCheckout(document);
+        }
+
+        if (document.Diff?.Checkout is not { } checkout)
+        {
+            if (!changes.Overflowed
+                || !_pendingMonitorRescanReviews.TryGetValue(root, out var pendingReview)
+                || pendingReview != document)
+                return false;
+
+            var recovered = await RefreshReviewFilesAsync(document, statusAuthority: status);
+            return recovered && HasVerifiedCheckout(document);
+        }
+
+        var diff = document.Diff!;
+        if (!WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
             || (!diff.IsWorkingTree && !changes.GitState && !changes.Overflowed))
             return false;
 
-        var status = CaptureStatus();
         (string Head, IReadOnlySet<string> Changed) probe;
         try
         {
@@ -245,10 +297,11 @@ public sealed partial class ReviewWindow
 
         if (_shownReview != document || document.Diff != diff)
             return false;
-        var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
+        var refresh = (changes.Overflowed && (diff.IsWorkingTree || !HasVerifiedCheckout(document)))
+            || !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
-            refresh = changes.Overflowed || probe.Changed.Count > 0 != diff.HasUncommittedChanges;
+            refresh = probe.Changed.Count > 0 != diff.HasUncommittedChanges;
             if (!refresh && externalFiles.Count > 0)
             {
                 // Build output and other ignored files aren't in the diff or Git's status, so they don't count.
@@ -259,7 +312,60 @@ public sealed partial class ReviewWindow
         }
 
         if (refresh)
-            await RefreshReviewFilesAsync(document);
+        {
+            var refreshed = await RefreshReviewFilesAsync(document, statusAuthority: status);
+            return refreshed && (!changes.Overflowed || HasVerifiedCheckout(document));
+        }
         return true;
+    }
+
+    private static bool HasVerifiedCheckout(ReviewDocument document) =>
+        document.Diff?.Checkout is { } checkout && document.Diff.IsWorkingTree == checkout.IsLocal;
+
+    private static bool IsReviewMonitorRoot(ReviewDocument document, string root) =>
+        document.Diff?.Checkout?.Path is { } checkout
+            && WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout), root)
+        || document.CheckoutDirectory is { } directory
+            && WorkspaceStore.PathComparer.Equals(NormalizeRoot(directory), root);
+
+    private async Task<PendingRecoveryFileEvent> IsPendingRecoveryFileEventAsync(string root, IReadOnlyCollection<string> files)
+    {
+        if (files.Count == 0 || !_pendingMonitorRescans.Contains(root)
+            || !_pendingMonitorRescanReviews.TryGetValue(root, out var document)
+            || _shownReview != document
+            || !_pendingMonitorRescanFiles.TryGetValue(root, out var listed))
+            return PendingRecoveryFileEvent.None;
+
+        var paths = files.Select(path => Path.GetRelativePath(root, path).Replace('\\', '/')).ToArray();
+        if (paths.Any(listed.Contains))
+            return PendingRecoveryFileEvent.Relevant;
+
+        try
+        {
+            var probe = await Task.Run(() => _reviews.ProbeCheckoutAsync(root, CancellationToken.None));
+            return _shownReview == document && _pendingMonitorRescans.Contains(root)
+                && _pendingMonitorRescanReviews.TryGetValue(root, out var current) && current == document
+                ? paths.Any(probe.Changed.Contains) ? PendingRecoveryFileEvent.Relevant : PendingRecoveryFileEvent.None
+                : PendingRecoveryFileEvent.None;
+        }
+        catch (CommandException)
+        {
+            if (_shownReview != document || !_pendingMonitorRescans.Contains(root)
+                || !_pendingMonitorRescanReviews.TryGetValue(root, out var current) || current != document)
+                return PendingRecoveryFileEvent.None;
+
+            _pendingMonitorRescanProbeFailures[root] = _pendingMonitorRescanProbeFailures.GetValueOrDefault(root) + 1;
+            OutputChannels.Shared.Get("Git").Write(
+                "Couldn't verify a file change during monitor recovery; keeping the recovery rescan pending.");
+            return PendingRecoveryFileEvent.Unverified;
+        }
+    }
+
+    private void ClearPendingMonitorRescan(string root)
+    {
+        _pendingMonitorRescans.Remove(root);
+        _pendingMonitorRescanReviews.Remove(root);
+        _pendingMonitorRescanFiles.Remove(root);
+        _pendingMonitorRescanProbeFailures.Remove(root);
     }
 }
