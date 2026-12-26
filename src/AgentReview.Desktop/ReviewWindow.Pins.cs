@@ -570,8 +570,8 @@ public sealed partial class ReviewWindow
         {
             SettingsStatus.Text = error.Message;
             var failure = $"Couldn't update {name}: {error.Message}";
-            if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
-                && navigationAtStart.IsCurrent)
+            if ((status is null || status.Value.IsCurrent) && reloadStatusAuthority.IsCurrent
+                && statusNavigation.IsCurrent && navigationAtStart.IsCurrent)
             {
                 Status.Text = _itemChangeStatusText = failure;
                 _itemChangeStatusWorkspace = workspaceId;
