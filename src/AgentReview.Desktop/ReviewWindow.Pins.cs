@@ -499,13 +499,14 @@ public sealed partial class ReviewWindow
     private readonly List<(Guid Workspace, WorkspaceItem Item)> _pendingItemRemovals = [];
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
-        bool? include, bool pin, CancellationToken cancellationToken)
+        bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
+        LatestOnly.Stamp? navigation = null, LatestOnly.Stamp? capturedStatusNavigation = null)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         string? message = null;
-        var reloadStatusAuthority = CaptureStatus();
-        var navigationAtStart = _navigation.Capture();
-        var statusNavigation = _statusNavigation.Capture();
+        var reloadStatusAuthority = statusAuthority ?? CaptureStatus();
+        var navigationAtStart = navigation ?? _navigation.Capture();
+        var statusNavigation = capturedStatusNavigation ?? _statusNavigation.Capture();
         LatestOnly.Stamp? status = null;
         var statusMayFollowSwitch = false;
         var reservation = (Workspace: workspaceId, Item: target.Item);
@@ -542,7 +543,8 @@ public sealed partial class ReviewWindow
                         ?? throw new InvalidOperationException("The item changed before the workspace edit was applied."));
                 else if (!adding && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
-                status = ReserveItemChange(navigationAtStart, statusNavigation);
+                status = reloadStatusAuthority.IsCurrent
+                    ? ReserveItemChange(navigationAtStart, statusNavigation) : null;
                 if (status is { } reservedStatus)
                     reloadStatusAuthority.RestoreItemChange(reservedStatus);
                 return (catalog, (bool?)adding);
