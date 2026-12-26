@@ -12,6 +12,248 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    public Task CloseWaitsForAnActiveReviewStateReadWithoutBlockingUi() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-reader-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+        var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+        state.SetSeenHead("github.com/org/main", 42, "old");
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var review = new MovingPullRequest { Checkout = checkout };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), reviewState: state,
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.BeforeReviewStateRead = () =>
+        {
+            state.BeforeLoadForTesting = () =>
+            {
+                waiting.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Review state read was not released.");
+            };
+            return Task.CompletedTask;
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var opening = window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = "github.com/org/main" });
+            await WaitForSignal(waiting.Task);
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            var responsive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dispatcher.UIThread.Post(() => responsive.TrySetResult());
+            await WaitForSignal(responsive.Task);
+            Assert.IsFalse(closed.Task.IsCompleted);
+            release.Set();
+            await WaitForSignal(closed.Task);
+            await WaitForSignal(opening);
+            await IdleAsync(window);
+        }
+        finally
+        {
+            release.Set();
+            if (window.IsVisible)
+                await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CloseWhileReviewStateReadWaitsDoesNotUseDisposedStore() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-state-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+        var readWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var review = new MovingPullRequest { Checkout = checkout };
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.BeforeReviewStateRead = async () =>
+        {
+            readWaiting.TrySetResult();
+            await releaseRead.Task.WaitAsync(TestContext.CancellationToken);
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenPullRequestAsync(new(checkout, "origin", "github.com/org/main", [], []),
+                new PullRequest(42, "Review", "dev", false) { Repository = "github.com/org/main" });
+            await WaitForSignal(readWaiting.Task);
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            await WaitForSignal(closed.Task);
+            releaseRead.SetResult();
+            await IdleAsync(window);
+        }
+        finally
+        {
+            releaseRead.TrySetResult();
+            if (window.IsVisible)
+                await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CloseDuringStartupCheckoutLookupStopsBeforeSwitching() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"close-startup-{Guid.NewGuid():N}")).FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Existing", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(new WorkspaceCatalog([], [workspace]));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new ReviewService(async (_, program, args, _) =>
+        {
+            if (program == "git" && args is ["rev-parse", "--show-toplevel"])
+            {
+                waiting.TrySetResult();
+                await release.Task.WaitAsync(TestContext.CancellationToken);
+                return checkout;
+            }
+            throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+        });
+        var window = new ReviewWindow(checkout, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await WaitForSignal(waiting.Task);
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            await WaitForSignal(closed.Task);
+            release.SetResult();
+            await IdleAsync(window);
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.AreEqual("Existing", saved.Load().Workspaces.Single().Name);
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (window.IsVisible)
+                await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task CloseDuringWorkspaceRemovalDoesNotWaitForLayoutOnUiThread(bool failLayout) => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var layoutDatabase = Path.ChangeExtension(database, ".layouts.db");
+        var workspaces = new[] { "A", "B" }.Select(name => new WorkspaceRecord(Guid.NewGuid(), name, [])).ToArray();
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(new WorkspaceCatalog([], workspaces));
+        }
+        var layouts = new WorkspaceLayoutStore(layoutDatabase);
+        layouts.Save(workspaces[1].Id, ReviewWindow.DefaultLayout());
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, layouts: layouts, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        using var watchdogCancel = new CancellationTokenSource();
+        Task? watchdog = null;
+        try
+        {
+            await IdleAsync(window);
+            layouts.BeforeSaveForTesting = () =>
+            {
+                waiting.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Layout save was not released.");
+                if (failLayout)
+                    throw new IOException("Layout write failed.");
+            };
+            var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+            dock.Commit(dock.Layout.Equalize());
+            Time.Advance(TimeSpan.FromSeconds(1));
+            await WaitForSignal(waiting.Task);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var previous = window.CatalogEditsForTesting;
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(previous, window.CatalogEditsForTesting), window);
+            var removal = window.CatalogEditsForTesting;
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            watchdog = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), watchdogCancel.Token);
+                    release.Set();
+                }
+                catch (OperationCanceledException) when (watchdogCancel.IsCancellationRequested)
+                {
+                }
+            });
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(removal);
+            Assert.IsFalse(release.IsSet, "Publishing the removal must not wait for the layout store on the UI thread.");
+            Assert.IsFalse(closed.Task.IsCompleted);
+            using (var saved = new WorkspaceCatalogStore(database))
+                Assert.AreEqual("B", saved.Load().Workspaces.Single().Name);
+            release.Set();
+            if (failLayout)
+            {
+                await IdleAsync(window);
+                Assert.IsFalse(closed.Task.IsCompleted);
+                Assert.IsTrue(window.IsVisible);
+                Assert.AreEqual("B", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+                layouts.BeforeSaveForTesting = null;
+                await CloseAsync(window);
+            }
+            else
+                await WaitForSignal(closed.Task);
+        }
+        finally
+        {
+            release.Set();
+            watchdogCancel.Cancel();
+            if (watchdog is not null)
+                await watchdog;
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            if (window.IsVisible)
+                await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown")]
     [DataRow("other")]
     [DataRow("duplicate")]

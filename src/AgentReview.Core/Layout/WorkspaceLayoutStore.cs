@@ -24,6 +24,7 @@ public sealed class WorkspaceLayoutStore(string filePath) : IDisposable
     private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "window layouts");
     private bool _hasSchema;
     private bool _disposed;
+    internal Action? BeforeSaveForTesting { get; set; }
 
     public string FilePath => _database.FilePath;
 
@@ -72,6 +73,7 @@ public sealed class WorkspaceLayoutStore(string filePath) : IDisposable
             _database.Exec("BEGIN IMMEDIATE");
             try
             {
+                BeforeSaveForTesting?.Invoke();
                 EnsureSchema(create: true);
                 const string upsert = "INSERT INTO layouts (key, layout) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET layout = excluded.layout";
                 _database.Run(upsert, Key(workspace), json);

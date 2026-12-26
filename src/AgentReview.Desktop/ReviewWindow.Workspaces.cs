@@ -51,12 +51,27 @@ public sealed partial class ReviewWindow
 
         if (checkout is not null)
         {
-            if (!await ReportSettingsErrorsAsync(() => AddCheckoutAsync(checkout)))
+            var added = await ReportSettingsErrorsAsync(() => AddCheckoutAsync(checkout));
+            if (_closing)
+            {
+                _workspaceSwitchDeferred = true;
+                return;
+            }
+            if (_closed)
+                return;
+            if (!added)
             {
                 ShowSettings(true);
             }
         }
 
+        if (_closing)
+        {
+            _workspaceSwitchDeferred = true;
+            return;
+        }
+        if (_closed)
+            return;
         await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
     }
 

@@ -137,6 +137,13 @@ public sealed partial class ReviewWindow : Window
     private async Task SwitchWorkspaceAsync(WorkspaceEntry? target, bool preserveStatusAuthority = false, bool publishStatus = true,
         StatusAuthority? reloadStatusAuthority = null)
     {
+        if (_closing)
+        {
+            _workspaceSwitchDeferred = true;
+            return;
+        }
+        if (_closed)
+            return;
         if (target is not null && _activeWorkspace is { } shown && shown.Id == target.Id
             && shown.Repository?.Id == target.Repository?.Id
             && WorkspaceStore.PathComparer.Equals(shown.Directory, target.Directory))

@@ -145,7 +145,8 @@ public sealed partial class ReviewWindow
             return null;
         try
         {
-            return _reviewState.Load(key, number).Checkout;
+            lock (_reviewState)
+                return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, number).Checkout;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -169,13 +170,19 @@ public sealed partial class ReviewWindow
         status = status.Fork();
         document.StateReadStatus = status;
         document.StateReadRestorable = status.IsCurrent;
-        PullRequestReviewState state;
+        PullRequestReviewState? state;
         try
         {
             await _backgroundWrites;
             if (BeforeReviewStateRead is { } beforeRead)
                 await beforeRead();
-            state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
+            state = await Task.Run(() =>
+            {
+                lock (_reviewState)
+                    return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, document.Request.Number);
+            });
+            if (state is null)
+                return;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {

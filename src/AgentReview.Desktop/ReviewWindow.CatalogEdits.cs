@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
     private Task _startupStoreActivity = Task.CompletedTask;
     private bool _closing;
     private bool _closeAllowed;
+    private bool _workspaceSwitchDeferred;
 
     private void BeginClose(object? sender, WindowClosingEventArgs args)
     {
@@ -62,11 +63,13 @@ public sealed partial class ReviewWindow
         }
 
         IsEnabled = false;
-        _closed = true;
+        Volatile.Write(ref _closed, true);
+        CancelLoad();
         await Task.Run(() =>
         {
             _store.Dispose();
-            _reviewState.Dispose();
+            lock (_reviewState)
+                _reviewState.Dispose();
             _metadataCache.Dispose();
             _layouts.Dispose();
         });
@@ -82,6 +85,12 @@ public sealed partial class ReviewWindow
         Dock.IsEnabled = true;
         SidebarToggle.IsEnabled = true;
         UpdateSettingsActions();
+        if (_workspaceSwitchDeferred)
+        {
+            _workspaceSwitchDeferred = false;
+            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
+                preserveStatusAuthority: true, publishStatus: false));
+        }
         if (error is not null)
             Status.Text = error;
     }

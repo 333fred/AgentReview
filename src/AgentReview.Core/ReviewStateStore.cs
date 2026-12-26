@@ -48,6 +48,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
     private readonly SqliteDatabase _database = new(Path.GetFullPath(filePath), "review state");
     private bool _hasSchema;
     private bool _disposed;
+    internal Action? BeforeLoadForTesting { get; set; }
 
     public string FilePath => _database.FilePath;
 
@@ -66,6 +67,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
                 return PullRequestReviewState.Empty;
             }
 
+            BeforeLoadForTesting?.Invoke();
             string? head = null;
             string? checkout = null;
             var viewed = new Dictionary<string, string>(StringComparer.Ordinal);
