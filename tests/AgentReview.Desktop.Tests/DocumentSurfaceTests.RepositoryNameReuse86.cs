@@ -145,7 +145,7 @@ public sealed partial class DocumentSurfaceTests
                 if (Volatile.Read(ref holdVerification))
                 {
                     verificationWaiting.TrySetResult();
-                    await releaseVerification.Task.WaitAsync(token);
+                    await releaseVerification.Task;
                 }
                 return $$"""{"id":{{(repositoryKind == "secondary" ? 102 : 101)}},"full_name":"{{fullName}}"}""";
             }
