@@ -156,6 +156,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("reload")]
     [DataRow("superseded")]
     [DataRow("ignored")]
+    [DataRow("tracked")]
     [DataRow("fallback")]
     [DataRow("iteration")]
     [DataRow("discovery")]
@@ -186,6 +187,7 @@ public sealed partial class DocumentSurfaceTests
         var reloadAttempts = 0;
         var interceptReload = false;
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<string> InterruptReloadAsync(int attempt, string directory, string program,
             IReadOnlyList<string> args, CancellationToken token)
@@ -200,6 +202,17 @@ public sealed partial class DocumentSurfaceTests
                 return await pullRequestService.Run(directory, program, args, token);
             throw new CommandException("temporary local diff failure");
         }
+        async Task<string> WaitThenRunAsync(string directory, string program, IReadOnlyList<string> args,
+            CancellationToken token, int attempt)
+        {
+            var result = await pullRequestService.Run(directory, program, args, token);
+            if (attempt == 1)
+                reloadWaiting.TrySetResult();
+            else
+                secondReloadWaiting.TrySetResult();
+            await releaseReload.Task;
+            return result;
+        }
         var service = FixtureService((directory, program, args, token) =>
         {
             if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
@@ -207,7 +220,7 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromException<string>(new CommandException("temporary Git failure"));
             if (program == "git" && args is ["rev-parse", "HEAD"] && Interlocked.Exchange(ref failProbe, 0) == 1)
                 return Task.FromException<string>(new CommandException("temporary checkout probe failure"));
-            if (Volatile.Read(ref interceptReload) && failure == "discovery"
+            if (Volatile.Read(ref interceptReload) && (failure is "discovery" or "tracked")
                 && program == "git" && args is ["worktree", "list", "--porcelain", "-z"]
                 && Interlocked.Exchange(ref failWorktreeDiscovery, 0) == 1)
             {
@@ -225,9 +238,20 @@ public sealed partial class DocumentSurfaceTests
                 Interlocked.Increment(ref failedIterationMergeBases);
                 return Task.FromException<string>(new CommandException("temporary iteration merge-base failure"));
             }
-            if (Volatile.Read(ref interceptReload) && (failure is "reload" or "superseded" or "ignored")
+            if (Volatile.Read(ref interceptReload) && (failure is "reload" or "superseded" or "ignored" or "tracked")
                 && program == "git" && args.FirstOrDefault() == "diff")
-                return InterruptReloadAsync(Interlocked.Increment(ref reloadAttempts), directory, program, args, token);
+            {
+                var attempt = Interlocked.Increment(ref reloadAttempts);
+                if (failure == "tracked")
+                {
+                    if (attempt == 1)
+                        reloadWaiting.TrySetResult();
+                    else
+                        secondReloadWaiting.TrySetResult();
+                    return WaitThenRunAsync(directory, program, args, token, attempt);
+                }
+                return InterruptReloadAsync(attempt, directory, program, args, token);
+            }
             if (Volatile.Read(ref interceptReload) && (failure is "reload" or "superseded")
                 && program == "gh" && args is ["pr", "diff", "42", ..])
                 return Task.FromException<string>(new CommandException("temporary remote diff failure"));
@@ -267,19 +291,22 @@ public sealed partial class DocumentSurfaceTests
             var unchangedHead = pullRequest.Head;
             var previousLocalDiffs = pullRequest.LocalDiffs;
 
-            File.WriteAllText(path, "after outage\n");
-            pullRequest.LocalChange = "after";
-            Watches.Raise(path);
+            if (failure != "tracked")
+            {
+                File.WriteAllText(path, "after outage\n");
+                pullRequest.LocalChange = "after";
+                Watches.Raise(path);
+            }
 
             if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
-            if (failure is "reload" or "superseded" or "ignored" or "fallback" or "iteration" or "discovery")
+            if (failure is "reload" or "superseded" or "ignored" or "tracked" or "fallback" or "iteration" or "discovery")
                 Volatile.Write(ref interceptReload, true);
             if (failure == "fallback")
                 Interlocked.Exchange(ref failReviewMergeBase, 1);
             if (failure == "iteration")
                 Interlocked.Exchange(ref failIterationMergeBase, 1);
-            if (failure == "discovery")
+            if (failure is "discovery" or "tracked")
                 Interlocked.Exchange(ref failWorktreeDiscovery, 1);
             if (failure == "discovery")
             {
@@ -305,6 +332,24 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual(1, reloadAttempts, "Ignored build output must not replace the held recovery reload.");
                 releaseReload.TrySetResult();
             }
+            if (failure == "tracked")
+            {
+                await IdleAsync(window);
+                Assert.IsFalse(CurrentReviewHasCheckout(window),
+                    "The first recovery reload must leave a GitHub fallback while worktree discovery is unavailable.");
+                window.Activate();
+                await WaitForSignal(reloadWaiting.Task);
+                File.WriteAllText(path, "after outage\n");
+                pullRequest.LocalChange = "after";
+                var method = typeof(ReviewWindow).GetMethod("CheckoutChangedAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var eventTask = (Task)method.Invoke(window,
+                    [root, new CheckoutChanges([path], false, false), true])!;
+                await WaitForSignal(secondReloadWaiting.Task);
+                Assert.AreEqual(2, reloadAttempts, "A tracked change during recovery must replace the held reload.");
+                releaseReload.TrySetResult();
+                await eventTask;
+            }
             if (failure is "fallback" or "iteration")
             {
                 await IdleAsync(window);
@@ -326,7 +371,7 @@ public sealed partial class DocumentSurfaceTests
                     "A worktree-discovery failure must fall back without claiming a verified checkout.");
             }
             await IdleAsync(window);
-            if (failure is not ("none" or "ignored"))
+            if (failure is not ("none" or "ignored" or "tracked"))
             {
                 if (failure is "reload" or "superseded")
                     Assert.AreEqual(failure == "reload" ? 1 : 2, reloadAttempts);
@@ -337,7 +382,14 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.IsGreaterThan(previousLocalDiffs, pullRequest.LocalDiffs,
                 "Recovering Git monitoring must fully rescan a tracked file edit even when HEAD and the dirty flag did not change.");
-            if (failure is "fallback" or "iteration" or "discovery")
+            if (failure == "tracked")
+            {
+                var currentDiff = (PullRequestDiff)CurrentReviewDocument(window).GetType()
+                    .GetProperty("Diff")!.GetValue(CurrentReviewDocument(window))!;
+                Assert.IsTrue(currentDiff.Rows.Any(row => row.IsAdded && row.Text == "+after"),
+                    "A tracked file event during recovery must not leave the refreshed pull request on the earlier diff.");
+            }
+            if (failure is "fallback" or "iteration" or "discovery" or "tracked")
             {
                 Assert.IsTrue(CurrentReviewIsWorkingTree(window),
                     "The retry must refresh the local working-tree diff after the failed/fallback attempt.");
