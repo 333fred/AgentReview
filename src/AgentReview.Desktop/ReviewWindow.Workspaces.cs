@@ -501,7 +501,7 @@ public sealed partial class ReviewWindow
                 SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
             }, result =>
             {
-                var active = (WorkspaceRail.SelectedItem as WorkspaceEntry)?.Id;
+                var active = _activeWorkspaceId;
                 if (active == result.Removed)
                     active = result.Fallback;
                 var selectedWorkspace = (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id;

@@ -53,10 +53,11 @@ public sealed partial class DocumentSurfaceTests
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        var third = new WorkspaceRecord(Guid.NewGuid(), "Third", []);
         using (var seed = new WorkspaceCatalogStore(database))
         {
             seed.Load();
-            seed.Save(new WorkspaceCatalog([], [first, second]));
+            seed.Save(new WorkspaceCatalog([], [first, second, third]));
         }
 
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
@@ -66,7 +67,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
-            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == second.Id);
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == third.Id);
             await IdleAsync(window);
             var workspacePage = window.FindControl<Grid>("WorkspacePage")!;
             var dock = window.FindControl<DockHost>("Dock")!;
@@ -77,13 +78,25 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Notifications", window.FindControl<SelectableTextBlock>("DiscoveryTitle")!.Text);
             rail.SelectedItem = rail.Items.OfType<IDiscoveryDestination>().Single(entry => entry.Name == "Insertions");
             Assert.AreEqual("Insertions", window.FindControl<SelectableTextBlock>("DiscoveryTitle")!.Text);
-            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == second.Id);
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == third.Id);
             await IdleAsync(window);
             Assert.IsTrue(workspacePage.IsVisible);
-            Assert.AreEqual("Second", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.AreEqual("Third", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
             Assert.IsTrue(dock.Layout.IsClosed(ReviewWindow.Panes.Items));
-            using var store = new WorkspaceCatalogStore(database);
-            CollectionAssert.AreEqual(new[] { first.Id, second.Id }, store.Load().Workspaces.Select(workspace => workspace.Id).ToArray());
+            using (var store = new WorkspaceCatalogStore(database))
+                CollectionAssert.AreEqual(new[] { first.Id, second.Id, third.Id }, store.Load().Workspaces.Select(workspace => workspace.Id).ToArray());
+
+            // Removing another workspace while a destination is shown keeps the active workspace.
+            rail.SelectedItem = rail.Items.OfType<IDiscoveryDestination>().Single(entry => entry.Name == "Notifications");
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == first.Id);
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(
+                new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual(2, rail.Items.OfType<WorkspaceEntry>().Count());
+            Assert.AreEqual("Notifications", window.FindControl<SelectableTextBlock>("DiscoveryTitle")!.Text);
+            Assert.AreEqual("Third", window.FindControl<TextBlock>("WorkspaceTitle")!.Text,
+                "Removing an inactive workspace must not switch away from the active one.");
             return true;
         }
         finally
