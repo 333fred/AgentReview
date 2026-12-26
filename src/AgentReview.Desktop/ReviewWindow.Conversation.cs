@@ -25,8 +25,21 @@ internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page,
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _conversationLoad;
+    private (ReviewDocument Document, Guid? WorkspaceId)? _deferredConversation;
     private object? _inlineCommentsKey;
     private int _inlineCommentsVersion;
+
+    private void ResumeVerifiedConversation(ReviewWorkspace source)
+    {
+        if (_deferredConversation is not { } deferred
+            || deferred.Document.Request.RepositoryIdentity != source.RepositoryIdentity)
+            return;
+
+        if (_activeWorkspaceId == deferred.WorkspaceId && _shownReview == deferred.Document)
+            Track(LoadConversationAsync(deferred.Document, onlyWhileShown: true));
+        else
+            _deferredConversation = null;
+    }
 
     private void ShowOverview(ReviewDocument document)
     {
@@ -156,15 +169,21 @@ public sealed partial class ReviewWindow
     /// Loads the viewer's pending review, review threads, and reactions for <paramref name="document"/>. These are
     /// secondary to the diff, so failures are reported without disturbing what's shown.
     /// </summary>
-    private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false)
+    private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false,
+        bool onlyWhileShown = false)
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
 
+        if (!onlyWhileShown)
+            _deferredConversation = null;
         _conversationLoad?.Cancel();
         using var load = new CancellationTokenSource();
         _conversationLoad = load;
         var token = load.Token;
+        var workspaceId = _activeWorkspaceId;
+        bool CanApply() => _conversationLoad == load
+            && (!onlyWhileShown || _activeWorkspaceId == workspaceId && _shownReview == document);
         try
         {
             workspace = CurrentLive(workspace);
@@ -172,9 +191,11 @@ public sealed partial class ReviewWindow
                 ? await Task.Run(() => _reviews.LoadPullRequestDetailsAsync(workspace, document.Request.Number, token), token)
                 : document.Details;
             var conversation = await Task.Run(() => LoadConversationCoreAsync(workspace, document.Request.Number, details, token), token);
-            if (_conversationLoad != load)
+            if (!CanApply())
                 return;
 
+            if (onlyWhileShown)
+                _deferredConversation = null;
             var headMoved = details.Head != document.Details.Head;
             var moved = headMoved || details.Base != document.Details.Base;
             // A force-push can take this review back to a head it already visited.
@@ -200,8 +221,10 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (CommentSurface.IsExpected(error))
         {
-            if (_conversationLoad != load)
+            if (!CanApply())
                 return;
+            if (onlyWhileShown)
+                _deferredConversation = null;
             document.ConversationError = $"Couldn't load review state: {CommentSurface.Describe(error)}";
         }
         finally
