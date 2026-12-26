@@ -87,7 +87,7 @@ public sealed partial class ReviewWindow
             if (block.File is { } file)
                 roots.Add(NormalizeRoot(file.Root));
         }
-        roots.UnionWith(_pendingMonitorRescans);
+        roots.UnionWith(_pendingMonitorRescanReviews.Keys);
 
         return roots;
     }
@@ -132,9 +132,9 @@ public sealed partial class ReviewWindow
 
             if (recoveredGitDirectory)
             {
-                _pendingMonitorRescans.Add(root);
                 if (_shownReview is { } document && IsReviewMonitorRoot(document, root))
                 {
+                    _pendingMonitorRescans.Add(root);
                     _pendingMonitorRescanReviews[root] = document;
                     _pendingMonitorRescanFiles[root] = document.FileSets.GetValueOrDefault("")?.Files
                         .Select(file => file.Path).ToHashSet(StringComparer.Ordinal) ?? [];
