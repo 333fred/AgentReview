@@ -12,6 +12,142 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    public Task LinkedIssueInCatalogButOutsideWorkspaceUsesItsVerifiedReference() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("off-workspace-issue-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Review",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForIssue(main.Id, 7)])));
+        }
+        var closed = false;
+        var service = FixtureService((_, program, args, _) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Is("closeIssue"))
+                    closed = true;
+                return Task.FromResult("""{"data":{"nodes":[],"closeIssue":{"issue":{"id":"I_9"}}}}""");
+            }
+            return (program, args) switch
+            {
+                ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+                ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
+                    """{"number":7,"title":"Source","state":"OPEN","body":"[Docs](https://github.com/org/docs/issues/9)"}"""),
+                ("gh", ["issue", "view", "9", "--repo", "github.com/org/docs", ..]) => Task.FromResult(
+                    """{"id":"I_9","number":9,"title":"Documentation","state":"OPEN"}"""),
+                _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+            };
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Source", "", [])
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" });
+            await IdleAsync(window);
+            var link = window.FindControl<StackPanel>("IssueContent")!.GetVisualDescendants().OfType<Button>()
+                .Single(button => Equals(button.Content, "Docs"));
+            link.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("#9 Documentation", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Click(await FindButton(window.FindControl<StackPanel>("IssueContent")!, "Close as completed"));
+            await IdleAsync(window);
+            Assert.IsTrue(closed, "The verified reference must remain usable for issue actions.");
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ReplacedSecondaryCheckoutCannotReuseProvisionalSource() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("provisional-source-").FullName;
+        var mainCheckout = Directory.CreateDirectory(Path.Combine(root, "main")).FullName;
+        var oldCheckout = Directory.CreateDirectory(Path.Combine(root, "old")).FullName;
+        var newCheckout = Directory.CreateDirectory(Path.Combine(root, "new")).FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", mainCheckout, GitHubId: 101));
+        (catalog, var docs) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", oldCheckout, GitHubId: 102)
+            { OtherCheckouts = [newCheckout] });
+        var secondary = WorkspaceItem.ForRepository(docs.Id);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(main.Id), secondary]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issueViews = 0;
+        var service = FixtureService(async (directory, program, args, _) =>
+        {
+            if (program == "git" && args is ["rev-parse", "--show-toplevel"])
+            {
+                if (directory == newCheckout)
+                {
+                    failed.TrySetResult();
+                    throw new CommandException("new checkout cannot be verified");
+                }
+                return directory;
+            }
+            if (program == "git" && args is ["remote"])
+                return "origin\n";
+            if (program == "git" && args is ["remote", "get-url", "origin"])
+                return directory == mainCheckout ? "https://github.com/org/main.git\n" : "https://github.com/org/docs.git\n";
+            if (program == "gh" && args is ["pr", "list", "--repo", "github.com/org/docs", ..])
+            {
+                waiting.TrySetResult();
+                await release.Task;
+                return "[]";
+            }
+            if (program == "gh" && args is ["pr" or "issue", "list", ..])
+                return "[]";
+            if (program == "gh" && args is ["issue", "view", ..])
+                Interlocked.Increment(ref issueViews);
+            throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}");
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await WaitForSignal(waiting.Task);
+            await window.ChangeItemCheckoutAsync(workspace.Id, secondary.Id, newCheckout);
+            await WaitForSignal(failed.Task);
+            release.TrySetResult();
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Issue", "", [])
+                { Repository = "github.com/org/docs", RepositoryIdentity = "github.com/102" });
+            Assert.AreEqual(0, Volatile.Read(ref issueViews));
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Refresh this repository");
+            var reference = (Task)typeof(ReviewWindow)
+                .GetMethod("OpenIssueReferenceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(window, ["github.com/org/docs", 7])!;
+            await reference;
+            Assert.AreEqual(0, Volatile.Read(ref issueViews), "A fresh name lookup cannot bypass an active failed checkout.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task LooseCodeActionsReadTheHeadOfAGappedRemoteDiff() => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("loose-review-").FullName;
@@ -460,6 +596,8 @@ public sealed partial class DocumentSurfaceTests
                     Task.FromResult(Request(name, isRenamed)[1..^1]),
                 ("gh", ["issue", "view", "7", "--repo", var name, ..]) =>
                     Task.FromResult(IssueList(name, isRenamed)[1..^1]),
+                ("gh", ["issue", "view", "8", "--repo", var name, ..]) =>
+                    Task.FromResult($$"""{"number":8,"title":"{{(name == newName ? "Original linked issue" : "Replacement linked issue")}}","state":"OPEN"}"""),
                 _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
             };
         });
@@ -477,6 +615,10 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             AssertTabs(window, ("First PR", firstIdentity, false), ("First issue", firstIdentity, false));
+            await window.OpenIssueAsync(window.FindControl<ListBox>("ItemTabs")!.Items.OfType<Issue>().Single());
+            await IdleAsync(window);
+            var relativeLink = window.FindControl<StackPanel>("IssueContent")!.GetVisualDescendants().OfType<Button>()
+                .Single(button => Equals(button.Content, "Linked issue"));
 
             Volatile.Write(ref renamed, 1);
             window.GetVisualDescendants().OfType<Button>()
@@ -499,6 +641,12 @@ public sealed partial class DocumentSurfaceTests
             AssertPersisted();
             AssertTabs(window, ("First PR", firstIdentity, false), ("First issue", firstIdentity, false),
                 ("Second PR", secondIdentity, true), ("Second issue", secondIdentity, false));
+            commands.Clear();
+            relativeLink.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("#8 Original linked issue", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Assert.IsTrue(commands.Any(command => command.Contains("issue view 8 --repo " + newName, StringComparison.Ordinal)));
+            Assert.IsFalse(commands.Any(command => command.Contains("issue view 8 --repo " + oldName, StringComparison.Ordinal)));
         }
         finally
         {
@@ -538,7 +686,7 @@ public sealed partial class DocumentSurfaceTests
         static string IssueList(string name, bool isRenamed)
         {
             var title = name == newName || !isRenamed && name == oldName ? "First issue" : "Second issue";
-            return $$"""[{"number":7,"title":"{{title}}","author":{"login":"dev"},"labels":[],"state":"OPEN"}]""";
+            return $$"""[{"number":7,"title":"{{title}}","author":{"login":"dev"},"labels":[],"state":"OPEN","body":"[Linked issue](issues/8)"}]""";
         }
 
         void AssertPersisted()

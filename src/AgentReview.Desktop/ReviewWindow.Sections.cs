@@ -118,6 +118,7 @@ public sealed partial class ReviewWindow
                             _otherReviews[repository.Id] = _otherReviews.TryGetValue(repository.Id, out var cached)
                                 ? source with { PullRequests = cached.PullRequests, Issues = cached.Issues }
                                 : source;
+                            _otherSources[repository.Id] = (repository, directory);
                             DisplayItemTabs();
                             UpdateVerifiedRepositoryDisplay(source);
                             loading.Verified.TrySetResult(true);

@@ -30,9 +30,7 @@ public sealed partial class ReviewWindow
         StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
         if (issue.RepositoryIdentity is not { } identity
-            || (_catalog.Repositories.Any(repository => repository.GitHubIdentity == identity)
-                ? ReviewFor(identity) : referenceSource) is not { IsLive: true } source
-            || source.RepositoryIdentity != identity)
+            || IssueSource(identity, referenceSource) is not { } source)
         {
             Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
@@ -138,7 +136,8 @@ public sealed partial class ReviewWindow
                     _issueNotice = null;
                     return Task.CompletedTask;
                 };
-                var surface = Comments(directory, repository, identity, refreshIssue, href => IssueLink(href, repository), fences,
+                var surface = Comments(directory, repository, identity, refreshIssue,
+                    href => IssueLink(href, repository, identity, referenceSource), fences,
                     referenceSource);
                 IssueContent.Children.Add(surface.Card(new(
                     PostHeading(details.Author?.Login, "opened this issue", details.CreatedAt, null, false),
@@ -257,15 +256,21 @@ public sealed partial class ReviewWindow
             Delete = comment => _reviews.DeleteCommentAsync(directory, CurrentLiveName(identity, referenceSource), comment, CancellationToken.None),
         };
 
+    private ReviewWorkspace? IssueSource(string identity, ReviewWorkspace? referenceSource)
+    {
+        var active = _workspace?.RepositoryIdentity == identity
+            || _activeWorkspace?.Repository?.GitHubIdentity == identity
+            || OtherRepositories().Any(repository => repository.GitHubIdentity == identity);
+        var source = active ? ReviewFor(identity) : referenceSource;
+        return source is { IsLive: true } && source.RepositoryIdentity == identity ? source : null;
+    }
+
     private string CurrentLiveName(string? identity, ReviewWorkspace? referenceSource)
     {
         if (identity is null)
             throw new CommandException("The repository identity is unavailable.");
-        if (_catalog.Repositories.Any(repository => repository.GitHubIdentity == identity))
-            return ReviewFor(identity) is { IsLive: true } live ? live.Repository
-                : throw new CommandException("Refresh this repository successfully before using its GitHub items.");
-        return referenceSource is { IsLive: true } source && source.RepositoryIdentity == identity ? source.Repository
-            : throw new CommandException("The repository is no longer available.");
+        return IssueSource(identity, referenceSource)?.Repository
+            ?? throw new CommandException("Refresh this repository successfully before using its GitHub items.");
     }
 
     /// <summary>Reactions are secondary, so failing to read the viewer's own reactions shouldn't hide the conversation.</summary>
@@ -318,10 +323,20 @@ public sealed partial class ReviewWindow
         new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap };
 
     // Links are clicked in controls outside the window, which don't count the work they start.
-    private Func<Task>? IssueLink(string href, string repository) =>
-        TryIssueReference(href, repository, out var target, out var number)
-            ? () => Tracked(OpenIssueReferenceAsync(target, number))
-            : null;
+    private Func<Task>? IssueLink(string href, string repository, string? identity, ReviewWorkspace? referenceSource)
+    {
+        if (!TryIssueReference(href, repository, out var target, out var number))
+            return null;
+        if (identity is not null && !href.StartsWith("//", StringComparison.Ordinal)
+            && (href.StartsWith('/') || Uri.TryCreate(href, UriKind.Relative, out _))
+            && string.Equals(target, repository, StringComparison.OrdinalIgnoreCase))
+            return () => Tracked(ShowIssueAsync(new Issue(number, "Issue", "", [])
+            {
+                Repository = target,
+                RepositoryIdentity = identity,
+            }, refresh: false, referenceSource: referenceSource));
+        return () => Tracked(OpenIssueReferenceAsync(target, number));
+    }
 
     private async Task OpenIssueReferenceAsync(string slug, int number)
     {
