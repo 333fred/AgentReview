@@ -167,7 +167,7 @@ public sealed partial class ReviewWindow
             return;
 
         var status = CaptureStatus();
-        var pendingRecoveryFileEvent = IsPendingRecoveryFileEvent(root, changes.Files);
+        var pendingRecoveryFileEvent = await IsPendingRecoveryFileEventAsync(root, changes.Files);
         // Decided before buffers reload: a file that matches its buffer was saved from here, and reloading would make
         // every external change look like that too.
         var buffers = _openFiles.Values.Where(block => block.File is { } file
@@ -322,7 +322,7 @@ public sealed partial class ReviewWindow
         || document.CheckoutDirectory is { } directory
             && WorkspaceStore.PathComparer.Equals(NormalizeRoot(directory), root);
 
-    private bool IsPendingRecoveryFileEvent(string root, IReadOnlyCollection<string> files)
+    private async Task<bool> IsPendingRecoveryFileEventAsync(string root, IReadOnlyCollection<string> files)
     {
         if (files.Count == 0 || !_pendingMonitorRescans.Contains(root)
             || !_pendingMonitorRescanReviews.TryGetValue(root, out var document)
@@ -330,7 +330,24 @@ public sealed partial class ReviewWindow
             || !_pendingMonitorRescanFiles.TryGetValue(root, out var listed))
             return false;
 
-        return files.Select(path => Path.GetRelativePath(root, path).Replace('\\', '/')).Any(listed.Contains);
+        var paths = files.Select(path => Path.GetRelativePath(root, path).Replace('\\', '/')).ToArray();
+        if (paths.Any(listed.Contains))
+            return true;
+
+        try
+        {
+            var probe = await Task.Run(() => _reviews.ProbeCheckoutAsync(root, CancellationToken.None));
+            return _shownReview == document && _pendingMonitorRescans.Contains(root)
+                && _pendingMonitorRescanReviews.TryGetValue(root, out var current) && current == document
+                && paths.Any(probe.Changed.Contains);
+        }
+        catch (CommandException)
+        {
+            OutputChannels.Shared.Get("Git").Write(
+                "Couldn't verify a file change during monitor recovery; keeping the recovery rescan pending.");
+            return _shownReview == document && _pendingMonitorRescans.Contains(root)
+                && _pendingMonitorRescanReviews.TryGetValue(root, out var current) && current == document;
+        }
     }
 
     private void ClearPendingMonitorRescan(string root)
