@@ -861,6 +861,172 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task QueuedRailCreationKeepsNewerWorkspaceStatusAndDoesNotOpenPicker() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var createButton = window.FindControl<Button>("CreateWorkspaceButton")!;
+            var initialTail = window.CatalogEditsForTesting;
+            createButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(initialTail, window.CatalogEditsForTesting), window);
+            var createTail = window.CatalogEditsForTesting;
+            Assert.IsFalse(createTail.IsCompleted);
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            rail.SelectedItem = rail.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == second.Id);
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Second", window);
+            await WaitForSignal(window.PrimaryListingTask!);
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.AreEqual("gh: listing failed", status.Text);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitFor(() => window.FindControl<TextBlock>("SettingsStatus")!.Text?.StartsWith(
+                "Created New workspace.", StringComparison.Ordinal) == true, window);
+            await WaitForSignal(createTail);
+            await IdleAsync(window);
+
+            Assert.AreEqual(second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("Second", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.AreEqual("gh: listing failed", status.Text);
+            Assert.IsNull(window.WorkspaceItemPicker);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SameWorkspaceSelectionEchoDoesNotCancelQueuedRailCreation() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var initialTail = window.CatalogEditsForTesting;
+            window.FindControl<Button>("CreateWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(initialTail, window.CatalogEditsForTesting), window);
+            var createTail = window.CatalogEditsForTesting;
+            Assert.IsFalse(createTail.IsCompleted);
+
+            rail.RaiseEvent(new SelectionChangedEventArgs(SelectingItemsControl.SelectionChangedEvent,
+                Array.Empty<object>(), Array.Empty<object>()));
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(createTail);
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+
+            Assert.AreEqual(2, rail.ItemCount);
+            Assert.AreNotEqual(workspace.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CreatingWorkspaceFromItemPublishesPrimaryListingFailure() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main"));
+        var existing = new WorkspaceRecord(Guid.NewGuid(), "Existing", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(catalog.AddWorkspace(existing));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromException<string>(new CommandException("gh: listing failed")),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var target = new ReviewWindow.ItemTarget(
+                WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "From issue");
+            var createdId = await window.CreateWorkspaceAsync(target);
+            Assert.IsNotNull(createdId);
+            await WaitForSignal(window.PrimaryListingTask!);
+            await IdleAsync(window);
+
+            Assert.AreEqual(createdId, ((WorkspaceEntry)window.FindControl<ListBox>("WorkspaceRail")!.SelectedItem!).Id);
+            Assert.IsTrue(window.FindControl<TextBlock>("SettingsStatus")!.Text?.StartsWith(
+                "Created From issue.", StringComparison.Ordinal) == true);
+            Assert.AreEqual("gh: listing failed", window.FindControl<TextBlock>("Status")!.Text);
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task OpeningKnownCheckoutDoesNotOverrideNewerWorkspaceSelection() => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Directory.CreateTempSubdirectory("known-workspace-").FullName;

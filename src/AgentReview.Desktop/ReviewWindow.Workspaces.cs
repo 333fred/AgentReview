@@ -88,8 +88,11 @@ public sealed partial class ReviewWindow
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;
-        _activeWorkspaceId = catalog.Workspaces.Any(workspace => workspace.Id == active)
+        var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
+        if (_activeWorkspaceId != nextActive)
+            _workspaceSelectionVersion++;
+        _activeWorkspaceId = nextActive;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
@@ -184,8 +187,11 @@ public sealed partial class ReviewWindow
         {
             ShowSettings(false);
             var previous = _activeWorkspace;
-            _activeWorkspaceId = target.Id;
-            _workspaceSelectionVersion++;
+            if (_activeWorkspaceId != target.Id)
+            {
+                _activeWorkspaceId = target.Id;
+                _workspaceSelectionVersion++;
+            }
             if (_closing || _startupWorkspacePending)
             {
                 ReconcileWorkspace(previous);
@@ -201,7 +207,6 @@ public sealed partial class ReviewWindow
         if (args.Source is Avalonia.Visual visual &&
             visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { IsSelected: true })
         {
-            _workspaceSelectionVersion++;
             ShowSettings(false);
         }
     }

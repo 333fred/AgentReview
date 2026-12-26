@@ -19,12 +19,10 @@ public sealed partial class ReviewWindow
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
         using var busy = _work.Begin();
-        var previous = _activeWorkspace?.Id;
-        await CreateWorkspaceAsync(null);
-        if (_activeWorkspace is { } workspace && workspace.Id != previous)
+        if (await CreateWorkspaceAsync(null) is { } workspaceId && _activeWorkspaceId == workspaceId)
         {
             ShowSettings(false);
-            await ShowItemPickerAsync(workspace.Id);
+            await ShowItemPickerAsync(workspaceId);
         }
     }
 

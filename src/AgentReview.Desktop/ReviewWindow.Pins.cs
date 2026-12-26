@@ -704,13 +704,14 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
     {
+        var id = Guid.NewGuid();
         try
         {
             var selectionVersion = _workspaceSelectionVersion;
             var prepared = target is not null ? await PrepareItemAsync(target) : null;
-            var id = Guid.NewGuid();
+            var creationOwnsSelection = false;
             await EditCatalogAsync(catalog =>
             {
                 var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
@@ -723,15 +724,24 @@ public sealed partial class ReviewWindow
                 return (catalog, name);
             }, name =>
             {
-                SettingsStatus.Text = Status.Text = $"Created {name}." + prepared?.Warning;
-            }, _ => selectionVersion == _workspaceSelectionVersion
-                ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id));
+                var message = $"Created {name}." + prepared?.Warning;
+                SettingsStatus.Text = message;
+                if (creationOwnsSelection && _activeWorkspaceId == id)
+                    Status.Text = message;
+            }, _ =>
+            {
+                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                return creationOwnsSelection
+                    ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
+            return id;
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
             Status.Text = $"Couldn't create a workspace: {error.Message}";
+            return null;
         }
     }
 
