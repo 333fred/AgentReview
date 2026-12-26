@@ -568,7 +568,8 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
+            if (reloadStatusAuthority.IsCurrent)
+                SettingsStatus.Text = error.Message;
             var failure = $"Couldn't update {name}: {error.Message}";
             if ((status is null || status.Value.IsCurrent) && reloadStatusAuthority.IsCurrent
                 && statusNavigation.IsCurrent && navigationAtStart.IsCurrent)
