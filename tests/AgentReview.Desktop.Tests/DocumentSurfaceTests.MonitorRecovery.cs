@@ -156,6 +156,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("reload")]
     [DataRow("superseded")]
     [DataRow("ignored")]
+    [DataRow("ignored-probe-failure")]
     [DataRow("tracked")]
     [DataRow("new-tracked")]
     [DataRow("fallback-before-recovery")]
@@ -194,13 +195,13 @@ public sealed partial class DocumentSurfaceTests
         async Task<string> InterruptReloadAsync(int attempt, string directory, string program,
             IReadOnlyList<string> args, CancellationToken token)
         {
-            if (failure is "superseded" or "ignored" && attempt == 1)
+            if (failure is "superseded" or "ignored" or "ignored-probe-failure" && attempt == 1)
             {
                 reloadWaiting.TrySetResult();
                 await releaseReload.Task;
                 return await pullRequestService.Run(directory, program, args, token);
             }
-            if (failure == "ignored")
+            if (failure is "ignored" or "ignored-probe-failure")
                 return await pullRequestService.Run(directory, program, args, token);
             throw new CommandException("temporary local diff failure");
         }
@@ -242,7 +243,8 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromException<string>(new CommandException("temporary iteration merge-base failure"));
             }
             if (Volatile.Read(ref interceptReload)
-                && (failure is "reload" or "superseded" or "ignored" or "tracked" or "new-tracked")
+                && (failure is "reload" or "superseded" or "ignored" or "ignored-probe-failure"
+                    or "tracked" or "new-tracked")
                 && program == "git" && args.FirstOrDefault() == "diff")
             {
                 var attempt = Interlocked.Increment(ref reloadAttempts);
@@ -304,7 +306,8 @@ public sealed partial class DocumentSurfaceTests
 
             if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
-            if (failure is "reload" or "superseded" or "ignored" or "tracked" or "new-tracked" or "fallback"
+            if (failure is "reload" or "superseded" or "ignored" or "ignored-probe-failure"
+                or "tracked" or "new-tracked" or "fallback"
                 or "iteration" or "discovery" or "fallback-before-recovery")
                 Volatile.Write(ref interceptReload, true);
             if (failure == "fallback")
@@ -334,10 +337,12 @@ public sealed partial class DocumentSurfaceTests
                 await window.RefreshCurrentReviewFilesAsync();
                 releaseReload.TrySetResult();
             }
-            if (failure == "ignored")
+            if (failure is "ignored" or "ignored-probe-failure")
             {
                 await WaitForSignal(reloadWaiting.Task);
                 var ignored = Path.Combine(root, "bin", "out.dll");
+                if (failure == "ignored-probe-failure")
+                    Interlocked.Exchange(ref failProbe, 1);
                 var method = typeof(ReviewWindow).GetMethod("CheckoutChangedAsync",
                     BindingFlags.Instance | BindingFlags.NonPublic)!;
                 await WaitForSignal((Task)method.Invoke(window,
@@ -393,7 +398,16 @@ public sealed partial class DocumentSurfaceTests
                     "A worktree-discovery failure must fall back without claiming a verified checkout.");
             }
             await IdleAsync(window);
-            if (failure is not ("none" or "ignored" or "tracked" or "new-tracked"))
+            if (failure == "ignored-probe-failure")
+            {
+                await IdleAsync(window);
+                var recoveredDiffs = pullRequest.LocalDiffs;
+                window.Activate();
+                await IdleAsync(window);
+                Assert.IsGreaterThan(recoveredDiffs, pullRequest.LocalDiffs,
+                    "An unverified ignored-file event must preserve recovery for a later full scan without causing an immediate reload.");
+            }
+            if (failure is not ("none" or "ignored" or "ignored-probe-failure" or "tracked" or "new-tracked"))
             {
                 if (failure is "reload" or "superseded")
                     Assert.AreEqual(failure == "reload" ? 1 : 2, reloadAttempts);
