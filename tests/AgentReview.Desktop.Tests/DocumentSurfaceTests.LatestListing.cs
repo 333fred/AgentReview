@@ -11,6 +11,88 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    public Task ReturningFromSettingsVisitsFreshForcePushPreviouslySeenInThisWorkspace() => s_session.Dispatch<bool>(async () =>
+    {
+        const string repository = "github.com/org/main";
+        var checkout = Directory.CreateTempSubdirectory("settings-force-push-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+
+        var review = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(null, review.Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var workspace = new ReviewWorkspace(checkout, "origin", repository, [], []);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            using var state = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window, workspace, tabs.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            review.Head = '4';
+            review.ListedHead = '4';
+            rail.SelectedIndex = 1;
+            await WaitFor(() => title.Text == "Other"
+                && tabs.Items.OfType<PullRequest>().SingleOrDefault()?.HeadCommit == new string('4', 40), window);
+            await OpenFixturePullRequestAsync(window, workspace, tabs.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            Assert.AreEqual(new string('4', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            rail.SelectedIndex = 0;
+            await IdleAsync(window);
+            Assert.AreEqual("Main", title.Text);
+            Assert.AreEqual(new string('4', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+
+            review.Head = '3';
+            review.DetailsGate = release;
+            var threads = review.ThreadLoads;
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            (await Find<DraftEditor>(overview, box => box.Placeholder == "Leave a comment (Markdown)" && !box.IsReadOnly)).Text = "Refresh";
+            Click(await FindButton(overview, "Comment"));
+            await WaitForSignal(review.DetailsWaiting.Task);
+            var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            Click(settings);
+            var settingsPage = window.FindControl<Grid>("SettingsPage")!;
+            Assert.IsTrue(settingsPage.IsVisible);
+
+            release.SetResult();
+            await IdleAsync(window);
+            Assert.IsGreaterThan(threads, review.ThreadLoads);
+            Assert.AreEqual(new string('3', 40), tabs.Items.OfType<PullRequest>().Single().HeadCommit);
+            Assert.IsTrue(tabs.Items.OfType<PullRequest>().Single().HasNewPushes);
+            Assert.AreEqual(new string('4', 40), state.Load(FixtureIdentity(repository), 42).SeenHead,
+                "A force-push fetched behind Settings is not yet visited.");
+
+            Click(await FindButton(settingsPage, "Done"));
+            await IdleAsync(window);
+            Assert.IsFalse(settingsPage.IsVisible);
+            Assert.AreEqual(new string('3', 40), state.Load(FixtureIdentity(repository), 42).SeenHead);
+            Assert.IsFalse(tabs.Items.OfType<PullRequest>().Single().HasNewPushes);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task HiddenCrossWorkspaceReloadPersistsObservedHeadForCachedStartup() => s_session.Dispatch<bool>(async () =>
     {
         const string repository = "github.com/org/main";
