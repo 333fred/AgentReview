@@ -29,7 +29,7 @@ public sealed partial class ReviewWindow
     private object? _inlineCommentsKey;
     private int _inlineCommentsVersion;
 
-    private void ResumeVerifiedConversation(ReviewWorkspace source, Func<bool> verification)
+    private void ResumeVerifiedConversation(ReviewWorkspace source)
     {
         if (_deferredConversation is not { } deferred
             || deferred.Document.Request.RepositoryIdentity != source.RepositoryIdentity)
@@ -37,7 +37,7 @@ public sealed partial class ReviewWindow
 
         if (deferred.Navigation.IsCurrent && _activeWorkspaceId == deferred.WorkspaceId
             && _shownReview == deferred.Document)
-            Track(LoadConversationAsync(deferred.Document, navigation: deferred.Navigation, verification: verification));
+            Track(LoadConversationAsync(deferred.Document, navigation: deferred.Navigation));
         else
             _deferredConversation = null;
     }
@@ -171,7 +171,7 @@ public sealed partial class ReviewWindow
     /// secondary to the diff, so failures are reported without disturbing what's shown.
     /// </summary>
     private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false,
-        LatestOnly.Stamp? navigation = null, Func<bool>? verification = null)
+        LatestOnly.Stamp? navigation = null)
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
@@ -183,8 +183,7 @@ public sealed partial class ReviewWindow
         _conversationLoad = load;
         var token = load.Token;
         bool CanApply() => _conversationLoad == load
-            && (navigation is null || navigation.Value.IsCurrent && _shownReview == document)
-            && (verification?.Invoke() ?? true);
+            && (navigation is null || navigation.Value.IsCurrent && _shownReview == document);
         try
         {
             workspace = CurrentLive(workspace);

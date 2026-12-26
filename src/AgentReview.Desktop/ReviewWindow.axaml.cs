@@ -342,8 +342,7 @@ public sealed partial class ReviewWindow : Window
                     _workspace = source with { PullRequests = current.PullRequests, Issues = current.Issues };
                     DisplayItemTabs();
                     UpdateVerifiedRepositoryDisplay(source);
-                    var verification = _primary.Capture();
-                    ResumeVerifiedConversation(source, () => verification.IsCurrent);
+                    ResumeVerifiedConversation(source);
                     Track(RecordRepositoryNameAsync(repository.Id, source));
                     applied = true;
                 }
