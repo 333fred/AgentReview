@@ -182,9 +182,8 @@ public sealed partial class ReviewWindow
                 document.VisitedHead = null;
             document.Details = details;
             document.Conversation = conversation;
-            if (reloadDetails && _shownReview == document)
-                if (workspace.RepositoryIdentity is { } identity)
-                    RecordMovedHead(document, identity);
+            if (reloadDetails && workspace.RepositoryIdentity is { } identity)
+                RecordMovedHead(document, identity);
             // Threads anchor to the new head, so the diff they're placed on has to be the new head's too.
             if (moved)
             {

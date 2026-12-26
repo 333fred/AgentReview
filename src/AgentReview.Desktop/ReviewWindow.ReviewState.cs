@@ -268,8 +268,7 @@ public sealed partial class ReviewWindow
     /// <summary>Records the current pull request's head as visited once its review is visible.</summary>
     private void RecordCurrentVisit()
     {
-        if (ReviewVisible && _shownReview is { Workspace.RepositoryIdentity: { } identity } document
-            && document.VisitedHead != document.Details.Head)
+        if (ReviewVisible && _shownReview is { Workspace.RepositoryIdentity: { } identity } document)
             RecordMovedHead(document, identity);
     }
 
@@ -280,17 +279,24 @@ public sealed partial class ReviewWindow
     private void RecordMovedHead(ReviewDocument document, string repository)
     {
         var head = document.Details.Head;
-        if (document.VisitedHead == head || !ReviewVisible || _shownReview != document)
+        var identity = (repository.ToLowerInvariant(), document.Request.Number);
+        if (!ReviewVisible || _shownReview != document)
         {
             ObserveDocumentHead(document, repository);
             return;
         }
 
         // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
-        if (_seenObservations.TryGetValue((repository.ToLowerInvariant(), document.Request.Number), out var seen)
+        if (_seenObservations.TryGetValue(identity, out var seen)
             && seen > document.Details.HeadObservation)
         {
             document.VisitedHead = head;
+            return;
+        }
+
+        if (document.VisitedHead == head && _seenHeads.GetValueOrDefault(identity) == head)
+        {
+            ObserveDocumentHead(document, repository);
             return;
         }
 
