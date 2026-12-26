@@ -14,6 +14,7 @@ public sealed partial class ReviewWindow
 
     private async void ShowAuthExpired(string host)
     {
+        using var busy = _work.Begin();
         if (_authFlow is not null)
         {
             return;
@@ -38,6 +39,7 @@ public sealed partial class ReviewWindow
 
     private async void StartAuthRefresh(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_authHost is not { } host || _authFlow is not null)
         {
             return;
@@ -83,6 +85,7 @@ public sealed partial class ReviewWindow
 
     private async void ShowDevicePrompt(CancellationTokenSource flow, DeviceLogin prompt)
     {
+        using var busy = _work.Begin();
         if (_authFlow != flow)
         {
             return;
@@ -95,7 +98,11 @@ public sealed partial class ReviewWindow
         await OpenDevicePageAsync();
     }
 
-    private async void OpenAuthPage(object? sender, RoutedEventArgs args) => await OpenDevicePageAsync();
+    private async void OpenAuthPage(object? sender, RoutedEventArgs args)
+    {
+        using var busy = _work.Begin();
+        await OpenDevicePageAsync();
+    }
 
     private async Task OpenDevicePageAsync()
     {
@@ -107,6 +114,7 @@ public sealed partial class ReviewWindow
 
     private async void CopyAuthCode(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_deviceLogin is { } login && Clipboard is { } clipboard)
         {
             await clipboard.SetTextAsync(login.Code);
@@ -147,11 +155,11 @@ public sealed partial class ReviewWindow
 
         if (_workspace is null)
         {
-            _ = LoadPrimaryAsync(shown);
+            Track(LoadPrimaryAsync(shown));
         }
         else
         {
-            _ = RefreshRepositoryItemsAsync();
+            Track(RefreshRepositoryItemsAsync());
         }
     }
 }

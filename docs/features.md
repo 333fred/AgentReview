@@ -4,7 +4,15 @@ Open a pull request to read its description and discussion as selectable Markdow
 
 ## Workspaces
 
-Use **+** above Settings in the workspace rail to create a workspace. **Add items** opens on the first missing category (repository, issue, PR, then chat). **Register local repository** makes an existing Git folder available to the picker; use **Add selected** to add it to the workspace. Each added issue, PR, or chat is a tab in the main sidebar. Issues open locally with selectable posts, GitHub metadata, and colored code fences. Use **Open on GitHub** to see the issue in your browser. From the dialog you can also check out a PR or start an issue branch in a separate worktree, or start a chat in a terminal (requires the Copilot CLI and Windows Terminal or `x-terminal-emulator` on Linux).
+Use **+** above Settings in the workspace rail to create a workspace. **Add items** opens on the first missing category (repository, issue, PR, then chat). **Register local repository** makes an existing Git folder available to the picker; use **Add selected** to add it to the workspace. To add a PR or issue directly, paste its URL or `owner/repo#123` (`host/owner/repo#123` for a GitHub Enterprise host you've already registered a repository from) into **Add items** or the go-to palette; its repository joins the catalog as remote-only if it isn't there yet. Each added issue, PR, or chat is a tab in the main sidebar. Issues open locally with selectable posts, GitHub metadata, and colored code fences. Use **Open on GitHub** to see the issue in your browser. From the dialog you can also check out a PR or start an issue branch in a separate worktree, or start a chat in a terminal (requires the Copilot CLI and Windows Terminal or `x-terminal-emulator` on Linux).
+
+**Hide finished items** shows how many merged or closed pins are hidden without unpinning them. The filter is saved separately for each workspace.
+
+PRs marked **New pushes** have a different head than when you last viewed them. The mark clears when the review is shown, not while it refreshes behind Settings or another pane. Cached listings can show the mark before GitHub refreshes.
+
+Use **Item checkout** in the item's actions (or `,C` on the item in the sidebar or its repository in Settings) to choose a registered checkout. Items can share a checkout. Without an assignment, repository and issue items use the primary checkout, and PR reviews can discover local Git worktrees. A newly added PR starts with its last reviewed checkout if it's registered. If an assigned checkout is forgotten, the item falls back to the primary and the status bar explains why.
+
+Use **Check out** (`,c` on the item in the sidebar) to create and assign a worktree to an unassigned pull request or issue. An open review or issue switches to the new checkout in place.
 
 ## Keys
 

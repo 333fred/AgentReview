@@ -31,8 +31,7 @@ public sealed class WorkspaceFiles(RunCommand run)
             throw new IOException("Select a file within the workspace.");
         }
 
-        await using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var stream = CheckoutPaths.OpenRead(fullPath);
         if (stream.Length > MaximumFileBytes)
         {
             throw new IOException("The composition prototype opens text files up to 2 MiB.");

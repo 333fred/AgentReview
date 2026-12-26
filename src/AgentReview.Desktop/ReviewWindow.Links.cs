@@ -22,7 +22,7 @@ public sealed partial class ReviewWindow
 
     private CopilotSession[] LinkedSessions(PullRequest request, IEnumerable<CopilotSession> candidates) =>
         [.. candidates.Where(session => request.IsWorkedOnBy(session) && ListingFor(SessionRepository(session)) is { } listing
-            && string.Equals(listing.Repository, request.Repository, StringComparison.OrdinalIgnoreCase))];
+            && string.Equals(listing.RepositoryIdentity, request.RepositoryIdentity, StringComparison.Ordinal))];
 
     private IReadOnlyList<PullRequest> WithSessionCounts(IReadOnlyList<PullRequest> requests)
     {
@@ -57,10 +57,14 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static MenuItem MenuAction(string header, Func<Task> run)
+    private MenuItem MenuAction(string header, Func<Task> run)
     {
         var item = new MenuItem { Header = header };
-        item.Click += async (_, _) => await run();
+        item.Click += async (_, _) =>
+        {
+            using var busy = _work.Begin();
+            await run();
+        };
         return item;
     }
 }

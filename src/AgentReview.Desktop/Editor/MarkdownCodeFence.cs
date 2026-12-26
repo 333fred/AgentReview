@@ -8,7 +8,8 @@ namespace AgentReview.Desktop.Editor;
 
 internal sealed record MarkdownCodeFence(string Path, string Source, SelectableTextBlock Text)
 {
-    internal static async Task<string?> HighlightAsync(List<MarkdownCodeFence> fences, CancellationToken token)
+    internal static async Task<string?> HighlightAsync(List<MarkdownCodeFence> fences, CancellationToken token,
+        RunCommand? run = null)
     {
         if (fences.Count == 0)
             return null;
@@ -19,6 +20,7 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
         string? notice = null;
         foreach (var fence in fences)
         {
+            token.ThrowIfCancellationRequested();
             if (RoslynHighlighting.Supports(fence.Path))
             {
                 fence.Apply(RoslynHighlighting.Highlight(fence.Path, fence.Source, token));
@@ -29,7 +31,7 @@ internal sealed record MarkdownCodeFence(string Path, string Source, SelectableT
                 continue;
             try
             {
-                var spans = await Task.Run(() => SyntaxHighlighting.TreeSitterAsync(fence.Path, fence.Source, limit.Token), limit.Token);
+                var spans = await Task.Run(() => SyntaxHighlighting.TreeSitterAsync(fence.Path, fence.Source, limit.Token, run), limit.Token);
                 limit.Token.ThrowIfCancellationRequested();
                 fence.Apply(spans);
             }

@@ -47,8 +47,10 @@ public sealed partial class DocumentSurfaceTests
         var failNextComment = true;
         var failState = false;
         var state = "OPEN";
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
+            if (program == "gh" && args is ["pr" or "issue", "list", ..])
+                return Task.FromResult("[]");
             if (program == "gh" && args is ["issue", "view", "7", ..])
             {
                 return Task.FromResult($$"""
@@ -83,10 +85,20 @@ public sealed partial class DocumentSurfaceTests
 
             return Task.FromResult("""{"data":{"closeIssue":{"issue":{"id":"I_7"}}}}""");
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(repository.Id)])));
+        }
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
         try
         {
-            await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", []) { Repository = "github.com/org/docs" });
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Rendering bug", "reporter", [])
+                { Repository = "github.com/org/docs", RepositoryIdentity = FixtureIdentity("github.com/org/docs") });
             var content = window.FindControl<StackPanel>("IssueContent")!;
             var composer = await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)");
             composer.Text = "Thanks";
@@ -96,7 +108,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Thanks", composer.Text, "A failed write keeps the draft.");
 
             Click(await FindButton(content, "Comment"));
-            await WaitFor(() => content.GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == "Thanks"));
+            await IdleAsync(window);
+            Assert.IsTrue(content.GetVisualDescendants().OfType<SelectableTextBlock>().Any(block => block.Inlines?.Text == "Thanks"));
             var posted = writes.Single(call => call.Is("addComment"));
             Assert.AreEqual("I_7", posted.Variables["subject"]);
             Assert.AreEqual("Thanks", posted.Body);
@@ -105,7 +118,8 @@ public sealed partial class DocumentSurfaceTests
             var reaction = await Find<ToggleButton>(content, button => Equals(button.Content, "👍 1"));
             Assert.IsTrue(reaction.IsChecked);
             Click(reaction);
-            await WaitFor(() => writes.Any(call => call.Is("removeReaction")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("removeReaction")));
             var removed = writes.Single(call => call.Is("removeReaction"));
             Assert.AreEqual(("I_7", "THUMBS_UP"), (removed.Variables["subject"], removed.Variables["content"]));
 
@@ -117,20 +131,23 @@ public sealed partial class DocumentSurfaceTests
             edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             Assert.AreEqual("Mine", edit.Text, ":q keeps a draft with text open.");
             KeyInput.Send(edit, ":q!<CR>");
-            await WaitFor(() => !content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
+            await IdleAsync(window);
+            Assert.IsTrue(!content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
             Assert.IsFalse(writes.Any(call => call.Is("updateIssueComment")), ":q! cancels without saving.");
 
             Click(await FindButton(content, "Edit"));
             edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             KeyInput.Send(edit, "<Esc><Esc>");
-            await WaitFor(() => !content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
+            await IdleAsync(window);
+            Assert.IsTrue(!content.GetVisualDescendants().OfType<DraftEditor>().Any(box => box.Placeholder == "Edit comment"));
             Assert.IsFalse(writes.Any(call => call.Is("updateIssueComment")), "Esc in Normal mode cancels without saving.");
 
             Click(await FindButton(content, "Edit"));
             edit = await Find<DraftEditor>(content, box => box.Placeholder == "Edit comment");
             edit.Text = "Mine, edited";
             KeyInput.Send(edit, "<C-s>");
-            await WaitFor(() => writes.Any(call => call.Is("updateIssueComment")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("updateIssueComment")));
             var updated = writes.Single(call => call.Is("updateIssueComment"));
             Assert.AreEqual(("IC_1", "Mine, edited"), (updated.Variables["id"], updated.Body));
 
@@ -139,10 +156,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Confirm delete", delete.Content, "Deleting asks for confirmation first.");
             Assert.IsFalse(writes.Any(call => call.Is("deleteIssueComment")));
             Click(delete);
-            await WaitFor(() => writes.Any(call => call.Is("deleteIssueComment")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("deleteIssueComment")));
 
             Click(await FindButton(content, "Close as completed"));
-            await WaitFor(() => writes.Any(call => call.Is("closeIssue")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("closeIssue")));
             var closed = writes.Single(call => call.Is("closeIssue"));
             Assert.AreEqual(("I_7", "COMPLETED"), (closed.Variables["issue"], closed.Variables["reason"]));
             Assert.AreEqual(1, writes.Count(call => call.Is("addComment")), "Closing without text posts no comment.");
@@ -154,7 +173,8 @@ public sealed partial class DocumentSurfaceTests
             Click(reopen);
             Click(reopen);
             var status = window.FindControl<TextBlock>("Status")!;
-            await WaitFor(() => status.Text?.StartsWith("Your comment was posted", StringComparison.Ordinal) == true);
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.StartsWith("Your comment was posted", StringComparison.Ordinal) == true);
             Assert.AreEqual(1, writes.Count(call => call.Is("addComment") && call.Body == "Reopening note"),
                 "A second click while writing, or a failed state change, doesn't post the comment again.");
             Assert.AreEqual("", (await Find<DraftEditor>(content, box => box.Placeholder == "Leave a comment (Markdown)")).Text);
@@ -173,7 +193,7 @@ public sealed partial class DocumentSurfaceTests
         var head = new string('b', 40);
         var writes = new List<GraphQLCall>();
         var pending = "";
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -221,10 +241,10 @@ public sealed partial class DocumentSurfaceTests
                 _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
             };
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db")), sessions: Sessions, watchers: Watches.Service, time: Time);
         try
         {
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");
@@ -232,7 +252,8 @@ public sealed partial class DocumentSurfaceTests
             browser.SelectedIndex = browser.Items.Cast<ReviewBrowserItem>().ToList().FindIndex(item => item.Path == "src/app.txt");
             browser.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
             var diff = window.FindControl<DocumentSurface>("Diff")!;
-            await WaitFor(() => diff.Blocks.SingleOrDefault() is DiffBlock);
+            await IdleAsync(window);
+            Assert.IsTrue(diff.Blocks.SingleOrDefault() is DiffBlock);
             var block = (DiffBlock)diff.Blocks.Single();
             var row = block.Lines.ToList().FindIndex(line => line.RightNumber == 2);
             diff.RestoreCursor((0, row));
@@ -249,14 +270,16 @@ public sealed partial class DocumentSurfaceTests
             Click(await FindButton(pane, "± Suggest change"));
             Assert.AreEqual("Why?\n```suggestion\nnew\n```\n", commentBox.Text, "The suggestion starts from the commented line.");
             Click(await FindButton(pane, "Start a review"));
-            await WaitFor(() => writes.Any(call => call.Is("addPullRequestReviewThread")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("addPullRequestReviewThread")));
             var start = writes.Single(call => call.Is("addPullRequestReview"));
             Assert.AreEqual(("PR_42", head), (start.Variables["pr"], start.Variables["commit"]));
             var thread = writes.Single(call => call.Is("addPullRequestReviewThread"));
             Assert.AreEqual(("PRR_9", "src/app.txt", "2", "Why?\n```suggestion\nnew\n```\n"),
                 (thread.Variables["review"], thread.Variables["path"], thread.Variables["line"], thread.Body));
             StringAssert.Contains(thread.Query, "side: RIGHT");
-            await WaitFor(() => window.FindControl<TextBlock>("PendingReviewText")!.Text == "Pending review · 1 unpublished comment");
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<TextBlock>("PendingReviewText")!.Text == "Pending review · 1 unpublished comment");
             Assert.IsTrue(window.FindControl<StackPanel>("PendingReviewBar")!.IsVisible);
 
             browser.SelectedIndex = 0;
@@ -265,7 +288,8 @@ public sealed partial class DocumentSurfaceTests
                 .Any(text => text.Text == "Your pending review has 1 comment. Submitting it publishes the comment."));
             (await Find<DraftEditor>(overview, box => box.Placeholder?.StartsWith("Review summary", StringComparison.Ordinal) == true)).Text = "Ship it";
             Click(await FindButton(overview, "Approve"));
-            await WaitFor(() => writes.Any(call => call.Is("submitPullRequestReview")));
+            await IdleAsync(window);
+            Assert.IsTrue(writes.Any(call => call.Is("submitPullRequestReview")));
             var submit = writes.Single(call => call.Is("submitPullRequestReview"));
             Assert.AreEqual(("PRR_9", "APPROVE", "Ship it"), (submit.Variables["review"], submit.Variables["event"], submit.Body));
         }
@@ -278,11 +302,100 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ReviewKeyWriteKeepsNewerStatusButStillRefreshesOrShowsAuth(bool authExpired) => s_session.Dispatch<bool>(async () =>
+    {
+        var mutationWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMutation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = "";
+        var pendingLoads = 0;
+        var checkout = Directory.CreateTempSubdirectory("review-key-write-").FullName;
+        var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout };
+        var inner = review.Service();
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)])));
+        }
+        var service = FixtureService(async (directory, program, args, token) =>
+        {
+            if (GraphQLCall.From(args) is { } call)
+            {
+                if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref pendingLoads);
+                    return "{\"data\":{\"repository\":{\"pullRequest\":{\"reviews\":{\"nodes\":[" + pending + "]}}}}}";
+                }
+
+                if (call.Is("addPullRequestReview"))
+                {
+                    mutationWaiting.TrySetResult();
+                    await releaseMutation.Task.WaitAsync(token);
+                    if (authExpired)
+                        throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+                    pending = """{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":0}}""";
+                    return """{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""";
+                }
+            }
+
+            return await inner.Run(directory, program, args, token);
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        try
+        {
+            window.Show();
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []), request);
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
+            await FindButton(overview, "Approve");
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var priorPendingLoads = pendingLoads;
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rs");
+            await WaitForSignal(mutationWaiting.Task);
+
+            KeyInput.Route(window, window.FindControl<DocumentSurface>("Diff")!, "\\rt");
+            const string notice = "Review files are read-only. Press \\rt to edit them again.";
+            Assert.AreEqual(notice, status.Text);
+            releaseMutation.SetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(notice, status.Text);
+            if (authExpired)
+            {
+                Assert.IsTrue(window.FindControl<Border>("AuthBar")!.IsVisible);
+            }
+            else
+            {
+                Assert.IsTrue(pendingLoads > priorPendingLoads, "An accepted review write still reloads the conversation.");
+                Assert.AreEqual("Pending review · no comments yet", window.FindControl<TextBlock>("PendingReviewText")!.Text);
+            }
+        }
+        finally
+        {
+            releaseMutation.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task RebuiltReviewCommentStaysLockedDuringPost() => s_session.Dispatch(async Task<bool> () =>
     {
         var firstPost = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var posts = 0;
-        var service = new ReviewService((_, program, args, _) =>
+        var service = FixtureService((_, program, args, _) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -325,10 +438,9 @@ public sealed partial class DocumentSurfaceTests
         });
         var store = new WorkspaceCatalogStore(Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db"));
         store.Save(store.Load().AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Review test", [])));
-        var window = new ReviewWindow(null, service, store) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         var browser = window.FindControl<ListBox>("ReviewFiles")!;
         var diff = window.FindControl<DocumentSurface>("Diff")!;
-        Task<DraftEditor> Composer() => Find<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
         void OpenFile(string path)
         {
             browser.SelectedItem = browser.Items.Cast<ReviewBrowserItem>().Single(item => item.Path == path);
@@ -338,44 +450,49 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             window.Show();
-            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
-            await window.OpenPullRequestAsync(new("checkout", "origin", "github.com/org/main", [], []),
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Review test");
+            await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
             var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!.FindControl<StackPanel>("TimelineItems")!;
             await FindButton(overview, "Approve");
             OpenFile("app.txt");
-            await WaitFor(() => diff.Blocks.SingleOrDefault() is DiffBlock);
+            await IdleAsync(window);
+            Assert.IsTrue(diff.Blocks.SingleOrDefault() is DiffBlock);
             KeyInput.Route(window, diff, "\\ca");
-            var original = await Composer();
+            var original = await Find<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
             original.Text = "Why?";
             Click(await FindButton(diff, "Comment now"));
-            await WaitFor(() => posts == 1);
+            // The first post is held, so its handler is still running.
+            await WaitFor(() => posts == 1, window);
 
             OpenFile("other.txt");
             Assert.AreEqual("other.txt", diff.Blocks.Single().Title);
             OpenFile("app.txt");
-            var rebuilt = await Composer();
+            var rebuilt = await FindWhileHeld<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
             Assert.AreNotSame(original, rebuilt);
             Assert.AreEqual("Why?", rebuilt.Text);
             Assert.IsTrue(rebuilt.IsReadOnly, "The rebuilt draft must stay read-only during its write.");
             Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.IsVisible && text.Text == "Posting…"));
-            var send = await Find<Button>(diff, button => Equals(button.Content, "Comment now"));
+            var send = await FindWhileHeld<Button>(diff, button => Equals(button.Content, "Comment now"));
             Assert.IsFalse(send.IsEnabled);
-            Assert.IsFalse((await Find<Button>(diff, button => Equals(button.Content, "Cancel"))).IsEnabled);
+            Assert.IsFalse((await FindWhileHeld<Button>(diff, button => Equals(button.Content, "Cancel"))).IsEnabled);
             Click(send);
             KeyInput.Send(rebuilt, "<C-CR>");
             Assert.AreEqual(1, posts);
 
             firstPost.SetException(new CommandException("Could not post the comment."));
-            await WaitFor(() => !rebuilt.IsReadOnly && send.IsEnabled);
+            await IdleAsync(window);
+            Assert.IsTrue(!rebuilt.IsReadOnly && send.IsEnabled);
             Assert.AreEqual("Why?", rebuilt.Text);
             Assert.IsFalse(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.IsVisible && text.Text == "Posting…"));
             Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.IsVisible && text.Text == "Could not post the comment."));
             Click(send);
-            await WaitFor(() => posts == 2 && !diff.GetVisualDescendants().OfType<DraftEditor>().Any());
+            await IdleAsync(window);
+            Assert.IsTrue(posts == 2 && !diff.GetVisualDescendants().OfType<DraftEditor>().Any());
         }
         finally
         {
@@ -475,12 +592,32 @@ public sealed partial class DocumentSurfaceTests
     private static void Click(Control control) => control.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
     private static Task<Button> FindButton(Control root, string label) =>
-        Find<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled);
+        Find<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled, $"the enabled button {label}");
 
-    private static async Task<T> Find<T>(Control root, Func<T, bool> match) where T : Control
+    private static Task<Button> FindButtonWhileHeld(Control root, string label) =>
+        FindWhileHeld<Button>(root, button => Equals(button.Content, label) && button.IsEffectivelyEnabled, $"the enabled button {label}");
+
+    /// <summary>Waits for the window's work to finish, then returns the control that must be showing.</summary>
+    private static async Task<T> Find<T>(Control root, Func<T, bool> match,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(match))] string matchCondition = "") where T : Control
+    {
+        // Some tests never show their window, so it isn't the control's top level.
+        var window = root.GetVisualAncestors().OfType<ReviewWindow>().FirstOrDefault()
+            ?? Avalonia.LogicalTree.LogicalExtensions.FindLogicalAncestorOfType<ReviewWindow>(root)
+            ?? throw new InvalidOperationException("Only controls in a review window can wait for its work.");
+        await IdleAsync(window);
+        var found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match);
+        Assert.IsNotNull(found, $"Expected a {typeof(T).Name} matching {matchCondition}.");
+        return found;
+    }
+
+    /// <summary>Polls for a control while the test holds a request the window's work is waiting on.</summary>
+    private static async Task<T> FindWhileHeld<T>(Control root, Func<T, bool> match,
+        [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(match))] string matchCondition = "") where T : Control
     {
         T? found = null;
-        await WaitFor(() => (found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match)) is not null);
+        await WaitFor(() => (found = root.GetVisualDescendants().OfType<T>().FirstOrDefault(match)) is not null,
+            TopLevel.GetTopLevel(root) as ReviewWindow, condition: $"a {typeof(T).Name} matching {matchCondition}");
         return found!;
     }
 }

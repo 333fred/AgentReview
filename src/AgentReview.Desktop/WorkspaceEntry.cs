@@ -11,9 +11,13 @@ public sealed record WorkspaceEntry(WorkspaceRecord Workspace, RepositoryRecord?
     public string Icon => StringInfo.GetNextTextElement(Name).ToUpperInvariant();
 
     /// <summary>The local checkout the workspace reviews, or null when it has none.</summary>
-    public string? Directory => Repository?.LocalPath;
+    public string? Directory => Repository is { } repository
+        ? RepositoryItem?.ResolveCheckout(repository) ?? repository.LocalPath : null;
 
-    public string Detail => Repository is null ? "No repositories" : Repository.LocalPath ?? Repository.Slug ?? "";
+    internal WorkspaceItem? RepositoryItem => Workspace.Items.FirstOrDefault(item =>
+        item.Kind == WorkspaceItemKind.Repository && item.RepositoryId == Repository?.Id);
+
+    public string Detail => Repository is null ? "No repositories" : Directory ?? Repository.Slug ?? "";
 
     internal static WorkspaceEntry[] From(WorkspaceCatalog catalog) =>
         [.. catalog.Workspaces.Select(workspace => new WorkspaceEntry(workspace, catalog.PrimaryRepository(workspace)))];

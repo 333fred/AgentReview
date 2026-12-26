@@ -6,7 +6,13 @@ namespace AgentReview.Core;
 public delegate Task<string> RunCommand(
     string directory, string executable, IReadOnlyList<string> arguments, CancellationToken cancellationToken);
 
-public class CommandException(string message, Exception? inner = null) : Exception(message, inner);
+public class CommandException(string message, Exception? inner = null, int? exitCode = null, string? diagnostics = null)
+    : Exception(message, inner)
+{
+    public int? ExitCode { get; } = exitCode;
+
+    public string? Diagnostics { get; } = diagnostics;
+}
 
 /// <summary>A GitHub CLI command failed because the stored credentials for <see cref="Host"/> are missing or expired.</summary>
 public sealed class GitHubAuthException(string host, string message, Exception? inner = null)
@@ -100,7 +106,8 @@ internal static class CommandRunner
             throw;
         }
 
-        var errors = (await stderr.ConfigureAwait(false)).Trim();
+        var diagnostics = await stderr.ConfigureAwait(false);
+        var errors = diagnostics.Trim();
         output.Write($"> {Describe(executable, arguments)} [{Elapsed(started)}, exit {process.ExitCode}]"
             + (errors.Length == 0 ? "" : Environment.NewLine + errors));
         if (process.ExitCode != 0)
@@ -108,7 +115,8 @@ internal static class CommandRunner
             var detail = errors;
             throw new CommandException(detail.Length == 0
                 ? $"{executable} exited with code {process.ExitCode}."
-                : detail.StartsWith($"{executable}: ", StringComparison.Ordinal) ? detail : $"{executable}: {detail}");
+                : detail.StartsWith($"{executable}: ", StringComparison.Ordinal) ? detail : $"{executable}: {detail}",
+                exitCode: process.ExitCode, diagnostics: diagnostics);
         }
 
         return await stdout.ConfigureAwait(false);

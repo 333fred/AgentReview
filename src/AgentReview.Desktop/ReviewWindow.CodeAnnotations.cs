@@ -19,7 +19,7 @@ public sealed partial class ReviewWindow
     private readonly HashSet<CodeBlock> _annotationsDue = [];
     private readonly Dictionary<CodeBlock, CancellationTokenSource> _annotationRequests = [];
     private readonly Dictionary<CodeBlock, Action<DocumentEdit>> _annotationTrackers = [];
-    private DispatcherTimer? _annotationsTimer;
+    private Debounce? _annotationsTimer;
     private CancellationTokenSource? _typeFormatting;
     private SnippetSession? _snippet;
 
@@ -70,7 +70,7 @@ public sealed partial class ReviewWindow
             if (buffer.File is not { } file || !_languages.IsTrusted(file.Root) || LanguageServerDefinition.For(file.FullPath) is null
                 || !IsBufferShown(buffer))
                 continue;
-            _ = AnnotateAsync(buffer, file.Root, file.FullPath);
+            Track(AnnotateAsync(buffer, file.Root, file.FullPath));
         }
     }
 
@@ -219,7 +219,7 @@ public sealed partial class ReviewWindow
         if (CodeTargetAtCaret() is not { } target)
             return false;
         var what = calls ? up ? "incoming calls" : "outgoing calls" : up ? "supertypes" : "subtypes";
-        _ = RunCodeAsync($"find {what}", async token =>
+        Track(RunCodeAsync($"find {what}", async token =>
         {
             if (await SessionAsync(target, ask: true, token) is not { } session)
             {
@@ -280,7 +280,7 @@ public sealed partial class ReviewWindow
             var results = await ResultItemsAsync(target, session, entries.Select(entry => (entry.Location, (string?)entry.Name)).ToList(), token);
             if (!token.IsCancellationRequested)
                 OpenResults(results, $"{results.Count} {what} of {item.Name}");
-        });
+        }));
         return true;
     }
 
@@ -291,7 +291,7 @@ public sealed partial class ReviewWindow
         if (CodeTargetAtCaret() is not { Buffer: { } buffer } target)
             return false;
         var revision = buffer.Document.Revision;
-        _ = RunCodeAsync("format", token => FormatAsync(target, buffer, null, revision, token));
+        Track(RunCodeAsync("format", token => FormatAsync(target, buffer, null, revision, token)));
         return true;
     }
 
@@ -304,7 +304,7 @@ public sealed partial class ReviewWindow
         last = Math.Clamp(last, first, document.LineCount - 1);
         var end = last + 1 < document.LineCount ? new TextPoint(last + 1, 0) : new TextPoint(last, document.GetLineByNumber(last + 1).Length);
         var revision = document.Revision;
-        _ = RunCodeAsync("format", token => FormatAsync(target, buffer, new TextRange(new(first, 0), end), revision, token));
+        Track(RunCodeAsync("format", token => FormatAsync(target, buffer, new TextRange(new(first, 0), end), revision, token)));
         return true;
     }
 
@@ -422,7 +422,7 @@ public sealed partial class ReviewWindow
         _typeFormatting?.Cancel();
         var request = _typeFormatting = CancellationTokenSource.CreateLinkedTokenSource(_goToLifetime.Token);
         var revision = buffer.Document.Revision;
-        _ = FormatAsync();
+        Track(FormatAsync());
 
         async Task FormatAsync()
         {

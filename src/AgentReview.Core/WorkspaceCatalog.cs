@@ -10,7 +10,7 @@ public enum WorkspaceItemKind
 }
 
 public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owner = null, string? Name = null,
-    string? LocalPath = null)
+    string? LocalPath = null, long? GitHubId = null)
 {
     /// <summary>
     /// Other checkouts of the repository, such as worktrees, after <see cref="LocalPath"/>, which reviews run in.
@@ -22,11 +22,14 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
 
     public string? Slug => Host is null || Owner is null || Name is null ? null : $"{Host}/{Owner}/{Name}";
 
+    public string? GitHubIdentity => Host is null || GitHubId is null ? null
+        : $"{Host.ToLowerInvariant()}/{GitHubId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
     public bool Equals(RepositoryRecord? other) => other is not null && Id == other.Id && Host == other.Host
-        && Owner == other.Owner && Name == other.Name && LocalPath == other.LocalPath
+        && Owner == other.Owner && Name == other.Name && LocalPath == other.LocalPath && GitHubId == other.GitHubId
         && OtherCheckouts.SequenceEqual(other.OtherCheckouts);
 
-    public override int GetHashCode() => HashCode.Combine(Id, Host, Owner, Name, LocalPath, OtherCheckouts.Length);
+    public override int GetHashCode() => HashCode.Combine(Id, Host, Owner, Name, LocalPath, GitHubId, OtherCheckouts.Length);
 
     /// <summary>Whether the path is one of the repository's checkouts.</summary>
     public bool HasCheckout(string path)
@@ -36,7 +39,10 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
     }
 
     internal bool HasValidIdentity =>
-        Host is null && Owner is null && Name is null ||
+        Host is null && Owner is null && Name is null && GitHubId is null ||
+        GitHubId > 0 && HasValidName;
+
+    internal bool HasValidName =>
         Slug is not null && System.Text.Ascii.IsValid(Host) && Uri.CheckHostName(Host) == UriHostNameType.Dns &&
         IsComponent(Owner!) && IsComponent(Name!);
 
@@ -49,6 +55,14 @@ public sealed record RepositoryRecord(Guid Id, string? Host = null, string? Owne
 public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? RepositoryId = null,
     int? Number = null, string? SessionId = null)
 {
+    public string? Checkout { get; init; }
+
+    internal bool CheckoutMissingFrom(RepositoryRecord repository) =>
+        Checkout is { } path && !repository.HasCheckout(path);
+
+    internal string? ResolveCheckout(RepositoryRecord repository) =>
+        CheckoutMissingFrom(repository) ? repository.LocalPath : Checkout ?? repository.LocalPath;
+
     public static WorkspaceItem ForRepository(Guid repository) =>
         new(Guid.NewGuid(), WorkspaceItemKind.Repository, repository);
 
@@ -62,7 +76,10 @@ public sealed record WorkspaceItem(Guid Id, WorkspaceItemKind Kind, Guid? Reposi
         new(Guid.NewGuid(), WorkspaceItemKind.Session, repository, SessionId: sessionId);
 }
 
-public sealed record WorkspaceRecord(Guid Id, string Name, WorkspaceItem[] Items);
+public sealed record WorkspaceRecord(Guid Id, string Name, WorkspaceItem[] Items)
+{
+    public bool HideFinishedItems { get; init; }
+}
 
 public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, WorkspaceRecord[] Workspaces)
 {
@@ -86,8 +103,8 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public RepositoryRecord? FindRepositoryByPath(string path) =>
         Repositories.FirstOrDefault(repository => repository.HasCheckout(path));
 
-    public RepositoryRecord? FindRepositoryBySlug(string slug) => Repositories.FirstOrDefault(repository =>
-        string.Equals(repository.Slug, slug, StringComparison.OrdinalIgnoreCase));
+    public RepositoryRecord? FindRepositoryByIdentity(string host, long id) => Repositories.FirstOrDefault(repository =>
+        repository.GitHubId == id && string.Equals(repository.Host, host, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Adds a repository, or returns the existing record with the same checkout or remote identity. Another checkout of
@@ -108,20 +125,20 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
         }
 
         var byPath = repository.LocalPath is { } path ? FindRepositoryByPath(path) : null;
-        var bySlug = repository.Slug is { } slug ? FindRepositoryBySlug(slug) : null;
-        if (byPath is not null && bySlug is not null && byPath.Id != bySlug.Id ||
-            byPath?.Slug is { } known && repository.Slug is { } incoming &&
-            !string.Equals(known, incoming, StringComparison.OrdinalIgnoreCase))
+        var byIdentity = repository is { Host: { } host, GitHubId: { } githubId }
+            ? FindRepositoryByIdentity(host, githubId) : null;
+        if (byPath is not null && byIdentity is not null && byPath.Id != byIdentity.Id ||
+            byPath is not null && (byPath.GitHubId != repository.GitHubId
+                || !string.Equals(byPath.Host, repository.Host, StringComparison.OrdinalIgnoreCase)))
         {
             throw new InvalidOperationException(
                 $"{repository.LocalPath ?? repository.Slug} conflicts with a repository already in the catalog.");
         }
 
-        if ((byPath ?? bySlug) is { } existing)
+        if ((byPath ?? byIdentity) is { } existing)
         {
-            var merged = existing.Slug is null && repository.Slug is not null
-                ? existing with { Host = repository.Host, Owner = repository.Owner, Name = repository.Name }
-                : existing;
+            var merged = existing.GitHubId is not null
+                ? existing with { Owner = repository.Owner, Name = repository.Name } : existing;
             merged = repository.LocalPath is not { } added || merged.HasCheckout(added) ? merged
                 : merged.LocalPath is null ? merged with { LocalPath = added }
                 : merged with { OtherCheckouts = [.. merged.OtherCheckouts, added] };
@@ -199,6 +216,29 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
     public WorkspaceCatalog RemoveItem(Guid workspace, Guid item) => UpdateWorkspace(workspace, record =>
         record with { Items = [.. record.Items.Where(existing => existing.Id != item)] });
 
+    /// <summary>Assigns a registered checkout to one item. Null follows the repository's primary checkout.</summary>
+    public WorkspaceCatalog SetItemCheckout(Guid workspace, Guid item, string? checkout)
+    {
+        var record = Workspaces.FirstOrDefault(existing => existing.Id == workspace)
+            ?? throw new ArgumentException("The workspace isn't in the catalog.", nameof(workspace));
+        var target = record.Items.FirstOrDefault(existing => existing.Id == item)
+            ?? throw new ArgumentException("The item isn't in the workspace.", nameof(item));
+        if (target.Kind == WorkspaceItemKind.Session || target.RepositoryId is not { } id || FindRepository(id) is not { } repository)
+            throw new InvalidOperationException("This item doesn't have a repository checkout.");
+
+        if (checkout is not null)
+        {
+            var path = RepositoryRecord.NormalizePath(checkout);
+            checkout = repository.Checkouts.FirstOrDefault(candidate => WorkspaceStore.PathComparer.Equals(candidate, path))
+                ?? throw new ArgumentException("The path isn't a checkout of the item's repository.", nameof(checkout));
+        }
+
+        return UpdateWorkspace(workspace, current => current with
+        {
+            Items = [.. current.Items.Select(existing => existing.Id == item ? target with { Checkout = checkout } : existing)],
+        });
+    }
+
     /// <summary>Moves an item to just before or after another item of the same workspace.</summary>
     public WorkspaceCatalog MoveItem(Guid workspace, Guid item, Guid target, bool after) => UpdateWorkspace(workspace, record =>
     {
@@ -271,8 +311,9 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
 
         var checkouts = Repositories.SelectMany(r => r.Checkouts).ToArray();
         if (checkouts.Distinct(WorkspaceStore.PathComparer).Count() != checkouts.Length ||
-            Repositories.Where(r => r.Slug is not null).Select(r => r.Slug!).Distinct(StringComparer.OrdinalIgnoreCase)
-                .Count() != Repositories.Count(r => r.Slug is not null))
+            Repositories.Where(r => r.GitHubId is not null)
+                .Select(r => (r.Host!.ToLowerInvariant(), r.GitHubId)).Distinct().Count()
+                != Repositories.Count(r => r.GitHubId is not null))
         {
             throw Invalid("duplicate repository");
         }
@@ -300,7 +341,10 @@ public sealed record WorkspaceCatalog(RepositoryRecord[] Repositories, Workspace
                     _ => false,
                 };
                 // Item ids are unique across the catalog, so copying an item to another workspace needs a new id.
-                if (!valid || item.Id == Guid.Empty || !itemIds.Add(item.Id))
+                // A forgotten checkout remains on the item so opening it can explain the fallback.
+                if (!valid || item.Id == Guid.Empty || !itemIds.Add(item.Id) ||
+                    item.Checkout is { } checkout && (item.Kind == WorkspaceItemKind.Session || HasNul(checkout)
+                        || !Path.IsPathFullyQualified(checkout) || checkout != RepositoryRecord.NormalizePath(checkout)))
                 {
                     throw Invalid($"invalid {item.Kind} item in {workspace.Name}");
                 }

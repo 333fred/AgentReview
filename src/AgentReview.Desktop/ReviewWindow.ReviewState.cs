@@ -13,8 +13,88 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly ReviewStateStore _reviewState;
+    private Dictionary<(string Repository, int Number), string> _seenHeads = [];
+    // When each head visited this session was observed, so an older reload shown later doesn't replace it.
+    private readonly Dictionary<(string Repository, int Number), long> _seenObservations = [];
+    // The newest head seen this session for each pull request, from listings, pinned details, or visits, so no copy of an
+    // item can show a head older than one already observed.
+    private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
+    private bool _backgroundWritesSealed;
+    private int _backgroundWriteFailures;
 
+    private async Task LoadSeenHeadsAsync()
+    {
+        try
+        {
+            _seenHeads = await Task.Run(_reviewState.LoadSeenHeads);
+        }
+        catch (ObjectDisposedException) when (_closed)
+        {
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+        }
+    }
+
+    private PullRequest WithPushNotice(PullRequest request)
+    {
+        request = WithLatestHead(request);
+        var changed = request.RepositoryIdentity is { } repository && request.HeadCommit is { Length: > 0 } head
+            && _seenHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var seen)
+            && !string.Equals(seen, head, StringComparison.OrdinalIgnoreCase);
+        return request.HasNewPushes == changed ? request : request with { HasNewPushes = changed };
+    }
+
+    /// <summary>The request with the newest head observed for it; cached heads are never newer than an observed one.</summary>
+    private PullRequest WithLatestHead(PullRequest request)
+    {
+        if (request.RepositoryIdentity is { } repository
+            && _latestHeads.TryGetValue((repository.ToLowerInvariant(), request.Number), out var latest)
+            && (request.HeadIsCached || latest.Observation > request.HeadObservation))
+            return request with { HeadCommit = latest.Head, HeadObservation = latest.Observation, HeadIsCached = false };
+
+        return request;
+    }
+
+    /// <summary>
+    /// Records fetched pull requests' heads, returning them with the newest head observed for each, and updates every
+    /// cached copy of the heads that changed.
+    /// </summary>
+    private PullRequest[] Observe(string repository, IEnumerable<PullRequest> requests)
+    {
+        var changed = new List<(int Number, string Head)>();
+        var observed = requests.Select(request =>
+        {
+            if (request is { HeadIsCached: false, HeadCommit: { Length: > 0 } head, RepositoryIdentity: { } name }
+                && ObserveHead(name, request.Number, head, request.HeadObservation))
+                changed.Add((request.Number, head));
+            return WithLatestHead(request);
+        }).ToArray();
+        QueueLatestHeads(repository, changed);
+        return observed;
+    }
+
+    private ReviewWorkspace Observe(ReviewWorkspace fresh) =>
+        fresh.RepositoryIdentity is { } identity
+            ? fresh with { PullRequests = Observe(identity, fresh.PullRequests) } : fresh;
+
+    private bool ObserveHead(string repository, int number, string head, long observation)
+    {
+        var identity = (repository.ToLowerInvariant(), number);
+        if (_latestHeads.TryGetValue(identity, out var latest) && latest.Observation >= observation)
+            return false;
+
+        _latestHeads[identity] = (head, observation);
+        return latest.Head != head;
+    }
+
+    private void QueueLatestHeads(string repository, List<(int Number, string Head)> heads)
+    {
+        if (heads.Count > 0)
+            QueueBackgroundWrite(() => _metadataCache.SetLatestHeads(repository, heads), "Couldn't update the metadata cache");
+    }
     /// <summary>
     /// Identifies a file's whole-pull-request change by its patch, ignoring blob ids and line numbers, so merging the
     /// base branch keeps a file viewed while any change to its diff clears it.
@@ -66,7 +146,8 @@ public sealed partial class ReviewWindow
             return null;
         try
         {
-            return _reviewState.Load(key, number).Checkout;
+            lock (_reviewState)
+                return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, number).Checkout;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -74,33 +155,49 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private static string? StateKey(ReviewDocument document) => document.Request.Repository ?? document.Workspace?.Repository;
+    private static string? StateKey(ReviewDocument document) => document.Request.RepositoryIdentity ?? document.Workspace?.RepositoryIdentity;
 
+    internal Func<Task>? BeforeReviewStateRead { get; set; }
     /// <summary>Reads the pull request's saved state, then records this visit's head.</summary>
-    private async Task LoadReviewStateAsync(ReviewDocument document)
+    private async Task LoadReviewStateAsync(ReviewDocument document, StatusAuthority status)
     {
-        if (document.StateLoaded || StateKey(document) is not { } key)
+        if (document.StateRead != ReviewStateRead.NotStarted || StateKey(document) is not { } key)
         {
             return;
         }
 
-        document.StateLoaded = true;
-        PullRequestReviewState state;
+        document.StateRead = ReviewStateRead.Reading;
+        // A stale state read must not regain authority when its parent load returns to the pane.
+        status = status.Fork();
+        document.StateReadStatus = status;
+        document.StateReadRestorable = status.IsCurrent;
+        PullRequestReviewState? state;
         try
         {
             await _backgroundWrites;
-            state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
+            if (BeforeReviewStateRead is { } beforeRead)
+                await beforeRead();
+            state = await Task.Run(() =>
+            {
+                lock (_reviewState)
+                    return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, document.Request.Number);
+            });
+            if (state is null)
+                return;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
-            if (_shownReview == document)
+            document.StateRead = ReviewStateRead.Settled;
+            document.StateReadError = $"Couldn't read review state: {OneLine(error.Message)}";
+            if (ReviewVisible && _shownReview == document && status.IsCurrent)
             {
-                Status.Text = $"Couldn't read review state: {OneLine(error.Message)}";
+                Status.Text = document.StateReadError;
             }
 
             return;
         }
 
+        document.StateRead = ReviewStateRead.Settled;
         document.Viewed = new(state.ViewedFiles, StringComparer.Ordinal);
         // gh lists at most 100 commits, so the head comes from the pull request itself.
         var head = document.Details.Head;
@@ -112,7 +209,10 @@ public sealed partial class ReviewWindow
                 : $"{document.NewIterations.Count} new {(document.NewIterations.Count == 1 ? "iteration" : "iterations")} since your last visit";
         }
 
-        if (head != state.SeenHead)
+        // A visit before the state was read left saving its head to here; a hidden review waits until it's shown.
+        if (head != state.SeenHead && document.VisitedHead == head && document.Workspace is { } workspace
+            && workspace.RepositoryIdentity is { } identity
+            && _seenHeads.GetValueOrDefault((identity, document.Request.Number)) == head)
         {
             QueueReviewStateWrite(store => store.SetSeenHead(key, document.Request.Number, head));
         }
@@ -121,13 +221,93 @@ public sealed partial class ReviewWindow
         {
             UpdateReviewFiles();
             UpdateIterationBar();
-            if (DiffPane.IsVisible)
+            if (DiffPane.IsVisible && status.IsCurrent)
             {
                 UpdateDiffStatus(document);
             }
         }
     }
 
+    private void RecordVisitHead(ReviewDocument document, string repository)
+    {
+        var head = document.Details.Head;
+        document.VisitedHead = head;
+        var identity = (repository.ToLowerInvariant(), document.Request.Number);
+        _seenHeads[identity] = head;
+        _seenObservations[identity] = document.Details.HeadObservation;
+        ObserveDocumentHead(document, repository, visitChanged: true);
+    }
+
+    /// <summary>Records the head fetched for a pull request as its newest and refreshes the listing when needed.</summary>
+    private void ObserveDocumentHead(ReviewDocument document, string repository, bool visitChanged = false)
+    {
+        var number = document.Request.Number;
+        var head = document.Details.Head;
+        var headChanged = ObserveHead(repository, number, head, document.Details.HeadObservation);
+        if (headChanged)
+            QueueLatestHeads(repository, [(number, head)]);
+        if (headChanged || visitChanged)
+            DisplayItemTabs();
+    }
+
+    private bool ReviewVisible => !_closed && DocumentShown && IsWorkspaceShown && Dock.IsShown(Panes.Document);
+
+    private bool ShowReviewStateError(ReviewDocument document, bool requireCurrentAuthority = true)
+    {
+        if (!ReviewVisible || _shownReview != document || document.StateReadError is not { } error
+            || (requireCurrentAuthority && document.StateReadStatus?.IsCurrent != true)
+            || _itemChangeStatusText == Status.Text)
+            return false;
+        Status.Text = error;
+        return true;
+    }
+
+    // Docking can refresh while a document is opening, and closing Settings can also switch workspaces.
+    private void QueueCurrentVisit() => Dispatcher.UIThread.Post(RecordCurrentVisit, DispatcherPriority.Loaded);
+
+    /// <summary>Records the current pull request's head as visited once its review is visible.</summary>
+    private void RecordCurrentVisit()
+    {
+        if (ReviewVisible && _shownReview is { Workspace.RepositoryIdentity: { } identity } document)
+            RecordMovedHead(document, identity);
+    }
+
+    /// <summary>
+    /// Records the head a visible pull request moved to as seen. When hidden, it only observes the head; the visit
+    /// waits until the review is visible again.
+    /// </summary>
+    private void RecordMovedHead(ReviewDocument document, string repository)
+    {
+        var head = document.Details.Head;
+        var identity = (repository.ToLowerInvariant(), document.Request.Number);
+        if (!ReviewVisible || _shownReview != document)
+        {
+            ObserveDocumentHead(document, repository);
+            return;
+        }
+
+        // A reload that finished while the pull request was hidden can be older than a head seen since elsewhere.
+        if (_seenObservations.TryGetValue(identity, out var seen)
+            && seen > document.Details.HeadObservation)
+        {
+            document.VisitedHead = head;
+            return;
+        }
+
+        if (document.VisitedHead == head && _seenHeads.GetValueOrDefault(identity) == head)
+        {
+            ObserveDocumentHead(document, repository);
+            return;
+        }
+
+        RecordVisitHead(document, repository);
+        // Until the saved state is read, reading it saves this head, so the last visit's head isn't lost first.
+        if (document.StateRead == ReviewStateRead.Settled && StateKey(document) is { } key)
+        {
+            var number = document.Request.Number;
+            QueueReviewStateWrite(store => store.SetSeenHead(key, number, head));
+        }
+    }
     private static bool IsViewed(ReviewDocument document, string path) =>
         document.Fingerprints.TryGetValue(path, out var current)
         && document.Viewed.TryGetValue(path, out var viewed) && current == viewed;
@@ -144,7 +324,7 @@ public sealed partial class ReviewWindow
         }
 
         var changed = document.Files.Where(file => document.Fingerprints.ContainsKey(file.Path)).ToArray();
-        ViewedCount.Text = changed.Length == 0 || !document.StateLoaded ? ""
+        ViewedCount.Text = changed.Length == 0 || document.StateRead == ReviewStateRead.NotStarted ? ""
             : $"✓ {changed.Count(file => IsViewed(document, file.Path))}/{changed.Length}";
     }
 
@@ -153,7 +333,7 @@ public sealed partial class ReviewWindow
     {
         if (ReviewFiles.SelectedItem is ReviewBrowserItem { IsOverview: true })
         {
-            Status.Text = "Select a file or folder to mark it viewed.";
+            SetReviewKeyStatus("Select a file or folder to mark it viewed.");
             return true;
         }
 
@@ -163,11 +343,13 @@ public sealed partial class ReviewWindow
     /// <summary>Toggles <paramref name="selected"/>, or every changed file under it when it's a folder.</summary>
     private bool ToggleViewed(ReviewBrowserItem? selected)
     {
-        if (_shownReview is not { } document || selected is null
-            || selected.IsOverview || StateKey(document) is not { } key)
+        if (_shownReview is not { } document || selected is null || selected.IsOverview)
         {
             return false;
         }
+
+        if (StateKey(document) is not { } key)
+            return false;
 
         var paths = (selected.IsDirectory
                 ? document.Files.Where(file => file.Path.StartsWith(selected.Path + "/", StringComparison.Ordinal))
@@ -175,8 +357,8 @@ public sealed partial class ReviewWindow
             .Select(file => file.Path).Where(document.Fingerprints.ContainsKey).Distinct(StringComparer.Ordinal).ToArray();
         if (paths.Length == 0)
         {
-            Status.Text = selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
-                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.";
+            SetReviewKeyStatus(selected.IsDirectory ? $"{selected.Path} has no changed files to mark viewed."
+                : $"{selected.Path} isn't changed, so there's nothing to mark viewed.");
             return true;
         }
 
@@ -194,11 +376,11 @@ public sealed partial class ReviewWindow
             }
         }
 
-        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         ShowViewedState(document, ReviewFiles.Items.Cast<ReviewBrowserItem>().ToArray());
         var subject = selected.IsDirectory ? $"{paths.Length} {(paths.Length == 1 ? "file" : "files")} in {selected.Path}"
             : selected.Path;
-        Status.Text = $"Marked {subject} {(view ? "viewed" : "not viewed")}.";
+        SetReviewKeyStatus($"Marked {subject} {(view ? "viewed" : "not viewed")}.");
+        QueueReviewStateWrite(store => store.SetViewed(key, document.Request.Number, changes));
         return true;
     }
 
@@ -207,10 +389,16 @@ public sealed partial class ReviewWindow
         QueueBackgroundWrite(() => write(_reviewState), "Couldn't save review state");
 
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
-    private void QueueBackgroundWrite(Action write, string failure)
+    private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
+        if (_backgroundWritesSealed)
+        {
+            if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                Status.Text = $"{failure}: the window is closing.";
+            return;
+        }
         var previous = _backgroundWrites;
-        _backgroundWrites = Task.Run(async () =>
+        Track(_backgroundWrites = Task.Run(async () =>
         {
             await previous;
             try
@@ -219,8 +407,13 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Dispatcher.UIThread.Post(() => Status.Text = $"{failure}: {OneLine(error.Message)}");
+                Interlocked.Increment(ref _backgroundWriteFailures);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                        Status.Text = $"{failure}: {OneLine(error.Message)}";
+                });
             }
-        });
+        }));
     }
 }

@@ -12,8 +12,8 @@ namespace AgentReview.Desktop;
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), object> _pinnedDetails = [];
-    private readonly HashSet<(Guid Repository, WorkspaceItemKind Kind, int Number)> _pinnedLoading = [];
+    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), (object Item, bool NeedsRefresh)> _pinnedDetails = [];
+    private readonly Dictionary<(Guid Repository, WorkspaceItemKind Kind, int Number), List<int>> _pinnedLoading = [];
     private IReadOnlyList<CopilotSession> _listedSessions = [];
     private readonly Dictionary<string, CopilotSession> _startingChats = new(StringComparer.Ordinal);
     private string? _sessionFailure;
@@ -34,21 +34,25 @@ public sealed partial class ReviewWindow
 
     private IReadOnlyList<PullRequest> ComposeRequests(ReviewWorkspace workspace, Guid? repository) =>
         WithSessionCounts(ComposePinned(workspace, repository, workspace.PullRequests, WorkspaceItemKind.PullRequest, request => request.Number,
-            request => request with { IsPinned = true },
+            request => WithPushNotice(request with { IsPinned = true, Repository = workspace.Repository,
+                RepositoryIdentity = workspace.RepositoryIdentity }),
             number => new PullRequest(number, $"Loading pull request #{number}...", "…", false)
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RepositoryIdentity = workspace.RepositoryIdentity },
             number => new PullRequest(number, $"Couldn't load pull request #{number}", "…", false)
-                { IsPinned = true, Repository = workspace.Repository },
-            (review, number, token) => _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token)));
+                { IsPinned = true, Repository = workspace.Repository, RepositoryIdentity = workspace.RepositoryIdentity },
+            async (review, number, token) => (await _reviews.LoadPullRequestAsync(review.Directory, review.Repository, number, token))
+                with { RepositoryIdentity = review.RepositoryIdentity }));
 
     private IReadOnlyList<Issue> ComposeIssues(ReviewWorkspace workspace, Guid? repository) =>
         ComposePinned(workspace, repository, workspace.Issues, WorkspaceItemKind.Issue, issue => issue.Number,
-            issue => issue with { IsPinned = true },
+            issue => issue with { IsPinned = true, Repository = workspace.Repository,
+                RepositoryIdentity = workspace.RepositoryIdentity },
             number => new Issue(number, $"Loading issue #{number}...", "…", [])
-                { IsPinned = true, Repository = workspace.Repository },
+                { IsPinned = true, Repository = workspace.Repository, RepositoryIdentity = workspace.RepositoryIdentity },
             number => new Issue(number, $"Couldn't load issue #{number}", "…", [])
-                { IsPinned = true, Repository = workspace.Repository },
-            (review, number, token) => _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token));
+                { IsPinned = true, Repository = workspace.Repository, RepositoryIdentity = workspace.RepositoryIdentity },
+            async (review, number, token) => (await _reviews.LoadIssueAsync(review.Directory, review.Repository, number, token))
+                with { RepositoryIdentity = review.RepositoryIdentity });
 
     /// <summary>Resolves a repository's pinned items without showing unrelated listings.</summary>
     private List<T> ComposePinned<T>(ReviewWorkspace workspace, Guid? repositoryId, IReadOnlyList<T> listed,
@@ -64,20 +68,30 @@ public sealed partial class ReviewWindow
         var byNumber = listed.ToDictionary(number);
         var missing = new List<int>();
         var items = new List<T>(pinned.Length);
+        List<object>? reopened = null;
         foreach (var pinnedNumber in pinned)
         {
-            if (byNumber.TryGetValue(pinnedNumber, out var item))
+            var key = (repository, kind, pinnedNumber);
+            var hasDetails = _pinnedDetails.TryGetValue(key, out var previous);
+            var wasFinished = hasDetails && IsFinished(previous.Item);
+            if (byNumber.TryGetValue(pinnedNumber, out var item) &&
+                (!wasFinished || StateObservation(item) > StateObservation(previous.Item)))
             {
                 items.Add(pin(item));
-            }
-            else if (_pinnedDetails.TryGetValue((repository, kind, pinnedNumber), out var loaded))
-            {
-                items.Add(pin((T)loaded));
+                // A newer open listing supersedes finished details, even if an earlier detail request is still in flight.
+                var observation = StateObservation(item);
+                if (wasFinished || observation > 0 && (!hasDetails ||
+                    _pinnedLoading.ContainsKey(key) && observation > StateObservation(previous.Item)))
+                {
+                    _pinnedDetails[key] = (item, true);
+                }
+                if (wasFinished)
+                    (reopened ??= []).Add(item);
             }
             else
             {
-                items.Add(loading(pinnedNumber));
-                if (_pinnedLoading.Add((repository, kind, pinnedNumber)))
+                items.Add(hasDetails ? pin((T)previous.Item) : loading(pinnedNumber));
+                if ((!hasDetails || previous.NeedsRefresh && workspace.IsLive) && _pinnedLoading.TryAdd(key, missing))
                 {
                     missing.Add(pinnedNumber);
                 }
@@ -86,21 +100,23 @@ public sealed partial class ReviewWindow
 
         if (missing.Count > 0)
         {
-            _ = LoadPinnedAsync(workspace, repository, kind, missing, failed, load);
+            Track(LoadPinnedAsync(workspace, repository, kind, missing, failed, load));
         }
+
+        if (reopened is not null)
+            CachePinnedDetails(workspace.RepositoryIdentity!, reopened);
 
         return items;
     }
 
     /// <summary>
-    /// Fetches pinned items that aren't listed. Their cached details show while they're fetched, and stay when the
-    /// fetch fails.
+    /// Fetches pinned items that aren't listed, keeping their last known details until newer ones arrive.
     /// </summary>
     private async Task LoadPinnedAsync<T>(ReviewWorkspace workspace, Guid repository, WorkspaceItemKind kind,
         List<int> numbers, Func<int, T> failed, Func<ReviewWorkspace, int, CancellationToken, Task<T>> load)
         where T : class
     {
-        var fetches = numbers.Select(number => Task.Run(async () =>
+        var fetches = workspace.IsLive ? numbers.Select(number => Task.Run(async () =>
         {
             try
             {
@@ -110,39 +126,76 @@ public sealed partial class ReviewWindow
             {
                 return (number, Item: failed(number), Fetched: false);
             }
-        })).ToArray();
+        })).ToArray() : [];
 
-        var cached = await ReadPinnedCacheAsync(workspace.Repository, kind, numbers);
-        foreach (var (number, item) in cached)
+        var cacheRead = await ReadPinnedCacheAsync(workspace.RepositoryIdentity!, workspace.Repository, kind, numbers);
+        if (cacheRead.State == CacheReadState.Closed)
+            return;
+        var cached = cacheRead.State == CacheReadState.Hit ? cacheRead.Value : null;
+        if (cached is not null)
         {
-            _pinnedDetails.TryAdd((repository, kind, number), item);
+            foreach (var (number, item) in cached)
+            {
+                var key = (repository, kind, number);
+                if (IsCurrent(number))
+                    _pinnedDetails.TryAdd(key, (item, !workspace.IsLive));
+            }
         }
 
-        if (cached.Count > 0)
+        if (cached is { Count: > 0 })
         {
             ShowPinned(repository);
         }
 
-        var results = await Task.WhenAll(fetches);
-        foreach (var (number, item, fetched) in results)
+        if (!workspace.IsLive)
         {
-            _pinnedLoading.Remove((repository, kind, number));
-            if (fetched || !cached.ContainsKey(number))
+            foreach (var number in numbers)
             {
-                _pinnedDetails[(repository, kind, number)] = item;
+                var key = (repository, kind, number);
+                if (IsCurrent(number))
+                {
+                    _pinnedLoading.Remove(key);
+                    _pinnedDetails.TryAdd(key, (failed(number), true));
+                }
             }
+            ShowPinned(repository);
+            return;
         }
 
-        var saved = results.Where(result => result.Fetched).Select(result => result.Item).ToArray();
-        if (saved.Length > 0)
+        var fetchedItems = (await Task.WhenAll(fetches)).Where(result => IsCurrent(result.number)).ToArray();
+        var observed = Observe(workspace.RepositoryIdentity!, fetchedItems.Where(result => result.Fetched)
+                .Select(result => result.Item).OfType<PullRequest>())
+            .ToDictionary(request => request.Number);
+        var saved = new List<object>();
+        foreach (var (number, item, fetched) in fetchedItems)
         {
-            var name = workspace.Repository;
-            QueueBackgroundWrite(() => _metadataCache.SaveDetails(name, saved.OfType<PullRequest>(), saved.OfType<Issue>()),
-                "Couldn't update the metadata cache");
+            var key = (repository, kind, number);
+            _pinnedLoading.Remove(key);
+            var hasDetails = _pinnedDetails.TryGetValue(key, out var previous);
+            object current = fetched && observed.TryGetValue(number, out var request) ? request : item;
+            if (fetched && hasDetails && IsFinished(item) != IsFinished(previous.Item)
+                && StateObservation(item) < StateObservation(previous.Item))
+            {
+                continue;
+            }
+
+            _pinnedDetails[key] = (!fetched && hasDetails ? previous.Item : current, false);
+
+            if (fetched)
+                saved.Add(current);
         }
+
+        if (saved.Count > 0)
+            CachePinnedDetails(workspace.RepositoryIdentity!, saved);
 
         ShowPinned(repository);
+
+        bool IsCurrent(int number) => _pinnedLoading.GetValueOrDefault((repository, kind, number)) == numbers;
     }
+
+    private void CachePinnedDetails(string repository, List<object> items) =>
+        QueueBackgroundWrite(() => _metadataCache.SaveDetails(repository, items.OfType<PullRequest>(), items.OfType<Issue>()),
+            "Couldn't update the metadata cache");
 
     private void ShowPinned(Guid repository)
     {
@@ -152,12 +205,26 @@ public sealed partial class ReviewWindow
         }
     }
 
-    /// <summary>Forgets loaded pinned items of a kind so a refresh fetches their current state.</summary>
-    private void ForgetPinnedDetails(WorkspaceItemKind kind)
+    private void MarkPinnedDetailsForRefresh()
     {
-        foreach (var key in _pinnedDetails.Keys.Where(key => key.Kind == kind).ToArray())
+        foreach (var (key, details) in _pinnedDetails)
+        {
+            _pinnedDetails[key] = (details.Item, true);
+        }
+    }
+
+    private void PrunePinnedDetails()
+    {
+        if (_pinnedDetails.Count == 0 && _pinnedLoading.Count == 0)
+            return;
+
+        var pins = _catalog.Workspaces.SelectMany(workspace => workspace.Items)
+            .Where(item => item.RepositoryId is not null && item.Number is not null)
+            .Select(item => (item.RepositoryId!.Value, item.Kind, item.Number!.Value)).ToHashSet();
+        foreach (var key in _pinnedDetails.Keys.Concat(_pinnedLoading.Keys).Where(key => !pins.Contains(key)).ToArray())
         {
             _pinnedDetails.Remove(key);
+            _pinnedLoading.Remove(key);
         }
     }
 
@@ -171,7 +238,11 @@ public sealed partial class ReviewWindow
             if ((_otherReviews.GetValueOrDefault(repository.Id) ?? ItemSource(repository)) is { } source)
                 AddRemoteItems(repository.Id, source);
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
-        var tabs = (ShownWorkspaceRecord?.Items ?? []).Select(Resolve).OfType<object>().ToArray();
+        var workspace = ShownWorkspaceRecord;
+        var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
+        var hideFinished = workspace?.HideFinishedItems == true;
+        var hidden = hideFinished ? tabs.RemoveAll(IsFinished) : 0;
+        UpdateFinishedItemFilter(hideFinished, hidden);
         if (!ItemTabs.Items.Cast<object>().SequenceEqual(tabs))
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
@@ -181,9 +252,9 @@ public sealed partial class ReviewWindow
                 RestoreFocus(ItemTabs);
         }
 
-        ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null && tabs.Length == 0
-            ? "Loading chats..." : "Use Add items to build this workspace.");
-        ItemTabsHint.IsVisible = tabs.Length == 0 || _sessionFailure is not null;
+        ItemTabsHint.Text = _sessionFailure ?? (_sessionLoad is not null ? "Loading chats..."
+            : hidden > 0 ? "No visible items." : "Use Add items to build this workspace.");
+        ItemTabsHint.IsVisible = tabs.Count == 0 || _sessionFailure is not null;
         _goTo?.Invalidate(GoToSources.PullRequests);
         _goTo?.Invalidate(GoToSources.Issues);
         _goTo?.Invalidate(GoToSources.Tabs);
@@ -206,12 +277,58 @@ public sealed partial class ReviewWindow
         }
     }
 
+    private static bool IsFinished(object item) =>
+        item is PullRequest { State: "MERGED" or "CLOSED" } or Issue { State: "CLOSED" };
+
+    private static long StateObservation(object item) => item switch
+    {
+        PullRequest request => request.StateObservation,
+        Issue issue => issue.StateObservation,
+        _ => 0,
+    };
+
+    private void UpdateFinishedItemFilter(bool hideFinished, int? hidden = null)
+    {
+        HideFinishedItems.IsChecked = hideFinished;
+        HiddenItemCount.Text = hidden is { } count ? $"{count} hidden" : null;
+        HiddenItemCount.IsVisible = hideFinished && hidden is not null;
+    }
+
+    private async void HideFinishedItemsClicked(object? sender, RoutedEventArgs args)
+    {
+        using var busy = _work.Begin();
+        if (ShownWorkspaceRecord is not { } shown)
+            return;
+
+        var hide = HideFinishedItems.IsChecked == true;
+        try
+        {
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id)
+                    ?? throw new InvalidOperationException($"{shown.Name} was removed.");
+                return current.HideFinishedItems == hide ? (catalog, false)
+                    : (catalog.UpdateWorkspace(shown.Id, workspace => workspace with { HideFinishedItems = hide }), true);
+            }, _ =>
+            {
+                DisplayItemTabs();
+            });
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or InvalidOperationException or ArgumentException)
+        {
+            HideFinishedItems.IsChecked = ShownWorkspaceRecord?.HideFinishedItems ?? false;
+            DisplayItemTabs();
+            Status.Text = $"Couldn't update the finished-item filter for {shown.Name}: {error.Message}";
+        }
+    }
+
     private bool MatchesTab(object? row, WorkspaceItem? item) => (row, item) switch
     {
         (PullRequest request, { Kind: WorkspaceItemKind.PullRequest }) =>
-            request.Number == item.Number && RepositoryIdFor(request.Repository) == item.RepositoryId,
+            request.Number == item.Number && RepositoryIdFor(request.RepositoryIdentity) == item.RepositoryId,
         (Issue issue, { Kind: WorkspaceItemKind.Issue }) =>
-            issue.Number == item.Number && RepositoryIdFor(issue.Repository) == item.RepositoryId,
+            issue.Number == item.Number && RepositoryIdFor(issue.RepositoryIdentity) == item.RepositoryId,
         (CopilotSession session, { Kind: WorkspaceItemKind.Session }) => session.Id == item.SessionId,
         _ => false,
     };
@@ -229,6 +346,7 @@ public sealed partial class ReviewWindow
 
     private async void ItemTabTapped(object? sender, TappedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (args.Source is Avalonia.Visual visual
             && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { } row)
             await OpenItemTabAsync(row.DataContext);
@@ -236,22 +354,30 @@ public sealed partial class ReviewWindow
 
     private Task OpenItemTabAsync(object? item) => item switch
     {
-        PullRequest request when ReviewFor(request.Repository) is { } workspace => OpenPullRequestAsync(workspace, request),
+        PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace => OpenPullRequestAsync(workspace, request),
         Issue issue => OpenIssueAsync(issue),
         CopilotSession session => OpenSessionAsync(session),
         _ => Task.CompletedTask,
     };
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
-    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName);
+    /// <param name="NewRepository">
+    /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
+    /// </param>
+    /// <param name="CurrentName">
+    /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
+    /// so linked items GitHub lists under that name join the same record.
+    /// </param>
+    internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
+        RepositoryRecord? NewRepository = null, string? CurrentName = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
         return item switch
         {
-            PullRequest request when RepositoryIdFor(request.Repository) is { } id => new(
+            PullRequest request when RepositoryIdFor(request.RepositoryIdentity) is { } id => new(
                 WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
-            Issue issue when RepositoryIdFor(issue.Repository) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
+            Issue issue when RepositoryIdFor(issue.RepositoryIdentity) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
                 $"issue #{issue.Number}", issue.Title),
             CopilotSession session when SessionRepository(session) is var repository => new(
                 WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),
@@ -289,6 +415,15 @@ public sealed partial class ReviewWindow
     internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
+        if (ShownWorkspaceRecord is { } workspace && UnassignedWorktreeItem(target) is { } unassigned)
+            menu.Add(Action("Check out", () => CheckoutWorkspaceItemAsync(workspace.Id, unassigned, target)));
+        if (ItemCheckoutChoices(target) is { Length: > 0 } choices)
+        {
+            var checkout = new MenuItem { Header = "Item checkout" };
+            foreach (var choice in choices)
+                checkout.Items.Add(choice);
+            menu.Add(checkout);
+        }
         if (menu.Count > 0)
         {
             menu.Add(new Separator());
@@ -308,7 +443,7 @@ public sealed partial class ReviewWindow
             .. others.Select(workspace =>
             {
                 var contained = Contains(workspace, target.Item);
-                var choice = Action(workspace.Name, () => SetWorkspaceItemAsync(workspace.Id, target, !contained));
+                var choice = Action(workspace.Name, () => SetWorkspaceItemResultAsync(workspace.Id, target, null, false, default));
                 choice.ToggleType = MenuItemToggleType.CheckBox;
                 choice.IsChecked = contained;
                 return (Control)choice;
@@ -332,10 +467,14 @@ public sealed partial class ReviewWindow
 
         return menu;
 
-        static MenuItem Action(string header, Func<Task> run)
+        MenuItem Action(string header, Func<Task> run)
         {
             var item = new MenuItem { Header = header };
-            item.Click += async (_, _) => await run();
+            item.Click += async (_, _) =>
+            {
+                using var busy = _work.Begin();
+                await run();
+            };
             return item;
         }
     }
@@ -344,79 +483,252 @@ public sealed partial class ReviewWindow
         DescribeItem(item) is { } target ? TogglePinnedAsync(target) : Task.CompletedTask;
 
     private Task TogglePinnedAsync(ItemTarget target) => ShownWorkspaceRecord is { } shown
-        ? SetWorkspaceItemAsync(shown.Id, target, !Contains(shown, target.Item), pin: true)
+        ? SetWorkspaceItemResultAsync(shown.Id, target, null, true, default)
         : Task.CompletedTask;
 
     /// <summary>
     /// Adds an item to a workspace or removes it. Adding a pull request, issue, or session also adds its repository
-    /// when the workspace doesn't have it, so the item can be opened from that repository.
+    /// when the workspace doesn't have it, so the item can be opened from that repository. Returns the outcome it
+    /// reports, which the status bar may have replaced with newer news by the time the caller reads it, or null when
+    /// there was nothing to change.
     /// </summary>
-    internal async Task SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false)
+    internal async Task<string?> SetWorkspaceItemAsync(Guid workspaceId, ItemTarget target, bool include, bool pin = false,
+        CancellationToken cancellationToken = default) =>
+        (await SetWorkspaceItemResultAsync(workspaceId, target, include, pin, cancellationToken)).Message;
+
+    private readonly List<(Guid Workspace, WorkspaceItem Item)> _pendingItemRemovals = [];
+
+    private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
+        bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
+        LatestOnly.Stamp? capturedStatusNavigation = null)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
-        var changed = false;
-        string? linkWarning = null;
-        WorkspaceEntry? previouslyShown = null;
+        var operationStatusAuthority = statusAuthority ?? CaptureStatus();
+        string? message = null;
+        var statusNavigation = capturedStatusNavigation ?? _statusNavigation.Capture();
+        LatestOnly.Stamp? status = null;
+        var reloadStatusAuthority = operationStatusAuthority.ForkForReload();
+        var statusMayFollowSwitch = false;
+        var reservation = (Workspace: workspaceId, Item: target.Item);
+        var reserved = false;
 
-        // The change may wait for a background save, so it reads the catalog and the shown workspace once it runs.
-        if (!await RunSettingsChangeAsync(async () =>
+        try
+        {
+            var present = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId) is { } workspace
+                && Contains(workspace, target.Item);
+            var mayBeRemoved = _pendingItemRemovals.Any(pending => pending.Workspace == workspaceId
+                && WorkspaceCatalog.SameTarget(pending.Item, target.Item));
+            var needsPreparation = include != false && (!present || mayBeRemoved);
+            var prepared = needsPreparation ? await PrepareItemAsync(target, cancellationToken) : null;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (include != true)
             {
-                var current = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
+                _pendingItemRemovals.Add(reservation);
+                reserved = true;
+            }
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
                     ?? throw new InvalidOperationException($"{name} was removed.");
-                var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, target.Item));
-                var catalog = _catalog;
-                if (include && existing is null)
-                {
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspaceId, target);
-                }
-                else if (!include && existing is not null)
-                {
+                var matchingTarget = target.Item;
+                if (target.NewRepository is { Host: { } host, GitHubId: { } githubId }
+                    && catalog.FindRepositoryByIdentity(host, githubId) is { } kept)
+                    matchingTarget = matchingTarget with { RepositoryId = kept.Id };
+                var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, matchingTarget));
+                var adding = include ?? existing is null;
+                if (adding == (existing is not null))
+                    return (catalog, (bool?)null);
+                if (adding && existing is null)
+                    catalog = AddPreparedItem(catalog, workspaceId, target, prepared
+                        ?? throw new InvalidOperationException("The item changed before the workspace edit was applied."));
+                else if (!adding && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
-                }
-                else
+                status = ReserveItemChange(statusNavigation);
+                if (status is { } reservedStatus)
                 {
-                    return;
+                    if (operationStatusAuthority.IsCurrentExceptItemChange)
+                    {
+                        operationStatusAuthority.RestoreItemChange(reservedStatus);
+                        reloadStatusAuthority.RestoreItemChange(reservedStatus);
+                    }
                 }
-
-                changed = true;
-                previouslyShown = _activeWorkspace;
-                await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }))
+                return (catalog, (bool?)adding);
+            }, outcome =>
+            {
+                if (outcome is not { } added)
+                    return;
+                message = ((added, pin) switch
+                {
+                    (true, true) => $"Pinned {target.Label} to {name}.",
+                    (false, true) => $"Unpinned {target.Label} from {name}.",
+                    (true, false) => $"Added {target.Label} to {name}.",
+                    (false, false) => $"Removed {target.Label} from {name}.",
+                }) + (added ? prepared?.Warning : null);
+                PublishItemChange(message, workspaceId, status, statusNavigation, statusMayFollowSwitch, operationStatusAuthority,
+                    reloadStatusAuthority);
+            }, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority);
+        }
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            Status.Text = $"Couldn't update {name}: {SettingsStatus.Text}";
-            return;
+            SettingsStatus.Text = error.Message;
+            var failure = $"Couldn't update {name}: {error.Message}";
+            if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
+                && operationStatusAuthority.IsCurrent)
+            {
+                Status.Text = _itemChangeStatusText = failure;
+                _itemChangeStatusWorkspace = workspaceId;
+            }
+            return (false, failure);
+        }
+        finally
+        {
+            if (reserved)
+                _pendingItemRemovals.Remove(reservation);
         }
 
-        if (!changed)
-        {
-            return;
-        }
+        return (message is not null, message);
+    }
 
-        var updated = _savedWorkspaces.FirstOrDefault(entry => entry.Id == previouslyShown?.Id);
-        if (updated is not null && updated.Id == workspaceId
-            && (previouslyShown!.Repository?.Id != updated.Repository?.Id
-                || !WorkspaceStore.PathComparer.Equals(previouslyShown.Directory, updated.Directory)))
+    private void PublishItemChange(string message, Guid workspaceId, LatestOnly.Stamp? status,
+        LatestOnly.Stamp statusNavigation, bool statusMayFollowSwitch, StatusAuthority? statusAuthority,
+        StatusAuthority? reloadStatusAuthority)
+    {
+        if (_closing || _closed)
+            return;
+
+        var switching = _activeWorkspaceId == workspaceId ? _catalogWorkspaceSwitch : null;
+        var reloadCheckouts = _activeWorkspaceId == workspaceId && switching is null;
+        if (switching is not null)
         {
-            // The previous entry stays active until the switch, so the switch sees the repository change and reloads.
-            _activeWorkspace = previouslyShown;
-            await SwitchWorkspaceAsync(updated);
+            if (statusMayFollowSwitch)
+            {
+                statusNavigation = _statusNavigation.Capture();
+                statusAuthority?.RestoreNavigation(statusNavigation);
+                statusAuthority?.RestoreStatusVersion(_statusVersion.Capture());
+                reloadStatusAuthority?.RestoreNavigation(statusNavigation);
+                reloadStatusAuthority?.RestoreStatusVersion(_statusVersion.Capture());
+            }
+
+            _itemSwitch = (workspaceId, switching);
         }
         else
         {
-            _activeWorkspace = updated;
-            if (updated?.Id == workspaceId)
+            // A listing an earlier change started would still replace this change's message.
+            if (_itemSwitch is { } earlier && earlier.Workspace == workspaceId && !earlier.Switching.IsCompleted)
             {
-                RefreshShownItems();
+                switching = earlier.Switching;
             }
         }
 
-        Status.Text = SettingsStatus.Text = ((include, pin) switch
+        // Whoever asked for the change doesn't wait for an open item to reload in the checkout it now uses.
+        var (reload, frontReloads) = reloadCheckouts
+            ? _catalogItemReload ?? (Task.CompletedTask, false)
+            : (Task.CompletedTask, false);
+        var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+            && statusAuthority?.IsCurrent != false;
+        if (!statusMayShow || status is not { IsCurrent: true } currentStatus
+            || statusNavigation is not { IsCurrent: true } currentStatusNavigation)
+            return;
+
+        // A reload of a pane that isn't in front doesn't report progress, so the message shows now and anything written
+        // later wins.
+        if (reload.IsCompleted || !frontReloads)
         {
-            (true, true) => $"Pinned {target.Label} to {name}.",
-            (false, true) => $"Unpinned {target.Label} from {name}.",
-            (true, false) => $"Added {target.Label} to {name}.",
-            (false, false) => $"Removed {target.Label} from {name}.",
-        }) + linkWarning;
+            ShowItemChange(message, currentStatus, currentStatusNavigation, workspaceId, switching, statusAuthority);
+        }
+        else
+        {
+            Track(ItemChangeMessage = ShowAfterReloadAsync(reload, currentStatusNavigation, message,
+                currentStatus, workspaceId, switching, statusAuthority));
+        }
+    }
+
+    private void ShowItemChange(string message, LatestOnly.Stamp status, LatestOnly.Stamp statusNavigation,
+        Guid workspaceId, Task? switching, StatusAuthority? statusAuthority = null)
+    {
+        if (!status.IsCurrent || !statusNavigation.IsCurrent || statusAuthority?.IsCurrent == false)
+        {
+            return;
+        }
+
+        Status.Text = SettingsStatus.Text = _itemChangeStatusText = message;
+        _itemChangeStatusWorkspace = workspaceId;
+        _reviewSummary = null;
+        if (switching is not null)
+        {
+            Track(ItemChangeMessage = ShowAfterSwitchAsync(switching, message, status, statusNavigation,
+                workspaceId, statusAuthority));
+        }
+    }
+
+    private void ShowItemChange(string message, LatestOnly.Stamp status, LatestOnly.Stamp statusNavigation,
+        LatestOnly.Stamp navigation, Guid workspaceId, Task? switching)
+    {
+        if (navigation.IsCurrent)
+            ShowItemChange(message, status, statusNavigation, workspaceId, switching);
+    }
+
+    /// <summary>
+    /// Shows an item change's message once the open item it moved to another checkout has reloaded there, so the
+    /// reload's progress doesn't replace it. A failed reload, another item opened since, a chat brought to the front, or
+    /// anything else the status bar shows instead of the reloaded pane's own settled status is newer news and stays.
+    /// </summary>
+    private async Task ShowAfterReloadAsync(Task reload, LatestOnly.Stamp statusNavigation, string message,
+        LatestOnly.Stamp status, Guid workspaceId, Task? switching, StatusAuthority? statusAuthority)
+    {
+        await reload;
+        if (statusNavigation.IsCurrent && _activeWorkspace?.Id == workspaceId && FrontPaneShowsItsOwnStatus()
+            && statusAuthority?.IsCurrent != false)
+        {
+            ShowItemChange(message, status, statusNavigation, workspaceId, switching, statusAuthority);
+        }
+    }
+
+    private readonly LatestOnly _itemChangeStatus = new();
+    private string? _itemChangeStatusText;
+    private Guid? _itemChangeStatusWorkspace;
+
+    private LatestOnly.Stamp ReserveItemChange()
+    {
+        using var request = _itemChangeStatus.Begin();
+        return _itemChangeStatus.Capture();
+    }
+
+    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp statusNavigation)
+    {
+        if (!statusNavigation.IsCurrent)
+            return null;
+        return ReserveItemChange();
+    }
+
+    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp navigation, LatestOnly.Stamp statusNavigation) =>
+        navigation.IsCurrent ? ReserveItemChange(statusNavigation) : null;
+
+    /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>
+    private (Guid Workspace, Task Switching)? _itemSwitch;
+
+    /// <summary>Shows the latest item change's message again once the listing it waits for is shown.</summary>
+    internal Task? ItemChangeMessage { get; private set; }
+
+    /// <summary>
+    /// Shows an item change's message again once the repository listing it started has replaced it with its summary.
+    /// Anything else shown since, such as a document's progress or the listing's failure, is newer news and stays,
+    /// as does a later change's message or another workspace.
+    /// </summary>
+    private async Task ShowAfterSwitchAsync(Task switching, string message, LatestOnly.Stamp status,
+        LatestOnly.Stamp statusNavigation, Guid workspaceId, StatusAuthority? statusAuthority)
+    {
+        await switching;
+        if (status.IsCurrent && statusNavigation.IsCurrent && _activeWorkspace?.Id == workspaceId
+            && _reviewSummary is not null && Status.Text == _reviewSummary && statusAuthority?.IsCurrent != false)
+        {
+            Status.Text = _itemChangeStatusText = message;
+            _itemChangeStatusWorkspace = workspaceId;
+        }
     }
 
     private void RefreshShownItems()
@@ -426,42 +738,55 @@ public sealed partial class ReviewWindow
         if (_activeWorkspace is not null && (!SessionRoots().SequenceEqual(_sessionRoots, WorkspaceStore.PathComparer)
             || !_sessionPins.SetEquals(PinnedSessionIds())))
         {
-            _ = LoadSessionsAsync(SessionRoots());
+            Track(LoadSessionsAsync(SessionRoots()));
         }
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
     {
-        Guid? created = null;
-        if (!await RunSettingsChangeAsync(async () =>
+        var id = Guid.NewGuid();
+        try
+        {
+            var selectionVersion = _workspaceSelectionVersion;
+            var prepared = target is not null ? await PrepareItemAsync(target) : null;
+            var creationOwnsSelection = false;
+            await EditCatalogAsync(catalog =>
             {
-                var name = UniqueWorkspaceName(target?.WorkspaceName is { Length: > 0 } title
+                var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
                     ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
                     : "New workspace");
-                var workspace = new WorkspaceRecord(Guid.NewGuid(), name, []);
-                var catalog = _catalog.AddWorkspace(workspace);
-                string? linkWarning = null;
+                var workspace = new WorkspaceRecord(id, name, []);
+                catalog = catalog.AddWorkspace(workspace);
                 if (target is not null)
-                    (catalog, linkWarning) = await AddItemWithLinksAsync(catalog, workspace.Id, target);
-                await SaveCatalogAsync(catalog, workspace.Id, workspace.Id);
-                created = workspace.Id;
-                SettingsStatus.Text = Status.Text = $"Created {name}." + linkWarning;
-            }))
-        {
-            Status.Text = $"Couldn't create a workspace: {SettingsStatus.Text}";
-            return;
+                    catalog = AddPreparedItem(catalog, id, target, prepared!);
+                return (catalog, name);
+            }, name =>
+            {
+                var message = $"Created {name}." + prepared?.Warning;
+                SettingsStatus.Text = message;
+                if (creationOwnsSelection && _activeWorkspaceId == id)
+                    Status.Text = message;
+            }, _ =>
+            {
+                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                return creationOwnsSelection
+                    ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
+            return id;
         }
-
-        if (created is not null)
+        catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+            SettingsStatus.Text = error.Message;
+            Status.Text = $"Couldn't create a workspace: {error.Message}";
+            return null;
         }
     }
 
-    private string UniqueWorkspaceName(string name)
+    private static string UniqueWorkspaceName(WorkspaceCatalog catalog, string name)
     {
-        var names = _catalog.Workspaces.Select(workspace => workspace.Name).ToHashSet(StringComparer.CurrentCultureIgnoreCase);
+        var names = catalog.Workspaces.Select(workspace => workspace.Name).ToHashSet(StringComparer.CurrentCultureIgnoreCase);
         var unique = name;
         for (var i = 2; names.Contains(unique); i++)
         {
@@ -473,6 +798,7 @@ public sealed partial class ReviewWindow
 
     private async void NewWorkspace(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         await CreateWorkspaceAsync(null);
         WorkspaceName.Focus();
         WorkspaceName.SelectAll();
@@ -484,7 +810,7 @@ public sealed partial class ReviewWindow
             return false;
         }
 
-        _ = TogglePinnedAsync(item);
+        Track(TogglePinnedAsync(item));
         return true;
     }
 }
