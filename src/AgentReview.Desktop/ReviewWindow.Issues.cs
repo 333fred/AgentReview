@@ -29,12 +29,31 @@ public sealed partial class ReviewWindow
     private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
         StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
-        if (issue.RepositoryIdentity is not { } identity
-            || IssueSource(identity, referenceSource) is not { } source)
+        if (issue.RepositoryIdentity is not { } identity)
         {
             Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
         }
+        var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
+        ReviewWorkspace? source;
+        try
+        {
+            source = await ResolveIssueSourceAsync(identity, referenceSource);
+        }
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
+        {
+            if (navigation.IsCurrent)
+                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+            return;
+        }
+        if (!navigation.IsCurrent)
+            return;
+        if (source is null)
+        {
+            Status.Text = "Refresh this repository successfully before opening its cached issues.";
+            return;
+        }
+        referenceSource = source;
         var repository = source.Repository;
 
         var checkout = ResolveItemCheckout(issue);
@@ -46,8 +65,6 @@ public sealed partial class ReviewWindow
         var offset = IssuePane.Offset;
         if (!refresh)
         {
-            if (foreground)
-                ReserveNavigation();
             if (activate)
             {
                 _showingChat = false;
@@ -199,7 +216,7 @@ public sealed partial class ReviewWindow
     {
         var key = $"issue:{identity}:{subject}";
         List<ComposerAction> actions = [new("Comment",
-            text => _reviews.AddCommentAsync(directory, CurrentLiveName(identity, referenceSource), subject, text, CancellationToken.None),
+            async text => await _reviews.AddCommentAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), subject, text, CancellationToken.None),
             Accent: true, Tip: "Post this comment (Ctrl+Enter)")];
         if (open)
         {
@@ -224,18 +241,18 @@ public sealed partial class ReviewWindow
         {
             if (string.IsNullOrWhiteSpace(text))
             {
-                await _reviews.SetIssueStateAsync(directory, CurrentLiveName(identity, referenceSource), subject, reason, CancellationToken.None);
+                await _reviews.SetIssueStateAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), subject, reason, CancellationToken.None);
                 return;
             }
 
-            await _reviews.AddCommentAsync(directory, CurrentLiveName(identity, referenceSource), subject, text, CancellationToken.None);
+            await _reviews.AddCommentAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), subject, text, CancellationToken.None);
             // The comment is posted, so retrying must not post it again; report a state failure in the status bar.
             _drafts.Text.Remove(key);
             try
             {
-                await _reviews.SetIssueStateAsync(directory, CurrentLiveName(identity, referenceSource), subject, reason, CancellationToken.None);
+                await _reviews.SetIssueStateAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), subject, reason, CancellationToken.None);
             }
-            catch (CommandException error)
+            catch (Exception error) when (CommentSurface.IsExpected(error))
             {
                 _issueNotice = $"Your comment was posted, but the issue state didn't change: {CommentSurface.Describe(error)}";
             }
@@ -250,26 +267,36 @@ public sealed partial class ReviewWindow
             ResolveLink = resolveLink,
             Fences = fences,
             Refresh = refresh,
-            React = (subject, content, add) =>
-                _reviews.SetReactionAsync(directory, CurrentLiveName(identity, referenceSource), subject, content, add, CancellationToken.None),
-            Edit = (comment, body) => _reviews.UpdateCommentAsync(directory, CurrentLiveName(identity, referenceSource), comment, body, CancellationToken.None),
-            Delete = comment => _reviews.DeleteCommentAsync(directory, CurrentLiveName(identity, referenceSource), comment, CancellationToken.None),
+            React = async (subject, content, add) =>
+                await _reviews.SetReactionAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), subject, content, add, CancellationToken.None),
+            Edit = async (comment, body) => await _reviews.UpdateCommentAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), comment, body, CancellationToken.None),
+            Delete = async comment => await _reviews.DeleteCommentAsync(directory, await CurrentLiveNameAsync(identity, referenceSource), comment, CancellationToken.None),
         };
 
-    private ReviewWorkspace? IssueSource(string identity, ReviewWorkspace? referenceSource)
-    {
-        var active = _workspace?.RepositoryIdentity == identity
-            || _activeWorkspace?.Repository?.GitHubIdentity == identity
+    private bool IsActiveIssueRepository(string identity) =>
+        _workspace?.RepositoryIdentity == identity || _activeWorkspace?.Repository?.GitHubIdentity == identity
             || OtherRepositories().Any(repository => repository.GitHubIdentity == identity);
-        var source = active ? ReviewFor(identity) : referenceSource;
-        return source is { IsLive: true } && source.RepositoryIdentity == identity ? source : null;
+
+    private async Task<ReviewWorkspace?> ResolveIssueSourceAsync(string identity, ReviewWorkspace? referenceSource)
+    {
+        if (IsActiveIssueRepository(identity))
+            return ReviewFor(identity) is { IsLive: true } active ? active : null;
+        if (referenceSource is not { IsLive: true } source || source.RepositoryIdentity != identity
+            || identity.Split('/') is not [var host, var id] || !long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var githubId)
+            || source.Repository.Split('/') is not [_, var owner, var name])
+            return null;
+        var record = new RepositoryRecord(Guid.Empty, host, owner, name, GitHubId: githubId);
+        var current = await Task.Run(() => _reviews.ReadRepositoryAsync(record, CancellationToken.None));
+        if (IsActiveIssueRepository(identity))
+            return ReviewFor(identity) is { IsLive: true } active ? active : null;
+        return source with { Repository = current.Slug! };
     }
 
-    private string CurrentLiveName(string? identity, ReviewWorkspace? referenceSource)
+    private async Task<string> CurrentLiveNameAsync(string? identity, ReviewWorkspace? referenceSource)
     {
         if (identity is null)
             throw new CommandException("The repository identity is unavailable.");
-        return IssueSource(identity, referenceSource)?.Repository
+        return (await ResolveIssueSourceAsync(identity, referenceSource))?.Repository
             ?? throw new CommandException("Refresh this repository successfully before using its GitHub items.");
     }
 
@@ -309,11 +336,11 @@ public sealed partial class ReviewWindow
         using var busy = _work.Begin();
         try
         {
-            var repository = CurrentLiveName(identity, referenceSource);
+            var repository = await CurrentLiveNameAsync(identity, referenceSource);
             if (!await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{number}")))
                 Status.Text = "Couldn't open the issue in your browser.";
         }
-        catch (CommandException error)
+        catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             Status.Text = OneLine(error.Message);
         }

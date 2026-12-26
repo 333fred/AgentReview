@@ -25,12 +25,19 @@ public sealed partial class DocumentSurfaceTests
                 [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForIssue(main.Id, 7)])));
         }
         var closed = false;
+        var renamed = false;
+        var idReads = 0;
+        var readsAtClose = 0;
+        var issueNames = new List<string>();
         var service = FixtureService((_, program, args, _) =>
         {
             if (GraphQLCall.From(args) is { } call)
             {
                 if (call.Is("closeIssue"))
+                {
                     closed = true;
+                    readsAtClose = Volatile.Read(ref idReads);
+                }
                 return Task.FromResult("""{"data":{"nodes":[],"closeIssue":{"issue":{"id":"I_9"}}}}""");
             }
             return (program, args) switch
@@ -38,10 +45,15 @@ public sealed partial class DocumentSurfaceTests
                 ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
                 ("gh", ["issue", "view", "7", ..]) => Task.FromResult(
                     """{"number":7,"title":"Source","state":"OPEN","body":"[Docs](https://github.com/org/docs/issues/9)"}"""),
-                ("gh", ["issue", "view", "9", "--repo", "github.com/org/docs", ..]) => Task.FromResult(
-                    """{"id":"I_9","number":9,"title":"Documentation","state":"OPEN"}"""),
+                ("gh", ["issue", "view", "9", "--repo", var name, ..]) => Issue(name),
                 _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
             };
+        }, (endpoint, _) =>
+        {
+            if (endpoint != "repositories/102")
+                return null;
+            Interlocked.Increment(ref idReads);
+            return Task.FromResult(renamed ? """{"id":102,"full_name":"org/renamed-docs"}""" : """{"id":102,"full_name":"org/docs"}""");
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
             sessions: Sessions, watchers: Watches.Service, time: Time);
@@ -57,9 +69,14 @@ public sealed partial class DocumentSurfaceTests
             link.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await IdleAsync(window);
             Assert.AreEqual("#9 Documentation", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            var beforeClose = Volatile.Read(ref idReads);
+            renamed = true;
             Click(await FindButton(window.FindControl<StackPanel>("IssueContent")!, "Close as completed"));
             await IdleAsync(window);
             Assert.IsTrue(closed, "The verified reference must remain usable for issue actions.");
+            Assert.IsGreaterThan(beforeClose, readsAtClose, "The issue's repository must be refreshed before the action.");
+            Assert.AreEqual("github.com/org/renamed-docs", issueNames.Last(),
+                "Refreshing the issue after a rename must use its ID's current name.");
         }
         finally
         {
@@ -67,6 +84,12 @@ public sealed partial class DocumentSurfaceTests
             Directory.Delete(root, recursive: true);
         }
         return true;
+
+        Task<string> Issue(string name)
+        {
+            issueNames.Add(name);
+            return Task.FromResult("""{"id":"I_9","number":9,"title":"Documentation","state":"OPEN"}""");
+        }
     }, TestContext.CancellationToken);
 
     [TestMethod]
