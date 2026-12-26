@@ -25,7 +25,7 @@ internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page,
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _conversationLoad;
-    private (ReviewDocument Document, Guid? WorkspaceId, LatestOnly.Stamp Navigation)? _deferredConversation;
+    private (ReviewDocument Document, Guid? WorkspaceId)? _deferredConversation;
     private object? _inlineCommentsKey;
     private int _inlineCommentsVersion;
 
@@ -35,9 +35,8 @@ public sealed partial class ReviewWindow
             || deferred.Document.Request.RepositoryIdentity != source.RepositoryIdentity)
             return;
 
-        if (deferred.Navigation.IsCurrent && _activeWorkspaceId == deferred.WorkspaceId
-            && _shownReview == deferred.Document)
-            Track(LoadConversationAsync(deferred.Document, navigation: deferred.Navigation));
+        if (_activeWorkspaceId == deferred.WorkspaceId && _shownReview == deferred.Document)
+            Track(LoadConversationAsync(deferred.Document, onlyWhileShown: true));
         else
             _deferredConversation = null;
     }
@@ -171,19 +170,20 @@ public sealed partial class ReviewWindow
     /// secondary to the diff, so failures are reported without disturbing what's shown.
     /// </summary>
     private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false,
-        LatestOnly.Stamp? navigation = null)
+        bool onlyWhileShown = false)
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
 
-        if (navigation is null)
+        if (!onlyWhileShown)
             _deferredConversation = null;
         _conversationLoad?.Cancel();
         using var load = new CancellationTokenSource();
         _conversationLoad = load;
         var token = load.Token;
+        var workspaceId = _activeWorkspaceId;
         bool CanApply() => _conversationLoad == load
-            && (navigation is null || navigation.Value.IsCurrent && _shownReview == document);
+            && (!onlyWhileShown || _activeWorkspaceId == workspaceId && _shownReview == document);
         try
         {
             workspace = CurrentLive(workspace);
@@ -194,7 +194,7 @@ public sealed partial class ReviewWindow
             if (!CanApply())
                 return;
 
-            if (navigation is not null)
+            if (onlyWhileShown)
                 _deferredConversation = null;
             var headMoved = details.Head != document.Details.Head;
             var moved = headMoved || details.Base != document.Details.Base;
@@ -223,7 +223,7 @@ public sealed partial class ReviewWindow
         {
             if (!CanApply())
                 return;
-            if (navigation is not null)
+            if (onlyWhileShown)
                 _deferredConversation = null;
             document.ConversationError = $"Couldn't load review state: {CommentSurface.Describe(error)}";
         }

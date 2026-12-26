@@ -857,7 +857,7 @@ public sealed partial class ReviewWindow : Window
         {
             _conversationLoad?.Cancel();
             _conversationLoad = null;
-            _deferredConversation = (document, _activeWorkspaceId, _navigation.Capture());
+            _deferredConversation = (document, _activeWorkspaceId);
         }
         else
         {

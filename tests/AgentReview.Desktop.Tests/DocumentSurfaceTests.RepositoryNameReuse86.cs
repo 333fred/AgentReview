@@ -86,6 +86,143 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("verification", "overview")]
+    [DataRow("verification", "file")]
+    [DataRow("conversation", "overview")]
+    [DataRow("conversation", "file")]
+    public Task CachedPullRequestSameDocumentUiNavigationKeepsResumedConversation(
+        string holdWindow, string navigation) => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("cached-pr-same-document-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [])));
+        }
+
+        var verificationWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseVerification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var conversationWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConversation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdVerification = false;
+        var holdConversation = false;
+        var pendingCount = 1;
+        var conversationLoads = 0;
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
+        var inner = pullRequest.Service();
+        var service = new ReviewService(async (directory, program, args, token) =>
+        {
+            if (program == "gh" && args is ["api", "--hostname", "github.com", "repositories/101"])
+            {
+                if (Volatile.Read(ref holdVerification))
+                {
+                    verificationWaiting.TrySetResult();
+                    await releaseVerification.Task;
+                }
+                return """{"id":101,"full_name":"org/main"}""";
+            }
+            if (GraphQLCall.From(args) is { } call
+                && call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref conversationLoads);
+                if (Volatile.Read(ref holdConversation))
+                {
+                    conversationWaiting.TrySetResult();
+                    await releaseConversation.Task;
+                }
+                var count = Volatile.Read(ref pendingCount);
+                return count == 0
+                    ? """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}"""
+                    : """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":"""
+                        + count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + """}}]}}}}}""";
+            }
+            return await inner.Run(directory, program, args, token);
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
+                tabs.Items.OfType<PullRequest>().Single());
+            await IdleAsync(window);
+            await WaitFor(() => window.FindControl<TextBlock>("DiffTitle")!.Text == "#42 Iterate", window);
+
+            var document = CurrentReviewDocument(window);
+            var conversationProperty = document.GetType().GetProperty("Conversation")!;
+            var errorProperty = document.GetType().GetProperty("ConversationError")!;
+            Assert.AreEqual(1, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount);
+            var beforeConversationLoads = Volatile.Read(ref conversationLoads);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+            Volatile.Write(ref pendingCount, 2);
+
+            if (holdWindow == "verification")
+                Volatile.Write(ref holdVerification, true);
+            else
+                Volatile.Write(ref holdConversation, true);
+
+            rail.SelectedIndex = 0;
+            if (holdWindow == "verification")
+                await WaitForSignal(verificationWaiting.Task);
+            else
+                await WaitForSignal(conversationWaiting.Task);
+
+            var browser = window.FindControl<ListBox>("ReviewFiles")!;
+            var page = navigation == "overview"
+                ? ReviewBrowserItem.Overview
+                : browser.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            browser.SelectedItem = page;
+            browser.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.Enter,
+                Source = browser,
+            });
+            await WaitFor(() => ReferenceEquals(document.GetType().GetProperty("ActivePage")!.GetValue(document), page), window);
+            Assert.AreSame(document, CurrentReviewDocument(window));
+
+            if (holdWindow == "verification")
+            {
+                releaseVerification.TrySetResult();
+                await WaitFor(() => Volatile.Read(ref conversationLoads) > beforeConversationLoads, window);
+            }
+            else
+            {
+                releaseConversation.TrySetResult();
+            }
+            await WaitFor(() =>
+                ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending?.CommentCount == 2,
+                window);
+
+            Assert.AreEqual(2, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount,
+                "The resumed conversation must refresh pending review after same-document UI navigation.");
+            Assert.IsNull(errorProperty.GetValue(document),
+                "Same-document UI navigation must not turn a held resumed conversation into an error.");
+        }
+        finally
+        {
+            releaseVerification.TrySetResult();
+            releaseConversation.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("primary", false)]
     [DataRow("primary", true)]
     [DataRow("secondary", false)]
