@@ -23,7 +23,7 @@ public sealed partial class ReviewWindow
     /// <returns>Whether the item was added, and what to tell the user either way.</returns>
     internal async Task<(bool Added, string Message)> AddReferenceAsync(Guid workspaceId, string text,
         CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? statusNavigation = null)
+        LatestOnly.Stamp? statusNavigation = null, Func<bool>? canShowAuth = null)
     {
         statusAuthority ??= CaptureStatus();
         statusNavigation ??= _statusNavigation.Capture();
@@ -44,7 +44,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
+            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
@@ -57,7 +57,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
+            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
                 ShowAuthExpired(auth.Host);
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
@@ -128,10 +128,12 @@ public sealed partial class ReviewWindow
         Status.Text = lookupStatus;
         var statusAuthority = CaptureStatus(() => referenceStatus.IsCurrent);
         var statusNavigation = _statusNavigation.Capture();
+        var selectionVersion = _workspaceSelectionVersion;
         try
         {
             var result = await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token,
-                statusAuthority, statusNavigation);
+                statusAuthority, statusNavigation, () => referenceStatus.IsCurrent && Status.Text == lookupStatus
+                    && _activeWorkspaceId == workspace.Id && _workspaceSelectionVersion == selectionVersion);
             if (referenceStatus.IsCurrent && Status.Text == lookupStatus)
                 Status.Text = result.Message;
         }

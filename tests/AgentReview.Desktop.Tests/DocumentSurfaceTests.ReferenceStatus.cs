@@ -198,7 +198,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task PaletteReferenceDoesNotReplaceNewerSameReferenceLookup() => s_session.Dispatch<bool>(async () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PaletteReferenceDoesNotReplaceNewerSameReferenceLookup(bool firstAuthFailure) => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("reference-same-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
@@ -249,6 +251,8 @@ public sealed partial class DocumentSurfaceTests
             var status = window.FindControl<TextBlock>("Status")!;
             Assert.StartsWith("Looking up org/main#3", status.Text,
                 "An older lookup of the same reference must not replace the newer lookup's placeholder.");
+            Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible,
+                "An older lookup must not publish its authentication failure over a newer lookup.");
 
             secondRelease.SetResult();
             await WaitForSignal(secondOpen);
@@ -284,14 +288,18 @@ public sealed partial class DocumentSurfaceTests
             var release = call == 1 ? firstRelease : secondRelease;
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (call == 1 && firstAuthFailure)
+                throw new GitHubAuthException("github.com", "GitHub authentication expired.");
             return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
         }
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task PaletteReferenceCompletesAfterOpeningChat(bool fail) => s_session.Dispatch<bool>(async () =>
+    [DataRow("success")]
+    [DataRow("missing")]
+    [DataRow("item auth")]
+    [DataRow("repository auth")]
+    public Task PaletteReferenceCompletesAfterOpeningChat(string outcome) => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("reference-chat-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
@@ -314,6 +322,7 @@ public sealed partial class DocumentSurfaceTests
 
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failRepository = 0;
         var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
@@ -330,6 +339,8 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }, (endpoint, _) => endpoint.ToLowerInvariant() switch
         {
+            "repos/org/main" when Volatile.Read(ref failRepository) != 0 =>
+                Task.FromException<string>(new GitHubAuthException("github.com", "GitHub authentication expired.")),
             "repositories/101" or "repos/org/main" =>
                 Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             _ => null,
@@ -360,15 +371,20 @@ public sealed partial class DocumentSurfaceTests
             var lookup = status.Text;
             Assert.StartsWith("Looking up org/main#3", lookup);
             release.SetResult();
-            var result = fail
-                ? "Couldn't add org/main#3: org/main#3 doesn't exist on github.com, or you don't have access to it."
-                : "Added issue org/main#3 to Main.";
+            var result = outcome switch
+            {
+                "missing" => "Couldn't add org/main#3: org/main#3 doesn't exist on github.com, or you don't have access to it.",
+                "item auth" or "repository auth" => "Couldn't add org/main#3: GitHub authentication expired.",
+                _ => "Added issue org/main#3 to Main.",
+            };
             await WaitFor(() => status.Text == result, window);
+            Assert.AreEqual(outcome.EndsWith("auth", StringComparison.Ordinal),
+                window.FindControl<Border>("AuthBar")!.IsVisible);
             using (var saved = new WorkspaceCatalogStore(database))
             {
                 var added = saved.Load().Workspaces.Single(item => item.Id == workspace.Id).Items
                     .Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 });
-                Assert.AreEqual(!fail, added);
+                Assert.AreEqual(outcome == "success", added);
             }
         }
         finally
@@ -383,8 +399,12 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
-            if (fail)
+            if (outcome == "missing")
                 throw new CommandException("gh: Not Found (HTTP 404)");
+            if (outcome == "item auth")
+                throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+            if (outcome == "repository auth")
+                Volatile.Write(ref failRepository, 1);
             return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
         }
     }, TestContext.CancellationToken);
