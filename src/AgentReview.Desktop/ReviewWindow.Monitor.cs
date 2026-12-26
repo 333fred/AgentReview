@@ -244,10 +244,11 @@ public sealed partial class ReviewWindow
 
         if (_shownReview != document || document.Diff != diff)
             return false;
-        var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
+        var refresh = changes.Overflowed
+            || !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
-            refresh = changes.Overflowed || probe.Changed.Count > 0 != diff.HasUncommittedChanges;
+            refresh = probe.Changed.Count > 0 != diff.HasUncommittedChanges;
             if (!refresh && externalFiles.Count > 0)
             {
                 // Build output and other ignored files aren't in the diff or Git's status, so they don't count.
@@ -258,7 +259,10 @@ public sealed partial class ReviewWindow
         }
 
         if (refresh)
-            return await RefreshReviewFilesAsync(document, statusAuthority: status);
+        {
+            var refreshed = await RefreshReviewFilesAsync(document, statusAuthority: status);
+            return refreshed && (!changes.Overflowed || document.Diff is { IsWorkingTree: true });
+        }
         return true;
     }
 }

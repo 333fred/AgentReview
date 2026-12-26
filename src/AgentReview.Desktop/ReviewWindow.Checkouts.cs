@@ -83,6 +83,7 @@ public sealed partial class ReviewWindow
                 await ApplyIterationSelectionAsync(document, statusAuthority);
             }, onFailure: () => FailFileSet(document, document.Current), statusAuthority: statusAuthority);
         return applied && _shownReview == document && !document.FilesStale
-            && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole);
+            && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole)
+            && document.Current.State == FileSetState.Ready;
     }
 }

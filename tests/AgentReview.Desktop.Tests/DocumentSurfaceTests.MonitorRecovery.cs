@@ -156,6 +156,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("reload")]
     [DataRow("superseded")]
     [DataRow("ignored")]
+    [DataRow("fallback")]
+    [DataRow("iteration")]
     public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage(string failure) => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-file-recovery-");
@@ -175,6 +177,9 @@ public sealed partial class DocumentSurfaceTests
         var pullRequestService = pullRequest.Service();
         var gitDirectoryChecks = 0;
         var failProbe = 0;
+        var failReviewMergeBase = 0;
+        var failIterationMergeBase = 0;
+        var failedIterationMergeBases = 0;
         var reloadAttempts = 0;
         var interceptReload = false;
         var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -199,9 +204,22 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromException<string>(new CommandException("temporary Git failure"));
             if (program == "git" && args is ["rev-parse", "HEAD"] && Interlocked.Exchange(ref failProbe, 0) == 1)
                 return Task.FromException<string>(new CommandException("temporary checkout probe failure"));
-            if (Volatile.Read(ref interceptReload) && program == "git" && args.FirstOrDefault() == "diff")
+            if (Volatile.Read(ref interceptReload) && failure == "fallback"
+                && program == "git" && args is ["merge-base", _, var target] && target != "HEAD"
+                && Interlocked.Exchange(ref failReviewMergeBase, 0) == 1)
+                return Task.FromException<string>(new CommandException("temporary review merge-base failure"));
+            if (Volatile.Read(ref interceptReload) && failure == "iteration"
+                && program == "git" && args is ["merge-base", _, "HEAD"]
+                && Interlocked.Exchange(ref failIterationMergeBase, 0) == 1)
+            {
+                Interlocked.Increment(ref failedIterationMergeBases);
+                return Task.FromException<string>(new CommandException("temporary iteration merge-base failure"));
+            }
+            if (Volatile.Read(ref interceptReload) && (failure is "reload" or "superseded" or "ignored")
+                && program == "git" && args.FirstOrDefault() == "diff")
                 return InterruptReloadAsync(Interlocked.Increment(ref reloadAttempts), directory, program, args, token);
-            if (Volatile.Read(ref interceptReload) && program == "gh" && args is ["pr", "diff", "42", ..])
+            if (Volatile.Read(ref interceptReload) && (failure is "reload" or "superseded")
+                && program == "gh" && args is ["pr", "diff", "42", ..])
                 return Task.FromException<string>(new CommandException("temporary remote diff failure"));
             return pullRequestService.Run(directory, program, args, token);
         });
@@ -245,8 +263,12 @@ public sealed partial class DocumentSurfaceTests
 
             if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
-            if (failure is "reload" or "superseded" or "ignored")
+            if (failure is "reload" or "superseded" or "ignored" or "fallback" or "iteration")
                 Volatile.Write(ref interceptReload, true);
+            if (failure == "fallback")
+                Interlocked.Exchange(ref failReviewMergeBase, 1);
+            if (failure == "iteration")
+                Interlocked.Exchange(ref failIterationMergeBase, 1);
             window.Activate();
             if (failure == "superseded")
             {
@@ -265,6 +287,19 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual(1, reloadAttempts, "Ignored build output must not replace the held recovery reload.");
                 releaseReload.TrySetResult();
             }
+            if (failure is "fallback" or "iteration")
+            {
+                await IdleAsync(window);
+                if (failure == "fallback")
+                    Assert.IsFalse(CurrentReviewIsWorkingTree(window),
+                        "A successful GitHub fallback must not count as recovering the local checkout.");
+                else
+                {
+                    Assert.AreEqual(1, failedIterationMergeBases);
+                    Assert.IsTrue(CurrentReviewFileLoadFailed(window),
+                        "A failed selected working-tree iteration must not count as a completed reload.");
+                }
+            }
             await IdleAsync(window);
             if (failure is not ("none" or "ignored"))
             {
@@ -277,9 +312,19 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.IsGreaterThan(previousLocalDiffs, pullRequest.LocalDiffs,
                 "Recovering Git monitoring must fully rescan a tracked file edit even when HEAD and the dirty flag did not change.");
-            Assert.IsTrue(diff.Blocks.OfType<DiffBlock>().Any(block => block.Title == "local.txt"
-                && block.SourceLines.Last().Right == "after"),
-                "The refreshed working-tree diff must include the tracked file's new contents.");
+            if (failure is "fallback" or "iteration")
+            {
+                Assert.IsTrue(CurrentReviewIsWorkingTree(window),
+                    "The retry must refresh the local working-tree diff after the failed/fallback attempt.");
+                Assert.IsFalse(CurrentReviewFileLoadFailed(window),
+                    "The retry must replace the failed or fallback file set.");
+            }
+            else
+            {
+                Assert.IsTrue(diff.Blocks.OfType<DiffBlock>().Any(block => block.Title == "local.txt"
+                    && block.SourceLines.Last().Right == "after"),
+                    "The refreshed working-tree diff must include the tracked file's new contents.");
+            }
             Assert.AreEqual(unchangedHead, pullRequest.Head);
             Assert.IsTrue(pullRequest.Dirty);
             return true;
@@ -496,6 +541,18 @@ public sealed partial class DocumentSurfaceTests
     }
 
     private static ReviewService MonitoringService(RunCommand run) => new(run);
+
+    private static bool CurrentReviewIsWorkingTree(ReviewWindow window)
+    {
+        var diff = CurrentReviewDocument(window).GetType().GetProperty("Diff")!.GetValue(CurrentReviewDocument(window))!;
+        return (bool)diff.GetType().GetProperty("IsWorkingTree")!.GetValue(diff)!;
+    }
+
+    private static bool CurrentReviewFileLoadFailed(ReviewWindow window)
+    {
+        var document = CurrentReviewDocument(window);
+        return (bool)document.GetType().GetProperty("FileLoadFailed")!.GetValue(document)!;
+    }
 
     private static Task<string> FailGitDirectoryProbe(ref int attempts)
     {
