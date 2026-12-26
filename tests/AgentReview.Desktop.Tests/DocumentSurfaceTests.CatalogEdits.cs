@@ -983,6 +983,71 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task QueuedActiveRemovalDoesNotInvalidateLaterRailCreation() => s_session.Dispatch<bool>(async () =>
+    {
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.Save(WorkspaceCatalog.Empty.AddWorkspace(first).AddWorkspace(second));
+        }
+
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            Assert.AreEqual(first.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+
+            var beforeRemoval = window.CatalogEditsForTesting;
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(beforeRemoval, window.CatalogEditsForTesting), window);
+            var removal = window.CatalogEditsForTesting;
+            Assert.IsFalse(removal.IsCompleted);
+
+            var beforeCreation = window.CatalogEditsForTesting;
+            window.FindControl<Button>("CreateWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => !ReferenceEquals(beforeCreation, window.CatalogEditsForTesting), window);
+            var creation = window.CatalogEditsForTesting;
+            Assert.IsFalse(creation.IsCompleted);
+
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(creation);
+            await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
+            await IdleAsync(window);
+
+            Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
+            Assert.AreNotEqual(first.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
+            using var committed = new WorkspaceCatalogStore(database);
+            var saved = committed.Load();
+            CollectionAssert.AreEqual(new[] { second.Id, ((WorkspaceEntry)rail.SelectedItem!).Id },
+                saved.Workspaces.Select(item => item.Id).ToArray());
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            window.WorkspaceItemPicker?.Close();
+            await CloseAsync(window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task CreatingWorkspaceFromItemPublishesPrimaryListingFailure() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");

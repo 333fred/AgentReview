@@ -90,8 +90,6 @@ public sealed partial class ReviewWindow
         _catalog = catalog;
         var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
-        if (_activeWorkspaceId != nextActive)
-            _workspaceSelectionVersion++;
         _activeWorkspaceId = nextActive;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
