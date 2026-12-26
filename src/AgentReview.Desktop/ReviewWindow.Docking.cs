@@ -54,7 +54,7 @@ public sealed partial class ReviewWindow
     {
         static void Map(string keys, string description, Func<ReviewWindow, int, bool> action) =>
             KeyMap.Map<ReviewWindow>("global", keys, description,
-                (window, request) => window.IsWorkspaceShown && action(window, Math.Max(request.Count, 1)));
+                (window, request) => window.IsWorkspaceShown && !window._closing && action(window, Math.Max(request.Count, 1)));
 
         foreach (var (key, side, name) in (ReadOnlySpan<(string, DockSide, string)>)
             [("h", DockSide.Left, "left"), ("j", DockSide.Bottom, "below"), ("k", DockSide.Top, "above"), ("l", DockSide.Right, "right")])
@@ -83,8 +83,8 @@ public sealed partial class ReviewWindow
         Map(",wt", "Move the tabs to the other edge", (window, _) => window.FlipTabs());
         foreach (var mode in (KeyMode[])[KeyMode.Normal, KeyMode.Insert])
         {
-            KeyMap.Map<ReviewWindow>("global", "<C-PageDown>", "Next tab", (window, _) => window.IsWorkspaceShown && window.CycleTabs(1), mode);
-            KeyMap.Map<ReviewWindow>("global", "<C-PageUp>", "Previous tab", (window, _) => window.IsWorkspaceShown && window.CycleTabs(-1), mode);
+            KeyMap.Map<ReviewWindow>("global", "<C-PageDown>", "Next tab", (window, _) => window.IsWorkspaceShown && !window._closing && window.CycleTabs(1), mode);
+            KeyMap.Map<ReviewWindow>("global", "<C-PageUp>", "Previous tab", (window, _) => window.IsWorkspaceShown && !window._closing && window.CycleTabs(-1), mode);
         }
     }
 
@@ -105,7 +105,6 @@ public sealed partial class ReviewWindow
         Dock.LayoutChanged += DockLayoutChanged;
         Dock.SetLayout(DefaultLayout());
         _layoutSave = Debounced(400, SaveLayoutNow);
-        Closed += (_, _) => SaveLayoutNow();
     }
 
     private void TrackTitle(TextBlock source, string pane, string fallback, Func<string, string> title)
@@ -159,6 +158,9 @@ public sealed partial class ReviewWindow
 
     private void DockLayoutChanged(DockLayout layout)
     {
+        if (_closing)
+            return;
+
         SyncDockedPanes();
         if (_activeWorkspace is not { } workspace)
             return;
@@ -230,7 +232,7 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    private bool FocusPane(string pane) => IsWorkspaceShown && Dock.FocusPane(pane);
+    private bool FocusPane(string pane) => IsWorkspaceShown && !_closing && Dock.FocusPane(pane);
 
     private bool FocusPaneContent(string pane)
     {
@@ -426,6 +428,11 @@ public sealed partial class ReviewWindow
 
     private void ToggleSidebar(object? sender, RoutedEventArgs args)
     {
+        if (_closing)
+        {
+            SyncDockedPanes();
+            return;
+        }
         if (SidebarToggle.IsChecked == true)
             Dock.Activate(Panes.Items);
         else
@@ -434,7 +441,7 @@ public sealed partial class ReviewWindow
 
     private bool ToggleSidebarFromKey()
     {
-        if (!IsWorkspaceShown)
+        if (!IsWorkspaceShown || _closing)
             return false;
 
         if (Dock.IsShown(Panes.Items))

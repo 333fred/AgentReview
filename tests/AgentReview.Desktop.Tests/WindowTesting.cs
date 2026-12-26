@@ -254,11 +254,13 @@ public sealed partial class DocumentSurfaceTests
     /// <summary>Closes the window, discarding unsaved edits, then waits for the work closing it started, such as disposing its stores.</summary>
     private static async Task CloseAsync(ReviewWindow window)
     {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        window.Closed += (_, _) => closed.TrySetResult();
         window.Close();
         // With unsaved edits, the first close only asks; closing again discards them.
         if (window.IsVisible)
             window.Close();
-        Assert.IsFalse(window.IsVisible, "The window didn't close.");
+        await closed.Task.WaitAsync(s_waitLimit);
         await IdleAsync(window);
     }
 

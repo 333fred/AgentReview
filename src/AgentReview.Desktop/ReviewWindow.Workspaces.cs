@@ -18,25 +18,19 @@ public sealed partial class ReviewWindow
     private WorkspaceEntry[] _savedWorkspaces = [];
     private WorkspaceEntry? _activeWorkspace;
     private bool _settingsReady;
-    private bool _changingSettings;
-    private Task? _quietChange;
-    /// <summary>The settings change running now, quiet or not, for changes that wait for it.</summary>
-    private Task? _settingsChange;
-    /// <summary>Raised when a settings change finds another one running, before it waits or gives up, for tests.</summary>
-    internal event Action? SettingsChangeBusy;
-    /// <summary>Raised when a settings change takes the settings lock, for tests.</summary>
-    internal event Action? SettingsChangeStarted;
     private bool _updatingLists;
 
-    private async Task InitializeWorkspacesAsync(string? checkout)
+    private async Task InitializeWorkspacesAsync(string? checkout, TaskCompletionSource startup)
     {
         UpdateSettingsActions();
-        await LoadSeenHeadsAsync();
-        if (_closed)
-            return;
         try
         {
+            await LoadSeenHeadsAsync();
+            if (_closed || _catalogEditsSealed)
+                return;
             var catalog = await Task.Run(_store.Load);
+            if (_catalogEditsSealed)
+                return;
             Track(PruneCacheAsync());
             _settingsReady = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
@@ -50,20 +44,40 @@ public sealed partial class ReviewWindow
             SettingsStatus.Text = $"Couldn't load workspace settings from {_store.FilePath}: {error.Message}";
             return;
         }
+        finally
+        {
+            startup.TrySetResult();
+        }
 
         if (checkout is not null)
         {
-            if (!await RunSettingsChangeAsync(() => AddCheckoutAsync(checkout)))
+            var added = await ReportSettingsErrorsAsync(() => AddCheckoutAsync(checkout));
+            if (_closing)
+            {
+                _workspaceSwitchDeferred = true;
+                return;
+            }
+            if (_closed)
+                return;
+            if (!added)
             {
                 ShowSettings(true);
             }
         }
 
+        if (_closing)
+        {
+            _workspaceSwitchDeferred = true;
+            return;
+        }
+        if (_closed)
+            return;
         await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
     }
 
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false)
     {
+        var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
@@ -83,7 +97,7 @@ public sealed partial class ReviewWindow
             _updatingLists = false;
         }
 
-        if (keepName)
+        if (keepName || previousSelection?.Id == selected && selected is not null)
         {
             UpdateSettingsActions();
         }
@@ -271,7 +285,7 @@ public sealed partial class ReviewWindow
     private async void AddCheckout(object? sender, RoutedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (await RunSettingsChangeAsync(async () =>
+        await ReportSettingsErrorsAsync(async () =>
         {
             var folders = await StorageProvider.OpenFolderPickerAsync(new() { Title = "Create a workspace from a checkout" });
             if (folders.Count == 0)
@@ -282,45 +296,35 @@ public sealed partial class ReviewWindow
             var path = folders[0].TryGetLocalPath()
                 ?? throw new CommandException("Select a checkout on the local filesystem.");
             await AddCheckoutAsync(path);
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+        });
     }
 
     private async Task AddCheckoutAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
-
-        // A checkout already in the catalog keeps its record, which may be local-only if an earlier build added it.
-        var (catalog, added) = _catalog.FindRepositoryByPath(repository.LocalPath!) is { } known
-            ? (_catalog, known)
-            : _catalog.AddRepository(repository);
-
-        // Another checkout of a repository opens a workspace that already has it.
-        if ((_savedWorkspaces.FirstOrDefault(workspace => workspace.Repository?.Id == added.Id)
-            ?? _savedWorkspaces.FirstOrDefault(workspace => catalog.WorkspacesContaining(WorkspaceItemKind.Repository, added.Id)
-                .Any(record => record.Id == workspace.Id))) is { } existing)
+        var id = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        await EditCatalogAsync(catalog =>
         {
-            if (added != _catalog.FindRepository(added.Id))
-            {
-                await SaveCatalogAsync(catalog, existing.Id, existing.Id);
-                SettingsStatus.Text = $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}.";
-            }
-            else
-            {
-                SetWorkspaceLists(_catalog, existing.Id, existing.Id);
-                SettingsStatus.Text = $"{existing.Name} is already saved.";
-            }
-
-            return;
-        }
-
-        var folder = Path.GetFileName(added.LocalPath);
-        var workspace = new WorkspaceRecord(Guid.NewGuid(), string.IsNullOrWhiteSpace(folder) ? added.LocalPath! : folder,
-            [WorkspaceItem.ForRepository(added.Id)]);
-        await SaveCatalogAsync(catalog.AddWorkspace(workspace), workspace.Id, workspace.Id);
-        SettingsStatus.Text = $"Added {workspace.Name}.";
+            var known = catalog.FindRepositoryByPath(repository.LocalPath!);
+            var (updated, added) = known is not null ? (catalog, known) : catalog.AddRepository(repository);
+            var existing = updated.Workspaces.FirstOrDefault(workspace => updated.PrimaryRepository(workspace)?.Id == added.Id)
+                ?? updated.WorkspacesContaining(WorkspaceItemKind.Repository, added.Id).FirstOrDefault();
+            if (existing is not null)
+                return (updated, (existing.Id, known is not null ? $"{existing.Name} is already saved."
+                    : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}."));
+            var folder = Path.GetFileName(added.LocalPath);
+            var workspace = new WorkspaceRecord(id, string.IsNullOrWhiteSpace(folder) ? added.LocalPath! : folder,
+                [new WorkspaceItem(itemId, WorkspaceItemKind.Repository, added.Id)]);
+            return (updated.AddWorkspace(workspace), (id, $"Added {workspace.Name}."));
+        }, result =>
+        {
+            if (WorkspaceRail.SelectedItem is not WorkspaceEntry selected || selected.Id != result.Item1)
+                SetWorkspaceLists(_catalog, result.Item1, result.Item1);
+            SettingsStatus.Text = result.Item2;
+            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
+                preserveStatusAuthority: _activeWorkspace is not null, publishStatus: false));
+        }, result => (result.Item1, result.Item1));
     }
 
     private async void RenameWorkspace(object? sender, RoutedEventArgs args)
@@ -332,15 +336,21 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (await RunSettingsChangeAsync(async () =>
+        await ReportSettingsErrorsAsync(async () =>
         {
-            await SaveCatalogAsync(_catalog.UpdateWorkspace(selected.Id, workspace => workspace with { Name = name }),
-                _activeWorkspace?.Id, selected.Id);
-            SettingsStatus.Text = $"Renamed workspace to {name}.";
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+            await EditCatalogAsync(catalog =>
+            {
+                var existing = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == selected.Id)
+                    ?? throw new InvalidOperationException("The workspace was removed.");
+                return existing.Name == name ? (catalog, false)
+                    : (catalog.UpdateWorkspace(selected.Id, workspace => workspace with { Name = name }), true);
+            }, _ =>
+            {
+                SettingsStatus.Text = $"Renamed workspace to {name}.";
+                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
+                    preserveStatusAuthority: true, publishStatus: false));
+            });
+        });
     }
 
     private async void RemoveWorkspace(object? sender, RoutedEventArgs args)
@@ -351,27 +361,32 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (await RunSettingsChangeAsync(async () =>
+        await ReportSettingsErrorsAsync(async () =>
         {
-            var catalog = _catalog.RemoveWorkspace(selected.Id);
-            var next = _activeWorkspace?.Id == selected.Id ? catalog.Workspaces.FirstOrDefault()?.Id : _activeWorkspace?.Id;
-            await SaveCatalogAsync(catalog, next, next);
-            if (selected.Directory is { } directory)
+            await EditCatalogAsync(catalog =>
             {
-                _reviewCache.Remove(directory);
-            }
-
-            SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
-    }
-
-    private async Task SaveCatalogAsync(WorkspaceCatalog catalog, Guid? active, Guid? selected)
-    {
-        await Task.Run(() => _store.Save(catalog));
-        SetWorkspaceLists(catalog, active, selected);
+                if (catalog.Workspaces.All(workspace => workspace.Id != selected.Id))
+                    throw new InvalidOperationException("The workspace was removed.");
+                var next = catalog.RemoveWorkspace(selected.Id);
+                return (next, (Removed: selected.Id, Fallback: next.Workspaces.FirstOrDefault()?.Id));
+            }, _ =>
+            {
+                if (selected.Directory is { } directory)
+                    _reviewCache.Remove(directory);
+                SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
+                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
+                    preserveStatusAuthority: true, publishStatus: false));
+            }, result =>
+            {
+                var active = (WorkspaceRail.SelectedItem as WorkspaceEntry)?.Id;
+                if (active == result.Removed)
+                    active = result.Fallback;
+                var selectedWorkspace = (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id;
+                if (selectedWorkspace == result.Removed || selectedWorkspace is null)
+                    selectedWorkspace = active ?? result.Fallback;
+                return (active, selectedWorkspace);
+            });
+        });
     }
 
     internal Func<Task>? BeforeRepositoryIdentitySave { get; set; }
@@ -390,64 +405,32 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        await RunSettingsChangeAsync(async () =>
+        if (BeforeRepositoryIdentitySave is { } beforeSave)
+            await beforeSave();
+        await ReportSettingsErrorsAsync(async () =>
         {
-            var (catalog, _) = _catalog.AddRepository(repository with { Host = host, Owner = owner, Name = name });
-            if (BeforeRepositoryIdentitySave is { } beforeSave)
-                await beforeSave();
-            await Task.Run(() => _store.Save(catalog));
-
-            // The user may have switched workspaces during the save, so keep whatever is selected now.
-            var shown = _activeWorkspace?.Id;
-            var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
-            SetWorkspaceLists(catalog, shown, selected?.Id, keepName: selected is not null);
-            _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
-        }, quiet: true);
+            await EditCatalogAsync(catalog =>
+            {
+                var current = catalog.FindRepository(repository.Id);
+                if (current is null || current.Slug is not null || !current.HasCheckout(local)
+                    || catalog.FindRepositoryBySlug(review.Repository) is not null)
+                    return (catalog, false);
+                var (next, _) = catalog.AddRepository(current with { Host = host, Owner = owner, Name = name });
+                return (next, true);
+            }, _ =>
+            {
+                var shown = _activeWorkspace?.Id;
+                _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
+            }, keepName: true);
+        });
     }
 
-    /// <param name="wait">
-    /// Waits for a change the user already started instead of being dropped, for changes that don't come from controls
-    /// the running change disables, such as adding a reference from the palette.
-    /// </param>
-    /// <param name="cancellationToken">Gives up on waiting, and on starting the change, once whoever asked for it has.</param>
-    private async Task<bool> RunSettingsChangeAsync(Func<Task> change, bool quiet = false, bool wait = false,
-        CancellationToken cancellationToken = default, Action<Exception>? reportError = null)
+    private async Task<bool> ReportSettingsErrorsAsync(Func<Task> change)
     {
-        // A quiet change is a background save the user didn't ask for. It leaves the controls enabled, so a change the
-        // user starts meanwhile waits for it instead of being dropped.
-        while (true)
+        if (!_settingsReady || _catalogEditsSealed)
         {
-            if (!quiet && _quietChange is { } running)
-                await running.WaitAsync(cancellationToken);
-            else if (_changingSettings && _settingsChange is { } other)
-            {
-                SettingsChangeBusy?.Invoke();
-                if (!wait)
-                    break;
-                await other.WaitAsync(cancellationToken);
-            }
-            else
-                break;
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!_settingsReady || _changingSettings)
-        {
+            SettingsStatus.Text = "Workspace settings are not available for editing.";
             return false;
-        }
-
-        _changingSettings = true;
-        SettingsChangeStarted?.Invoke();
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _settingsChange = done.Task;
-        var quietDone = quiet ? done : null;
-        if (quietDone is not null)
-        {
-            _quietChange = quietDone.Task;
-        }
-        else
-        {
-            UpdateSettingsActions();
         }
 
         try
@@ -456,25 +439,10 @@ public sealed partial class ReviewWindow
             return true;
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
-            or NotSupportedException or InvalidDataException or InvalidOperationException)
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            if (reportError is null)
-                SettingsStatus.Text = error.Message;
-            else
-                reportError(error);
+            SettingsStatus.Text = error.Message;
             return false;
-        }
-        finally
-        {
-            _changingSettings = false;
-            _settingsChange = null;
-            if (quietDone is not null)
-            {
-                _quietChange = null;
-            }
-
-            done.SetResult();
-            UpdateSettingsActions();
         }
     }
 
@@ -494,7 +462,7 @@ public sealed partial class ReviewWindow
 
     private void UpdateSettingsActions()
     {
-        var canChange = _settingsReady && !_changingSettings;
+        var canChange = _settingsReady && !_catalogEditsSealed;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
         HideFinishedItems.IsEnabled = canChange;

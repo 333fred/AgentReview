@@ -238,32 +238,47 @@ public sealed partial class ReviewWindow
         return true;
     }
 
-    internal Func<Task>? BeforeItemCheckoutSave { get; set; }
-
     internal async Task ChangeItemCheckoutAsync(Guid workspaceId, Guid itemId, string? directory)
     {
         LatestOnly.Stamp? status = null;
         var reloadStatusAuthority = CaptureStatus();
         var statusNavigation = _statusNavigation.Capture();
         var navigationAtStart = _navigation.Capture();
-        if (!await RunSettingsChangeAsync(async () =>
+        Task? switching = null;
+        var frontReloads = false;
+        var statusMayFollowSwitch = false;
+        if (!await ReportSettingsErrorsAsync(async () =>
         {
-            WorkspaceCatalog updated;
-            try
+            await EditCatalogAsync(catalog =>
             {
-                updated = _catalog.SetItemCheckout(workspaceId, itemId, directory);
-            }
-            catch (ArgumentException error)
+                var updated = catalog.SetItemCheckout(workspaceId, itemId, directory);
+                var previous = catalog.Workspaces.First(workspace => workspace.Id == workspaceId).Items.First(item => item.Id == itemId);
+                var current = updated.Workspaces.First(workspace => workspace.Id == workspaceId).Items.First(item => item.Id == itemId);
+                if (WorkspaceStore.PathComparer.Equals(previous.Checkout, current.Checkout))
+                    return (catalog, false);
+                status = ReserveItemChange(navigationAtStart, statusNavigation);
+                if (status is { } reservedStatus)
+                    reloadStatusAuthority.RestoreItemChange(reservedStatus);
+                return (updated, true);
+            }, changed =>
             {
-                throw new InvalidOperationException(error.Message, error);
-            }
-            status = ReserveItemChange(navigationAtStart, statusNavigation);
-            if (status is { } reservedStatus)
-                reloadStatusAuthority.RestoreItemChange(reservedStatus);
-            if (BeforeItemCheckoutSave is { } beforeSave)
-                await beforeSave();
-            await Task.Run(() => _store.Save(updated));
-            SetWorkspaceLists(updated, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+                if (!changed || _activeWorkspace?.Id != workspaceId
+                    || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
+                    return;
+                frontReloads = ChangedItemCheckouts() is var (review, issue)
+                    && ((DocumentShown && review) || (_showingIssue && issue));
+                statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+                    && navigationAtStart.IsCurrent;
+                switching = SwitchWorkspaceAsync(workspace, preserveStatusAuthority: !statusMayFollowSwitch,
+                    publishStatus: statusMayFollowSwitch, reloadStatusAuthority);
+                if (statusMayFollowSwitch)
+                {
+                    statusNavigation = _statusNavigation.Capture();
+                    navigationAtStart = _navigation.Capture();
+                    reloadStatusAuthority.RestoreNavigation(statusNavigation);
+                    reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
+                }
+            });
         }))
         {
             if ((status is null || status.Value.IsCurrent)
@@ -272,25 +287,10 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        if (_activeWorkspace?.Id != workspaceId
-            || _savedWorkspaces.FirstOrDefault(entry => entry.Id == workspaceId) is not { } workspace)
+        if (switching is null)
             return;
 
         var message = directory is null ? "Item checkout assignment cleared." : $"Item checkout: {OneLine(directory)}";
-        var frontReloads = ChangedItemCheckouts() is var (review, issue) && ((DocumentShown && review) || (_showingIssue && issue));
-        var statusMayFollowSwitch = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
-            && navigationAtStart.IsCurrent;
-        var switching = SwitchWorkspaceAsync(workspace, preserveStatusAuthority: !statusMayFollowSwitch,
-            publishStatus: statusMayFollowSwitch,
-            reloadStatusAuthority);
-        if (statusMayFollowSwitch)
-        {
-            statusNavigation = _statusNavigation.Capture();
-            navigationAtStart = _navigation.Capture();
-            reloadStatusAuthority.RestoreNavigation(statusNavigation);
-            reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
-        }
-
         var navigation = navigationAtStart;
         var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
             && navigationAtStart.IsCurrent;

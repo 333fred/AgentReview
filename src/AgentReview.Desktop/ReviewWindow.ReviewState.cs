@@ -20,6 +20,8 @@ public sealed partial class ReviewWindow
     // item can show a head older than one already observed.
     private readonly Dictionary<(string Repository, int Number), (string Head, long Observation)> _latestHeads = [];
     private Task _backgroundWrites = Task.CompletedTask;
+    private bool _backgroundWritesSealed;
+    private int _backgroundWriteFailures;
 
     private async Task LoadSeenHeadsAsync()
     {
@@ -143,7 +145,8 @@ public sealed partial class ReviewWindow
             return null;
         try
         {
-            return _reviewState.Load(key, number).Checkout;
+            lock (_reviewState)
+                return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, number).Checkout;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -167,13 +170,19 @@ public sealed partial class ReviewWindow
         status = status.Fork();
         document.StateReadStatus = status;
         document.StateReadRestorable = status.IsCurrent;
-        PullRequestReviewState state;
+        PullRequestReviewState? state;
         try
         {
             await _backgroundWrites;
             if (BeforeReviewStateRead is { } beforeRead)
                 await beforeRead();
-            state = await Task.Run(() => _reviewState.Load(key, document.Request.Number));
+            state = await Task.Run(() =>
+            {
+                lock (_reviewState)
+                    return Volatile.Read(ref _closed) ? null : _reviewState.Load(key, document.Request.Number);
+            });
+            if (state is null)
+                return;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
         {
@@ -373,6 +382,12 @@ public sealed partial class ReviewWindow
     /// <summary>Runs local database writes in order off the UI thread, reporting failures in the status bar.</summary>
     private void QueueBackgroundWrite(Action write, string failure, Func<bool>? mayReportFailure = null)
     {
+        if (_backgroundWritesSealed)
+        {
+            if (!_closed && (mayReportFailure?.Invoke() ?? true))
+                Status.Text = $"{failure}: the window is closing.";
+            return;
+        }
         var previous = _backgroundWrites;
         Track(_backgroundWrites = Task.Run(async () =>
         {
@@ -383,6 +398,7 @@ public sealed partial class ReviewWindow
             }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
             {
+                Interlocked.Increment(ref _backgroundWriteFailures);
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (!_closed && (mayReportFailure?.Invoke() ?? true))

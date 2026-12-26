@@ -3637,7 +3637,8 @@ public sealed partial class DocumentSurfaceTests
                 .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
             await IdleAsync(window);
             Assert.IsTrue(((WorkspaceEntry)rail.SelectedItem!).Directory == Path.GetFullPath(second)
-                && window.FindControl<TextBlock>("Status")!.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true);
+                && window.FindControl<TextBlock>("Status")!.Text?.StartsWith("Item checkout:", StringComparison.Ordinal) == true,
+                $"Directory: {((WorkspaceEntry)rail.SelectedItem!).Directory}; status: {window.FindControl<TextBlock>("Status")!.Text}");
             Assert.AreEqual(Path.GetFullPath(first), repositories.Items.OfType<RepositoryEntry>().First().Repository.LocalPath,
                 "Changing the repository item must not change its repository's primary checkout.");
             await window.ChangeCheckoutAsync(entry.Id, Path.GetFullPath(second), primary: true);
@@ -4922,7 +4923,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => window.WorkspaceItemPicker is null, window);
             Assert.IsTrue((await linksAsked.Task).IsCancellationRequested, "Closing the dialog cancels loading linked issues.");
             var rail = window.FindControl<Control>("WorkspaceRail")!;
-            Assert.IsFalse(rail.IsEnabled, "The add is still waiting for its linked issues.");
+            Assert.IsTrue(rail.IsEnabled, "Preparing an add doesn't disable workspace controls.");
             links.SetResult("""{"closingIssuesReferences":[]}""");
             await IdleAsync(window);
             Assert.IsTrue(rail.IsEnabled);
@@ -4960,20 +4961,14 @@ public sealed partial class DocumentSurfaceTests
 
         var linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = new ReviewService((_, program, args, token) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/2"]) => Task.FromResult(
-                """{"number":2,"title":"Fix","html_url":"https://github.com/org/main/pull/2","pull_request":{}}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(
                 """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
-            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/4"]) => Task.FromResult(
-                """{"number":4,"title":"Later","html_url":"https://github.com/org/main/issues/4"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/5"]) => Task.FromResult(
                 """{"number":5,"title":"Second","html_url":"https://github.com/org/main/pull/5","pull_request":{}}"""),
-            ("gh", ["pr", "view", "2" or "5", .., "closingIssuesReferences"]) => Links(),
-            ("gh", ["pr", "view", "2", ..]) => Task.FromResult(
-                """{"number":2,"title":"Fix","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
+            ("gh", ["pr", "view", "5", .., "closingIssuesReferences"]) => Links(token),
             ("gh", ["pr", "view", "5", ..]) => Task.FromResult(
                 """{"number":5,"title":"Second","author":{"login":"dev"},"isDraft":false,"state":"OPEN"}"""),
             ("gh", ["issue", "view", "3", ..]) => Task.FromResult(
@@ -4981,14 +4976,16 @@ public sealed partial class DocumentSurfaceTests
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         });
 
-        Task<string> Links()
+        Task<string> Links(CancellationToken token)
         {
             linksAsked.TrySetResult();
-            return links.Task;
+            return links.Task.WaitAsync(token);
         }
 
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await IdleAsync(window);
@@ -4996,49 +4993,32 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(window.FindControl<Control>("WorkspaceRail")!.IsEnabled);
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            var status = window.FindControl<TextBlock>("Status")!;
-            await Add("org/main#2");
-            await linksAsked.Task;
-
-            // The first add is saving, so this one reaches the catalog while that change is still running. Only once it
-            // has does the first add finish.
-            var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            window.SettingsChangeBusy += () => busy.TrySetResult();
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat");
+            var first = window.SetWorkspaceItemAsync(seed.Workspaces.Single().Id, target, include: true);
+            Assert.IsFalse(first.IsCompleted);
+            var firstTail = window.CatalogEditsForTesting;
             await Add("org/main#3");
-            await WaitForSignal(busy.Task);
-            links.SetResult("""{"closingIssuesReferences":[]}""");
+            await WaitFor(() => !ReferenceEquals(firstTail, window.CatalogEditsForTesting), window);
+
+            using var abandon = new CancellationTokenSource();
+            var abandoned = window.AddReferenceAsync(seed.Workspaces.Single().Id, "org/main#5", abandon.Token);
+            await WaitForSignal(linksAsked.Task);
+            abandon.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => WaitForSignal(abandoned));
+            Assert.IsFalse(first.IsCompleted);
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            await WaitForSignal(first);
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "Added issue org/main#3 to Main.");
+            Assert.AreEqual("Added issue org/main#3 to Main.", window.FindControl<TextBlock>("Status")!.Text);
             using var store = new WorkspaceCatalogStore(database);
             var items = store.Load().Workspaces.Single().Items;
-            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 2 }));
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Session, SessionId: "fixture-chat" }));
             Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }),
                 "An add that reaches the save during another change waits for it rather than being dropped.");
-
-            // An add given up while it waits, as closing the Add items dialog gives up on one, stops waiting at once and
-            // never starts its own change.
-            links = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            linksAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            await Add("org/main#5");
-            await linksAsked.Task;
-            busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var started = 0;
-            window.SettingsChangeStarted += () => started++;
-            using var abandon = new CancellationTokenSource();
-            var workspaceId = store.Load().Workspaces.Single().Id;
-            var abandoned = window.AddReferenceAsync(workspaceId, "org/main#4", abandon.Token);
-            await WaitForSignal(busy.Task);
-            abandon.Cancel();
-            await Assert.ThrowsAsync<OperationCanceledException>(
-                () => WaitForSignal(abandoned));
-            Assert.IsFalse(links.Task.IsCompleted, "The abandoned add ends while the change it waited for still runs.");
-            var rail = window.FindControl<Control>("WorkspaceRail")!;
-            links.SetResult("""{"closingIssuesReferences":[]}""");
-            await IdleAsync(window);
-            Assert.IsTrue(rail.IsEnabled);
-            await Task.Yield();
-            Assert.AreEqual(0, started, "The abandoned add never takes the settings lock.");
-            Assert.IsFalse(store.Load().Workspaces.Single().Items.Any(item => item.Number == 4), "Nothing is saved for it.");
+            Assert.IsFalse(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 5 }));
 
             async Task Add(string text)
             {
@@ -5052,7 +5032,9 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             links.TrySetResult("""{"closingIssuesReferences":[]}""");
-            window.Close();
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
         }
 
         return true;

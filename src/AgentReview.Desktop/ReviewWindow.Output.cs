@@ -90,7 +90,7 @@ public sealed partial class ReviewWindow
 
     private bool ToggleOutput()
     {
-        if (!IsWorkspaceShown)
+        if (!IsWorkspaceShown || _closing)
             return false;
 
         if (Dock.IsShown(Panes.Output))
