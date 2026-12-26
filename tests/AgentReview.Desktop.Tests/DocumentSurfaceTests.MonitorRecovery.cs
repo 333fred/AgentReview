@@ -518,6 +518,72 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task VerifiedBehindCheckoutIgnoresRepeatedOverflowEvents() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var temporary = Directory.CreateTempSubdirectory("monitor-behind-overflow-");
+        var root = temporary.FullName;
+        var pullRequest = new MovingPullRequest { Checkout = root, Worktree = root, Dirty = false };
+        var pullRequestService = pullRequest.Service();
+        static string Sha(char value) => new(value, 40);
+        var service = FixtureService((directory, program, args, token) =>
+        {
+            if (program == "git" && args is ["worktree", "list", "--porcelain", "-z"])
+                return Task.FromResult($"worktree {root}\0HEAD {Sha('2')}\0branch refs/heads/topic\0\0");
+            if (program == "git" && args is ["rev-parse", "HEAD"])
+                return Task.FromResult(Sha('2') + "\n");
+            if (program == "git" && args is ["merge-base", var left, var right]
+                && left == Sha('2') && right == Sha('3'))
+                return Task.FromResult(Sha('2') + "\n");
+            return pullRequestService.Run(directory, program, args, token);
+        });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        var database = Path.Combine(temporary.FullName, "catalog.db");
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await OpenFixturePullRequestAsync(window,
+                new(root, "origin", "github.com/org/main", [], []),
+                new(42, "Iterate", "author", false));
+            await IdleAsync(window);
+            Assert.IsFalse(CurrentReviewIsWorkingTree(window));
+            Assert.AreEqual("Behind", CurrentReviewCheckoutState(window));
+            var initialDiffs = pullRequest.Diffs;
+            Assert.IsGreaterThan(0, initialDiffs);
+
+            var method = typeof(ReviewWindow).GetMethod("CheckoutChangedAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            for (var i = 0; i < 3; i++)
+            {
+                await (Task)method.Invoke(window,
+                    [root, new CheckoutChanges([], false, true), true])!;
+                Assert.AreEqual(initialDiffs, pullRequest.Diffs,
+                    "An empty overflow event must not reload a verified non-working-tree checkout.");
+            }
+
+            Assert.IsFalse(CurrentReviewIsWorkingTree(window));
+            Assert.AreEqual("Behind", CurrentReviewCheckoutState(window));
+            Assert.IsFalse(CurrentReviewFileLoadFailed(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            temporary.Delete(recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task FailedMonitorProbeKeepsNewerReviewStatus(bool holdDiskCheck) => s_session.Dispatch(async Task<bool> () =>

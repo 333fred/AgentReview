@@ -297,7 +297,7 @@ public sealed partial class ReviewWindow
 
         if (_shownReview != document || document.Diff != diff)
             return false;
-        var refresh = changes.Overflowed
+        var refresh = (changes.Overflowed && (diff.IsWorkingTree || !HasVerifiedCheckout(document)))
             || !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
