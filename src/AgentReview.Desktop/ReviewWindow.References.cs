@@ -7,6 +7,14 @@ namespace AgentReview.Desktop;
 /// <summary>Adds pull requests and issues to a workspace from a pasted URL or <c>owner/repo#123</c>.</summary>
 public sealed partial class ReviewWindow
 {
+    private readonly LatestOnly _paletteReferenceStatus = new();
+
+    private LatestOnly.Stamp ReservePaletteReferenceStatus()
+    {
+        using var request = _paletteReferenceStatus.Begin();
+        return _paletteReferenceStatus.Capture();
+    }
+
     /// <summary>
     /// Resolves the reference through gh and adds the item, with its repository, to the workspace. A repository the
     /// catalog doesn't know joins it as remote-only.
@@ -115,17 +123,18 @@ public sealed partial class ReviewWindow
             return;
         }
 
+        var referenceStatus = ReservePaletteReferenceStatus();
         var lookupStatus = $"Looking up {reference.Reference!.Display}…";
         Status.Text = lookupStatus;
-        var statusAuthority = CaptureStatus(() => Status.Text == lookupStatus
-            || _itemChangeStatusWorkspace == workspace.Id && _itemChangeStatusText == Status.Text);
+        var statusAuthority = CaptureStatus(() => referenceStatus.IsCurrent && (Status.Text == lookupStatus
+            || _itemChangeStatusWorkspace == workspace.Id && _itemChangeStatusText == Status.Text));
         var navigationAtStart = _navigation.Capture();
         var statusNavigation = _statusNavigation.Capture();
         try
         {
             var result = await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token,
                 statusAuthority, navigationAtStart, statusNavigation);
-            if (statusAuthority.IsCurrent && Status.Text == lookupStatus)
+            if (referenceStatus.IsCurrent && Status.Text == lookupStatus)
                 Status.Text = result.Message;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)

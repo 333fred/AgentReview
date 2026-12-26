@@ -198,6 +198,198 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task PaletteReferenceDoesNotReplaceNewerSameReferenceLookup() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("reference-same-status-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var firstWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => ResolveReferenceAsync(),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) =>
+                Task.FromResult("org/main\n"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+        {
+            "repositories/101" or "repos/org/main" =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            _ => null,
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        var palette = window.FindControl<GoToPalette>("GoTo")!;
+        try
+        {
+            await IdleAsync(window);
+            await StartLookup();
+            var firstOpen = window.GoToOpenTask!;
+            await WaitForSignal(firstWaiting.Task);
+
+            await StartLookup();
+            var secondOpen = window.GoToOpenTask!;
+            await WaitForSignal(secondWaiting.Task);
+
+            firstRelease.SetResult();
+            await WaitForSignal(firstOpen);
+            var status = window.FindControl<TextBlock>("Status")!;
+            Assert.StartsWith("Looking up org/main#3", status.Text,
+                "An older lookup of the same reference must not replace the newer lookup's placeholder.");
+
+            secondRelease.SetResult();
+            await WaitForSignal(secondOpen);
+            Assert.AreNotEqual("Looking up org/main#3…", status.Text);
+        }
+        finally
+        {
+            firstRelease.TrySetResult();
+            secondRelease.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task StartLookup()
+        {
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#3";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                .Any(item => item.Text == "Add org/main#3 to Main"), window);
+            KeyInput.Send(palette.Query, "<CR>");
+        }
+
+        async Task<string> ResolveReferenceAsync()
+        {
+            var call = Interlocked.Increment(ref calls);
+            var waiting = call switch
+            {
+                1 => firstWaiting,
+                2 => secondWaiting,
+                _ => throw new CommandException("Unexpected additional reference lookup."),
+            };
+            var release = call == 1 ? firstRelease : secondRelease;
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task PaletteReferenceCompletesAfterOpeningChat(bool fail) => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("reference-chat-status-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var checkout = Path.Combine(root, "checkout");
+        var sessionRoot = Path.Combine(root, "sessions");
+        var sessionPath = Path.Combine(sessionRoot, "topic");
+        Directory.CreateDirectory(sessionPath);
+        File.WriteAllText(Path.Combine(sessionPath, "workspace.yaml"),
+            $"id: topic\ncwd: {checkout}\nbranch: topic\nrepository: org/main\nname: Session topic\n");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
+                WorkspaceItem.ForSession("topic", repository.Id)]);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(workspace));
+        }
+
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => ResolveReferenceAsync(),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main", "--jq", ".full_name"]) =>
+                Task.FromResult("org/main\n"),
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""
+                [{"number":1,"title":"Topic","author":{"login":"dev"},"isDraft":false,"headRefName":"topic",
+                  "isCrossRepository":false}]
+                """),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+        {
+            "repositories/101" or "repos/org/main" =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            _ => null,
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: new SessionCatalog(sessionRoot, _ => false), watchers: Watches.Service, time: Time)
+            { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#3";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                .Any(item => item.Text == "Add org/main#3 to Main"), window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitForSignal(waiting.Task);
+
+            var pullRequest = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>()
+                .Single(item => item.Number == 1);
+            var menu = window.BuildItemMenu(window.DescribeItem(pullRequest)!, pinnable: true, pullRequest);
+            Assert.AreEqual("Open session: Session topic", ((MenuItem)menu[0]).Header);
+            ((MenuItem)menu[0]).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitFor(() => window.FindControl<TextBlock>("ChatTitle")!.Text == "Chat / Session topic", window);
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            var lookup = status.Text;
+            Assert.StartsWith("Looking up org/main#3", lookup);
+            release.SetResult();
+            var result = fail
+                ? "Couldn't add org/main#3: org/main#3 doesn't exist on github.com, or you don't have access to it."
+                : "Added issue org/main#3 to Main.";
+            await WaitFor(() => status.Text == result, window);
+            using (var saved = new WorkspaceCatalogStore(database))
+            {
+                var added = saved.Load().Workspaces.Single(item => item.Id == workspace.Id).Items
+                    .Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 });
+                Assert.AreEqual(!fail, added);
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> ResolveReferenceAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task.WaitAsync(TestContext.CancellationToken);
+            if (fail)
+                throw new CommandException("gh: Not Found (HTTP 404)");
+            return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task PaletteReferenceCompletesAfterPaneOnlyNavigation(bool fail) => s_session.Dispatch<bool>(async () =>
