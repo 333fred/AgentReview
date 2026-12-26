@@ -600,6 +600,71 @@ public sealed partial class DocumentSurfaceTests
         }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task PaletteReferenceRestoresAddedStatusAfterEmptyWorkspaceListing() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("reference-empty-listing-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(WorkspaceCatalog.Empty.AddWorkspace(workspace));
+        }
+
+        var listingWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) =>
+                Task.FromResult("""{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            ("gh", ["pr" or "issue", "list", ..]) => HoldListingAsync(),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            palette.Query.Text = "org/main#3";
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                .Any(item => item.Text == "Add org/main#3 to Main"), window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await WaitForSignal(listingWaiting.Task);
+            await WaitForSignal(window.GoToOpenTask!);
+            Assert.IsNotNull(window.ItemChangeMessage);
+            Assert.IsFalse(window.ItemChangeMessage!.IsCompleted);
+
+            releaseListing.SetResult();
+            await window.ItemChangeMessage;
+            await IdleAsync(window);
+            StringAssert.StartsWith(window.FindControl<TextBlock>("Status")!.Text, "Added",
+                "The successful first listing must not permanently replace the palette add's result.");
+            using var saved = new WorkspaceCatalogStore(database);
+            Assert.IsTrue(saved.Load().Workspaces.Single(item => item.Id == workspace.Id).Items
+                .Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 3 }));
+        }
+        finally
+        {
+            releaseListing.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> HoldListingAsync()
+        {
+            listingWaiting.TrySetResult();
+            await releaseListing.Task.WaitAsync(TestContext.CancellationToken);
+            return "[]";
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task StalePaletteReferenceAuthFailureDoesNotShowBanner() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");

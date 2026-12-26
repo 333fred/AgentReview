@@ -163,6 +163,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("check out PR while its load fails after a key press")]
     [DataRow("check out open PR when its reload on the worktree fails")]
     [DataRow("resume PR after its expansion was interrupted")]
+    [DataRow("add open PR through palette while its reload is held")]
+    [DataRow("add open PR through palette behind a chat while its reload is held")]
     public Task PrWorktreeDiscoveryAndPickerAssignments(string scenario) => s_session.Dispatch<bool>(async () =>
     {
         const string catalogName = "main";
@@ -170,6 +172,7 @@ public sealed partial class DocumentSurfaceTests
         var remoteName = renamedRepository ? "renamed" : catalogName;
         var slug = $"github.com/org/{remoteName}";
         var addsOpenPr = scenario.StartsWith("add open PR", StringComparison.Ordinal);
+        var paletteAdd = scenario.StartsWith("add open PR through palette", StringComparison.Ordinal);
         var changesCheckout = scenario.StartsWith("change open PR", StringComparison.Ordinal);
         var behindChat = scenario.Contains("behind a chat", StringComparison.Ordinal);
         var behindIssue = scenario.Contains("behind an issue", StringComparison.Ordinal);
@@ -286,6 +289,10 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => Task.FromResult("""[{"number":7,"title":"Rendering bug"}]"""),
             ("gh", ["pr", "view", "42", .., "--json", "closingIssuesReferences"]) =>
                 Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/42"]) =>
+                Task.FromResult("""{"number":42,"title":"Fix rendering","html_url":"https://github.com/org/main/pull/42","pull_request":{}}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             ("gh", ["pr", "view", "42", .., "--json", "headRefOid"]) =>
                 Task.FromResult($$"""{"headRefOid":"{{head}}"}"""),
             ("gh", ["pr", "view", "42", .., "--json", var fields])
@@ -618,7 +625,42 @@ public sealed partial class DocumentSurfaceTests
                     Assert.AreEqual(item.Id, saved!.Id, "Checking out an existing item must retain its identity.");
             }
 
-            if (addsOpenPr)
+            TaskCompletionSource? paletteReload = null;
+            var paletteReloads = 0;
+            var paletteDiffs = 0;
+            if (paletteAdd)
+            {
+                await OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
+                await IdleAsync(window);
+                if (behindChat)
+                {
+                    tabs.SelectedItem = tabs.Items.OfType<CopilotSession>().Single();
+                    KeyInput.Send(tabs, "<CR>");
+                    await IdleAsync(window);
+                }
+                paletteReloads = Volatile.Read(ref reviewLoads);
+                paletteDiffs = Volatile.Read(ref diffLoads);
+                paletteReload = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref holdReviews, paletteReload);
+                var palette = window.FindControl<GoToPalette>("GoTo")!;
+                Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+                palette.Query.Text = "org/main#42";
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>()
+                    .Any(entry => entry.Text == "Add org/main#42 to Review"), window);
+                KeyInput.Send(palette.Query, "<CR>");
+                await WaitFor(() => Volatile.Read(ref reviewLoads) > paletteReloads, window);
+                if (behindChat)
+                {
+                    await WaitFor(() => status.Text?.StartsWith("Added", StringComparison.Ordinal) == true, window);
+                    StringAssert.StartsWith(status.Text, "Added",
+                        "An open PR reloading behind the chat must not replace the add's result.");
+                }
+                else
+                {
+                    Assert.IsNotNull(window.ItemChangeMessage, "The palette add should not wait for the open PR reload.");
+                }
+            }
+            else if (addsOpenPr)
             {
                 await OpenFixturePullRequestAsync(window, new(primary, "origin", slug, [], []), (PullRequest)row);
             }
@@ -633,10 +675,13 @@ public sealed partial class DocumentSurfaceTests
             var opened = item.Kind == WorkspaceItemKind.PullRequest ? diffDirectory : issueDirectory;
             Assert.AreEqual(usesCreated ? created : remembered,
                 await WaitForSignal(opened.Task));
-            await IdleAsync(window);
-            Assert.IsTrue(status.Text?.Contains(
-                item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
-            Assert.IsFalse(status.Text?.Contains("no longer registered", StringComparison.Ordinal) == true);
+            if (!paletteAdd)
+            {
+                await IdleAsync(window);
+                Assert.IsTrue(status.Text?.Contains(
+                    item.Kind == WorkspaceItemKind.PullRequest ? "Local checkout" : "Issue #7", StringComparison.Ordinal) == true);
+                Assert.IsFalse(status.Text?.Contains("no longer registered", StringComparison.Ordinal) == true);
+            }
             if (scenario == "legacy PR")
             {
                 var loads = Volatile.Read(ref reviewLoads);
@@ -679,6 +724,21 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (addsOpenPr)
             {
+                if (paletteAdd)
+                {
+                    if (!behindChat)
+                        Assert.IsFalse(window.ItemChangeMessage!.IsCompleted,
+                            "The palette add's status completion must wait for the open PR reload.");
+                    paletteReload!.SetResult();
+                    if (window.ItemChangeMessage is { } itemMessage)
+                        await itemMessage;
+                    await IdleAsync(window);
+                    Assert.IsTrue(Volatile.Read(ref diffLoads) > paletteDiffs);
+                    StringAssert.StartsWith(status.Text, "Added",
+                        "The generic checkout reload must not inherit the palette lookup's placeholder ownership.");
+                    return true;
+                }
+
                 var refresh = window.GetVisualDescendants().OfType<Button>()
                     .Single(button => Equals(ToolTip.GetTip(button), "Refresh workspace items"));
                 const string refreshError = "Couldn't refresh pull requests: GitHub is unavailable.";

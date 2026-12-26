@@ -500,14 +500,14 @@ public sealed partial class ReviewWindow
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
         bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? navigation = null, LatestOnly.Stamp? capturedStatusNavigation = null)
+        LatestOnly.Stamp? capturedStatusNavigation = null)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
+        var operationStatusAuthority = statusAuthority ?? CaptureStatus();
         string? message = null;
-        var reloadStatusAuthority = statusAuthority ?? CaptureStatus();
-        var navigationAtStart = navigation ?? _navigation.Capture();
         var statusNavigation = capturedStatusNavigation ?? _statusNavigation.Capture();
         LatestOnly.Stamp? status = null;
+        var reloadStatusAuthority = operationStatusAuthority.ForkForReload();
         var statusMayFollowSwitch = false;
         var reservation = (Workspace: workspaceId, Item: target.Item);
         var reserved = false;
@@ -543,12 +543,15 @@ public sealed partial class ReviewWindow
                         ?? throw new InvalidOperationException("The item changed before the workspace edit was applied."));
                 else if (!adding && existing is not null)
                     catalog = catalog.RemoveItem(workspaceId, existing.Id);
-                if (reloadStatusAuthority.IsCurrent && _activeWorkspaceId == workspaceId)
-                    navigationAtStart = _navigation.Capture();
-                status = reloadStatusAuthority.IsCurrent
-                    ? ReserveItemChange(navigationAtStart, statusNavigation) : null;
+                status = ReserveItemChange(statusNavigation);
                 if (status is { } reservedStatus)
-                    reloadStatusAuthority.RestoreItemChange(reservedStatus);
+                {
+                    if (operationStatusAuthority.IsCurrentExceptItemChange)
+                    {
+                        operationStatusAuthority.RestoreItemChange(reservedStatus);
+                        reloadStatusAuthority.RestoreItemChange(reservedStatus);
+                    }
+                }
                 return (catalog, (bool?)adding);
             }, outcome =>
             {
@@ -561,20 +564,20 @@ public sealed partial class ReviewWindow
                     (true, false) => $"Added {target.Label} to {name}.",
                     (false, false) => $"Removed {target.Label} from {name}.",
                 }) + (added ? prepared?.Warning : null);
-                PublishItemChange(message, workspaceId, status, statusNavigation, navigationAtStart, reloadStatusAuthority,
-                    statusMayFollowSwitch);
-            }, reloadStatusAuthority: reloadStatusAuthority, switchMayPublish: () =>
-                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && reloadStatusAuthority.IsCurrent
-                    && status is { IsCurrent: true } && statusNavigation.IsCurrent && navigationAtStart.IsCurrent);
+                PublishItemChange(message, workspaceId, status, statusNavigation, statusMayFollowSwitch, operationStatusAuthority,
+                    reloadStatusAuthority);
+            }, switchMayPublish: () =>
+                statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
+                    && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            if (reloadStatusAuthority.IsCurrent)
-                SettingsStatus.Text = error.Message;
+            SettingsStatus.Text = error.Message;
             var failure = $"Couldn't update {name}: {error.Message}";
-            if ((status is null || status.Value.IsCurrent) && reloadStatusAuthority.IsCurrent
-                && statusNavigation.IsCurrent && navigationAtStart.IsCurrent)
+            if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
+                && operationStatusAuthority.IsCurrent)
             {
                 Status.Text = _itemChangeStatusText = failure;
                 _itemChangeStatusWorkspace = workspaceId;
@@ -591,8 +594,8 @@ public sealed partial class ReviewWindow
     }
 
     private void PublishItemChange(string message, Guid workspaceId, LatestOnly.Stamp? status,
-        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigationAtStart, StatusAuthority reloadStatusAuthority,
-        bool statusMayFollowSwitch)
+        LatestOnly.Stamp statusNavigation, bool statusMayFollowSwitch, StatusAuthority? statusAuthority,
+        StatusAuthority? reloadStatusAuthority)
     {
         if (_closing || _closed)
             return;
@@ -604,9 +607,10 @@ public sealed partial class ReviewWindow
             if (statusMayFollowSwitch)
             {
                 statusNavigation = _statusNavigation.Capture();
-                navigationAtStart = _navigation.Capture();
-                reloadStatusAuthority.RestoreNavigation(statusNavigation);
-                reloadStatusAuthority.RestoreStatusVersion(_statusVersion.Capture());
+                statusAuthority?.RestoreNavigation(statusNavigation);
+                statusAuthority?.RestoreStatusVersion(_statusVersion.Capture());
+                reloadStatusAuthority?.RestoreNavigation(statusNavigation);
+                reloadStatusAuthority?.RestoreStatusVersion(_statusVersion.Capture());
             }
 
             _itemSwitch = (workspaceId, switching);
@@ -624,10 +628,8 @@ public sealed partial class ReviewWindow
         var (reload, frontReloads) = reloadCheckouts
             ? _catalogItemReload ?? (Task.CompletedTask, false)
             : (Task.CompletedTask, false);
-        var navigation = _navigation.Capture();
-
-        var statusMayShow = reloadStatusAuthority.IsCurrent && status is { IsCurrent: true }
-            && statusNavigation is { IsCurrent: true } && navigationAtStart.IsCurrent;
+        var statusMayShow = status is { IsCurrent: true } && statusNavigation is { IsCurrent: true }
+            && statusAuthority?.IsCurrent != false;
         if (!statusMayShow || status is not { IsCurrent: true } currentStatus
             || statusNavigation is not { IsCurrent: true } currentStatusNavigation)
             return;
@@ -636,20 +638,19 @@ public sealed partial class ReviewWindow
         // later wins.
         if (reload.IsCompleted || !frontReloads)
         {
-            ShowItemChange(message, currentStatus, currentStatusNavigation, navigation, workspaceId, switching,
-                reloadStatusAuthority);
+            ShowItemChange(message, currentStatus, currentStatusNavigation, workspaceId, switching, statusAuthority);
         }
         else
         {
-            Track(ItemChangeMessage = ShowAfterReloadAsync(reload, currentStatusNavigation, navigation, message,
-                currentStatus, workspaceId, switching, reloadStatusAuthority));
+            Track(ItemChangeMessage = ShowAfterReloadAsync(reload, currentStatusNavigation, message,
+                currentStatus, workspaceId, switching, statusAuthority));
         }
     }
 
     private void ShowItemChange(string message, LatestOnly.Stamp status, LatestOnly.Stamp statusNavigation,
-        LatestOnly.Stamp navigation, Guid workspaceId, Task? switching, StatusAuthority? reloadStatusAuthority = null)
+        Guid workspaceId, Task? switching, StatusAuthority? statusAuthority = null)
     {
-        if (reloadStatusAuthority is { IsCurrent: false } || !status.IsCurrent || !statusNavigation.IsCurrent)
+        if (!status.IsCurrent || !statusNavigation.IsCurrent || statusAuthority?.IsCurrent == false)
         {
             return;
         }
@@ -659,9 +660,16 @@ public sealed partial class ReviewWindow
         _reviewSummary = null;
         if (switching is not null)
         {
-            Track(ItemChangeMessage = ShowAfterSwitchAsync(switching, message, status, statusNavigation, navigation,
-                workspaceId, reloadStatusAuthority));
+            Track(ItemChangeMessage = ShowAfterSwitchAsync(switching, message, status, statusNavigation,
+                workspaceId, statusAuthority));
         }
+    }
+
+    private void ShowItemChange(string message, LatestOnly.Stamp status, LatestOnly.Stamp statusNavigation,
+        LatestOnly.Stamp navigation, Guid workspaceId, Task? switching)
+    {
+        if (navigation.IsCurrent)
+            ShowItemChange(message, status, statusNavigation, workspaceId, switching);
     }
 
     /// <summary>
@@ -669,15 +677,14 @@ public sealed partial class ReviewWindow
     /// reload's progress doesn't replace it. A failed reload, another item opened since, a chat brought to the front, or
     /// anything else the status bar shows instead of the reloaded pane's own settled status is newer news and stays.
     /// </summary>
-    private async Task ShowAfterReloadAsync(Task reload, LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigation,
-        string message, LatestOnly.Stamp status, Guid workspaceId, Task? switching,
-        StatusAuthority reloadStatusAuthority)
+    private async Task ShowAfterReloadAsync(Task reload, LatestOnly.Stamp statusNavigation, string message,
+        LatestOnly.Stamp status, Guid workspaceId, Task? switching, StatusAuthority? statusAuthority)
     {
         await reload;
-        if (reloadStatusAuthority.IsCurrent && statusNavigation.IsCurrent && _activeWorkspace?.Id == workspaceId
-            && navigation.IsCurrent && FrontPaneShowsItsOwnStatus())
+        if (statusNavigation.IsCurrent && _activeWorkspace?.Id == workspaceId && FrontPaneShowsItsOwnStatus()
+            && statusAuthority?.IsCurrent != false)
         {
-            ShowItemChange(message, status, statusNavigation, navigation, workspaceId, switching, reloadStatusAuthority);
+            ShowItemChange(message, status, statusNavigation, workspaceId, switching, statusAuthority);
         }
     }
 
@@ -691,12 +698,15 @@ public sealed partial class ReviewWindow
         return _itemChangeStatus.Capture();
     }
 
-    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp navigation, LatestOnly.Stamp statusNavigation)
+    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp statusNavigation)
     {
-        if (!navigation.IsCurrent || !statusNavigation.IsCurrent)
+        if (!statusNavigation.IsCurrent)
             return null;
         return ReserveItemChange();
     }
+
+    private LatestOnly.Stamp? ReserveItemChange(LatestOnly.Stamp navigation, LatestOnly.Stamp statusNavigation) =>
+        navigation.IsCurrent ? ReserveItemChange(statusNavigation) : null;
 
     /// <summary>The latest workspace switch an item change started, which lists the workspace's new repository.</summary>
     private (Guid Workspace, Task Switching)? _itemSwitch;
@@ -710,13 +720,11 @@ public sealed partial class ReviewWindow
     /// as does a later change's message or another workspace.
     /// </summary>
     private async Task ShowAfterSwitchAsync(Task switching, string message, LatestOnly.Stamp status,
-        LatestOnly.Stamp statusNavigation, LatestOnly.Stamp navigation, Guid workspaceId,
-        StatusAuthority? reloadStatusAuthority)
+        LatestOnly.Stamp statusNavigation, Guid workspaceId, StatusAuthority? statusAuthority)
     {
         await switching;
-        if (reloadStatusAuthority is not { IsCurrent: false } && status.IsCurrent && statusNavigation.IsCurrent
-            && navigation.IsCurrent && _activeWorkspace?.Id == workspaceId && _reviewSummary is not null
-            && Status.Text == _reviewSummary)
+        if (status.IsCurrent && statusNavigation.IsCurrent && _activeWorkspace?.Id == workspaceId
+            && _reviewSummary is not null && Status.Text == _reviewSummary && statusAuthority?.IsCurrent != false)
         {
             Status.Text = _itemChangeStatusText = message;
             _itemChangeStatusWorkspace = workspaceId;

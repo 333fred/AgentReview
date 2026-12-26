@@ -11,6 +11,7 @@ public sealed partial class ReviewWindow
 
     private LatestOnly.Stamp ReservePaletteReferenceStatus()
     {
+        InvalidateStatusAuthority();
         using var request = _paletteReferenceStatus.Begin();
         return _paletteReferenceStatus.Capture();
     }
@@ -22,10 +23,9 @@ public sealed partial class ReviewWindow
     /// <returns>Whether the item was added, and what to tell the user either way.</returns>
     internal async Task<(bool Added, string Message)> AddReferenceAsync(Guid workspaceId, string text,
         CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? navigationAtStart = null, LatestOnly.Stamp? statusNavigation = null)
+        LatestOnly.Stamp? statusNavigation = null)
     {
         statusAuthority ??= CaptureStatus();
-        navigationAtStart ??= _navigation.Capture();
         statusNavigation ??= _statusNavigation.Capture();
         if (!ItemReference.TryParse(text, out var reference, out var error))
             return (false, error);
@@ -77,7 +77,7 @@ public sealed partial class ReviewWindow
             return (false, "The workspace was removed.");
         var result = await SetWorkspaceItemResultAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
             repository, resolved.Repository), include: true, pin: false,
-            cancellationToken: cancellationToken, statusAuthority: statusAuthority, navigation: navigationAtStart,
+            cancellationToken: cancellationToken, statusAuthority: statusAuthority,
             capturedStatusNavigation: statusNavigation);
         return (result.Changed, result.Message ?? $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
     }
@@ -126,14 +126,12 @@ public sealed partial class ReviewWindow
         var referenceStatus = ReservePaletteReferenceStatus();
         var lookupStatus = $"Looking up {reference.Reference!.Display}…";
         Status.Text = lookupStatus;
-        var statusAuthority = CaptureStatus(() => referenceStatus.IsCurrent && (Status.Text == lookupStatus
-            || _itemChangeStatusWorkspace == workspace.Id && _itemChangeStatusText == Status.Text));
-        var navigationAtStart = _navigation.Capture();
+        var statusAuthority = CaptureStatus(() => referenceStatus.IsCurrent);
         var statusNavigation = _statusNavigation.Capture();
         try
         {
             var result = await AddReferenceAsync(workspace.Id, reference.Text, _goToLifetime.Token,
-                statusAuthority, navigationAtStart, statusNavigation);
+                statusAuthority, statusNavigation);
             if (referenceStatus.IsCurrent && Status.Text == lookupStatus)
                 Status.Text = result.Message;
         }

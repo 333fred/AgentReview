@@ -1237,6 +1237,8 @@ public sealed partial class ReviewWindow : Window
 
         public bool IsItemChangeCurrent => ItemChange.IsCurrent;
         public bool IsNavigationCurrent => Navigation.IsCurrent;
+        public bool IsCurrentExceptItemChange => Navigation.IsCurrent && StatusVersion.IsCurrent
+            && canPublish?.Invoke() != false;
         public bool IsCurrent => Navigation.IsCurrent && ItemChange.IsCurrent && StatusVersion.IsCurrent
             && canPublish?.Invoke() != false;
 
@@ -1244,6 +1246,7 @@ public sealed partial class ReviewWindow : Window
         public void RestoreItemChange(LatestOnly.Stamp itemChange) => ItemChange = itemChange;
         public void RestoreStatusVersion(LatestOnly.Stamp statusVersion) => StatusVersion = statusVersion;
         public StatusAuthority Fork() => new(Navigation, ItemChange, StatusVersion, canPublish);
+        public StatusAuthority ForkForReload() => new(Navigation, ItemChange, StatusVersion);
     }
 
     private StatusAuthority CaptureStatus(Func<bool>? canPublish = null) =>
