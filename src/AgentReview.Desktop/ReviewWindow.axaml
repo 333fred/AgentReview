@@ -345,9 +345,9 @@
                   ToolTip.Tip="Create workspace" AutomationProperties.Name="Create workspace" />
           <ListBox x:Name="WorkspaceRail" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
                    Tapped="WorkspaceTapped"
-                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Navigation">
             <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="desktop:WorkspaceEntry">
+              <DataTemplate x:DataType="desktop:IRailEntry">
                 <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
                         AutomationProperties.Name="{Binding Name}">
                   <TextBlock Text="{Binding Icon}" />
@@ -377,6 +377,13 @@
 
       <!-- Main content -->
       <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="ReviewPage">
+        <Border x:Name="DiscoveryPage" Classes="card" Padding="30" HorizontalAlignment="Center"
+                VerticalAlignment="Center" MaxWidth="440" IsVisible="False">
+          <StackPanel Spacing="12">
+            <SelectableTextBlock x:Name="DiscoveryTitle" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+            <SelectableTextBlock x:Name="DiscoveryMessage" Classes="muted" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
         <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
           <StackPanel Spacing="12">
             <TextBlock Classes="eyebrow" Text="GET STARTED" />

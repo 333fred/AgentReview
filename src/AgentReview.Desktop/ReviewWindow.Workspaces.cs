@@ -16,6 +16,7 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _sessionLoad;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
+    private IDiscoveryDestination? _discovery;
     private Guid? _activeWorkspaceId;
     private WorkspaceEntry? _activeWorkspace => _activeWorkspaceId is { } id
         && _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == id) is { } workspace
@@ -40,6 +41,8 @@ public sealed partial class ReviewWindow
             Track(PruneCacheAsync());
             _settingsReady = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
+            if (_workspaceSelectionVersion == 0)
+                _discovery = first is null ? DiscoveryDestination.All[0] : null;
             SetWorkspaceLists(catalog, first, first);
             WelcomeMessage.Text = "Add a local Git checkout in Settings to start reviewing pull requests.";
         }
@@ -97,8 +100,9 @@ public sealed partial class ReviewWindow
         _updatingLists = true;
         try
         {
-            WorkspaceRail.ItemsSource = workspaces;
-            WorkspaceRail.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId);
+            WorkspaceRail.ItemsSource = workspaces.Cast<IRailEntry>().Concat(DiscoveryDestination.All).ToArray();
+            WorkspaceRail.SelectedItem = (object?)_discovery
+                ?? workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId);
             SavedWorkspaces.ItemsSource = workspaces;
             SavedWorkspaces.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
             SavedWorkspacesHint.IsVisible = workspaces.Length == 0;
@@ -108,6 +112,7 @@ public sealed partial class ReviewWindow
         {
             _updatingLists = false;
         }
+        UpdateDestinationVisibility();
 
         if (keepName || previousSelection?.Id == selected && selected is not null)
         {
@@ -181,15 +186,28 @@ public sealed partial class ReviewWindow
     private async void WorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
+        if (_updatingLists)
+            return;
+        if (WorkspaceRail.SelectedItem is IDiscoveryDestination destination)
         {
+            if (_discovery != destination)
+                _workspaceSelectionVersion++;
+            _discovery = destination;
+            ShowSettings(false);
+            UpdateDestinationVisibility();
+        }
+        else if (WorkspaceRail.SelectedItem is WorkspaceEntry target)
+        {
+            var wasDiscovery = _discovery is not null;
+            _discovery = null;
             ShowSettings(false);
             var previous = _activeWorkspace;
-            if (_activeWorkspaceId != target.Id)
+            if (wasDiscovery || _activeWorkspaceId != target.Id)
             {
                 _activeWorkspaceId = target.Id;
                 _workspaceSelectionVersion++;
             }
+            UpdateDestinationVisibility();
             if (_closing || _startupWorkspacePending)
             {
                 ReconcileWorkspace(previous);
@@ -234,8 +252,21 @@ public sealed partial class ReviewWindow
 
     private void UpdateSidebarVisibility()
     {
-        Sidebar.IsVisible = _activeWorkspace is not null;
+        Sidebar.IsVisible = _discovery is null && _activeWorkspace is not null;
         SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
+    }
+
+    private void UpdateDestinationVisibility()
+    {
+        DiscoveryPage.IsVisible = _discovery is not null;
+        if (_discovery is { } destination)
+        {
+            DiscoveryTitle.Text = destination.Name;
+            DiscoveryMessage.Text = destination.Placeholder;
+        }
+        WorkspacePage.IsVisible = _discovery is null && _activeWorkspace is not null;
+        Welcome.IsVisible = _discovery is null && _activeWorkspace is null;
+        UpdateSidebarVisibility();
     }
 
     private static void FocusList(ListBox list)
@@ -405,12 +436,22 @@ public sealed partial class ReviewWindow
             return (updated.AddWorkspace(workspace), (id, $"Added {workspace.Name}."));
         }, result =>
         {
-            if (selectionVersion == _workspaceSelectionVersion && _activeWorkspaceId != result.Item1)
+            if (selectionVersion == _workspaceSelectionVersion
+                && (_discovery is not null || _activeWorkspaceId != result.Item1))
+            {
+                _discovery = null;
                 SetWorkspaceLists(_catalog, result.Item1, result.Item1);
+            }
             SettingsStatus.Text = result.Item2;
-        }, result => selectionVersion == _workspaceSelectionVersion
-            ? (result.Item1, result.Item1)
-            : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id));
+        }, result =>
+        {
+            if (selectionVersion == _workspaceSelectionVersion)
+            {
+                _discovery = null;
+                return (result.Item1, result.Item1);
+            }
+            return (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        });
     }
 
     private async void RenameWorkspace(object? sender, RoutedEventArgs args)
@@ -531,7 +572,7 @@ public sealed partial class ReviewWindow
     {
         var canChange = _settingsReady && !_catalogEditsSealed;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
-        WorkspaceRail.IsEnabled = canChange;
+        WorkspaceRail.IsEnabled = !_catalogEditsSealed;
         HideFinishedItems.IsEnabled = canChange;
         CreateWorkspaceButton.IsEnabled = AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;
