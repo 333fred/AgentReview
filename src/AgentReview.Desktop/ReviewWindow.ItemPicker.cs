@@ -185,9 +185,6 @@ public sealed partial class ReviewWindow
             {
                 if (isPr)
                     QueueReviewStateWrite(store => store.SetCheckout(source.Repository, number, path));
-                if (_activeWorkspace?.Id == workspaceId)
-                    Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                        preserveStatusAuthority: true, publishStatus: false));
             });
             return $"Worktree created at {path}." + prepared?.Warning;
         }

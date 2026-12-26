@@ -16,7 +16,13 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _sessionLoad;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
-    private WorkspaceEntry? _activeWorkspace;
+    private Guid? _activeWorkspaceId;
+    private WorkspaceEntry? _activeWorkspace => _activeWorkspaceId is { } id
+        && _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == id) is { } workspace
+            ? new WorkspaceEntry(workspace, _catalog.PrimaryRepository(workspace)) : null;
+    private long _workspaceSelectionVersion;
+    private bool _startupWorkspacePending = true;
+    private WorkspaceEntry? _deferredWorkspace;
     private bool _settingsReady;
     private bool _updatingLists;
 
@@ -72,13 +78,18 @@ public sealed partial class ReviewWindow
         }
         if (_closed)
             return;
-        await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
+        _startupWorkspacePending = false;
+        ResumeDeferredWorkspaceSwitch(initial: true);
     }
 
-    private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false)
+    private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false,
+        StatusAuthority? reloadStatusAuthority = null)
     {
+        var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;
+        _activeWorkspaceId = catalog.Workspaces.Any(workspace => workspace.Id == active)
+            ? active : catalog.Workspaces.FirstOrDefault()?.Id;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
@@ -86,7 +97,7 @@ public sealed partial class ReviewWindow
         try
         {
             WorkspaceRail.ItemsSource = workspaces;
-            WorkspaceRail.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == active);
+            WorkspaceRail.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId);
             SavedWorkspaces.ItemsSource = workspaces;
             SavedWorkspaces.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
             SavedWorkspacesHint.IsVisible = workspaces.Length == 0;
@@ -105,6 +116,64 @@ public sealed partial class ReviewWindow
         {
             UpdateNameField();
         }
+        ReconcileWorkspace(previous, reloadStatusAuthority: reloadStatusAuthority);
+    }
+
+    private static bool SameWorkspaceSource(WorkspaceEntry? left, WorkspaceEntry? right) =>
+        left?.Id == right?.Id && left?.Repository?.Id == right?.Repository?.Id
+        && WorkspaceStore.PathComparer.Equals(left?.Directory, right?.Directory)
+        && (left?.Directory is not null || string.Equals(left?.Repository?.Slug, right?.Repository?.Slug,
+            StringComparison.OrdinalIgnoreCase));
+
+    private Task? _catalogWorkspaceSwitch;
+    private (Task Reload, bool FrontReloads)? _catalogItemReload;
+
+    private void ReconcileWorkspace(WorkspaceEntry? previous, bool initial = false, StatusAuthority? reloadStatusAuthority = null)
+    {
+        var current = _activeWorkspace;
+        if (_closing || _startupWorkspacePending)
+        {
+            if (_closing && !_startupWorkspacePending && !_workspaceSwitchDeferred
+                && current is not null && SameWorkspaceSource(previous, current))
+                RefreshShownItems();
+            if (!_workspaceSwitchDeferred)
+                _deferredWorkspace = previous;
+            _workspaceSwitchDeferred = true;
+            return;
+        }
+        if (_closed)
+            return;
+        if (!SameWorkspaceSource(previous, current))
+        {
+            if (previous?.Directory is { } oldDirectory && current?.Directory is { } newDirectory
+                && WorkspaceStore.PathComparer.Equals(oldDirectory, newDirectory)
+                && previous.Repository?.Id != current.Repository?.Id)
+                _reviewCache.Remove(oldDirectory);
+            _catalogWorkspaceSwitch = SwitchWorkspaceAsync(previous, current,
+                preserveStatusAuthority: !initial, publishStatus: initial);
+            Track(_catalogWorkspaceSwitch);
+        }
+        else if (current is not null)
+        {
+            WorkspaceTitle.Text = current.Name;
+            if (current.Directory is null)
+                RepositoryLabel.Text = current.Detail;
+            UpdateFinishedItemFilter(current.Workspace.HideFinishedItems);
+            RefreshShownItems();
+            _catalogItemReload = ReloadChangedItemCheckouts(reloadStatusAuthority);
+            Track(_catalogItemReload.Value.Reload);
+            InvalidateCheckoutSearch();
+        }
+    }
+
+    private void ResumeDeferredWorkspaceSwitch(bool initial = false)
+    {
+        if (!_workspaceSwitchDeferred || _closing || _closed || _startupWorkspacePending)
+            return;
+        var previous = _deferredWorkspace;
+        _deferredWorkspace = null;
+        _workspaceSwitchDeferred = false;
+        ReconcileWorkspace(previous, initial);
     }
     private async void WorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
@@ -112,7 +181,16 @@ public sealed partial class ReviewWindow
         if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
             ShowSettings(false);
-            await SwitchWorkspaceAsync(target);
+            var previous = _activeWorkspace;
+            _activeWorkspaceId = target.Id;
+            _workspaceSelectionVersion++;
+            if (_closing || _startupWorkspacePending)
+            {
+                ReconcileWorkspace(previous);
+                return;
+            }
+            if (!SameWorkspaceSource(previous, target))
+                await SwitchWorkspaceAsync(previous, target);
         }
     }
 
@@ -121,6 +199,7 @@ public sealed partial class ReviewWindow
         if (args.Source is Avalonia.Visual visual &&
             visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { IsSelected: true })
         {
+            _workspaceSelectionVersion++;
             ShowSettings(false);
         }
     }
@@ -141,7 +220,8 @@ public sealed partial class ReviewWindow
         UpdateSidebarVisibility();
         if (visible && SavedWorkspaces.SelectedItem is null)
         {
-            SavedWorkspaces.SelectedItem = _activeWorkspace ?? _savedWorkspaces.FirstOrDefault();
+            SavedWorkspaces.SelectedItem = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId)
+                ?? _savedWorkspaces.FirstOrDefault();
         }
         if (leavingSettings)
             QueueCurrentVisit();
@@ -299,8 +379,9 @@ public sealed partial class ReviewWindow
         });
     }
 
-    private async Task AddCheckoutAsync(string path)
+    internal async Task AddCheckoutAsync(string path)
     {
+        var selectionVersion = _workspaceSelectionVersion;
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();
@@ -319,12 +400,12 @@ public sealed partial class ReviewWindow
             return (updated.AddWorkspace(workspace), (id, $"Added {workspace.Name}."));
         }, result =>
         {
-            if (WorkspaceRail.SelectedItem is not WorkspaceEntry selected || selected.Id != result.Item1)
+            if (selectionVersion == _workspaceSelectionVersion && _activeWorkspaceId != result.Item1)
                 SetWorkspaceLists(_catalog, result.Item1, result.Item1);
             SettingsStatus.Text = result.Item2;
-            Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                preserveStatusAuthority: _activeWorkspace is not null, publishStatus: false));
-        }, result => (result.Item1, result.Item1));
+        }, result => selectionVersion == _workspaceSelectionVersion
+            ? (result.Item1, result.Item1)
+            : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id));
     }
 
     private async void RenameWorkspace(object? sender, RoutedEventArgs args)
@@ -347,8 +428,6 @@ public sealed partial class ReviewWindow
             }, _ =>
             {
                 SettingsStatus.Text = $"Renamed workspace to {name}.";
-                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                    preserveStatusAuthority: true, publishStatus: false));
             });
         });
     }
@@ -374,8 +453,6 @@ public sealed partial class ReviewWindow
                 if (selected.Directory is { } directory)
                     _reviewCache.Remove(directory);
                 SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
-                Track(SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry,
-                    preserveStatusAuthority: true, publishStatus: false));
             }, result =>
             {
                 var active = (WorkspaceRail.SelectedItem as WorkspaceEntry)?.Id;
@@ -417,10 +494,6 @@ public sealed partial class ReviewWindow
                     return (catalog, false);
                 var (next, _) = catalog.AddRepository(current with { Host = host, Owner = owner, Name = name });
                 return (next, true);
-            }, _ =>
-            {
-                var shown = _activeWorkspace?.Id;
-                _activeWorkspace = _savedWorkspaces.FirstOrDefault(workspace => workspace.Id == shown);
             }, keepName: true);
         });
     }

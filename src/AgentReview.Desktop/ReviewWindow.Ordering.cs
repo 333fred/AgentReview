@@ -48,8 +48,6 @@ public sealed partial class ReviewWindow
             {
                 if (!moved)
                     return;
-                var active = _activeWorkspace?.Id;
-                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
                 Status.Text = $"Moved {workspace.Name} {(after ? "after" : "before")} {target.Name}.";
             });
         }
@@ -92,9 +90,6 @@ public sealed partial class ReviewWindow
             {
                 if (label is null)
                     return;
-                var active = _activeWorkspace?.Id;
-                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
-                RefreshShownItems();
                 Status.Text = $"Moved {moving.Label} {(direction > 0 ? "after" : "before")} {label}.";
             });
         }
@@ -129,9 +124,6 @@ public sealed partial class ReviewWindow
             {
                 if (!moved)
                     return;
-                var active = _activeWorkspace?.Id;
-                _activeWorkspace = _savedWorkspaces.FirstOrDefault(entry => entry.Id == active);
-                RefreshShownItems();
                 Status.Text = $"Moved {moving.Label} {(after ? "after" : "before")} {anchor.Label}.";
             });
         }
