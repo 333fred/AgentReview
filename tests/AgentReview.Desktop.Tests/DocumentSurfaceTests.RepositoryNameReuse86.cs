@@ -90,7 +90,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("verification", "file")]
     [DataRow("conversation", "overview")]
     [DataRow("conversation", "file")]
-    public Task CachedPullRequestSameDocumentUiNavigationKeepsResumedConversation(
+    [DataRow("conversation", "workspace")]
+    public Task CachedPullRequestNavigationControlsResumedConversation(
         string holdWindow, string navigation) => s_session.Dispatch<bool>(async () =>
     {
         var checkout = Directory.CreateTempSubdirectory("cached-pr-same-document-").FullName;
@@ -180,19 +181,28 @@ public sealed partial class DocumentSurfaceTests
             else
                 await WaitForSignal(conversationWaiting.Task);
 
-            var browser = window.FindControl<ListBox>("ReviewFiles")!;
-            var page = navigation == "overview"
-                ? ReviewBrowserItem.Overview
-                : browser.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
-            browser.SelectedItem = page;
-            browser.RaiseEvent(new KeyEventArgs
+            if (navigation == "workspace")
             {
-                RoutedEvent = InputElement.KeyDownEvent,
-                Key = Key.Enter,
-                Source = browser,
-            });
-            await WaitFor(() => ReferenceEquals(document.GetType().GetProperty("ActivePage")!.GetValue(document), page), window);
-            Assert.AreSame(document, CurrentReviewDocument(window));
+                rail.SelectedIndex = 1;
+                await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+                Assert.AreNotSame(document, CurrentReviewDocument(window));
+            }
+            else
+            {
+                var browser = window.FindControl<ListBox>("ReviewFiles")!;
+                var page = navigation == "overview"
+                    ? ReviewBrowserItem.Overview
+                    : browser.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+                browser.SelectedItem = page;
+                browser.RaiseEvent(new KeyEventArgs
+                {
+                    RoutedEvent = InputElement.KeyDownEvent,
+                    Key = Key.Enter,
+                    Source = browser,
+                });
+                await WaitFor(() => ReferenceEquals(document.GetType().GetProperty("ActivePage")!.GetValue(document), page), window);
+                Assert.AreSame(document, CurrentReviewDocument(window));
+            }
 
             if (holdWindow == "verification")
             {
@@ -203,14 +213,22 @@ public sealed partial class DocumentSurfaceTests
             {
                 releaseConversation.TrySetResult();
             }
-            await WaitFor(() =>
-                ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending?.CommentCount == 2,
-                window);
-
-            Assert.AreEqual(2, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount,
-                "The resumed conversation must refresh pending review after same-document UI navigation.");
-            Assert.IsNull(errorProperty.GetValue(document),
-                "Same-document UI navigation must not turn a held resumed conversation into an error.");
+            if (navigation == "workspace")
+            {
+                await IdleAsync(window);
+                Assert.AreEqual(1, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount,
+                    "A late conversation must not change the document from the previous workspace.");
+            }
+            else
+            {
+                await WaitFor(() =>
+                    ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending?.CommentCount == 2,
+                    window);
+                Assert.AreEqual(2, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount,
+                    "The resumed conversation must refresh pending review after same-document UI navigation.");
+                Assert.IsNull(errorProperty.GetValue(document),
+                    "Same-document UI navigation must not turn a held resumed conversation into an error.");
+            }
         }
         finally
         {
