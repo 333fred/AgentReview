@@ -215,6 +215,19 @@ public sealed class FileWatchServiceTests
     }
 
     [TestMethod]
+    public async Task GitDirectoryLookupDoesNotTurnErrorsIntoAbsence()
+    {
+        RunCommand failed = (_, _, _, _) => Task.FromException<string>(
+            new CommandException("Git directory check failed", exitCode: 128, diagnostics: "fatal"));
+        await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            CheckoutMonitor.FindGitDirectoryAsync(failed, Path.GetTempPath(), CancellationToken.None));
+
+        RunCommand relative = (_, _, _, _) => Task.FromResult(".git");
+        await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            CheckoutMonitor.FindGitDirectoryAsync(relative, Path.GetTempPath(), CancellationToken.None));
+    }
+
+    [TestMethod]
     public void StatusPathsIncludeRenameSources() =>
         CollectionAssert.AreEquivalent(new[] { "a.cs", "new.cs", "old.cs", "dir/untracked.txt" },
             ReviewService.ParseStatusPaths(" M a.cs\0R  new.cs\0old.cs\0?? dir/untracked.txt\0").ToArray());

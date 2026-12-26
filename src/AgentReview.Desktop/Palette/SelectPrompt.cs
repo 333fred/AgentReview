@@ -22,6 +22,7 @@ internal sealed class SelectPrompt : Border, IKeySink
     private readonly TextBlock _footer;
     private TaskCompletionSource<int?>? _choice;
     private Action? _restoreFocus;
+    private bool _shutDown;
 
     public SelectPrompt()
     {
@@ -68,6 +69,9 @@ internal sealed class SelectPrompt : Border, IKeySink
     /// <summary>Asks the user to pick one of <paramref name="choices"/>; null when they cancel.</summary>
     public Task<int?> SelectAsync(string title, IReadOnlyList<string> choices, Action? restoreFocus)
     {
+        if (_shutDown)
+            return Task.FromResult<int?>(null);
+
         Close();
         _choice = new();
         _restoreFocus = restoreFocus;
@@ -85,6 +89,9 @@ internal sealed class SelectPrompt : Border, IKeySink
     /// <summary>Shows <paramref name="content"/>, such as a composer, until <see cref="Close"/>.</summary>
     public void ShowContent(string title, Control content, string footer, Action? restoreFocus)
     {
+        if (_shutDown)
+            return;
+
         Close();
         _restoreFocus = restoreFocus;
         _title.Text = title;
@@ -100,10 +107,17 @@ internal sealed class SelectPrompt : Border, IKeySink
         });
     }
 
+    /// <summary>Closes any open prompt and rejects later prompts once the owning window has closed.</summary>
+    public void Shutdown()
+    {
+        _shutDown = true;
+        Close();
+    }
+
     /// <summary>Closes the prompt, cancelling a pending choice, and puts focus back where it was.</summary>
     public void Close()
     {
-        if (!IsVisible)
+        if (!IsVisible && _choice is null)
             return;
 
         IsVisible = false;
@@ -113,7 +127,8 @@ internal sealed class SelectPrompt : Border, IKeySink
         _choice = null;
         var restore = _restoreFocus;
         _restoreFocus = null;
-        restore?.Invoke();
+        if (!_shutDown)
+            restore?.Invoke();
         choice?.TrySetResult(null);
     }
 

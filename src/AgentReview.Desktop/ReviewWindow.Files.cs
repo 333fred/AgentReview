@@ -12,6 +12,7 @@ public sealed partial class ReviewWindow
 
     private async void AllFilesToggled(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is not { } document)
         {
             return;
@@ -27,11 +28,11 @@ public sealed partial class ReviewWindow
     {
         using var load = new CancellationTokenSource();
         _fileLoad = load;
-        CodeBlock block;
-        string? notice;
+        var status = CaptureStatus();
+        CheckoutFileLoad loaded;
         try
         {
-            (block, notice) = await LoadCheckoutFileAsync(new GoToFile(worktree, page.Path, null), load.Token);
+            loaded = await LoadCheckoutFileAsync(new GoToFile(worktree, page.Path, null), load.Token);
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested)
         {
@@ -50,12 +51,17 @@ public sealed partial class ReviewWindow
 
         if (_shownReview == document && document.ActivePage == page)
         {
-            Diff.SetBlocks([block]);
+            Diff.SetBlocks([loaded.Block]);
             UpdateFileTitle();
-            ApplyPendingReveal(page.Path, block);
-            UpdateDiffStatus(document);
-            if (notice is not null)
-                Status.Text = notice;
+            ApplyPendingReveal(page.Path, loaded.Block);
+            if (status.IsCurrent)
+            {
+                UpdateDiffStatus(document);
+                if (loaded.Notice is not null)
+                    Status.Text = loaded.Notice;
+            }
+            else if (loaded.DiskStateUnverified)
+                OutputChannels.Shared.Get("Git").Write(loaded.Notice!);
         }
 
         return true;
@@ -128,6 +134,7 @@ public sealed partial class ReviewWindow
         document.AllFilesLoad = load;
         try
         {
+            workspace = CurrentLive(workspace);
             var (paths, truncated) = await Task.Run(() => _reviews.ListPullRequestFilesAsync(workspace, diff, load.Token),
                 load.Token);
             document.AllPathsTruncated = truncated;
@@ -193,6 +200,7 @@ public sealed partial class ReviewWindow
         Status.Text = $"Loading {page.Path}...";
         try
         {
+            workspace = CurrentLive(workspace);
             var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(workspace, diff, page.Path, load.Token),
                 load.Token);
             SurfaceBlock block = text.Contains('\0') ? new ProseBlock(page.Path, "Binary file.")

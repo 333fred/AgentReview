@@ -44,12 +44,18 @@
           <ListBox x:Name="PickerKind" Classes="pickerList" AutomationProperties.Name="Workspace item categories" />
         </DockPanel>
       </Border>
-      <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8" Margin="14,12">
-        <TextBox x:Name="PickerSearch" AutomationProperties.Name="Filter items" />
-        <ComboBox x:Name="PickerRepository" Grid.Row="1" PlaceholderText="Choose a repository"
+      <Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="8" Margin="14,12">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+          <TextBox x:Name="PickerReference" PlaceholderText="Paste a pull request or issue URL, or owner/repo#123"
+                   AutomationProperties.Name="Pull request or issue reference" />
+          <Button x:Name="PickerReferenceAdd" Grid.Column="1" Content="Add reference" ToolTip.ShowOnDisabled="True"
+                  ToolTip.Tip="Look the item up with the GitHub CLI and add it, with its repository, to this workspace." />
+        </Grid>
+        <TextBox x:Name="PickerSearch" Grid.Row="1" AutomationProperties.Name="Filter items" />
+        <ComboBox x:Name="PickerRepository" Grid.Row="2" PlaceholderText="Choose a repository"
                   MinWidth="170" AutomationProperties.Name="Repository" />
-        <ListBox x:Name="PickerItems" Grid.Row="2" Classes="pickerList" AutomationProperties.Name="Available items" />
-        <SelectableTextBlock x:Name="PickerHint" Grid.Row="3" TextWrapping="Wrap" Foreground="{StaticResource Base04}"
+        <ListBox x:Name="PickerItems" Grid.Row="3" Classes="pickerList" AutomationProperties.Name="Available items" />
+        <SelectableTextBlock x:Name="PickerHint" Grid.Row="4" TextWrapping="Wrap" Foreground="{StaticResource Base04}"
                              FontSize="12" />
       </Grid>
     </Grid>

@@ -12,29 +12,29 @@ public sealed class ReviewStateStoreTests
         var path = Path.Combine(directory.Root, "review-state.db");
         using (var store = new ReviewStateStore(path))
         {
-            Assert.AreSame(PullRequestReviewState.Empty, store.Load("github.com/example/parser", 42));
+            Assert.AreSame(PullRequestReviewState.Empty, store.Load("github.com/101", 42));
             Assert.IsFalse(File.Exists(path), "Reading state that was never written doesn't create the database.");
 
-            store.SetSeenHead("github.com/example/parser", 42, "abc");
-            store.SetViewed("github.com/Example/Parser", 42, [("src/a.cs", "1"), ("src/b.cs", "2")]);
-            store.SetViewed("github.com/example/parser", 42, [("src/a.cs", "3"), ("src/b.cs", null)]);
-            store.SetViewed("github.com/example/parser", 43, [("src/a.cs", "9")]);
-            store.SetSeenHead("github.com/example/parser", 42, "def");
+            store.SetSeenHead("github.com/101", 42, "abc");
+            store.SetViewed("GitHub.com/101", 42, [("src/a.cs", "1"), ("src/b.cs", "2")]);
+            store.SetViewed("github.com/101", 42, [("src/a.cs", "3"), ("src/b.cs", null)]);
+            store.SetViewed("github.com/101", 43, [("src/a.cs", "9")]);
+            store.SetSeenHead("github.com/101", 42, "def");
         }
 
         using var reopened = new ReviewStateStore(path);
-        var state = reopened.Load("GitHub.com/example/parser", 42);
+        var state = reopened.Load("GitHub.com/101", 42);
         Assert.AreEqual("def", state.SeenHead);
         CollectionAssert.AreEquivalent(new Dictionary<string, string> { ["src/a.cs"] = "3" },
-            state.ViewedFiles.ToDictionary(), "Repository names compare case-insensitively, and null clears a file.");
-        var other = reopened.Load("github.com/example/parser", 43);
+            state.ViewedFiles.ToDictionary(), "Host names compare case-insensitively, and null clears a file.");
+        var other = reopened.Load("github.com/101", 43);
         Assert.IsNull(other.SeenHead);
         Assert.AreEqual("9", other.ViewedFiles["src/a.cs"]);
-        Assert.AreEqual(0, reopened.Load("github.com/example/docs", 42).ViewedFiles.Count);
+        Assert.AreEqual(0, reopened.Load("github.com/202", 42).ViewedFiles.Count);
     }
 
     [TestMethod]
-    public void CheckoutsAreRememberedAndVersionOneDatabasesUpgradeOnRead()
+    public void CheckoutsAreRememberedAfterAnOldDatabaseIsDiscarded()
     {
         using var directory = new TemporaryDirectory();
         var path = Path.Combine(directory.Root, "review-state.db");
@@ -52,16 +52,17 @@ public sealed class ReviewStateStoreTests
         }
 
         using var store = new ReviewStateStore(path);
-        var upgraded = store.Load("github.com/example/parser", 7);
-        Assert.AreEqual("old", upgraded.SeenHead);
-        Assert.IsNull(upgraded.Checkout);
+        var state = store.Load("github.com/101", 7);
+        Assert.IsNull(state.SeenHead);
+        Assert.IsNull(state.Checkout);
 
-        store.SetCheckout("github.com/example/parser", 7, @"D:\src\pr-7");
-        store.SetCheckout("github.com/example/parser", 8, @"D:\src\pr-8");
-        Assert.AreEqual(@"D:\src\pr-7", store.Load("github.com/example/parser", 7).Checkout);
-        Assert.AreEqual("old", store.Load("github.com/example/parser", 7).SeenHead, "Remembering a checkout keeps the visit.");
-        store.SetCheckout("github.com/example/parser", 8, null);
-        Assert.IsNull(store.Load("github.com/example/parser", 8).Checkout);
+        store.SetSeenHead("github.com/101", 7, "new");
+        store.SetCheckout("github.com/101", 7, @"D:\src\pr-7");
+        store.SetCheckout("github.com/101", 8, @"D:\src\pr-8");
+        Assert.AreEqual(@"D:\src\pr-7", store.Load("github.com/101", 7).Checkout);
+        Assert.AreEqual("new", store.Load("github.com/101", 7).SeenHead);
+        store.SetCheckout("github.com/101", 8, null);
+        Assert.IsNull(store.Load("github.com/101", 8).Checkout);
     }
 
     [TestMethod]
@@ -71,11 +72,11 @@ public sealed class ReviewStateStoreTests
         var path = Path.Combine(directory.Root, "review-state.db");
         using var first = new ReviewStateStore(path);
         using var second = new ReviewStateStore(path);
-        first.SetViewed("github.com/example/parser", 1, [("a", "1")]);
-        Assert.AreEqual("1", second.Load("github.com/example/parser", 1).ViewedFiles["a"]);
-        second.SetViewed("github.com/example/parser", 1, [("b", "2")]);
-        first.SetSeenHead("github.com/example/parser", 1, "head");
-        var state = second.Load("github.com/example/parser", 1);
+        first.SetViewed("github.com/101", 1, [("a", "1")]);
+        Assert.AreEqual("1", second.Load("github.com/101", 1).ViewedFiles["a"]);
+        second.SetViewed("github.com/101", 1, [("b", "2")]);
+        first.SetSeenHead("github.com/101", 1, "head");
+        var state = second.Load("github.com/101", 1);
         Assert.AreEqual("head", state.SeenHead);
         Assert.HasCount(2, state.ViewedFiles);
     }

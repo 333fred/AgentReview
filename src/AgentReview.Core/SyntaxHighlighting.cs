@@ -116,19 +116,30 @@ internal static partial class SyntaxHighlighting
 
     /// <summary>Highlights C# and Visual Basic with Roslyn, and everything else with Tree-sitter.</summary>
     public static Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> HighlightAsync(
-        string path, string text, CancellationToken cancellationToken) =>
+        string path, string text, CancellationToken cancellationToken, RunCommand? run = null) =>
         RoslynHighlighting.Supports(path)
             ? Task.FromResult(RoslynHighlighting.Highlight(path, text, cancellationToken))
-            : TreeSitterAsync(path, text, cancellationToken);
+            : TreeSitterAsync(path, text, cancellationToken, run);
+
+    private static readonly RunCommand s_processRun = CommandRunner.RunAsync;
 
     public static async Task<IReadOnlyDictionary<int, List<SyntaxSpan>>> TreeSitterAsync(
-        string path, string text, CancellationToken cancellationToken)
+        string path, string text, CancellationToken cancellationToken, RunCommand? run = null)
     {
         var temp = Directory.CreateTempSubdirectory("agent-review-highlight-");
         var file = Path.Combine(temp.FullName, TreeSitterFileName(path));
         try
         {
             await File.WriteAllTextAsync(file, text, cancellationToken).ConfigureAwait(false);
+            if (run is not null && run != s_processRun)
+            {
+                // Process-global CLI capability probing belongs only to the real tree-sitter binary.
+                var markup = await run(temp.FullName, "tree-sitter",
+                    ["highlight", "--html", "--layout", "fragment", "--style", "minimal", "--", file],
+                    cancellationToken).ConfigureAwait(false);
+                return ParseTreeSitterMarkup(markup, text);
+            }
+
             string? missingGrammar = null;
             Task<string> Highlight(IReadOnlyList<string> options) => CommandRunner.RunAsync(temp.FullName, "tree-sitter",
                 ["highlight", "--html", .. options, "--", file],

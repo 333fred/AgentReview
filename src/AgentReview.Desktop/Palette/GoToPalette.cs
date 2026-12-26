@@ -465,6 +465,7 @@ internal sealed class GoToPalette : Border, IKeySink
         if (text != _rankedText)
             provider.QueryChanged(text ?? "", _sources);
         var query = FuzzyQuery.Parse(text);
+        var leading = provider.QueryItems(text ?? "", _sources);
         var version = _version;
         IReadOnlyList<GoToItem> candidates = _lastMatches is { } previous && _lastVersion == version && query.Narrows(_lastQuery)
             ? previous
@@ -486,7 +487,7 @@ internal sealed class GoToPalette : Border, IKeySink
             _lastQuery = query;
             _lastMatches = matches;
             _lastVersion = version;
-            ShowResults(ranked, matches.Count, total);
+            ShowResults(leading.Count == 0 ? ranked : [.. leading, .. ranked], matches.Count, total);
             // TextChanged can still be queued when Enter compares the live text with the last rank.
             if (_openWhenRanked is { } placement && _rank is null && text == _query.Text)
             {
@@ -615,7 +616,7 @@ internal sealed class GoToPalette : Border, IKeySink
             VerticalAlignment = VerticalAlignment.Center,
         };
         var positions = new List<int>();
-        if (!_shownQuery.IsEmpty)
+        if (!_shownQuery.IsEmpty && item.Source != GoToSources.None)
             FuzzyMatcher.TryMatch(_shownQuery, item.Text, out _, positions);
         positions.Sort();
         var highlight = Resource("Yellow");

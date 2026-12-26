@@ -16,6 +16,9 @@ public sealed partial class ReviewWindow
 
         KeyMap.Map<ListBox>("item-tabs", "<CR>", "Open item", (_, request) => WindowOf(request)?.OpenSelectedTab() ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",p", "Pin or unpin item", (list, request) => WindowOf(request)?.TogglePinnedFromKey(list) ?? false);
+        KeyMap.Map<ListBox>("item-tabs", ",c", "Check out item", (list, request) => WindowOf(request)?.CheckoutWorkspaceItemFromKey(list) ?? false);
+        KeyMap.Map<ListBox>("item-tabs", ",C", "Choose item checkout", (list, request) => WindowOf(request)?.ChooseItemCheckoutFromKey(list) ?? false);
+        KeyMap.Map<ListBox>("repositories", ",C", "Choose item checkout", (list, request) => WindowOf(request)?.ChooseItemCheckoutFromKey(list) ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",J", "Move pinned item down", (list, request) => WindowOf(request)?.MoveSelectedPin(list, 1) ?? false);
         KeyMap.Map<ListBox>("item-tabs", ",K", "Move pinned item up", (list, request) => WindowOf(request)?.MoveSelectedPin(list, -1) ?? false);
 
@@ -79,6 +82,7 @@ public sealed partial class ReviewWindow
     private void InitializeKeys()
     {
         KeyRouter.SetContext(ItemTabs, "list item-tabs");
+        KeyRouter.SetContext(RepositoryList, "repositories");
         KeyRouter.SetContext(ReviewFiles, "list review-files");
         KeyRouter.SetContext(Diff, "document diff code");
         KeyRouter.SetContext(OutputView, "document output");
@@ -134,7 +138,7 @@ public sealed partial class ReviewWindow
         if (ItemTabs.SelectedItem is null)
             return false;
 
-        _ = OpenItemTabAsync(ItemTabs.SelectedItem);
+        Track(OpenItemTabAsync(ItemTabs.SelectedItem));
         return true;
     }
 
@@ -143,7 +147,7 @@ public sealed partial class ReviewWindow
         if (!IsPinned(list.SelectedItem))
             return false;
 
-        _ = MovePinnedAsync(list, list.SelectedItem!, direction);
+        Track(MovePinnedAsync(list, list.SelectedItem!, direction));
         return true;
     }
 

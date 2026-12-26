@@ -8,6 +8,7 @@ public sealed partial class ReviewWindow
 {
     private async void UpdateCheckout(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is not { Workspace: { } workspace, Diff.Checkout: { State: CheckoutState.Behind } checkout } document)
             return;
 
@@ -15,13 +16,14 @@ public sealed partial class ReviewWindow
         Status.Text = $"Updating {checkout.Path}...";
         try
         {
+            workspace = CurrentLive(workspace);
             await Task.Run(() => _reviews.UpdatePullRequestCheckoutAsync(workspace, document.Request.Number, document.Details,
                 checkout, CancellationToken.None));
         }
-        catch (CommandException error)
+        catch (CommandException)
         {
             if (_shownReview == document)
-                Status.Text = $"Couldn't update the checkout: {OneLine(error.Message)}";
+                Status.Text = "Couldn't update the checkout; Git couldn't verify or move it. Reload and try again.";
             return;
         }
         finally
@@ -37,10 +39,16 @@ public sealed partial class ReviewWindow
     /// Reloads the pull request's changed files and diffs from scratch, after its head or checkout moved, keeping the
     /// page shown and the selected iterations that still exist.
     /// </summary>
-    private async Task RefreshReviewFilesAsync(ReviewDocument document)
+    internal Task RefreshCurrentReviewFilesAsync() =>
+        _shownReview is { } document ? RefreshReviewFilesAsync(document) : Task.CompletedTask;
+
+    private async Task<bool> RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null,
+        StatusAuthority? statusAuthority = null)
     {
         if (document.Workspace is not { } workspace || _shownReview != document)
-            return;
+            return false;
+
+        statusAuthority ??= CaptureStatus(canPublishStatus);
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
         // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
@@ -50,15 +58,19 @@ public sealed partial class ReviewWindow
         document.FileContents.Clear();
         document.FileSets.Clear();
         document.FileSets[""] = new("", []);
+        var whole = document.FileSets[""];
+        var applied = false;
         // The selection's diffs need the whole pull request's, so it waits on a placeholder until those load.
         var waiting = document.SelectedIterations.Count > 0 ? new ReviewFileSet("", []) : null;
         document.Current = waiting ?? document.FileSets[""];
         UpdateIterationBar();
-        await LoadAsync("Reloading changed files...", _ => Task.FromResult(document), _ => { },
-            () => FailFileSet(document, document.Current),
-            async (document, token) =>
+        await RunLoadAsync("Reloading changed files...",
+            async (load, authority) =>
             {
-                await LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true));
+                await LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true));
+                if (!authority.IsCurrent || _shownReview != document)
+                    return;
+                applied = !document.FilesStale && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole);
                 // Uncommitted changes may have gone with the reload.
                 if (document.IterationAnchor > document.RangeIterations.Count)
                     document.IterationAnchor = null;
@@ -66,9 +78,12 @@ public sealed partial class ReviewWindow
                     return;
 
                 document.SelectedIterations.RemoveWhere(number => number > document.RangeIterations.Count);
-                _ = EnsureAllFilesAsync(document);
+                Track(EnsureAllFilesAsync(document));
                 UpdateHeaderControls();
-                await ApplyIterationSelectionAsync(document);
-            });
+                await ApplyIterationSelectionAsync(document, statusAuthority);
+            }, onFailure: () => FailFileSet(document, document.Current), statusAuthority: statusAuthority);
+        return applied && _shownReview == document && !document.FilesStale
+            && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole)
+            && document.Current.State == FileSetState.Ready;
     }
 }

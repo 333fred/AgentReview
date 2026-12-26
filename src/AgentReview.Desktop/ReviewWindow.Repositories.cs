@@ -8,6 +8,7 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private Guid? _confirmingRemoval;
+    private HashSet<Guid>? _confirmedRemovalUsage;
 
     private void SetRepositoryList(WorkspaceCatalog catalog)
     {
@@ -27,7 +28,7 @@ public sealed partial class ReviewWindow
         {
             repository = await _reviews.IdentifyRepositoryAsync(root, CancellationToken.None);
         }
-        catch (Exception error) when (error is CommandException or FormatException)
+        catch (NoReviewRemoteException)
         {
             repository = new RepositoryRecord(Guid.NewGuid(), LocalPath: root);
         }
@@ -44,90 +45,82 @@ public sealed partial class ReviewWindow
 
     private async void AddRepository(object? sender, RoutedEventArgs args)
     {
-        if (await RunSettingsChangeAsync(async () =>
+        using var busy = _work.Begin();
+        await ReportSettingsErrorsAsync(async () =>
         {
             if (await PickCheckoutAsync("Add a repository checkout") is { } path)
             {
                 await AddRepositoryAsync(path);
             }
-        }))
-        {
-            // Filling in a remote-only repository's checkout can change what the shown workspace reviews.
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+        });
     }
 
     internal async Task AddRepositoryAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
-        if (_catalog.FindRepositoryByPath(repository.LocalPath!) is { } existing)
+        await EditCatalogAsync(catalog =>
         {
-            SelectRepository(existing.Id);
-            SettingsStatus.Text = $"{RepositoryTitle(existing)} is already in the app.";
-            return;
-        }
-
-        var (catalog, added) = _catalog.AddRepository(repository);
-        await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        SelectRepository(added.Id);
-        SettingsStatus.Text = added.Id == repository.Id ? $"Added {RepositoryTitle(added)}."
-            : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(added)}.";
+            var existing = catalog.FindRepositoryByPath(repository.LocalPath!);
+            var (next, added) = catalog.AddRepository(repository);
+            return (next, (added, existing is not null));
+        }, result =>
+        {
+            SelectRepository(result.Item1.Id);
+            SettingsStatus.Text = result.Item2 ? $"{RepositoryTitle(result.Item1)} is already in the app."
+                : result.Item1.Id == repository.Id ? $"Added {RepositoryTitle(result.Item1)}."
+                : $"Added {repository.LocalPath} as another checkout of {RepositoryTitle(result.Item1)}.";
+        });
     }
 
     private async void LocateRepository(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (RepositoryList.SelectedItem is not RepositoryEntry selected)
         {
             return;
         }
 
-        if (await RunSettingsChangeAsync(async () =>
+        await ReportSettingsErrorsAsync(async () =>
         {
             if (await PickCheckoutAsync($"Locate {selected.Title}") is { } path)
             {
                 await LocateRepositoryAsync(selected.Id, path);
             }
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+        });
     }
 
     internal async Task LocateRepositoryAsync(Guid id, string path)
     {
-        var current = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
         var found = await IdentifyCheckoutAsync(path);
-        if (_catalog.FindRepositoryByPath(found.LocalPath!) is { } owner && owner.Id != id)
+        await EditCatalogAsync(catalog =>
         {
-            throw new InvalidOperationException($"{found.LocalPath} is already the checkout for {RepositoryTitle(owner)}.");
-        }
+            var current = catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
+            if (catalog.FindRepositoryByPath(found.LocalPath!) is { } owner && owner.Id != id)
+                throw new InvalidOperationException($"{found.LocalPath} is already the checkout for {RepositoryTitle(owner)}.");
+            if (current.GitHubIdentity != found.GitHubIdentity)
+                throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {current.Slug ?? "this local repository"}. "
+                    + "Choose a checkout of the same repository or remove and add the repository again.");
 
-        if (current.Slug is { } slug && !string.Equals(found.Slug, slug, StringComparison.OrdinalIgnoreCase))
+            var located = current with { LocalPath = found.LocalPath, Owner = found.Owner, Name = found.Name };
+            located = located with
+            {
+                OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
+            };
+            return (located == current ? catalog : catalog.ReplaceRepository(located), (current, located));
+        }, result =>
         {
-            throw new InvalidOperationException($"{found.LocalPath} reviews {found.Slug ?? "no GitHub remote"}, not {slug}.");
-        }
-
-        // An identity another repository already has stays with it, so this one remains local-only.
-        var located = current.Slug is not null || found.Slug is null || _catalog.FindRepositoryBySlug(found.Slug) is not null
-            ? current with { LocalPath = found.LocalPath }
-            : current with { Host = found.Host, Owner = found.Owner, Name = found.Name, LocalPath = found.LocalPath };
-        located = located with
-        {
-            OtherCheckouts = [.. located.OtherCheckouts.Where(other => !WorkspaceStore.PathComparer.Equals(other, found.LocalPath))],
-        };
-        await SaveCatalogAsync(_catalog.ReplaceRepository(located), _activeWorkspace?.Id,
-            (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-        if (current.LocalPath is { } previous)
-        {
-            _reviewCache.Remove(previous);
-            ForgetListing(previous, null);
-        }
-
-        SelectRepository(id);
-        SettingsStatus.Text = $"{RepositoryTitle(located)} now reviews from {located.LocalPath}.";
+            if (result.current.LocalPath is { } previous)
+            {
+                ForgetReviewCache(result.current, previous);
+                ForgetListing(previous, null);
+            }
+            SelectRepository(id);
+            SettingsStatus.Text = $"{RepositoryTitle(result.located)} now reviews from {result.located.LocalPath}.";
+        });
     }
     private async void RemoveRepository(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (RepositoryList.SelectedItem is not RepositoryEntry selected)
         {
             return;
@@ -136,28 +129,33 @@ public sealed partial class ReviewWindow
         if (selected.Workspaces.Length > 0 && _confirmingRemoval != selected.Id)
         {
             _confirmingRemoval = selected.Id;
+            _confirmedRemovalUsage = _catalog.WorkspacesUsing(selected.Id).Select(workspace => workspace.Id).ToHashSet();
             RemoveRepositoryButton.Content = "Confirm remove";
             SettingsStatus.Text = $"{selected.Title} is used by {string.Join(", ", selected.Workspaces)}. Removing it also " +
                 "removes its pull requests and issues from those workspaces. Click Confirm remove to continue.";
             return;
         }
 
-        if (await RunSettingsChangeAsync(async () =>
+        var confirmedUsage = _confirmedRemovalUsage
+            ?? _catalog.WorkspacesUsing(selected.Id).Select(workspace => workspace.Id).ToHashSet();
+        CancelRemovalConfirmation();
+        await ReportSettingsErrorsAsync(async () =>
         {
-            var catalog = _catalog.RemoveRepository(selected.Id);
-            await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            if (selected.Repository.LocalPath is { } directory)
+            await EditCatalogAsync(catalog =>
             {
-                _reviewCache.Remove(directory);
-            }
-
-            ForgetListing(selected.Repository.LocalPath, selected.Repository.Slug);
-
-            SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+                var current = catalog.FindRepository(selected.Id)
+                    ?? throw new InvalidOperationException("The repository was removed.");
+                if (!confirmedUsage.SetEquals(catalog.WorkspacesUsing(selected.Id).Select(workspace => workspace.Id)))
+                    throw new InvalidOperationException("Repository usage changed; confirm removal again.");
+                return (catalog.RemoveRepository(selected.Id), current);
+            }, current =>
+            {
+                if (current.LocalPath is { } directory)
+                    ForgetReviewCache(current, directory);
+                ForgetListing(current.LocalPath, current.GitHubIdentity);
+                SettingsStatus.Text = $"Removed {selected.Title} from the app. Its checkout was not changed.";
+            });
+        });
     }
 
     private void RepositorySelectionChanged(object? sender, SelectionChangedEventArgs args)
@@ -174,6 +172,7 @@ public sealed partial class ReviewWindow
         if (_confirmingRemoval is not null)
         {
             _confirmingRemoval = null;
+            _confirmedRemovalUsage = null;
             RemoveRepositoryButton.Content = "Remove";
             SettingsStatus.Text = "";
         }
@@ -191,7 +190,7 @@ public sealed partial class ReviewWindow
         yield return Submenu("Forget checkout", repository.Checkouts, checkout => ChangeCheckoutAsync(repository.Id, checkout, primary: false));
 
         // Checkouts are usually sibling folders, so the folder name tells them apart and the tooltip has the full path.
-        static MenuItem Submenu(string header, IEnumerable<string> checkouts, Func<string, Task> run)
+        MenuItem Submenu(string header, IEnumerable<string> checkouts, Func<string, Task> run)
         {
             var menu = new MenuItem { Header = header };
             foreach (var checkout in checkouts)
@@ -207,23 +206,22 @@ public sealed partial class ReviewWindow
 
     internal async Task ChangeCheckoutAsync(Guid id, string checkout, bool primary)
     {
-        if (await RunSettingsChangeAsync(async () =>
+        await ReportSettingsErrorsAsync(async () =>
         {
-            var current = _catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
-            var catalog = primary ? _catalog.SetPrimaryCheckout(id, checkout) : _catalog.RemoveCheckout(id, checkout);
-            await SaveCatalogAsync(catalog, _activeWorkspace?.Id, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            if (current.LocalPath is { } previous)
+            await EditCatalogAsync(catalog =>
             {
-                _reviewCache.Remove(previous);
-            }
-
-            SelectRepository(id);
-            SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
-                : $"Forgot {checkout} as a checkout of {RepositoryTitle(current)}. The folder was not changed.";
-        }))
-        {
-            await SwitchWorkspaceAsync(WorkspaceRail.SelectedItem as WorkspaceEntry);
-        }
+                var current = catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
+                var next = primary ? catalog.SetPrimaryCheckout(id, checkout) : catalog.RemoveCheckout(id, checkout);
+                return (next, current);
+            }, current =>
+            {
+                if (current.LocalPath is { } previous)
+                    ForgetReviewCache(current, previous);
+                SelectRepository(id);
+                SettingsStatus.Text = primary ? $"{RepositoryTitle(current)} now reviews from {checkout}."
+                    : $"Forgot {checkout} as a checkout of {RepositoryTitle(current)}. The folder was not changed.";
+            });
+        });
     }
 
     private void SelectRepository(Guid id) =>

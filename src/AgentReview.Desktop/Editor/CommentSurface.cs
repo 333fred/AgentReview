@@ -55,7 +55,8 @@ internal sealed class CommentDrafts
 /// Builds comment cards and composers shared by issues, PR conversations, and review threads. A successful write clears
 /// its draft and then calls <see cref="Refresh"/>; a failed one is reported and keeps the user's text so they can retry.
 /// </summary>
-internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts)
+/// <param name="work">The work of the window the surface is in, which its writes and refreshes count toward.</param>
+internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts, BackgroundWork? work = null)
 {
     public Func<string, string, bool, Task>? React { get; init; }
     public Func<string, string, Task>? Edit { get; init; }
@@ -269,7 +270,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
         {
             if (key is "<C-CR>" or "<C-s>" && actions.Count > 0)
             {
-                _ = Submit(actions[0]);
+                Start(Submit(actions[0]));
                 return true;
             }
 
@@ -297,7 +298,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
                     Report("A comment can't be written to a file. Use :w alone to send it.");
                     return true;
                 case "write" or "wq" or "xit" when actions.Count > 0:
-                    _ = Submit(actions[0]);
+                    Start(Submit(actions[0]));
                     return true;
                 case "quit" when !command.Bang && !string.IsNullOrWhiteSpace(box.Text):
                     Report("The draft has text. Use :q! to discard it, or :w to send it.");
@@ -325,7 +326,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
         panel.Children.Add(error);
         panel.Children.Add(buttons);
         if (drafts.PendingWrite(key) is { } write)
-            _ = ObserveWriteAsync(write);
+            Start(ObserveWriteAsync(write));
         return panel;
 
         string DraftText() => drafts.Text.GetValueOrDefault(key, "");
@@ -370,8 +371,17 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
             box.Focus();
         }
 
+        void Start(Task submit)
+        {
+            if (work is null)
+                _ = submit;
+            else
+                work.Track(submit);
+        }
+
         async Task Submit(ComposerAction action)
         {
+            using var busy = work?.Begin();
             // Keyboard shortcuts bypass the buttons, and refresh can rebuild this composer before it finishes.
             if (box.IsReadOnly || drafts.PendingWrite(key) is not null)
                 return;
@@ -383,7 +393,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
             }
 
             string? message = null;
-            _ = ObserveWriteAsync(drafts.BeginWrite(key));
+            Start(ObserveWriteAsync(drafts.BeginWrite(key)));
             try
             {
                 try
@@ -442,6 +452,7 @@ internal sealed class CommentSurface(Action<string> report, CommentDrafts drafts
     /// <summary>Runs a write from <paramref name="source"/>, disabling it meanwhile, then refreshes or reports a failure.</summary>
     public async Task Run(Control source, Func<Task> action)
     {
+        using var busy = work?.Begin();
         source.IsEnabled = false;
         try
         {

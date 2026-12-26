@@ -6,12 +6,23 @@ namespace AgentReview.Core;
 /// <summary>Raised when a file changed on disk since it was loaded or last saved.</summary>
 public sealed class LocalFileChangedException(string message) : IOException(message);
 
+public enum LocalFileDiskState
+{
+    Unchanged,
+    Changed,
+    Missing,
+    Unreadable,
+}
+
+public sealed record LocalFileDiskCheck(LocalFileDiskState State, Exception? Error = null);
+
 /// <summary>
 /// A checkout file as editable text. The text uses <c>\n</c> and omits the final line break; saving restores the
 /// file's encoding, byte order mark, line breaks, and final line break, and refuses to overwrite changes made on disk.
 /// </summary>
 public sealed class LocalTextFile
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly byte[] _preamble;
@@ -140,22 +151,36 @@ public sealed class LocalTextFile
         return bytes;
     }
 
-    /// <summary>True when the file on disk still has the content it was loaded or saved with.</summary>
-    public async Task<bool> IsUnchangedOnDiskAsync(int maximumBytes, CancellationToken cancellationToken)
+    /// <summary>Compares the file on disk with the content it was loaded or saved with.</summary>
+    public async Task<LocalFileDiskCheck> CheckOnDiskAsync(int maximumBytes, CancellationToken cancellationToken)
     {
         try
         {
             var bytes = await CheckoutPaths.ReadBytesAsync(Root, Path, maximumBytes, cancellationToken).ConfigureAwait(false);
-            return SHA256.HashData(bytes).AsSpan().SequenceEqual(_hash);
+            return new(SHA256.HashData(bytes).AsSpan().SequenceEqual(_hash)
+                ? LocalFileDiskState.Unchanged : LocalFileDiskState.Changed);
         }
         catch (FileNotFoundException)
         {
-            return false;
+            return new(LocalFileDiskState.Missing);
         }
         catch (DirectoryNotFoundException)
         {
-            return false;
+            return new(LocalFileDiskState.Missing);
         }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return new(LocalFileDiskState.Unreadable, error);
+        }
+    }
+
+    /// <summary>True when the file on disk still has the content it was loaded or saved with.</summary>
+    public async Task<bool> IsUnchangedOnDiskAsync(int maximumBytes, CancellationToken cancellationToken)
+    {
+        var check = await CheckOnDiskAsync(maximumBytes, cancellationToken).ConfigureAwait(false);
+        if (check.State == LocalFileDiskState.Unreadable)
+            throw check.Error!;
+        return check.State == LocalFileDiskState.Unchanged;
     }
 
     /// <summary>
@@ -163,11 +188,35 @@ public sealed class LocalTextFile
     /// <see cref="LocalFileChangedException"/> when the file changed on disk since it was loaded or last saved. Another
     /// process can still change the file between the final check and the replacement; nothing locks it.
     /// </summary>
-    public async Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken)
+    public Task SaveAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken) =>
+        SaveAsync(text, force, maximumBytes, TimeProvider.System, cancellationToken);
+
+    internal async Task SaveAsync(string text, bool force, int maximumBytes, TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        for (var retries = 0; ; retries++)
+        {
+            try
+            {
+                await SaveOnceAsync(text, force, maximumBytes, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (IOException error) when (OperatingSystem.IsWindows() && error.HResult == WindowsSharingViolation && retries < 3)
+            {
+                // Retry the whole attempt so a file changed while blocked is checked again.
+                await Task.Delay(TimeSpan.FromMilliseconds(50), timeProvider, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task SaveOnceAsync(string text, bool force, int maximumBytes, CancellationToken cancellationToken)
     {
         if (CheckoutPaths.Resolve(Root, Path) is not { } full || !string.Equals(full, FullPath, StringComparison.Ordinal))
             throw new IOException("The file is no longer inside its checkout.");
-        if (!force && !await IsUnchangedOnDiskAsync(maximumBytes, cancellationToken).ConfigureAwait(false))
+        var before = await CheckOnDiskAsync(maximumBytes, cancellationToken).ConfigureAwait(false);
+        if (before.State == LocalFileDiskState.Unreadable)
+            throw before.Error!;
+        if (!force && before.State != LocalFileDiskState.Unchanged)
             throw new LocalFileChangedException("The file changed on disk since it was opened.");
 
         var bytes = Encode(text);
@@ -185,10 +234,12 @@ public sealed class LocalTextFile
             await using (var stream = new FileStream(temporary, options))
                 await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
 
-            var exists = File.Exists(full);
-            if (!force && !await IsUnchangedOnDiskAsync(maximumBytes, cancellationToken).ConfigureAwait(false))
+            var onDisk = await CheckOnDiskAsync(maximumBytes, cancellationToken).ConfigureAwait(false);
+            if (onDisk.State == LocalFileDiskState.Unreadable)
+                throw onDisk.Error!;
+            if (!force && onDisk.State != LocalFileDiskState.Unchanged)
                 throw new LocalFileChangedException("The file changed on disk while it was being saved.");
-            if (exists)
+            if (onDisk.State != LocalFileDiskState.Missing)
             {
                 if ((File.GetAttributes(full) & FileAttributes.ReadOnly) != 0)
                     throw new UnauthorizedAccessException("The file is read-only.");

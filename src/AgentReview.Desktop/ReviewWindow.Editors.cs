@@ -128,7 +128,7 @@ public sealed partial class ReviewWindow
 
     private EditorView CreateEditor(GoToFile file)
     {
-        var surface = new DocumentSurface();
+        var surface = new DocumentSurface { HighlightRun = _reviews.Run };
         AutomationProperties.SetName(surface, "ActiveEditor");
         KeyRouter.SetContext(surface, "document code");
         var scroll = new ScrollViewer

@@ -18,7 +18,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(checkout, "docs", "readme.md"), "# Read me\n\nSecond line.\n");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -26,7 +26,7 @@ public sealed partial class DocumentSurfaceTests
             store.Save(seed);
         }
 
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -40,15 +40,17 @@ public sealed partial class DocumentSurfaceTests
                 Task.FromResult("""{"body":"Fixes **the parser** loop."}"""),
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
 
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
-            await WaitFor(() => rail.ContainerFromIndex(0) is not null);
+            await IdleAsync(window);
+            Assert.IsTrue(rail.ContainerFromIndex(0) is not null);
             var start = rail.ContainerFromIndex(0)!;
             start.Focus();
 
@@ -58,22 +60,25 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(palette.Query.IsFocused, "Typing goes straight to the query.");
             KeyInput.Send(palette.Query, "<C-h>");
             Assert.IsTrue(palette.IsOpen && palette.Query.IsFocused, "Window keys don't reach behind the palette.");
-            await WaitFor(() => Texts(palette).Count == 2);
+            await IdleAsync(window);
+            await WaitFor(() => Texts(palette).Count == 2, window);
 
             palette.Query.Text = "parcs";
-            await WaitFor(() => Texts(palette) is ["src/Parser.cs"]);
-            await WaitFor(() => palette.CodePreview.Blocks is [CodeBlock { } code] && code.GetRow(0) == "class Parser");
+            await WaitFor(() => Texts(palette) is ["src/Parser.cs"], window);
+            await WaitFor(() => palette.CodePreview.Blocks is [CodeBlock { } code] && code.GetRow(0) == "class Parser", window);
             Assert.AreEqual("src/Parser.cs", palette.PreviewTitle);
 
             KeyInput.Send(palette.Query, "<M-p>");
             Assert.AreEqual(GoToSources.Files | GoToSources.PullRequests, palette.Sources);
             palette.Query.Text = "parser cleanup";
-            await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"]);
-            await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")));
+            await IdleAsync(window);
+            await WaitFor(() => Texts(palette) is ["#1 Parser cleanup"], window);
+            await WaitFor(() => palette.RichPreview.IsVisible && TextsIn(palette.RichPreview).Any(text => text.Contains("the parser")), window);
             Assert.AreEqual("org/main pull request #1", palette.PreviewTitle);
 
             palette.Query.Text = "zzz";
-            await WaitFor(() => palette.EmptyText == "No matches.");
+            await IdleAsync(window);
+            await WaitFor(() => palette.EmptyText == "No matches.", window);
 
             KeyInput.Send(palette.Query, "<Esc>");
             Assert.IsFalse(palette.IsOpen);
@@ -82,7 +87,8 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(start, ",,");
             Assert.AreEqual(GoToSources.All, palette.Sources);
             palette.Query.Text = "parser";
-            await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs");
+            await IdleAsync(window);
+            await WaitFor(() => Texts(palette).FirstOrDefault() == "src/Parser.cs", window);
             // Enter on a new query as an older rank finishes, before its results can consume the pending open.
             palette.ResultsShown += OpenReadme;
             KeyInput.Send(palette.Query, "<M-p>");
@@ -93,7 +99,9 @@ public sealed partial class DocumentSurfaceTests
                 KeyInput.Send(palette.Query, "<CR>");
             }
             var diff = window.FindControl<DocumentSurface>("Diff")!;
-            await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }]);
+            // The open starts once the palette's background rank shows its results.
+            await WaitFor(() => diff.Blocks is [CodeBlock { Title: "docs/readme.md" }], window);
+            await IdleAsync(window);
             Assert.IsFalse(palette.IsOpen);
             Assert.AreEqual("docs/readme.md", window.FindControl<TextBlock>("DiffTitle")!.Text);
             KeyInput.Send(diff, "j");
@@ -114,18 +122,22 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(dirtyMark.IsVisible);
             KeyInput.Send(diff, "<C-r>");
             KeyInput.Send(diff, ":w<CR>");
-            await WaitFor(() => ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
-            await WaitFor(() => !dirtyMark.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(ReadShared(readme) == "# Read me\nadded\nSecond line.\n");
+            await IdleAsync(window);
+            Assert.IsTrue(!dirtyMark.IsVisible);
 
             File.WriteAllText(readme, "Changed elsewhere.\n");
             KeyInput.Send(diff, "x");
             KeyInput.Send(diff, ":w<CR>");
-            await WaitFor(() => status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
+            await IdleAsync(window);
+            Assert.IsTrue(status.Text?.Contains("changed on disk", StringComparison.Ordinal) == true);
             Assert.AreEqual("Changed elsewhere.\n", File.ReadAllText(readme), "Saving doesn't overwrite changes made on disk.");
             KeyInput.Send(diff, ":e<CR>");
             Assert.Contains("unsaved changes", status.Text!);
             KeyInput.Send(diff, ":e!<CR>");
-            await WaitFor(() => diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
+            await IdleAsync(window);
+            Assert.IsTrue(diff.Blocks is [CodeBlock reloaded] && reloaded.GetRow(0) == "Changed elsewhere.");
             Assert.AreEqual("docs/readme.md", title.Text);
 
             KeyInput.Send(diff, "dd");
@@ -138,7 +150,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(checkout, recursive: true); }
             catch (IOException) { }
         }
@@ -159,7 +171,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("goto-late").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout));
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -168,7 +180,7 @@ public sealed partial class DocumentSurfaceTests
         }
 
         var issues = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) => Task.FromResult("origin\n"),
@@ -177,26 +189,120 @@ public sealed partial class DocumentSurfaceTests
             ("gh", ["issue", "list", ..]) => issues.Task,
             _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
         });
-        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database)) { Width = 1200, Height = 800 };
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
         window.Show();
         try
         {
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            await WaitFor(() => window.FindControl<Grid>("WorkspacePage")!.IsVisible, window);
             Assert.IsTrue(window.OpenGoTo(GoToSources.Issues));
-            await WaitFor(() => palette.EmptyText == "No issues in this workspace.");
+            await WaitFor(() => palette.EmptyText == "No issues in this workspace.", window);
 
             issues.SetResult("""[{"number":3,"title":"Crash on empty input","author":{"login":"c"},"labels":[]}]""");
-            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]));
+            await IdleAsync(window);
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).SequenceEqual(["#3 Crash on empty input"]), window);
         }
         finally
         {
             issues.TrySetCanceled();
-            window.Close();
+            await CloseAsync(window);
             try { Directory.Delete(checkout, recursive: true); }
             catch (IOException) { }
         }
 
         return true;
     }, TestContext.CancellationToken);
-}
+
+    [TestMethod]
+    public Task GoToPaletteShowsAFailedListingWithoutRetryingIt() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("goto-list-fails").FullName;
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var listings = 0;
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["ls-files", ..]) => Task.FromException<string>(new CommandException(
+                $"Listing failed ({Interlocked.Increment(ref listings)})")),
+            ("gh", _) => Task.FromResult("[]"),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await IdleAsync(window);
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            await IdleAsync(window);
+            Assert.AreEqual(1, Volatile.Read(ref listings), "Showing a failed listing's error doesn't list again.");
+            await WaitFor(() => palette.EmptyText == $"Couldn't list files in {checkout}: Listing failed (1)", window);
+        }
+        finally
+        {
+            await CloseAsync(window);
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task GoToPaletteShowsAFailedSymbolIndexWithoutRetryingIt() => s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("goto-index-fails").FullName;
+        File.WriteAllText(Path.Combine(checkout, "Parser.cs"), "class Parser { }\n");
+        var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(seed);
+        }
+
+        var indexes = 0;
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            ("git", ["ls-files", ..]) => Task.FromResult("Parser.cs\0"),
+            ("gh", _) => Task.FromResult("[]"),
+            ("tree-sitter", [.., "--paths", _]) => Task.FromException<string>(new CommandException(
+                $"Index failed ({Interlocked.Increment(ref indexes)})")),
+            _ => Task.FromException<string>(new CommandException($"No {program} {string.Join(' ', args)}")),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await IdleAsync(window);
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Symbols));
+            await IdleAsync(window);
+            Assert.AreEqual(1, Volatile.Read(ref indexes), "Showing a failed index's error doesn't index again.");
+            await WaitFor(() => palette.EmptyText == "Couldn't index symbols: Index failed (1)", window);
+        }
+        finally
+        {
+            await CloseAsync(window);
+            try { Directory.Delete(checkout, recursive: true); }
+            catch (IOException) { }
+        }
+
+        return true;
+    }, TestContext.CancellationToken);}

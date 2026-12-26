@@ -60,6 +60,7 @@ public partial class ReviewWindow
                 button.AddHandler(KeyDownEvent, (_, _) => extend = false, RoutingStrategies.Tunnel);
                 button.Click += async (_, _) =>
                 {
+                    using var busy = _work.Begin();
                     var range = extend;
                     extend = false;
                     await ToggleIterationAsync(iteration.Number, range);
@@ -100,12 +101,14 @@ public partial class ReviewWindow
 
     private async void AllIterationsToggled(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is { } document)
             await SelectIterationsAsync(document, []);
     }
 
     private async void SinceReviewClicked(object? sender, RoutedEventArgs args)
     {
+        using var busy = _work.Begin();
         if (_shownReview is { ReviewIterations.Count: > 0 } document)
             await SelectIterationsAsync(document, document.ReviewIterations);
     }
@@ -113,6 +116,7 @@ public partial class ReviewWindow
     /// <summary>Selects exactly <paramref name="iterations"/>, or the whole pull request when empty.</summary>
     private Task SelectIterationsAsync(ReviewDocument document, IEnumerable<int> iterations)
     {
+        ReserveNavigation();
         document.IterationAnchor = null;
         document.SelectedIterations.Clear();
         document.SelectedIterations.UnionWith(iterations);
@@ -123,6 +127,7 @@ public partial class ReviewWindow
     {
         if (_shownReview is not { } document)
             return;
+        ReserveNavigation();
         if (extend && document.IterationAnchor is { } anchor)
         {
             document.SelectedIterations.Clear();
@@ -137,7 +142,7 @@ public partial class ReviewWindow
         await ApplyIterationSelectionAsync(document);
     }
 
-    private Task ApplyIterationSelectionAsync(ReviewDocument document)
+    private Task ApplyIterationSelectionAsync(ReviewDocument document, StatusAuthority? statusAuthority = null)
     {
         // Every iteration together is the whole pull request, which is already loaded.
         if (document.SelectedIterations.Count == document.RangeIterations.Count)
@@ -145,7 +150,7 @@ public partial class ReviewWindow
             document.SelectedIterations.Clear();
         }
 
-        return SelectIterationsAsync(document);
+        return SelectIterationsAsync(document, statusAuthority: statusAuthority);
     }
 
     private async Task LoadViewerReviewAsync(ReviewWorkspace workspace, ReviewDocument document)
@@ -155,8 +160,11 @@ public partial class ReviewWindow
         var token = load.Token;
         try
         {
+            workspace = CurrentLive(workspace);
             var review = await Task.Run(() => _reviews.FindViewerReviewAsync(workspace, document.Details, token), token);
             token.ThrowIfCancellationRequested();
+            if (_shownReview != document)
+                return;
             if (review is null)
                 document.ReviewIterationHint = "You haven't submitted a review for this pull request.";
             else if (review.Commit?.Oid is not { } oid)
@@ -170,7 +178,8 @@ public partial class ReviewWindow
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
+            if (!token.IsCancellationRequested && _shownReview == document)
+                document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
         }
         finally
         {
@@ -183,8 +192,10 @@ public partial class ReviewWindow
     }
 
     /// <summary>Shows the files changed in the selected iterations, loading each contiguous run's diff the first time.</summary>
-    private async Task SelectIterationsAsync(ReviewDocument document)
+    private async Task SelectIterationsAsync(ReviewDocument document, StatusAuthority? statusAuthority = null)
     {
+        CancelLoad();
+        SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         IReadOnlyList<IterationRange> ranges = document.SelectedIterations.Count == 0 ? []
             : PullRequestIterations.Ranges(document.RangeIterations, document.SelectedIterations, document.Details.Base);
         var label = PullRequestIterations.Label(ranges);
@@ -198,11 +209,11 @@ public partial class ReviewWindow
         UpdateIterationBar();
         if (set.Loaded)
         {
-            ShowFileSet(document, path);
+            ShowFileSet(document, path, statusAuthority?.IsCurrent != false);
             if (!set.Expanded || !set.Highlighted)
             {
-                await LoadAsync("Highlighting diff...", _ => Task.FromResult(set), _ => { },
-                    afterDisplay: (set, token) => FinishFileSetAsync(document, set, token));
+                await RunLoadAsync("Highlighting diff...", (load, authority) =>
+                    FinishFileSetAsync(document, set, load.Token, authority), statusAuthority: statusAuthority);
             }
 
             return;
@@ -213,7 +224,7 @@ public partial class ReviewWindow
             return;
         }
 
-        set.Failed = false;
+        set.State = FileSetState.Pending;
         UpdateReviewFiles();
         if (path is not null)
         {
@@ -222,50 +233,54 @@ public partial class ReviewWindow
 
         if (ranges.Count == 0)
         {
-            await LoadAsync("Loading changed files...", _ => Task.FromResult(document), _ => { },
-                () => FailFileSet(document, set),
-                (document, token) => LoadReviewFilesAsync(workspace, document.Request.Number, document, token, (path, true)));
+            await RunLoadAsync("Loading changed files...", (load, authority) =>
+                LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true)),
+                onFailure: () => FailFileSet(document, set), statusAuthority: statusAuthority);
             return;
         }
 
         var worktree = document.Diff?.Worktree;
         var head = document.Details.Head;
+        var baseCommit = document.Details.Base;
         var clean = document.Diff is { IsWorkingTree: true, HasLocalChanges: false };
         var localCheckout = document.Diff?.Checkout;
-        await LoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async token =>
+        await RunLoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async (load, authority) =>
         {
-            var runs = await Task.WhenAll(ranges.Select(async range =>
+            workspace = CurrentLive(workspace);
+            var (applied, _) = await FetchAsync(load, async token =>
             {
-                var rows = await _reviews.LoadIterationDiffAsync(workspace, worktree, range, token);
-
-                // Only the head run matches the checkout, which Roslyn highlighting needs.
-                var local = range.To == PullRequestIterations.WorkingTree;
-                var atHead = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase);
-                var checkout = local || atHead ? worktree : null;
-                // A clean checkout at the head is the latest iteration's right side, so it stays editable.
-                return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null)
-                    {
-                        IsWorkingTree = local || (atHead && clean),
-                        Checkout = checkout is null ? null : localCheckout,
-                    },
-                    Blocks: DocumentComposition.Review(rows, token));
-            }));
-            return runs;
-        }, runs =>
-        {
-            set.Runs = runs.Select(run => (run.Diff, run.Blocks)).ToArray();
-            set.Files = ComposeIterationFiles(set);
-            set.Loaded = true;
-            if (_shownReview == document && document.Current == set)
+                return await Task.WhenAll(ranges.Select(async range =>
+                {
+                    var rows = await _reviews.LoadIterationDiffAsync(workspace, worktree, range, token);
+                    var local = range.To == PullRequestIterations.WorkingTree;
+                    var atHead = string.Equals(range.To, head, StringComparison.OrdinalIgnoreCase);
+                    var checkout = local || atHead ? worktree : null;
+                    return (Diff: new PullRequestDiff(rows, local ? head : range.To, checkout, false, null)
+                        {
+                            IsWorkingTree = local || (atHead && clean),
+                            Checkout = checkout is null ? null : localCheckout,
+                        },
+                        Blocks: DocumentComposition.Review(rows, token));
+                }));
+            }, runs =>
             {
-                ShowFileSet(document, path);
-            }
-        }, () => FailFileSet(document, set), (_, token) => FinishFileSetAsync(document, set, token));
+                if (document.Details.Head != head || document.Details.Base != baseCommit
+                    || !ReferenceEquals(document.FileSets.GetValueOrDefault(set.Label), set))
+                    return;
+                set.Runs = runs.Select(run => (run.Diff, run.Blocks)).ToArray();
+                set.Files = ComposeIterationFiles(set);
+                set.State = FileSetState.Ready;
+                if (_shownReview == document && document.Current == set)
+                    ShowFileSet(document, path, _reviewStatusAuthority.IsCurrent);
+            });
+            if (applied && authority.IsCurrent)
+                await FinishFileSetAsync(document, set, load.Token, authority);
+        }, onFailure: () => FailFileSet(document, set), statusAuthority: statusAuthority);
     }
 
     private void FailFileSet(ReviewDocument document, ReviewFileSet set)
     {
-        set.Failed = true;
+        set.State = FileSetState.Failed;
         if (_shownReview == document && document.Current == set)
         {
             UpdateReviewFiles();
@@ -273,7 +288,7 @@ public partial class ReviewWindow
     }
 
     /// <summary>Opens the same file in the new selection when it changed there, and the overview otherwise.</summary>
-    private void ShowFileSet(ReviewDocument document, string? path)
+    private void ShowFileSet(ReviewDocument document, string? path, bool updateStatus = true)
     {
         if (_shownReview != document)
         {
@@ -285,7 +300,7 @@ public partial class ReviewWindow
                 ?? (document.ShowAllFiles ? document.AllFiles?.FirstOrDefault(file => file.Path == path) : null)
                 ?? ReviewBrowserItem.Overview;
         UpdateReviewFiles();
-        DisplayReviewPage(document);
+        DisplayReviewPage(document, updateStatus);
     }
 
     /// <summary>Groups each run's files by path; a file changed in several runs stacks one titled block per run.</summary>

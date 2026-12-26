@@ -49,6 +49,9 @@ public sealed class DockHost : Panel
     /// <summary>Raised when the user rearranges or resizes the panes.</summary>
     public event Action<DockLayout>? LayoutChanged;
 
+    /// <summary>Raised after updating which panes are shown, including when a group is maximized or restored.</summary>
+    internal event Action? PanesRefreshed;
+
     /// <summary>Raised when keyboard focus enters a pane.</summary>
     public event Action<string>? PaneFocused;
 
@@ -279,13 +282,13 @@ public sealed class DockHost : Panel
     {
         var signature = Signature();
         if (signature == _signature)
-        {
             UpdateGroups();
-            return;
+        else
+        {
+            _signature = signature;
+            Rebuild();
         }
-
-        _signature = signature;
-        Rebuild();
+        PanesRefreshed?.Invoke();
     }
 
 

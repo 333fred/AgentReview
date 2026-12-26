@@ -25,12 +25,26 @@ internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page,
 public sealed partial class ReviewWindow
 {
     private CancellationTokenSource? _conversationLoad;
+    private (ReviewDocument Document, Guid? WorkspaceId)? _deferredConversation;
     private object? _inlineCommentsKey;
     private int _inlineCommentsVersion;
 
+    private void ResumeVerifiedConversation(ReviewWorkspace source)
+    {
+        if (_deferredConversation is not { } deferred
+            || deferred.Document.Request.RepositoryIdentity != source.RepositoryIdentity)
+            return;
+
+        if (_activeWorkspaceId == deferred.WorkspaceId && _shownReview == deferred.Document)
+            Track(LoadConversationAsync(deferred.Document, onlyWhileShown: true));
+        else
+            _deferredConversation = null;
+    }
+
     private void ShowOverview(ReviewDocument document)
     {
-        var repository = document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request";
+        var repository = ReviewFor(document.Request.RepositoryIdentity)?.Repository
+            ?? document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request";
         var surface = PullRequestComments(document);
         OverviewActions? actions = null;
         if (document.Conversation is { } conversation && surface.React is not null)
@@ -47,9 +61,27 @@ public sealed partial class ReviewWindow
         }
 
         var threads = document.Conversation?.Threads is { } loaded
-            ? new OverviewThreads(loaded, thread => _ = OpenThreadInDiffAsync(document, thread))
+            ? new OverviewThreads(loaded, thread => Track(OpenThreadInDiffAsync(document, thread)))
             : null;
-        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads);
+        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads,
+            () => OpenPullRequestOnGitHubAsync(document));
+    }
+
+    internal Func<Uri, Task<bool>>? LaunchPullRequestUri { get; init; }
+
+    private async Task OpenPullRequestOnGitHubAsync(ReviewDocument document)
+    {
+        try
+        {
+            var source = document.Workspace ?? throw new CommandException("The pull request's repository isn't available.");
+            var uri = new Uri($"https://{CurrentLive(source).Repository}/pull/{document.Request.Number}");
+            if (!await (LaunchPullRequestUri?.Invoke(uri) ?? Launcher.LaunchUriAsync(uri)))
+                Status.Text = "Couldn't open the pull request in your browser.";
+        }
+        catch (CommandException error)
+        {
+            Status.Text = OneLine(error.Message);
+        }
     }
 
     /// <summary>Shows a thread open in its file's diff, as the overview's links to it ask.</summary>
@@ -90,16 +122,18 @@ public sealed partial class ReviewWindow
     {
         var workspace = document.Workspace ?? _workspace;
         var repository = workspace?.Repository;
-        Func<string, Func<Task>?> links = href => repository is null ? null : IssueLink(href, repository);
+        Func<string, Func<Task>?> links = href => repository is null ? null
+            : IssueLink(href, repository, workspace?.RepositoryIdentity, referenceSource: null);
         if (workspace is null || document.Conversation is null)
-            return new(message => Status.Text = message, _drafts) { ResolveLink = links };
+            return new(message => Status.Text = message, _drafts, _work) { ResolveLink = links };
 
-        return Comments(workspace.Directory, workspace.Repository, () => _shownReview == document
+        return Comments(workspace.Directory, workspace.Repository, workspace.RepositoryIdentity, () => _shownReview == document
                 ? LoadConversationAsync(document, reloadDetails: true) : Task.CompletedTask,
             links, null);
     }
 
-    private async Task SubmitReviewAsync(ReviewDocument document, ReviewEvent kind, string text)
+    private async Task SubmitReviewAsync(ReviewDocument document, ReviewEvent kind, string text,
+        StatusAuthority? statusAuthority = null)
     {
         var conversation = document.Conversation;
         var pending = conversation?.Pending;
@@ -114,51 +148,69 @@ public sealed partial class ReviewWindow
         await WriteAsync(document, (directory, repository, token) => pending is not null
             ? _reviews.SubmitReviewAsync(directory, repository, pending.Id, kind, text, token)
             : _reviews.SubmitNewReviewAsync(directory, repository, document.Details.Id!, head, kind, text, token));
-        Status.Text = kind switch
+        if (statusAuthority?.IsCurrent != false)
         {
-            ReviewEvent.Approve => "Approved the pull request.",
-            ReviewEvent.RequestChanges => "Requested changes.",
-            _ => "Submitted your review.",
-        };
+            Status.Text = kind switch
+            {
+                ReviewEvent.Approve => "Approved the pull request.",
+                ReviewEvent.RequestChanges => "Requested changes.",
+                _ => "Submitted your review.",
+            };
+        }
     }
 
     /// <summary>Runs a write for the pull request. The comment surface refreshes afterward; failures reach the caller.</summary>
     private Task WriteAsync(ReviewDocument document, Func<string, string, CancellationToken, Task> write) =>
         (document.Workspace ?? _workspace) is { } workspace
-            ? write(workspace.Directory, workspace.Repository, CancellationToken.None)
+            ? write(workspace.Directory, CurrentLive(workspace).Repository, CancellationToken.None)
             : throw new InvalidOperationException("The pull request's repository isn't available.");
 
     /// <summary>
     /// Loads the viewer's pending review, review threads, and reactions for <paramref name="document"/>. These are
     /// secondary to the diff, so failures are reported without disturbing what's shown.
     /// </summary>
-    private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false)
+    private async Task LoadConversationAsync(ReviewDocument document, bool reloadDetails = false,
+        bool onlyWhileShown = false)
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
 
+        if (!onlyWhileShown)
+            _deferredConversation = null;
         _conversationLoad?.Cancel();
         using var load = new CancellationTokenSource();
         _conversationLoad = load;
         var token = load.Token;
+        var workspaceId = _activeWorkspaceId;
+        bool CanApply() => _conversationLoad == load
+            && (!onlyWhileShown || _activeWorkspaceId == workspaceId && _shownReview == document);
         try
         {
+            workspace = CurrentLive(workspace);
             var details = reloadDetails
                 ? await Task.Run(() => _reviews.LoadPullRequestDetailsAsync(workspace, document.Request.Number, token), token)
                 : document.Details;
             var conversation = await Task.Run(() => LoadConversationCoreAsync(workspace, document.Request.Number, details, token), token);
-            if (_conversationLoad != load)
+            if (!CanApply())
                 return;
 
-            var moved = details.Head != document.Details.Head || details.Base != document.Details.Base;
+            if (onlyWhileShown)
+                _deferredConversation = null;
+            var headMoved = details.Head != document.Details.Head;
+            var moved = headMoved || details.Base != document.Details.Base;
+            // A force-push can take this review back to a head it already visited.
+            if (headMoved)
+                document.VisitedHead = null;
             document.Details = details;
             document.Conversation = conversation;
+            if (reloadDetails && workspace.RepositoryIdentity is { } identity)
+                RecordMovedHead(document, identity);
             // Threads anchor to the new head, so the diff they're placed on has to be the new head's too.
             if (moved)
             {
                 document.FilesStale = true;
                 if (_shownReview == document)
-                    _ = RefreshReviewFilesAsync(document);
+                    Track(RefreshReviewFilesAsync(document));
             }
             document.ConversationError = conversation.Viewer is null || conversation.Threads is null || !conversation.PendingKnown
                 ? "Some review state couldn't be loaded from GitHub. Refresh to try again." : null;
@@ -169,8 +221,10 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (CommentSurface.IsExpected(error))
         {
-            if (_conversationLoad != load)
+            if (!CanApply())
                 return;
+            if (onlyWhileShown)
+                _deferredConversation = null;
             document.ConversationError = $"Couldn't load review state: {CommentSurface.Describe(error)}";
         }
         finally
@@ -277,7 +331,7 @@ public sealed partial class ReviewWindow
     {
         var anchor = comment.Target.Anchor;
         var side = anchor.LeftSide ? "L" : "R";
-        return $"thread:{(document.Workspace ?? _workspace)?.Repository}#{document.Request.Number.ToString(CultureInfo.InvariantCulture)}:{comment.Head}:{anchor.Path}:{side}{comment.Target.StartLine?.ToString(CultureInfo.InvariantCulture)}-{comment.Target.Line?.ToString(CultureInfo.InvariantCulture)}";
+        return $"thread:{(document.Workspace ?? _workspace)?.RepositoryIdentity}#{document.Request.Number.ToString(CultureInfo.InvariantCulture)}:{comment.Head}:{anchor.Path}:{side}{comment.Target.StartLine?.ToString(CultureInfo.InvariantCulture)}-{comment.Target.Line?.ToString(CultureInfo.InvariantCulture)}";
     }
 
     /// <summary>
@@ -445,8 +499,11 @@ public sealed partial class ReviewWindow
             return new Border { Classes = { "composer-card" }, Child = unknown };
         }
 
-        var reference = target.InDiff ? null : target.Reference(workspace.Repository, head);
-        string Body(string text) => reference is null ? text : $"{reference}\n\n{text}";
+        string Body(string text)
+        {
+            var reference = target.InDiff ? null : target.Reference(CurrentLive(workspace).Repository, head);
+            return reference is null ? text : $"{reference}\n\n{text}";
+        }
         var key = DraftKey(document, comment);
         List<ComposerAction> actions = [];
         if (conversation.Pending is { } pending)
@@ -459,12 +516,15 @@ public sealed partial class ReviewWindow
             actions.Add(new("Start a review", async text =>
             {
                 // A retry after the thread failed reuses the review this started rather than starting another.
-                var review = document.Conversation?.Pending
-                    ?? await _reviews.StartReviewAsync(workspace.Directory, workspace.Repository, document.Details.Id!, head,
-                        CancellationToken.None);
+                var review = document.Conversation?.Pending;
+                if (review is null)
+                {
+                    await WriteAsync(document, async (directory, repository, token) =>
+                        review = await _reviews.StartReviewAsync(directory, repository, document.Details.Id!, head, token));
+                }
                 if (document.Conversation is { } current)
                     document.Conversation = current with { Pending = review };
-                await AddThreadAsync(review.Id, text);
+                await AddThreadAsync(review!.Id, text);
             }, Accent: true, Tip: "Start a pending review with this comment; nothing is published until you submit (Ctrl+Enter)"));
             actions.Add(new("Comment now", text => WriteAsync(document, async (directory, repository, token) =>
             {
@@ -540,7 +600,11 @@ public sealed partial class ReviewWindow
         {
             var resolve = new Button { Classes = { "ghost", "cardTool" }, Content = thread.IsResolved ? "Unresolve" : "Resolve" };
             ToolTip.SetTip(resolve, thread.IsResolved ? "Reopen this thread (\\cR)" : "Resolve this thread (\\cr)");
-            resolve.Click += async (_, _) => await surface.Run(resolve, () => SetThreadResolvedAsync(document, thread, !thread.IsResolved));
+            resolve.Click += async (_, _) =>
+            {
+                using var busy = _work.Begin();
+                await surface.Run(resolve, () => SetThreadResolvedAsync(document, thread, !thread.IsResolved));
+            };
             tools.Children.Add(resolve);
         }
 

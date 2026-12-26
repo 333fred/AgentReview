@@ -91,6 +91,8 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     }
 
     public IReadOnlyList<SurfaceBlock> Blocks => _blocks;
+    /// <summary>Runs Tree-sitter for code blocks' syntax colors; null runs it as a process.</summary>
+    internal RunCommand? HighlightRun { get; set; }
     public int RenderedLines { get; private set; }
     public int CachedLines => _lineLayouts.Count;
     public bool CanHorizontallyScroll { get; set; } = true;
@@ -802,7 +804,7 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
                 RenderedLines += prose.TextLines.Count;
                 break;
             case CodeBlock code:
-                CodeHighlighter.Request(code);
+                CodeHighlighter.Request(code, HighlightRun);
                 var codeSyntax = code.Syntax;
                 var codeKey = DecorationKey(code);
                 DrawRows(code.RowCount, (row, rowY) =>
