@@ -341,6 +341,7 @@ public sealed partial class ReviewWindow : Window
                 {
                     _workspace = source with { PullRequests = current.PullRequests, Issues = current.Issues };
                     DisplayItemTabs();
+                    UpdateVerifiedRepositoryDisplay(source);
                     Track(RecordRepositoryNameAsync(repository.Id, source));
                     applied = true;
                 }
@@ -454,14 +455,27 @@ public sealed partial class ReviewWindow : Window
     {
         _workspace = workspace;
         DisplayItemTabs();
-        RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
-            ? $"{workspace.Repository} and {others.Length} more"
-            : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
+        UpdateRepositoryLabel(workspace);
         RemoteBadge.Text = workspace.HasCheckout ? workspace.Remote.ToUpperInvariant() : "GITHUB";
         if (updateStatus && !ShowingDocumentStatus)
             UpdateReviewStatus();
         ClearAuthExpired(workspace.Repository);
         LoadOtherRepositories();
+    }
+
+    private void UpdateRepositoryLabel(ReviewWorkspace workspace)
+    {
+        RepositoryLabel.Text = OtherRepositories() is { Length: > 0 } others
+            ? $"{workspace.Repository} and {others.Length} more"
+            : workspace.HasCheckout ? workspace.Repository : $"{workspace.Repository} · no local checkout";
+    }
+
+    private void UpdateVerifiedRepositoryDisplay(ReviewWorkspace source)
+    {
+        if (_workspace?.RepositoryIdentity == source.RepositoryIdentity)
+            UpdateRepositoryLabel(source);
+        if (_shownReview?.Request.RepositoryIdentity == source.RepositoryIdentity)
+            ReviewOverview.UpdateRepositoryName(source.Repository);
     }
 
     private void UpdateReviewStatus()

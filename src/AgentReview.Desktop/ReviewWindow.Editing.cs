@@ -378,7 +378,7 @@ public sealed partial class ReviewWindow
                 int? line = surface.CaretInCode()?.Line;
                 // A pull request's file opens from its checkout, at the line the caret is on there.
                 if (shown is null && surface == Diff && CurrentLocalFile() is { } local)
-                    (shown, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.Repository), local.Line - 1);
+                    (shown, line) = (new GoToFile(local.Root, local.Path, _shownReview?.Workspace?.RepositoryIdentity), local.Line - 1);
                 if (command.Argument.Length == 0)
                 {
                     if (shown is not { Root: not null })

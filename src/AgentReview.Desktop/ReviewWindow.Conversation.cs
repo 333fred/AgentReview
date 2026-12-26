@@ -30,7 +30,8 @@ public sealed partial class ReviewWindow
 
     private void ShowOverview(ReviewDocument document)
     {
-        var repository = document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request";
+        var repository = ReviewFor(document.Request.RepositoryIdentity)?.Repository
+            ?? document.Workspace?.Repository ?? _workspace?.Repository ?? "Pull request";
         var surface = PullRequestComments(document);
         OverviewActions? actions = null;
         if (document.Conversation is { } conversation && surface.React is not null)
@@ -49,7 +50,25 @@ public sealed partial class ReviewWindow
         var threads = document.Conversation?.Threads is { } loaded
             ? new OverviewThreads(loaded, thread => Track(OpenThreadInDiffAsync(document, thread)))
             : null;
-        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads);
+        ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads,
+            () => OpenPullRequestOnGitHubAsync(document));
+    }
+
+    internal Func<Uri, Task<bool>>? LaunchPullRequestUri { get; init; }
+
+    private async Task OpenPullRequestOnGitHubAsync(ReviewDocument document)
+    {
+        try
+        {
+            var source = document.Workspace ?? throw new CommandException("The pull request's repository isn't available.");
+            var uri = new Uri($"https://{CurrentLive(source).Repository}/pull/{document.Request.Number}");
+            if (!await (LaunchPullRequestUri?.Invoke(uri) ?? Launcher.LaunchUriAsync(uri)))
+                Status.Text = "Couldn't open the pull request in your browser.";
+        }
+        catch (CommandException error)
+        {
+            Status.Text = OneLine(error.Message);
+        }
     }
 
     /// <summary>Shows a thread open in its file's diff, as the overview's links to it ask.</summary>

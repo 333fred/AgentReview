@@ -302,7 +302,7 @@ public sealed partial class ReviewWindow
         var listed = (_workspace?.PullRequests ?? []).Concat(_otherReviews.Values.SelectMany(review => review.PullRequests));
         foreach (var request in ItemTabs.Items.OfType<PullRequest>().Concat(listed))
         {
-            if (seen.Add((request.Repository?.ToUpperInvariant(), request.Number)))
+            if (seen.Add((request.RepositoryIdentity, request.Number)))
                 yield return request;
         }
     }
@@ -313,7 +313,7 @@ public sealed partial class ReviewWindow
         var listed = (_workspace?.Issues ?? []).Concat(_otherReviews.Values.SelectMany(review => review.Issues));
         foreach (var issue in ItemTabs.Items.OfType<Issue>().Concat(listed))
         {
-            if (seen.Add((issue.Repository?.ToUpperInvariant(), issue.Number)))
+            if (seen.Add((issue.RepositoryIdentity, issue.Number)))
                 yield return issue;
         }
     }

@@ -119,6 +119,7 @@ public sealed partial class ReviewWindow
                                 ? source with { PullRequests = cached.PullRequests, Issues = cached.Issues }
                                 : source;
                             DisplayItemTabs();
+                            UpdateVerifiedRepositoryDisplay(source);
                             loading.Verified.TrySetResult(true);
                         }
                     });

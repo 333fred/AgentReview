@@ -28,13 +28,15 @@ public sealed partial class ReviewOverviewView : UserControl
         InitializeComponent();
         OpenOnGitHub.Click += async (_, _) =>
         {
-            if (OpenOnGitHub.Tag is string url && TopLevel.GetTopLevel(this)?.Launcher is { } launcher)
-                await launcher.LaunchUriAsync(new Uri(url));
+            if (OpenOnGitHub.Tag is Func<Task> open)
+                await open();
         };
     }
 
+    internal void UpdateRepositoryName(string repository) => RepositoryText.Text = repository;
+
     internal void Display(PullRequest request, PullRequestDetails details, string repository, CommentSurface surface,
-        OverviewActions? actions, OverviewThreads? threads)
+        OverviewActions? actions, OverviewThreads? threads, Func<Task> openOnGitHub)
     {
         var resolveLink = surface.ResolveLink;
         StateText.Text = request.IsDraft ? "Draft" : details.State switch
@@ -51,8 +53,8 @@ public sealed partial class ReviewOverviewView : UserControl
         RepositoryText.Text = repository;
         var commits = details.Commits ?? [];
         BranchText.Text = $"{request.Author} wants to merge {commits.Length} commit{(commits.Length == 1 ? "" : "s")} into {details.BaseBranch} from {details.HeadBranch}";
-        OpenOnGitHub.Tag = details.Url ?? (repository.Count(c => c == '/') == 2 ? $"https://{repository}/pull/{request.Number}" : null);
-        OpenOnGitHub.IsVisible = OpenOnGitHub.Tag is not null;
+        OpenOnGitHub.Tag = openOnGitHub;
+        OpenOnGitHub.IsVisible = request.RepositoryIdentity is not null;
 
         ShowSidebar(details, repository, resolveLink);
 

@@ -1,7 +1,10 @@
 using AgentReview.Core;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
+using AgentReview.Desktop.Editor;
+using AgentReview.Desktop.Palette;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace AgentReview.Desktop.Tests;
@@ -9,13 +12,208 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
-    public Task SlowIssueReferenceDoesNotReplaceNewerNavigation() => s_session.Dispatch<bool>(async () =>
+    public Task LooseCodeActionsReadTheHeadOfAGappedRemoteDiff() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("loose-review-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Review",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+        var rawReads = 0;
+        var inner = new MovingPullRequest { ListedHead = '3' }.Service();
+        var service = FixtureService((directory, program, args, token) => (program, args) switch
+        {
+            ("gh", ["pr", "diff", ..]) => Task.FromResult("""
+                diff --git a/Parser.cs b/Parser.cs
+                --- a/Parser.cs
+                +++ b/Parser.cs
+                @@ -10 +10 @@
+                -class OldName {}
+                +class NewName {}
+                """),
+            ("gh", ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw", ..]) => FailRawRead(),
+            _ => inner.Run(directory, program, args, token),
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await OpenFixturePullRequestAsync(window, new(root, "", "github.com/org/main", [], [], false), request);
+            await IdleAsync(window);
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "Parser.cs");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            var block = diff.Blocks.OfType<DiffBlock>().Single();
+            diff.MoveCaretTo(block, 0, 0);
+            diff.Focus();
+            var previous = Volatile.Read(ref rawReads);
+            KeyInput.Send(diff, "K");
+            await WaitFor(() => Volatile.Read(ref rawReads) > previous, window);
+            await IdleAsync(window);
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Head file requested");
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        Task<string> FailRawRead()
+        {
+            Interlocked.Increment(ref rawReads);
+            return Task.FromException<string>(new CommandException("Head file requested"));
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RenamedOpenReviewUsesCurrentNameAndBrowserTarget() => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("review-rename-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Review",
+                [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)])));
+        }
+        var renamed = false;
+        var offline = false;
+        var inner = new MovingPullRequest { Checkout = root, ListedHead = '3' }.Service();
+        var service = FixtureService(async (directory, program, args, token) =>
+        {
+            var result = await inner.Run(directory, program, args, token);
+            return program == "gh" && args is ["pr", "view", "42", ..] && !args.Contains("closingIssuesReferences")
+                ? result.Replace("{\"id\":\"PR_42\"", "{\"url\":\"https://github.com/org/main/pull/42\",\"id\":\"PR_42\"",
+                    StringComparison.Ordinal)
+                : result;
+        }, (endpoint, _) => endpoint is "repositories/101" or "repos/org/main"
+            ? offline ? Task.FromException<string>(new CommandException("offline"))
+                : Task.FromResult(renamed ? """{"id":101,"full_name":"org/renamed"}""" : """{"id":101,"full_name":"org/main"}""")
+            : null);
+        var launched = new List<Uri>();
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time)
+        {
+            LaunchPullRequestUri = uri => { launched.Add(uri); return Task.FromResult(true); },
+        };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var request = window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single();
+            await OpenFixturePullRequestAsync(window, new(root, "origin", "github.com/org/main", [], []), request);
+            await IdleAsync(window);
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            var open = overview.FindControl<Button>("OpenOnGitHub")!;
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("https://github.com/org/main/pull/42", launched.Single().ToString());
+
+            renamed = true;
+            window.GetVisualDescendants().OfType<Button>()
+                .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("github.com/org/renamed", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
+            Assert.AreEqual("github.com/org/renamed", overview.FindControl<TextBlock>("RepositoryText")!.Text);
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("https://github.com/org/renamed/pull/42", launched.Last().ToString());
+
+            offline = true;
+            window.GetVisualDescendants().OfType<Button>()
+                .Single(button => ToolTip.GetTip(button) as string == "Refresh workspace items")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.HasCount(2, launched);
+            StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Refresh this repository");
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task GoToKeepsSameNumberFromDifferentCachedRepositories() => s_session.Dispatch<bool>(async () =>
+    {
+        const string slug = "github.com/org/shared";
+        var root = Directory.CreateTempSubdirectory("goto-identity-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, first) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "shared", GitHubId: 101));
+        (catalog, var second) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "shared", GitHubId: 202));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Review",
+                [WorkspaceItem.ForRepository(first.Id), WorkspaceItem.ForPullRequest(first.Id, 42),
+                 WorkspaceItem.ForIssue(first.Id, 7), WorkspaceItem.ForRepository(second.Id),
+                 WorkspaceItem.ForPullRequest(second.Id, 42), WorkspaceItem.ForIssue(second.Id, 7)])));
+        }
+        using (var cache = new MetadataCacheStore(Path.ChangeExtension(database, ".cache.db")))
+        {
+            foreach (var (id, name) in new[] { (101, "First"), (202, "Second") })
+            {
+                var identity = $"github.com/{id}";
+                cache.Save(null, new ReviewWorkspace(root, "", slug,
+                    [new PullRequest(42, $"{name} PR", "dev", false) { Repository = slug, RepositoryIdentity = identity }],
+                    [new Issue(7, $"{name} issue", "dev", []) { Repository = slug, RepositoryIdentity = identity }], false)
+                    { RepositoryIdentity = identity }, DateTimeOffset.UtcNow);
+            }
+        }
+        var service = new ReviewService((_, _, _, _) => Task.FromException<string>(new CommandException("offline")));
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.PullRequests));
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Count() == 2, window);
+            CollectionAssert.AreEquivalent(new[] { "#42 First PR", "#42 Second PR" },
+                palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).ToArray());
+            KeyInput.Send(palette.Query, "<Esc>");
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Issues));
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().Count() == 2, window);
+            CollectionAssert.AreEquivalent(new[] { "#7 First issue", "#7 Second issue" },
+                palette.Results.Items.OfType<GoToItem>().Select(item => item.Text).ToArray());
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task SlowIssueReferenceDoesNotReplaceNewerNavigation(bool referenceFinishesFirst) => s_session.Dispatch<bool>(async () =>
     {
         var root = Directory.CreateTempSubdirectory("issue-reference-navigation-").FullName;
         var database = Path.Combine(root, "catalog.db");
         await File.WriteAllTextAsync(Path.Combine(root, "newer.txt"), "newer");
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fileWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFile = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var issueLoads = 0;
         var service = FixtureService((_, program, args, _) =>
         {
@@ -31,6 +229,11 @@ public sealed partial class DocumentSurfaceTests
         });
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
             sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.BeforeGoToRead = async () =>
+        {
+            fileWaiting.TrySetResult();
+            await releaseFile.Task;
+        };
         window.Show();
         try
         {
@@ -39,15 +242,29 @@ public sealed partial class DocumentSurfaceTests
                 .GetMethod("OpenIssueReferenceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(window, ["github.com/org/docs", 7])!;
             await WaitForSignal(waiting.Task);
-            await window.OpenCheckoutFileAsync(root, "newer.txt");
-            release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
-            await WaitForSignal(open);
+            var file = window.OpenCheckoutFileAsync(root, "newer.txt");
+            await WaitForSignal(fileWaiting.Task);
+            if (referenceFinishesFirst)
+            {
+                release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
+                await WaitForSignal(open);
+                releaseFile.TrySetResult();
+                await WaitForSignal(file);
+            }
+            else
+            {
+                releaseFile.TrySetResult();
+                await WaitForSignal(file);
+                release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
+                await WaitForSignal(open);
+            }
             Assert.AreEqual(0, Volatile.Read(ref issueLoads));
             StringAssert.Contains(window.FindControl<TextBlock>("DiffTitle")!.Text!, "newer.txt");
         }
         finally
         {
             release.TrySetResult("""{"id":102,"full_name":"org/docs"}""");
+            releaseFile.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(root, recursive: true);
         }
