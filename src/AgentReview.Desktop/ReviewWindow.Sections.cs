@@ -13,6 +13,7 @@ public sealed partial class ReviewWindow
     private readonly Dictionary<Guid, (RepositoryRecord Repository, string? Directory)> _otherSources = [];
     private sealed record OtherListing(RepositoryRecord Repository, string? Directory, TaskCompletionSource<bool> Verified);
     private readonly Dictionary<Guid, OtherListing> _otherLoading = [];
+    private readonly Dictionary<Guid, OtherListing> _otherVersions = [];
     private CancellationTokenSource? _otherLoad;
     private IReadOnlyList<string> _sessionRoots = [];
     private HashSet<string> _sessionPins = new(StringComparer.Ordinal);
@@ -37,6 +38,7 @@ public sealed partial class ReviewWindow
         _otherLoad = null;
         _otherReviews.Clear();
         _otherSources.Clear();
+        _otherVersions.Clear();
         foreach (var loading in _otherLoading.Values)
             loading.Verified.TrySetResult(false);
         _otherLoading.Clear();
@@ -55,6 +57,7 @@ public sealed partial class ReviewWindow
             {
                 _otherReviews.Remove(id);
                 _otherSources.Remove(id);
+                _otherVersions.Remove(id);
             }
         }
         foreach (var (id, loading) in _otherLoading.ToArray())
@@ -63,6 +66,7 @@ public sealed partial class ReviewWindow
             {
                 loading.Verified.TrySetResult(false);
                 _otherLoading.Remove(id);
+                _otherVersions.Remove(id);
             }
         }
 
@@ -80,6 +84,7 @@ public sealed partial class ReviewWindow
         var directory = OtherRepositoryDirectory(repository);
         var loading = new OtherListing(repository, directory, new(TaskCreationOptions.RunContinuationsAsynchronously));
         _otherLoading[repository.Id] = loading;
+        _otherVersions[repository.Id] = loading;
         Track(LoadOtherRepositoryAsync(loading, token));
     }
 
@@ -121,6 +126,8 @@ public sealed partial class ReviewWindow
                             _otherSources[repository.Id] = (repository, directory);
                             DisplayItemTabs();
                             UpdateVerifiedRepositoryDisplay(source);
+                            ResumeVerifiedConversation(source, () => !token.IsCancellationRequested
+                                && _otherVersions.GetValueOrDefault(repository.Id) == loading);
                             loading.Verified.TrySetResult(true);
                         }
                     });

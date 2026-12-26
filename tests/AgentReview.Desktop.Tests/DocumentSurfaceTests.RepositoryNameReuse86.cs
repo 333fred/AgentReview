@@ -12,6 +12,243 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow("add", "malformed")]
+    [DataRow("add", "invalid")]
+    [DataRow("locate", "malformed")]
+    [DataRow("locate", "invalid")]
+    [DataRow("startup", "malformed")]
+    [DataRow("startup", "invalid")]
+    public Task SettingsRepositoryFailuresReportInStatus(string path, string responseKind) => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory($"settings-{path}-{responseKind}-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            if (path != "startup")
+                store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(main.Id)])));
+        }
+
+        var response = responseKind == "malformed"
+            ? "{"
+            : """{"id":101,"full_name":"org/invalid name"}""";
+        var service = FixtureService((directory, program, args, _) => (program, args) switch
+        {
+            ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult(directory + "\n"),
+            ("git", ["remote"]) => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://github.com/org/main.git\n"),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) => endpoint is "repos/org/main" or "repositories/101"
+            ? Task.FromResult(response)
+            : null);
+
+        ReviewWindow window;
+        if (path == "startup")
+        {
+            window = new ReviewWindow(root, service, new WorkspaceCatalogStore(database),
+                sessions: Sessions, watchers: Watches.Service, time: Time);
+            window.Show();
+        }
+        else
+        {
+            window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+                sessions: Sessions, watchers: Watches.Service, time: Time);
+            window.Show();
+            await IdleAsync(window);
+
+            var report = typeof(ReviewWindow).GetMethod("ReportSettingsErrorsAsync",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var reported = path == "add"
+                ? (Task<bool>)report.Invoke(window,
+                    [new Func<Task>(() => window.AddRepositoryAsync(root))])!
+                : (Task<bool>)report.Invoke(window,
+                    [new Func<Task>(() => window.LocateRepositoryAsync(main.Id, root))])!;
+            Assert.IsFalse(await reported);
+        }
+
+        try
+        {
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("SettingsStatus")!.Text;
+            StringAssert.Contains(status,
+                responseKind == "malformed" ? "JSON" : "valid repository ID and name",
+                "Malformed and invalid gh repository responses must be reported through SettingsStatus.");
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("primary", false)]
+    [DataRow("primary", true)]
+    [DataRow("secondary", false)]
+    [DataRow("secondary", true)]
+    public Task ReturningCachedPullRequestDefersConversationAndSupersedes(string repositoryKind, bool superseded) =>
+        s_session.Dispatch<bool>(async () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("cached-pr-conversation-").FullName;
+        var docsCheckout = Directory.CreateTempSubdirectory("cached-pr-secondary-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        RepositoryRecord? docs = null;
+        if (repositoryKind == "secondary")
+            (catalog, docs) = catalog.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", docsCheckout, GitHubId: 102));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            var catalogWithWorkspaces = catalog
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(main.Id),
+                     WorkspaceItem.ForPullRequest(main.Id, repositoryKind == "secondary" ? 41 : 42)]));
+            if (repositoryKind == "secondary")
+            {
+                var mainWorkspace = catalogWithWorkspaces.Workspaces.Single();
+                catalogWithWorkspaces = catalogWithWorkspaces.UpdateWorkspace(mainWorkspace.Id, workspace =>
+                    workspace with { Items = [WorkspaceItem.ForRepository(main.Id),
+                        WorkspaceItem.ForRepository(docs!.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)] });
+            }
+            store.Save(catalogWithWorkspaces.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [])));
+        }
+
+        var verificationWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseVerification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holdVerification = false;
+        var pendingCount = 1;
+        var conversationLoads = 0;
+        var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
+        var inner = pullRequest.Service();
+        var service = new ReviewService(async (directory, program, args, token) =>
+        {
+            if (repositoryKind == "secondary")
+            {
+                if (program == "git" && args is ["rev-parse", "--show-toplevel"])
+                    return directory + "\n";
+                if (program == "git" && args is ["remote"])
+                    return "origin\n";
+                if (program == "git" && args is ["remote", "get-url", "origin"])
+                    return $"https://github.com/org/{(directory == docsCheckout ? "docs" : "main")}.git\n";
+            }
+            var identityEndpoint = repositoryKind == "secondary" ? "repositories/102" : "repositories/101";
+            var fullName = repositoryKind == "secondary" ? "org/docs" : "org/main";
+            if (program == "gh" && args is ["api", "--hostname", "github.com", var endpoint]
+                && endpoint == identityEndpoint)
+            {
+                if (Volatile.Read(ref holdVerification))
+                {
+                    verificationWaiting.TrySetResult();
+                    await releaseVerification.Task.WaitAsync(token);
+                }
+                return $$"""{"id":{{(repositoryKind == "secondary" ? 102 : 101)}},"full_name":"{{fullName}}"}""";
+            }
+            if (GraphQLCall.From(args) is { } call && call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref conversationLoads);
+                var count = Volatile.Read(ref pendingCount);
+                return count == 0
+                    ? """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[]}}}}}"""
+                    : """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":"""
+                        + count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + """}}]}}}}}""";
+            }
+            return await inner.Run(directory, program, args, token);
+        });
+
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            if (repositoryKind == "secondary")
+            {
+                var otherReviews = (Dictionary<Guid, ReviewWorkspace>)typeof(ReviewWindow)
+                    .GetField("_otherReviews", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .GetValue(window)!;
+                await WaitFor(() => otherReviews.TryGetValue(docs!.Id, out var source) && source.IsLive, window);
+            }
+            var openedRepository = repositoryKind == "secondary" ? "github.com/org/docs" : "github.com/org/main";
+            var request = tabs.Items.OfType<PullRequest>()
+                .Single(item => item.Repository == openedRepository);
+            if (repositoryKind == "secondary")
+            {
+                tabs.SelectedItem = request;
+                KeyInput.Send(tabs, "<CR>");
+            }
+            else
+            {
+                await OpenFixturePullRequestAsync(window,
+                    new(checkout, "origin", openedRepository, [], []), request);
+            }
+            await IdleAsync(window);
+            await WaitFor(() => window.FindControl<TextBlock>("DiffTitle")!.Text == "#42 Iterate", window);
+            var document = CurrentReviewDocument(window);
+            var conversationProperty = document.GetType().GetProperty("Conversation")!;
+            var errorProperty = document.GetType().GetProperty("ConversationError")!;
+            Assert.AreEqual(1, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount);
+            var beforeLoads = pullRequest.ThreadLoads;
+            var beforeConversationLoads = Volatile.Read(ref conversationLoads);
+            Assert.IsTrue(beforeLoads > 0);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+            Volatile.Write(ref pendingCount, 2);
+            Volatile.Write(ref holdVerification, true);
+            rail.SelectedIndex = 0;
+            await WaitForSignal(verificationWaiting.Task);
+
+            Assert.AreEqual("#42 Iterate", window.FindControl<TextBlock>("DiffTitle")!.Text,
+                "A cached pull-request document must display before repository verification completes.");
+            Assert.AreEqual(beforeLoads, pullRequest.ThreadLoads,
+                "Conversation network access must wait until repository verification succeeds.");
+            Assert.AreEqual(beforeConversationLoads, Volatile.Read(ref conversationLoads),
+                "Pending review and conversation network access must not start before verification.");
+
+            if (superseded)
+            {
+                rail.SelectedIndex = 1;
+                await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+            }
+
+            releaseVerification.TrySetResult();
+            await IdleAsync(window);
+            if (superseded)
+            {
+                Assert.AreEqual(beforeLoads, pullRequest.ThreadLoads,
+                    "Superseded navigation must not publish or resume cached conversation work.");
+                Assert.AreEqual(beforeConversationLoads, Volatile.Read(ref conversationLoads),
+                    "Superseded navigation must not publish or resume conversation verification.");
+            }
+            else
+            {
+                Assert.IsTrue(pullRequest.ThreadLoads > beforeLoads,
+                    "Successful verification must refresh the pull-request conversation.");
+                await WaitFor(() => Volatile.Read(ref conversationLoads) > beforeConversationLoads, window);
+                Assert.AreEqual(2, ((PullRequestConversation)conversationProperty.GetValue(document)!).Pending!.CommentCount);
+                Assert.IsNull(errorProperty.GetValue(document));
+            }
+        }
+        finally
+        {
+            releaseVerification.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
+            Directory.Delete(docsCheckout, recursive: true);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("reference", false)]
     [DataRow("source", false)]
     [DataRow("browser", false)]

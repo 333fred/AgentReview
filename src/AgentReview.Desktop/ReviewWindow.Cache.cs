@@ -274,6 +274,8 @@ public sealed partial class ReviewWindow
                 _workspace = source with { PullRequests = cached.PullRequests, Issues = cached.Issues };
                 DisplayItemTabs();
                 UpdateVerifiedRepositoryDisplay(source);
+                var verification = _primary.Capture();
+                ResumeVerifiedConversation(source, () => verification.IsCurrent);
             }
             else if (_workspace is null)
             {

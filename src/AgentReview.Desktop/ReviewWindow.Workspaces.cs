@@ -506,7 +506,7 @@ public sealed partial class ReviewWindow
             return true;
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
-            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
+            or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException or JsonException)
         {
             SettingsStatus.Text = error.Message;
             return false;
