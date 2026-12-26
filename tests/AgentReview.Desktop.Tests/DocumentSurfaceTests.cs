@@ -2979,6 +2979,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("settings force-push")]
     [DataRow("settings switch")]
     [DataRow("maximized items")]
+    [DataRow("discovery")]
     public Task HiddenReviewDoesNotVisitNewPush(string scenario) => s_session.Dispatch(async Task<bool> () =>
     {
         const string repository = "github.com/org/main";
@@ -3043,6 +3044,12 @@ public sealed partial class DocumentSurfaceTests
                 dock.ToggleMaximized(itemsGroup);
                 Assert.IsFalse(dock.IsShown(ReviewWindow.Panes.Document));
             }
+            else if (scenario == "discovery")
+            {
+                var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+                rail.SelectedItem = rail.Items.OfType<IDiscoveryDestination>().First();
+                Assert.IsFalse(diff.IsEffectivelyVisible);
+            }
             else
             {
                 var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
@@ -3069,6 +3076,8 @@ public sealed partial class DocumentSurfaceTests
 
             if (scenario == "maximized items")
                 dock.ToggleMaximized(itemsGroup);
+            else if (scenario == "discovery")
+                window.FindControl<ListBox>("WorkspaceRail")!.SelectedIndex = 0;
             else if (scenario == "settings switch")
             {
                 var rail = window.FindControl<ListBox>("WorkspaceRail")!;
