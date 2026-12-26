@@ -36,6 +36,7 @@ public sealed partial class ReviewWindow
             return;
         }
         var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
+        var sourceStatus = statusAuthority ?? CaptureStatus();
         ReviewWorkspace? source;
         try
         {
@@ -43,8 +44,12 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent && statusAuthority?.IsCurrent != false && (activate || _showingIssue))
+            if (navigation.IsCurrent && sourceStatus.IsCurrent && (activate || _showingIssue))
+            {
                 Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                if (error is GitHubAuthException auth)
+                    ShowAuthExpired(auth.Host);
+            }
             return;
         }
         if (!navigation.IsCurrent)
@@ -336,6 +341,8 @@ public sealed partial class ReviewWindow
     private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource)
     {
         using var busy = _work.Begin();
+        var navigation = _navigation.Capture();
+        var status = CaptureStatus();
         try
         {
             var repository = await CurrentLiveNameAsync(identity, referenceSource);
@@ -344,7 +351,12 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            Status.Text = OneLine(error.Message);
+            if (navigation.IsCurrent && status.IsCurrent && _showingIssue)
+            {
+                Status.Text = OneLine(error.Message);
+                if (error is GitHubAuthException auth)
+                    ShowAuthExpired(auth.Host);
+            }
         }
     }
 
@@ -370,6 +382,7 @@ public sealed partial class ReviewWindow
     private async Task OpenIssueReferenceAsync(string slug, int number)
     {
         var navigation = ReserveNavigation();
+        var status = CaptureStatus();
         try
         {
             var repository = await Task.Run(() => _reviews.ResolveRepositoryAsync(slug, CancellationToken.None));
@@ -388,8 +401,12 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
-            if (navigation.IsCurrent)
+            if (navigation.IsCurrent && status.IsCurrent)
+            {
                 Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                if (error is GitHubAuthException auth)
+                    ShowAuthExpired(auth.Host);
+            }
         }
     }
 

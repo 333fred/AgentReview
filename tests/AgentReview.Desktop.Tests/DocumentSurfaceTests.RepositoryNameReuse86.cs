@@ -12,6 +12,88 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
+    [DataRow("reference", false)]
+    [DataRow("source", false)]
+    [DataRow("browser", false)]
+    [DataRow("reference", true)]
+    [DataRow("source", true)]
+    [DataRow("browser", true)]
+    public Task LinkedIssueIdentityAuthFailureRespectsNavigation(string stage, bool stale) => s_session.Dispatch<bool>(async () =>
+    {
+        var root = Directory.CreateTempSubdirectory("issue-identity-auth-").FullName;
+        var database = Path.Combine(root, "catalog.db");
+        await File.WriteAllTextAsync(Path.Combine(root, "newer.txt"), "newer");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog.AddWorkspace(new(Guid.NewGuid(), "Review",
+                [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForIssue(main.Id, 7)])));
+        }
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fail = stage != "browser";
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["issue", "view", "7", "--repo", "github.com/org/main", ..]) =>
+                Task.FromResult("""{"number":7,"title":"Source","state":"OPEN","body":"[Other](https://github.com/org/other/issues/7)"}"""),
+            ("gh", ["issue", "view", "7", "--repo", "github.com/org/other", ..]) =>
+                Task.FromResult("""{"number":7,"title":"Other","state":"OPEN","body":""}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) =>
+        {
+            if (Volatile.Read(ref fail) && endpoint == (stage == "reference" ? "repos/org/other" : "repositories/111"))
+                return FailAsync();
+            return null;
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.OpenIssueAsync(new Issue(7, "Source", "", [])
+                { Repository = "github.com/org/main", RepositoryIdentity = "github.com/101" });
+            await IdleAsync(window);
+            var content = window.FindControl<StackPanel>("IssueContent")!;
+            var link = content.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "Other"));
+            link.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (stage == "browser")
+            {
+                await IdleAsync(window);
+                Assert.AreEqual("#7 Other", window.FindControl<TextBlock>("IssueTitle")!.Text);
+                Volatile.Write(ref fail, true);
+                content.GetVisualDescendants().OfType<Button>()
+                    .Single(button => button.Content is TextBlock { Text: "Open on GitHub ↗" })
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            await WaitForSignal(waiting.Task);
+            if (stale)
+                await window.OpenCheckoutFileAsync(root, "newer.txt");
+            release.TrySetResult();
+            await IdleAsync(window);
+            Assert.AreEqual(!stale, window.FindControl<Border>("AuthBar")!.IsVisible);
+            if (stale)
+                StringAssert.Contains(window.FindControl<TextBlock>("DiffTitle")!.Text!, "newer.txt");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+        return true;
+
+        async Task<string> FailAsync()
+        {
+            waiting.TrySetResult();
+            await release.Task;
+            throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task FailedBackgroundReloadDoesNotReplaceNewerStatus(bool issue) => s_session.Dispatch<bool>(async () =>
