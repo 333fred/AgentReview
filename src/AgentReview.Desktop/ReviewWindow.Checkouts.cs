@@ -42,12 +42,13 @@ public sealed partial class ReviewWindow
     internal Task RefreshCurrentReviewFilesAsync() =>
         _shownReview is { } document ? RefreshReviewFilesAsync(document) : Task.CompletedTask;
 
-    private async Task RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null)
+    private async Task<bool> RefreshReviewFilesAsync(ReviewDocument document, Func<bool>? canPublishStatus = null,
+        StatusAuthority? statusAuthority = null)
     {
         if (document.Workspace is not { } workspace || _shownReview != document)
-            return;
+            return false;
 
-        var statusAuthority = CaptureStatus(canPublishStatus);
+        statusAuthority ??= CaptureStatus(canPublishStatus);
 
         var path = document.ActivePage.IsOverview ? null : document.ActivePage.Path;
         // Stays set until the whole pull request's files load, so returning after an interrupted reload starts over.
@@ -57,6 +58,8 @@ public sealed partial class ReviewWindow
         document.FileContents.Clear();
         document.FileSets.Clear();
         document.FileSets[""] = new("", []);
+        var whole = document.FileSets[""];
+        var applied = false;
         // The selection's diffs need the whole pull request's, so it waits on a placeholder until those load.
         var waiting = document.SelectedIterations.Count > 0 ? new ReviewFileSet("", []) : null;
         document.Current = waiting ?? document.FileSets[""];
@@ -67,6 +70,7 @@ public sealed partial class ReviewWindow
                 await LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true));
                 if (!authority.IsCurrent || _shownReview != document)
                     return;
+                applied = !document.FilesStale && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole);
                 // Uncommitted changes may have gone with the reload.
                 if (document.IterationAnchor > document.RangeIterations.Count)
                     document.IterationAnchor = null;
@@ -78,5 +82,7 @@ public sealed partial class ReviewWindow
                 UpdateHeaderControls();
                 await ApplyIterationSelectionAsync(document, statusAuthority);
             }, onFailure: () => FailFileSet(document, document.Current), statusAuthority: statusAuthority);
+        return applied && _shownReview == document && !document.FilesStale
+            && ReferenceEquals(document.FileSets.GetValueOrDefault(""), whole);
     }
 }

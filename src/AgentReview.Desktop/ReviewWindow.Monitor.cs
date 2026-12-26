@@ -154,7 +154,7 @@ public sealed partial class ReviewWindow
         var externalFiles = changes.Files.Where(path => !_openFiles.TryGetValue(path, out var open)
             || !diskChecks.TryGetValue(open, out var check)
             || check.State is LocalFileDiskState.Changed or LocalFileDiskState.Missing or LocalFileDiskState.Unreadable).ToArray();
-        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus);
+        var checkoutChecked = await RefreshMovedCheckoutAsync(root, changes, externalFiles, publishGitFailureStatus, status);
         if (checkoutChecked && changes.Overflowed && _monitors.TryGetValue(root, out var currentMonitor)
             && ReferenceEquals(monitor, currentMonitor))
             _pendingMonitorRescans.Remove(root);
@@ -218,14 +218,13 @@ public sealed partial class ReviewWindow
     /// changes, or a file the diff shows changed outside the app.
     /// </summary>
     private async Task<bool> RefreshMovedCheckoutAsync(string root, CheckoutChanges changes, IReadOnlyCollection<string> externalFiles,
-        bool publishGitFailureStatus)
+        bool publishGitFailureStatus, StatusAuthority status)
     {
         if (_shownReview is not { Diff: { Checkout: { } checkout } diff } document
             || !WorkspaceStore.PathComparer.Equals(NormalizeRoot(checkout.Path), root)
             || (!diff.IsWorkingTree && !changes.GitState && !changes.Overflowed))
             return false;
 
-        var status = CaptureStatus();
         (string Head, IReadOnlySet<string> Changed) probe;
         try
         {
@@ -245,7 +244,7 @@ public sealed partial class ReviewWindow
 
         if (_shownReview != document || document.Diff != diff)
             return false;
-        var refresh = !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
+        var refresh = document.FilesStale || !string.Equals(probe.Head, checkout.LocalHead, StringComparison.OrdinalIgnoreCase);
         if (!refresh && diff.IsWorkingTree)
         {
             refresh = changes.Overflowed || probe.Changed.Count > 0 != diff.HasUncommittedChanges;
@@ -259,7 +258,7 @@ public sealed partial class ReviewWindow
         }
 
         if (refresh)
-            await RefreshReviewFilesAsync(document);
+            return await RefreshReviewFilesAsync(document, statusAuthority: status);
         return true;
     }
 }

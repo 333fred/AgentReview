@@ -151,9 +151,11 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage(bool failFirstCatchUp) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("none")]
+    [DataRow("probe")]
+    [DataRow("reload")]
+    [DataRow("superseded")]
+    public Task RecoveryRescansTrackedEditsMadeDuringGitMonitoringOutage(string failure) => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-file-recovery-");
         var root = temporary.FullName;
@@ -172,6 +174,21 @@ public sealed partial class DocumentSurfaceTests
         var pullRequestService = pullRequest.Service();
         var gitDirectoryChecks = 0;
         var failProbe = 0;
+        var reloadAttempts = 0;
+        var interceptReload = false;
+        var reloadWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<string> InterruptReloadAsync(int attempt, string directory, string program,
+            IReadOnlyList<string> args, CancellationToken token)
+        {
+            if (failure == "superseded" && attempt == 1)
+            {
+                reloadWaiting.TrySetResult();
+                await releaseReload.Task;
+                return await pullRequestService.Run(directory, program, args, token);
+            }
+            throw new CommandException("temporary local diff failure");
+        }
         var service = FixtureService((directory, program, args, token) =>
         {
             if (program == "git" && args is ["rev-parse", "--absolute-git-dir"]
@@ -179,6 +196,10 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromException<string>(new CommandException("temporary Git failure"));
             if (program == "git" && args is ["rev-parse", "HEAD"] && Interlocked.Exchange(ref failProbe, 0) == 1)
                 return Task.FromException<string>(new CommandException("temporary checkout probe failure"));
+            if (Volatile.Read(ref interceptReload) && program == "git" && args.FirstOrDefault() == "diff")
+                return InterruptReloadAsync(Interlocked.Increment(ref reloadAttempts), directory, program, args, token);
+            if (Volatile.Read(ref interceptReload) && program == "gh" && args is ["pr", "diff", "42", ..])
+                return Task.FromException<string>(new CommandException("temporary remote diff failure"));
             return pullRequestService.Run(directory, program, args, token);
         });
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
@@ -219,13 +240,23 @@ public sealed partial class DocumentSurfaceTests
             pullRequest.LocalChange = "after";
             Watches.Raise(path);
 
-            if (failFirstCatchUp)
+            if (failure == "probe")
                 Interlocked.Exchange(ref failProbe, 1);
+            if (failure is "reload" or "superseded")
+                Volatile.Write(ref interceptReload, true);
             window.Activate();
-            await IdleAsync(window);
-            if (failFirstCatchUp)
+            if (failure == "superseded")
             {
-                Assert.AreEqual(previousLocalDiffs, pullRequest.LocalDiffs);
+                await WaitForSignal(reloadWaiting.Task);
+                await window.RefreshCurrentReviewFilesAsync();
+                releaseReload.TrySetResult();
+            }
+            await IdleAsync(window);
+            if (failure != "none")
+            {
+                if (failure is "reload" or "superseded")
+                    Assert.AreEqual(failure == "reload" ? 1 : 2, reloadAttempts);
+                Volatile.Write(ref interceptReload, false);
                 window.Activate();
                 await IdleAsync(window);
             }
@@ -241,16 +272,20 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            releaseReload.TrySetResult();
             await CloseAsync(window);
             temporary.Delete(recursive: true);
         }
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task FailedMonitorProbeKeepsNewerReviewStatus() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task FailedMonitorProbeKeepsNewerReviewStatus(bool holdDiskCheck) => s_session.Dispatch(async Task<bool> () =>
     {
         var temporary = Directory.CreateTempSubdirectory("monitor-status-authority-");
         var root = temporary.FullName;
+        File.WriteAllText(Path.Combine(root, "notes.txt"), "notes\n");
         var pullRequest = new MovingPullRequest { Checkout = root, Worktree = root, Dirty = true };
         var inner = pullRequest.Service();
         var hold = false;
@@ -258,8 +293,11 @@ public sealed partial class DocumentSurfaceTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<string> FailAsync()
         {
-            waiting.TrySetResult();
-            await release.Task;
+            if (!holdDiskCheck)
+            {
+                waiting.TrySetResult();
+                await release.Task;
+            }
             throw new CommandException("checkout probe failed");
         }
         var service = FixtureService((directory, program, args, token) =>
@@ -281,9 +319,17 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
+            await window.OpenCheckoutFileAsync(root, "notes.txt");
+            await IdleAsync(window);
             await OpenFixturePullRequestAsync(window, new(root, "origin", "github.com/org/main", [], []),
                 new(42, "Iterate", "author", false));
             await IdleAsync(window);
+            if (holdDiskCheck)
+                window.BeforeMonitorDiskCheck = async () =>
+                {
+                    waiting.TrySetResult();
+                    await release.Task;
+                };
             Volatile.Write(ref hold, true);
             window.Activate();
             await WaitForSignal(waiting.Task);
