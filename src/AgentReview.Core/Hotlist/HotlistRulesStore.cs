@@ -116,25 +116,34 @@ public sealed class HotlistRulesStore(string filePath)
         var ruleSets = new List<HotlistRuleSet>();
         foreach (var (entry, index) in entries.Select((entry, index) => (entry, index)))
         {
-            HotlistTitleEntry? Title(TitleEntry? title) => title switch
-            {
-                { Text: { } text, Match: "prefix" } => new(text, HotlistTitleMatch.Prefix),
-                { Text: { } text, Match: "whole" } => new(text, HotlistTitleMatch.Whole),
-                _ => null,
-            };
+            // An unknown match keeps its text, so validation reports the match rather than an empty title.
+            static HotlistTitleEntry? Title(TitleEntry? title) => title is null ? null : new(title.Text ?? "",
+                title.Match switch
+                {
+                    "prefix" => HotlistTitleMatch.Prefix,
+                    "whole" => HotlistTitleMatch.Whole,
+                    _ => (HotlistTitleMatch)(-1),
+                });
 
             if (entry is null)
                 return Invalid($"rule set {index} is empty.");
+            if (entry.MentionAuthorTeams is null)
+                return Invalid($"rule set {index} has no mentionAuthorTeams list.");
+            if (entry.AutomatedTitles is null)
+                return Invalid($"rule set {index} has no automatedTitles list.");
             var ruleSet = HotlistRuleSet.Create(entry.Host, entry.RepositoryId, entry.Repository, entry.EligibilityTeam,
-                entry.MentionAuthorTeams ?? [null], (entry.AutomatedTitles ?? [null]).Select(Title), out var errors);
+                entry.MentionAuthorTeams, entry.AutomatedTitles.Select(Title), out var errors);
             if (ruleSet is null)
-                return Invalid($"rule set {index} has an invalid {errors[0].Field}. {errors[0].Message}");
+            {
+                return Invalid($"rule set {index} is invalid. " +
+                    string.Join(" ", errors.Select(error => $"{error.Field}: {error.Message}")));
+            }
             ruleSets.Add(ruleSet);
         }
 
         return HotlistRules.Create(ruleSets, out var duplicates) is { } rules
             ? new(rules, null)
-            : Invalid(duplicates[0].Message);
+            : Invalid(string.Join(" ", duplicates.Select(error => error.Message)));
     }
 
     private HotlistRulesLoad Invalid(string reason) =>

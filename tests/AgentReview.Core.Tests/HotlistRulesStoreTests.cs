@@ -61,7 +61,13 @@ public sealed class HotlistRulesStoreTests
     [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
         "Host", DisplayName = "Invalid rule set")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[{"text":"x","match":"middle"}]}]}""",
-        "AutomatedTitles[0]", DisplayName = "Unknown title match")]
+        "AutomatedTitles[0]: The entry must match the start of a title or the whole title.", DisplayName = "Unknown title match")]
+    [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[{"match":"whole"}]}]}""",
+        "AutomatedTitles[0]: The title can't be empty.", DisplayName = "Title without text")]
+    [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","automatedTitles":[]}]}""",
+        "no mentionAuthorTeams list", DisplayName = "Missing mention teams")]
+    [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":0,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
+        "Host: Only github.com repositories are supported. RepositoryId:", DisplayName = "Every invalid field")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]},{"host":"GITHUB.COM","repositoryId":1,"repository":"o/s","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
         "already has rules", DisplayName = "Duplicate repository")]
     public void UnusableFilesAreReportedAndNeverOverwritten(string content, string reason)
