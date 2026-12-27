@@ -122,10 +122,6 @@ internal sealed class AdoTokenSession(IAdoTokenSource source, TimeProvider time)
                     endsLoad: true);
             }
 
-            // Using it would only turn a known expiry into an ambiguous rejection.
-            if (token.ExpiresOn <= time.GetUtcNow())
-                throw new AdoFailureException(AdoFailure.Expired, endsLoad: true);
-
             if (!_started)
             {
                 _started = true;
@@ -140,6 +136,10 @@ internal sealed class AdoTokenSession(IAdoTokenSource source, TimeProvider time)
             {
                 throw new AdoFailureException(AdoFailure.AccountChanged, endsLoad: true);
             }
+
+            // Using it would only turn a known expiry into an ambiguous rejection.
+            if (token.ExpiresOn <= time.GetUtcNow())
+                throw new AdoFailureException(AdoFailure.Expired, endsLoad: true);
 
             Volatile.Write(ref _current, token);
             return token;

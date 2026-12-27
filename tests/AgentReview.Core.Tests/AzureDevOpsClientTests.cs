@@ -265,14 +265,15 @@ public sealed class AzureDevOpsClientTests
     }
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task ATokenThatHasAlreadyExpiredIsNeverSent(bool renewal)
+    [DataRow(true, "x", AdoFailure.Expired)]
+    [DataRow(false, "x", AdoFailure.Expired)]
+    [DataRow(true, "y", AdoFailure.AccountChanged)]
+    public async Task ATokenThatHasAlreadyExpiredIsNeverSent(bool renewal, string account, AdoFailure expected)
     {
         var (client, tokens, handler, clock) = Create((_, _) => Json("{}"));
         if (renewal)
             tokens.Then("x", TimeSpan.FromMinutes(10));
-        tokens.Then("x", TimeSpan.Zero);
+        tokens.Then(account, TimeSpan.Zero);
         if (renewal)
         {
             await client.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken);
@@ -282,7 +283,7 @@ public sealed class AzureDevOpsClientTests
         var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
             client.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken));
 
-        Assert.AreEqual(AdoFailure.Expired, failure.Failure);
+        Assert.AreEqual(expected, failure.Failure);
         Assert.IsTrue(failure.EndsLoad);
         Assert.HasCount(renewal ? 1 : 0, handler.Requests);
     }

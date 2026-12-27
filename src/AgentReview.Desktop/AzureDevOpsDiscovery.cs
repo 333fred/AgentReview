@@ -69,12 +69,12 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
 
     public sealed override async Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken)
     {
+        var session = new AdoTokenSession(tokens, time);
         try
         {
             // Only this provider's snapshots are expected; anything else can't be tied to an account, so it's dropped.
             if (context.Current is { } current && current is not AdoSnapshot)
                 return AccountChanged();
-            var session = new AdoTokenSession(tokens, time);
             await session.GetAsync(cancellationToken).ConfigureAwait(false);
             if (session.IdentityKey is not { } identity)
                 return Failed(AdoFailure.InvalidResponse);
@@ -88,7 +88,8 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
         {
             throw;
         }
-        catch (AdoFailureException failure) when (failure.Failure == AdoFailure.AccountChanged)
+        catch (AdoFailureException failure) when (failure.Failure == AdoFailure.AccountChanged
+            || context.Current is AdoSnapshot earlier && session.IdentityKey is { } known && earlier.IdentityKey != known)
         {
             return AccountChanged();
         }

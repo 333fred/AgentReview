@@ -41,6 +41,8 @@ public sealed partial class DocumentSurfaceTests
 
         public int Count => Volatile.Read(ref _count);
 
+        public TimeSpan Lifetime { get; set; } = TimeSpan.FromHours(1);
+
         public TaskCompletionSource? Next(string? account, string? label = null, bool gated = false, Exception? error = null)
         {
             var gate = gated ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
@@ -59,7 +61,7 @@ public sealed partial class DocumentSurfaceTests
                 throw error;
             var claims = step.Account is null ? "{}" : $$"""{"tid":"tenant","oid":"{{step.Account}}"}""";
             var token = $"e30.{Convert.ToBase64String(Encoding.UTF8.GetBytes(claims)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}.{step.Label}";
-            return new AccessToken(token, clock.Now + TimeSpan.FromHours(1), AzureCliTokenSource.IdentityOf(token));
+            return new AccessToken(token, clock.Now + Lifetime, AzureCliTokenSource.IdentityOf(token));
         }
 
         public async Task StartedAsync() =>
@@ -400,6 +402,27 @@ public sealed partial class DocumentSurfaceTests
         tokens.Next("x");
         var reloaded = await provider.LoadAsync(new DiscoveryContext(0), TestContext.CancellationToken);
         Assert.AreEqual("x", ((reloaded as DiscoveryResult.Loaded)?.Snapshot as AdoTestSnapshot)?.Label);
+    }
+
+    [TestMethod]
+    [DataRow("x", false)]
+    [DataRow("y", true)]
+    public async Task AnExpiredTokenStillShowsWhetherTheAccountChanged(string account, bool changed)
+    {
+        var clock = new AdoClock();
+        var tokens = new AdoTokens(clock) { Lifetime = TimeSpan.Zero };
+        var handler = new AdoHandler();
+        var shown = new AdoTestSnapshot("x", AzureCliTokenSource.IdentityOf(
+            $"e30.{Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"tid":"tenant","oid":"x"}""")).TrimEnd('=').Replace('+', '-').Replace('/', '_')}.s")!);
+        tokens.Next(account);
+
+        var result = await new AdoTestProvider(tokens, handler, clock).LoadAsync(new DiscoveryContext(0, shown),
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(changed
+            ? new DiscoveryResult.Failed(AzureDevOpsText.AccountChanged, DiscardSnapshot: true)
+            : new DiscoveryResult.Failed(AzureDevOpsText.For(AdoFailure.Expired)), result);
+        Assert.IsEmpty(handler.Labels);
     }
 
     [TestMethod]
