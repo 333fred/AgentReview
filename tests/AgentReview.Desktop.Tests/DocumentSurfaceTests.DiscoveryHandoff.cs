@@ -1,0 +1,512 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AgentReview.Core;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    /// <summary>GitHub's answers to target lookups, any of which can be held so a test chooses when it finishes.</summary>
+    private sealed class TargetLookups
+    {
+        private readonly ConcurrentDictionary<string, Func<Task<string>>> _answers = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _holds = [];
+
+        public string? HeldEndpoint { get; set; }
+
+        public void Answer(string endpoint, string json) => _answers[endpoint] = () => Task.FromResult(json);
+
+        public void Fail(string endpoint, Exception error) => _answers[endpoint] = () => Task.FromException<string>(error);
+
+        /// <summary>Holds the next lookup of <see cref="HeldEndpoint"/> until released.</summary>
+        public (TaskCompletionSource Waiting, TaskCompletionSource Release) Hold()
+        {
+            var gate = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            _holds.Enqueue(gate);
+            return gate;
+        }
+
+        public Task<string>? Respond(string endpoint, CancellationToken token)
+        {
+            _answers.TryGetValue(endpoint, out var answer);
+            if (string.Equals(endpoint, HeldEndpoint, StringComparison.OrdinalIgnoreCase) && _holds.TryDequeue(out var gate))
+                return HeldAsync(gate, answer);
+            return answer?.Invoke();
+        }
+
+        private static async Task<string> HeldAsync((TaskCompletionSource Waiting, TaskCompletionSource Release) gate,
+            Func<Task<string>>? answer)
+        {
+            gate.Waiting.TrySetResult();
+            await gate.Release.Task;
+            return await (answer?.Invoke() ?? throw new CommandException("No answer for a held lookup."));
+        }
+    }
+
+    private ReviewWindow HandoffWindow(string database, TargetLookups lookups) =>
+        new(null, FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
+
+    private static string ItemJson(string repository, int number, string title, bool pullRequest = false) =>
+        $$"""{"number":{{number}},"title":"{{JsonEncodedText.Encode(title)}}","html_url":"https://github.com/{{repository}}/{{(pullRequest ? "pull" : "issues")}}/{{number}}"{{(pullRequest ? ""","pull_request":{}""" : "")}}}""";
+
+    private static string Snapshot(WorkspaceCatalog catalog) => string.Join("\n",
+        catalog.Repositories.Select(repository => $"R {repository.Id} {repository.Host}/{repository.GitHubId} {repository.Slug} {repository.LocalPath}")
+            .Concat(catalog.Workspaces.Select(workspace => $"W {workspace.Id} {workspace.Name} " + string.Join(",",
+                workspace.Items.Select(item => $"{item.Kind}:{item.RepositoryId}:{item.Number}")))));
+
+    private static WorkspaceCatalog Saved(string database)
+    {
+        using var store = new WorkspaceCatalogStore(database);
+        return store.Load();
+    }
+
+    private static (WorkspaceItemKind, Guid?, int?)[] Items(WorkspaceCatalog catalog, Guid workspace) =>
+        [.. catalog.Workspaces.Single(entry => entry.Id == workspace).Items.Select(item => (item.Kind, item.RepositoryId, item.Number))];
+
+    private static readonly GitHubItemTarget s_destIssue =
+        new("github.com", 113, 3, WorkspaceItemKind.Issue, "Crash", "org/dest");
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task DiscoveryAddsItemsWithoutMovingTheWindow(bool fromDestination) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
+        var lookups = new TargetLookups();
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            if (fromDestination)
+                SelectDestination(window, "Notifications");
+
+            var added = await window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            await IdleAsync(window);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/dest#3 to Dest."), added);
+            Assert.AreEqual(fromDestination ? "Notifications" : null, ShownDestination(window));
+            Assert.AreEqual(fromDestination ? null : "Main", ShownWorkspace(window));
+            Assert.AreEqual("Main", window.FindControl<TextBlock>("WorkspaceTitle")!.Text, "The active workspace stays.");
+
+            // The repository wasn't in the catalog, so it joins as remote-only.
+            var saved = Saved(database);
+            var record = saved.Repositories.Single();
+            Assert.AreEqual((113L, "github.com/org/dest", (string?)null), (record.GitHubId, record.Slug, record.LocalPath));
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.Issue, record.Id, 3) }, Items(saved, dest.Id));
+
+            var again = await window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.AlreadyPresent,
+                "Issue org/dest#3 is already in Dest."), again);
+            Assert.AreEqual(again.Message, window.FindControl<TextBlock>("Status")!.Text);
+            Assert.AreEqual(Snapshot(saved), Snapshot(Saved(database)));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("nothing")]
+    [DataRow("destination")]
+    [DataRow("workspace")]
+    public Task DiscoveryCreatesAWorkspaceShownOnlyIfTheRailDidntChange(string chosen) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/5", ItemJson("org/dest", 5, "Fix the parser", pullRequest: true));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var gate = lookups.Hold();
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(
+                new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Old title", "org/dest"),
+                TestContext.CancellationToken);
+            await WaitForSignal(gate.Waiting.Task);
+            if (chosen == "destination")
+                SelectDestination(window, "Insertions and flows");
+            else if (chosen == "workspace")
+                SelectWorkspace(window, first.Id);
+            gate.Release.SetResult();
+            var result = await WaitForSignal(creating);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
+            Assert.AreEqual("Created Fix the parser.", result.Message);
+            var saved = Saved(database);
+            var record = saved.Repositories.Single();
+            Assert.AreEqual("Fix the parser", saved.Workspaces.Single(workspace => workspace.Id == result.Workspace).Name);
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.PullRequest, record.Id, 5) },
+                Items(saved, result.Workspace!.Value));
+            Assert.AreEqual(2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual(chosen switch { "nothing" => "Fix the parser", "workspace" => "First", _ => null }, ShownWorkspace(window));
+            Assert.AreEqual(chosen == "destination" ? "Insertions and flows" : null, ShownDestination(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("same name, other id")]
+    [DataRow("renamed")]
+    [DataRow("renamed, already added")]
+    [DataRow("same id, other host")]
+    public Task DiscoveryMatchesRepositoriesByHostAndId(string identity) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var known = new RepositoryRecord(Guid.NewGuid(), identity == "same id, other host" ? "ghe.example.com" : "github.com",
+            "org", identity.StartsWith("renamed", StringComparison.Ordinal) ? "old" : "main", GitHubId: 101);
+        WorkspaceItem[] items = identity == "renamed"
+            ? [WorkspaceItem.ForRepository(known.Id)]
+            : [WorkspaceItem.ForRepository(known.Id), WorkspaceItem.ForIssue(known.Id, 3)];
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", items);
+        var database = SeedCatalog(new WorkspaceCatalog([known], [dest]));
+        var lookups = new TargetLookups();
+        // Repository 202 now has the name the catalog knows 101 by. Nothing answers for org/old, the renamed name.
+        lookups.Answer("repositories/202", """{"id":202,"full_name":"org/main"}""");
+        lookups.Answer("repos/org/main/issues/3", ItemJson("org/main", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var target = new GitHubItemTarget("github.com", identity == "same name, other id" ? 202 : 101, 3,
+                WorkspaceItemKind.Issue, "Crash", identity.StartsWith("renamed", StringComparison.Ordinal) ? "org/old" : "org/main");
+
+            var result = await window.AddDiscoveryItemAsync(dest.Id, target, TestContext.CancellationToken);
+            await IdleAsync(window);
+            var saved = Saved(database);
+            if (identity == "renamed, already added")
+            {
+                Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.AlreadyPresent,
+                    "Issue org/main#3 is already in Dest."), result);
+                Assert.AreEqual(known.Id, saved.Repositories.Single().Id);
+                CollectionAssert.AreEqual(Items(new([known], [dest]), dest.Id), Items(saved, dest.Id));
+                return true;
+            }
+
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/main#3 to Dest."), result);
+            if (identity == "renamed")
+            {
+                var renamed = saved.Repositories.Single();
+                Assert.AreEqual((known.Id, "github.com/org/main"), (renamed.Id, renamed.Slug), "The record follows the rename.");
+                CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                    { (WorkspaceItemKind.Repository, known.Id, null), (WorkspaceItemKind.Issue, known.Id, 3) }, Items(saved, dest.Id));
+                return true;
+            }
+
+            Assert.AreEqual(known, saved.Repositories.Single(repository => repository.Id == known.Id));
+            var other = saved.Repositories.Single(repository => repository.Id != known.Id);
+            Assert.AreEqual(("github.com", identity == "same name, other id" ? 202L : 101L), (other.Host, other.GitHubId));
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+            {
+                (WorkspaceItemKind.Repository, known.Id, null), (WorkspaceItemKind.Issue, known.Id, 3),
+                (WorkspaceItemKind.Repository, other.Id, null), (WorkspaceItemKind.Issue, other.Id, 3),
+            }, Items(saved, dest.Id));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("lookup", false)]
+    [DataRow("lookup", true)]
+    [DataRow("moved", false)]
+    [DataRow("moved", true)]
+    [DataRow("host", false)]
+    [DataRow("host", true)]
+    [DataRow("save", false)]
+    [DataRow("save", true)]
+    public Task FailedDiscoveryHandoffsChangeNothing(string failure, bool create) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
+        var lookups = new TargetLookups();
+        if (failure == "lookup")
+            lookups.Fail("repositories/113", new CommandException("gh: connection reset"));
+        // org/other is repository 111, so the issue is now in another repository.
+        lookups.Answer("repos/org/dest/issues/3", failure == "moved"
+            ? ItemJson("org/other", 3, "Crash") : ItemJson("org/dest", 3, "Crash"));
+        var target = failure == "host"
+            ? new GitHubItemTarget("ghe2.example.com", 113, 3, WorkspaceItemKind.Issue, "Crash", "org/dest")
+            : s_destIssue;
+        // The store refuses to save over changes from another connection, so the failing write is set up before it loads.
+        if (failure == "save")
+        {
+            using var seed = new WorkspaceCatalogStore(database);
+            seed.Load();
+            seed.ExecuteForTesting($"CREATE TRIGGER fail_save BEFORE INSERT ON {(create ? "workspaces" : "workspace_items")} "
+                + "BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        }
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var before = Snapshot(window.CatalogForTesting);
+
+            var result = create
+                ? await window.CreateWorkspaceFromDiscoveryAsync(target, TestContext.CancellationToken)
+                : await window.AddDiscoveryItemAsync(dest.Id, target, TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome);
+            Assert.IsNull(result.Workspace);
+            switch (failure)
+            {
+                case "lookup":
+                    Assert.AreEqual("Couldn't add org/dest#3: gh: connection reset", result.Message);
+                    break;
+                case "moved":
+                    Assert.AreEqual("Couldn't add org/dest#3: org/dest#3 moved to org/other.", result.Message);
+                    break;
+                case "host":
+                    Assert.AreEqual("Couldn't add ghe2.example.com/org/dest#3: ghe2.example.com isn't a GitHub host you work "
+                        + "with yet. Register a local checkout from ghe2.example.com first.", result.Message);
+                    break;
+                default:
+                    StringAssert.StartsWith(result.Message,
+                        create ? "Couldn't create a workspace: " : "Couldn't update Dest: ");
+                    StringAssert.Contains(result.Message, "disk full");
+                    using (var cleanup = new WorkspaceCatalogStore(database))
+                    {
+                        cleanup.Load();
+                        cleanup.ExecuteForTesting("DROP TRIGGER fail_save");
+                    }
+                    break;
+            }
+
+            Assert.AreEqual(result.Message, window.FindControl<TextBlock>("Status")!.Text);
+            Assert.AreEqual(before, Snapshot(window.CatalogForTesting), "The window's catalog is unchanged.");
+            Assert.AreEqual(before, Snapshot(Saved(database)), "The saved catalog is unchanged.");
+            Assert.AreEqual(2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual("Main", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task DiscoveryAddRacesWithRemovingTheDestination(bool removedDuringLookup) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
+        var lookups = new TargetLookups { HeldEndpoint = removedDuringLookup ? "repositories/113" : null };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            Task<DiscoveryHandoffResult> adding;
+            if (removedDuringLookup)
+            {
+                var gate = lookups.Hold();
+                adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+                await WaitForSignal(gate.Waiting.Task);
+                settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
+                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitForSignal(window.CatalogEditsForTesting);
+                Assert.IsFalse(window.CatalogForTesting.Workspaces.Any(workspace => workspace.Id == dest.Id));
+                gate.Release.SetResult();
+            }
+            else
+            {
+                // The add's edit is queued first, and the removal is queued behind it while the store is busy.
+                blocker.Load();
+                blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+                transaction = true;
+                var idle = window.CatalogEditsForTesting;
+                adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+                await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
+                var added = window.CatalogEditsForTesting;
+                settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
+                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.AreNotSame(added, window.CatalogEditsForTesting, "The removal is queued behind the add.");
+                blocker.ExecuteForTesting("ROLLBACK");
+                transaction = false;
+            }
+
+            var result = await WaitForSignal(adding);
+            await WaitForSignal(window.CatalogEditsForTesting);
+            await IdleAsync(window);
+            var saved = Saved(database);
+            Assert.AreEqual(main.Id, saved.Workspaces.Single().Id);
+            if (removedDuringLookup)
+            {
+                Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Failed,
+                    "Couldn't add issue org/dest#3: Dest was removed."), result);
+                Assert.AreEqual(result.Message, window.FindControl<TextBlock>("Status")!.Text);
+                Assert.IsEmpty(saved.Repositories, "A failed add leaves no repository behind.");
+            }
+            else
+            {
+                Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/dest#3 to Dest."), result);
+            }
+            Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            return true;
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task SimultaneousDiscoveryAddsKeepOneRepository(bool firstResolvesFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [dest]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var firstGate = lookups.Hold();
+            var secondGate = lookups.Hold();
+            var first = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(firstGate.Waiting.Task);
+            var second = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(secondGate.Waiting.Task);
+
+            // Neither has added the repository when the other resolves it.
+            (firstResolvesFirst ? firstGate : secondGate).Release.SetResult();
+            (firstResolvesFirst ? secondGate : firstGate).Release.SetResult();
+            var results = await WaitForSignal(Task.WhenAll(first, second));
+            await IdleAsync(window);
+
+            CollectionAssert.AreEquivalent(new[] { DiscoveryHandoffOutcome.Added, DiscoveryHandoffOutcome.AlreadyPresent },
+                results.Select(result => result.Outcome).ToArray());
+            var saved = Saved(database);
+            var record = saved.Repositories.Single();
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.Issue, record.Id, 3) }, Items(saved, dest.Id));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task CancelledDiscoveryHandoffsChangeNothing(bool create) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [dest]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var before = Snapshot(window.CatalogForTesting);
+            var status = window.FindControl<TextBlock>("Status")!.Text;
+            using var cancel = new CancellationTokenSource();
+            var gate = lookups.Hold();
+            var handoff = create
+                ? window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, cancel.Token)
+                : window.AddDiscoveryItemAsync(dest.Id, s_destIssue, cancel.Token);
+            await WaitForSignal(gate.Waiting.Task);
+            cancel.Cancel();
+            gate.Release.SetResult();
+
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Cancelled, null), await WaitForSignal(handoff));
+            await IdleAsync(window);
+            Assert.AreEqual(status, window.FindControl<TextBlock>("Status")!.Text);
+            Assert.AreEqual(before, Snapshot(window.CatalogForTesting));
+            Assert.AreEqual(before, Snapshot(Saved(database)));
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiscoveryWorkspacesGetValidNamesFromAwkwardTitles() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "First", [])]));
+        var long40 = new string('a', 39) + "\U0001F600";
+        string[] titles = ["   ", "a\0b", long40 + "bbb"];
+        var lookups = new TargetLookups();
+        for (var number = 1; number <= titles.Length; number++)
+            lookups.Answer($"repos/org/dest/issues/{number}", ItemJson("org/dest", number, titles[number - 1]));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var names = new List<string>();
+            for (var number = 1; number <= titles.Length; number++)
+            {
+                var result = await window.CreateWorkspaceFromDiscoveryAsync(
+                    new GitHubItemTarget("github.com", 113, number, WorkspaceItemKind.Issue, null), TestContext.CancellationToken);
+                await IdleAsync(window);
+                Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome, result.Message);
+                names.Add(Saved(database).Workspaces.Single(workspace => workspace.Id == result.Workspace).Name);
+            }
+
+            CollectionAssert.AreEqual(new[] { "New workspace", "New workspace 2", long40 + "…" }, names);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+}

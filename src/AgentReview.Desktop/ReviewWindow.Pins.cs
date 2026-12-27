@@ -526,7 +526,8 @@ public sealed partial class ReviewWindow
                 _pendingItemRemovals.Add(reservation);
                 reserved = true;
             }
-            await EditCatalogAsync(catalog =>
+            Exception? updateError = null;
+            var saved = await EditCatalogAsync(catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
                     ?? throw new InvalidOperationException($"{name} was removed.");
@@ -569,7 +570,15 @@ public sealed partial class ReviewWindow
             }, switchMayPublish: () =>
                 statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
                     && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
-            reloadStatusAuthorityFactory: () => reloadStatusAuthority);
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority, updateFailed: error => updateError = error);
+            // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
+            if (saved is { } savedAdd && updateError is not null)
+            {
+                message = $"{(savedAdd ? "Added" : "Removed")} {target.Label} {(savedAdd ? "to" : "from")} {name}, "
+                    + $"but the window couldn't be updated: {updateError.Message}";
+                if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
+                    Status.Text = message;
+            }
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -743,19 +752,27 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target) => (await CreateWorkspaceResultAsync(target)).Id;
+
+    /// <param name="selectionVersion">
+    /// The rail selection when the user asked, if that was before this call, such as before looking the item up. A
+    /// choice made since keeps the window where it is, and the new workspace is only listed.
+    /// </param>
+    private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
+        CancellationToken cancellationToken = default)
     {
         var id = Guid.NewGuid();
         try
         {
-            var selectionVersion = _workspaceSelectionVersion;
-            var prepared = target is not null ? await PrepareItemAsync(target) : null;
+            var ownSelection = selectionVersion ?? _workspaceSelectionVersion;
+            var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
+            cancellationToken.ThrowIfCancellationRequested();
             var creationOwnsSelection = false;
-            await EditCatalogAsync(catalog =>
+            string? message = null;
+            Exception? updateError = null;
+            var created = await EditCatalogAsync(catalog =>
             {
-                var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
-                    ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
-                    : "New workspace");
+                var name = UniqueWorkspaceName(catalog, WorkspaceNameFor(target?.WorkspaceName));
                 var workspace = new WorkspaceRecord(id, name, []);
                 catalog = catalog.AddWorkspace(workspace);
                 if (target is not null)
@@ -763,27 +780,39 @@ public sealed partial class ReviewWindow
                 return (catalog, name);
             }, name =>
             {
-                var message = $"Created {name}." + prepared?.Warning;
+                message = $"Created {name}." + prepared?.Warning;
                 SettingsStatus.Text = message;
                 if (creationOwnsSelection && _activeWorkspaceId == id)
                     Status.Text = message;
             }, _ =>
             {
-                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
                 if (creationOwnsSelection)
                     _discovery = null;
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
-            return id;
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
+            updateFailed: error => updateError = error);
+            return (id, message ?? $"Created {created}, but the window couldn't be updated: {updateError?.Message}");
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
-            Status.Text = $"Couldn't create a workspace: {error.Message}";
-            return null;
+            var failure = $"Couldn't create a workspace: {error.Message}";
+            Status.Text = failure;
+            return (null, failure);
         }
+    }
+
+    /// <summary>A workspace name from an item's title, which may be blank or hold text a name can't.</summary>
+    private static string WorkspaceNameFor(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title) || title.Contains('\0'))
+            return "New workspace";
+        var text = new System.Globalization.StringInfo(title.Trim());
+        // Cutting between text elements would split a surrogate pair or a combining sequence.
+        return text.LengthInTextElements > 40 ? text.SubstringByTextElements(0, 40).TrimEnd() + "…" : text.String;
     }
 
     private static string UniqueWorkspaceName(WorkspaceCatalog catalog, string name)
