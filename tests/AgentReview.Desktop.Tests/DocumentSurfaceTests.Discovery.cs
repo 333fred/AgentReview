@@ -305,10 +305,12 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("destination")]
     [DataRow("active workspace")]
+    [DataRow("destination from an empty catalog")]
     public Task RailChoiceDuringCreationKeepsTheWindow(string choice) => s_session.Dispatch(async Task<bool> () =>
     {
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
-        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        var empty = choice == "destination from an empty catalog";
+        var database = SeedCatalog(empty ? WorkspaceCatalog.Empty : new WorkspaceCatalog([], [first]));
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
             sessions: Sessions, watchers: Watches.Service, time: Time);
         window.Show();
@@ -330,6 +332,8 @@ public sealed partial class DocumentSurfaceTests
 
             if (choice == "destination")
                 SelectDestination(window, "Notifications");
+            else if (empty)
+                SelectDestination(window, "Insertions and flows");
             else
                 SelectWorkspace(window, first.Id);
             blocker.ExecuteForTesting("COMMIT");
@@ -337,11 +341,16 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(created);
             await IdleAsync(window);
 
-            Assert.AreEqual(2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual(empty ? 1 : 2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
             Assert.IsNull(window.WorkspaceItemPicker);
             if (choice == "destination")
             {
                 Assert.AreEqual("Notifications", ShownDestination(window));
+                Assert.IsNull(ShownWorkspace(window));
+            }
+            else if (empty)
+            {
+                Assert.AreEqual("Insertions and flows", ShownDestination(window));
                 Assert.IsNull(ShownWorkspace(window));
             }
             else
