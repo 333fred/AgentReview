@@ -446,7 +446,8 @@ public sealed partial class ReviewWindow
 
     internal async Task AddCheckoutAsync(string path)
     {
-        var selectionVersion = _workspaceSelectionVersion;
+        // Adding a checkout can show a workspace, so asking for it is a rail choice that older requests yield to.
+        var selectionVersion = ++_workspaceSelectionVersion;
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();

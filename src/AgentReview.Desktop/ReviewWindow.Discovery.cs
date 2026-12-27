@@ -19,6 +19,8 @@ internal sealed record DiscoveryHandoffResult(DiscoveryHandoffOutcome Outcome, s
 /// <summary>Adds pull requests and issues found on discovery pages to workspaces.</summary>
 public sealed partial class ReviewWindow
 {
+    private sealed class WorkspaceRemovedException(string message) : InvalidOperationException(message);
+
     /// <summary>
     /// Adds the item, with its repository, to a workspace. The window stays where it is, on the discovery page or
     /// another workspace.

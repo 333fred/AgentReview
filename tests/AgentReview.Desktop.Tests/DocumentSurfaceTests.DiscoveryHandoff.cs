@@ -46,9 +46,13 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
-    private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false) =>
+    private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false,
+        string? checkout = null) =>
         new(null, FixtureService((_, program, args, _) => (program, args) switch
         {
+            ("git", ["rev-parse", "--show-toplevel"]) when checkout is not null => Task.FromResult(checkout + "\n"),
+            ("git", ["remote"]) when checkout is not null => Task.FromResult("origin\n"),
+            ("git", ["remote", "get-url", "origin"]) when checkout is not null => Task.FromResult("https://github.com/org/main.git\n"),
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => failLinkedIssues
                 ? Task.FromException<string>(new CommandException("gh: links unavailable"))
@@ -452,14 +456,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public Task DiscoveryAddRacesWithRemovingTheDestination(bool removedDuringLookup) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("during the lookup")]
+    [DataRow("before the add's edit")]
+    [DataRow("after the add's edit")]
+    public Task DiscoveryAddRacesWithRemovingTheDestination(string removal) => s_session.Dispatch(async Task<bool> () =>
     {
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
-        var lookups = new TargetLookups { HeldEndpoint = removedDuringLookup ? "repositories/113" : null };
+        var lookups = new TargetLookups { HeldEndpoint = removal == "during the lookup" ? "repositories/113" : null };
         lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
         lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
         var window = HandoffWindow(database, lookups);
@@ -471,31 +476,47 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            void Remove()
+            {
+                settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
+                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
             Task<DiscoveryHandoffResult> adding;
-            if (removedDuringLookup)
+            if (removal == "during the lookup")
             {
                 var gate = lookups.Hold();
                 adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
                 await WaitForSignal(gate.Waiting.Task);
-                settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
-                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Remove();
                 await WaitForSignal(window.CatalogEditsForTesting);
                 Assert.IsFalse(window.CatalogForTesting.Workspaces.Any(workspace => workspace.Id == dest.Id));
                 gate.Release.SetResult();
             }
             else
             {
-                // The add's edit is queued first, and the removal is queued behind it while the store is busy.
+                // The store is held busy so both edits queue, in the order the case names, before either is saved.
                 blocker.Load();
                 blocker.ExecuteForTesting("BEGIN IMMEDIATE");
                 transaction = true;
                 var idle = window.CatalogEditsForTesting;
-                adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
-                await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
-                var added = window.CatalogEditsForTesting;
-                settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
-                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert.AreNotSame(added, window.CatalogEditsForTesting, "The removal is queued behind the add.");
+                if (removal == "before the add's edit")
+                {
+                    Remove();
+                    var removing = window.CatalogEditsForTesting;
+                    Assert.AreNotSame(idle, removing);
+                    adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+                    await WaitFor(() => !ReferenceEquals(removing, window.CatalogEditsForTesting), window);
+                    Assert.IsTrue(window.CatalogForTesting.Workspaces.Any(workspace => workspace.Id == dest.Id),
+                        "The add passed its own check before the removal was saved.");
+                }
+                else
+                {
+                    adding = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+                    await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
+                    var added = window.CatalogEditsForTesting;
+                    Remove();
+                    Assert.AreNotSame(added, window.CatalogEditsForTesting, "The removal is queued behind the add.");
+                }
                 blocker.ExecuteForTesting("ROLLBACK");
                 transaction = false;
             }
@@ -505,16 +526,16 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             var saved = Saved(database);
             Assert.AreEqual(main.Id, saved.Workspaces.Single().Id);
-            if (removedDuringLookup)
+            if (removal == "after the add's edit")
+            {
+                Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/dest#3 to Dest."), result);
+            }
+            else
             {
                 Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Failed,
                     "Couldn't add issue org/dest#3: Dest was removed."), result);
                 Assert.AreEqual(result.Message, window.FindControl<TextBlock>("Status")!.Text);
                 Assert.IsEmpty(saved.Repositories, "A failed add leaves no repository behind.");
-            }
-            else
-            {
-                Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/dest#3 to Dest."), result);
             }
             Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
             return true;
@@ -523,6 +544,40 @@ public sealed partial class DocumentSurfaceTests
         {
             if (transaction)
                 blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ACheckoutAddedDuringADiscoveryCreateKeepsTheWindow() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), $"handoff-checkout-{Guid.NewGuid():N}");
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups, checkout: checkout);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var gate = lookups.Hold();
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(gate.Waiting.Task);
+            await window.AddCheckoutAsync(checkout);
+            Assert.AreEqual(Path.GetFileName(checkout), ShownWorkspace(window));
+            gate.Release.SetResult();
+            var result = await WaitForSignal(creating);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
+            Assert.AreEqual(3, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual(Path.GetFileName(checkout), ShownWorkspace(window), "The older create is only listed.");
+            return true;
+        }
+        finally
+        {
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);

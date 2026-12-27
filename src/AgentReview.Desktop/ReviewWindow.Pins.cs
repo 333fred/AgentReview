@@ -530,7 +530,7 @@ public sealed partial class ReviewWindow
             var saved = await EditCatalogAsync(catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
-                    ?? throw new InvalidOperationException($"{name} was removed.");
+                    ?? throw new WorkspaceRemovedException($"{name} was removed.");
                 var matchingTarget = target.Item;
                 if (target.NewRepository is { Host: { } host, GitHubId: { } githubId }
                     && catalog.FindRepositoryByIdentity(host, githubId) is { } kept)
@@ -586,9 +586,10 @@ public sealed partial class ReviewWindow
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
-            var failure = nameItemInFailure && include == true
-                ? $"Couldn't add {target.Label} to {name}: {error.Message}"
-                : $"Couldn't update {name}: {error.Message}";
+            var failure = !nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
+                // Removal is reported the same whether it landed before or after the caller's own check.
+                : error is WorkspaceRemovedException ? $"Couldn't add {target.Label}: {error.Message}"
+                : $"Couldn't add {target.Label} to {name}: {error.Message}";
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {
