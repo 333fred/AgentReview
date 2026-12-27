@@ -932,7 +932,7 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task DiscoveryReloadsLinksAnOpenReviewListedUnderAnOldName() => s_session.Dispatch(async Task<bool> () =>
+    public Task DiscoveryReloadsLinksAReviewKeepsUnderAnOldNameAfterAFileReload() => s_session.Dispatch(async Task<bool> () =>
     {
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
             new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
@@ -941,17 +941,18 @@ public sealed partial class DocumentSurfaceTests
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
         var database = SeedCatalog(catalog.AddWorkspace(shown).AddWorkspace(dest));
         var renamed = false;
+        var diffs = new ConcurrentQueue<string>();
         var asked = new ConcurrentQueue<string>();
         var service = FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":5,"title":"Fix","author":{"login":"dev"}}]"""),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
             ("gh", ["pr", "view", "5", "--repo", var repository, .., "closingIssuesReferences"]) => Links(repository),
-            ("gh", ["pr", "view", "5", ..]) => Task.FromResult($$"""
+            ("gh", ["pr", "view", "5", "--repo", var repository, ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}","state":"OPEN","body":"",
-                 "closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}
+                 "closingIssuesReferences":[{"url":"https://{{repository}}/issues/9"}]}
                 """),
-            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            ("gh", ["pr", "diff", ..]) => Diff(args),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }, (endpoint, _) => endpoint.ToLowerInvariant() switch
         {
@@ -962,6 +963,11 @@ public sealed partial class DocumentSurfaceTests
             "repos/org/new/issues/5" => Task.FromResult(ItemJson("org/new", 5, "Fix", pullRequest: true)),
             _ => null,
         });
+        Task<string> Diff(IReadOnlyList<string> args)
+        {
+            diffs.Enqueue(string.Join(' ', args));
+            return Task.FromResult("");
+        }
         Task<string> Links(string repository)
         {
             asked.Enqueue(repository);
@@ -983,17 +989,34 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => overview.GetVisualDescendants().OfType<Button>()
                 .Any(button => button.Content is TextBlock { Text: "org/main #9" }), window);
 
+            // Refreshing the workspace learns the new name, and reloading the review's files moves the open review to it
+            // without reloading its details, so their links still name org/main.
             renamed = true;
+            window.GetVisualDescendants().OfType<Button>().Single(button => button.Content is "↻"
+                && Avalonia.Automation.AutomationProperties.GetName(button) == "Refresh workspace items")
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            diffs.Clear();
+            await window.RefreshCurrentReviewFilesAsync();
+            await IdleAsync(window);
+            Assert.IsTrue(diffs.Any(), "The review's files reload.");
+            Assert.IsTrue(diffs.All(diff => diff.Contains("github.com/org/new")), string.Join("\n", diffs));
+            Assert.IsTrue(overview.GetVisualDescendants().OfType<Button>()
+                .Any(button => button.Content is TextBlock { Text: "org/main #9" }), "The review's details keep the old name.");
+
             asked.Clear();
             var result = await window.AddDiscoveryItemAsync(dest.Id,
                 new GitHubItemTarget("github.com", 101, 5, WorkspaceItemKind.PullRequest, "Fix", "org/main"),
                 TestContext.CancellationToken);
             await IdleAsync(window);
 
-            Assert.AreEqual(DiscoveryHandoffOutcome.Added, result.Outcome, result.Message);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added pull request org/new#5 to Dest."),
+                result);
             CollectionAssert.AreEqual(new[] { "github.com/org/new" }, asked.ToArray(), "The links are asked for again.");
             var saved = Saved(database);
-            Assert.IsNull(saved.FindRepositoryByIdentity("github.com", 202), "Nothing from the name's new owner is added.");
+            Assert.IsNull(saved.FindRepositoryByIdentity("github.com", 202), "Nothing from the name's new owner is saved.");
+            Assert.IsNull(window.CatalogForTesting.FindRepositoryByIdentity("github.com", 202),
+                "Nothing from the name's new owner is listed.");
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
                 { (WorkspaceItemKind.Repository, main.Id, null), (WorkspaceItemKind.PullRequest, main.Id, 5) }, Items(saved, dest.Id));
             return true;
