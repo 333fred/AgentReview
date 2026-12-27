@@ -202,6 +202,7 @@ public sealed partial class ReviewWindow : Window
         UpdateDocumentPane();
         LoadLayout(target?.Id);
         UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
+        _workspaceSwitchedTo = target is not null;
         UpdateDestinationVisibility();
         if (target is null)
         {

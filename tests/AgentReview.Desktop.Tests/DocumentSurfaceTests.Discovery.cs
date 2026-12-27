@@ -335,6 +335,43 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task StartupCheckoutKeepsTheWorkspaceHiddenUntilItLoads() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), "discovery-startup-checkout");
+        var (database, main) = SavedCheckoutCatalog(checkout);
+        var identify = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var window = new ReviewWindow(checkout, SavedCheckoutService(checkout, () => identify.Task),
+            new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await WaitFor(() => rail.ItemCount == 2, window);
+            Pump();
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var page = window.FindControl<Grid>("WorkspacePage")!;
+            Assert.IsFalse(page.IsVisible, "The workspace isn't shown before it's switched to.");
+            Assert.IsTrue(window.FindControl<Border>("Welcome")!.IsVisible);
+
+            // Neither choosing it nor layout keys reach a workspace whose layout hasn't loaded.
+            SelectWorkspace(window, main);
+            KeyInput.Send(window, "<C-b>");
+            Assert.IsNull(ShownWorkspace(window));
+
+            identify.SetResult();
+            await WaitFor(() => ShownWorkspace(window) == "Main", window);
+            await IdleAsync(window);
+            Assert.IsFalse(dock.Layout.IsClosed(ReviewWindow.Panes.Items), "The deferred workspace keeps its layout.");
+            return true;
+        }
+        finally
+        {
+            identify.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("destination")]
     [DataRow("active workspace")]
     [DataRow("destination from an empty catalog")]

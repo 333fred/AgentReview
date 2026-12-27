@@ -17,6 +17,8 @@ public sealed partial class ReviewWindow
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
     private IDiscoveryDestination? _discovery;
+    // The workspace page shows only a workspace whose layout and items have been switched to, not one still deferred.
+    private bool _workspaceSwitchedTo;
     private Guid? _activeWorkspaceId;
     private WorkspaceEntry? _activeWorkspace => _activeWorkspaceId is { } id
         && _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == id) is { } workspace
@@ -289,8 +291,8 @@ public sealed partial class ReviewWindow
             DiscoveryTitle.Text = destination.Name;
             DiscoveryMessage.Text = destination.Placeholder;
         }
-        WorkspacePage.IsVisible = _discovery is null && _activeWorkspace is not null;
-        Welcome.IsVisible = _discovery is null && _activeWorkspace is null;
+        WorkspacePage.IsVisible = _discovery is null && _workspaceSwitchedTo;
+        Welcome.IsVisible = _discovery is null && !_workspaceSwitchedTo;
         UpdateSidebarVisibility();
         if (!workspaceWasShown && WorkspacePage.IsVisible)
             QueueCurrentVisit();
