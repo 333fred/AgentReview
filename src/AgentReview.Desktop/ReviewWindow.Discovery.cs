@@ -123,6 +123,7 @@ public sealed partial class ReviewWindow
         var selectionVersion = _workspaceSelectionVersion;
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var statusNavigation = _statusNavigation.Capture();
+        var fromTarget = _target is not null;
         var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
             ?? "the workspace";
         try
@@ -130,7 +131,7 @@ public sealed partial class ReviewWindow
             var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
             var (outcome, message) = resolved is { } found
                 ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, cancellationToken,
-                    statusAuthority, statusNavigation)
+                    statusAuthority, statusNavigation, fromTarget)
                 : (DiscoveryHandoffOutcome.Failed, failure!);
             // A successful add has already reported itself, and may be waiting for the workspace's listing to show it.
             if (outcome != DiscoveryHandoffOutcome.Added && statusAuthority.IsCurrent)
@@ -153,6 +154,7 @@ public sealed partial class ReviewWindow
         // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
         var selectionVersion = ++_workspaceSelectionVersion;
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
+        var fromTarget = _target is not null;
         try
         {
             var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
@@ -164,7 +166,7 @@ public sealed partial class ReviewWindow
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item), selectionVersion,
+            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item) with { FromTarget = fromTarget }, selectionVersion,
                 cancellationToken);
             return id is null ? new(DiscoveryHandoffOutcome.Failed, message) : new(DiscoveryHandoffOutcome.Created, message, id);
         }

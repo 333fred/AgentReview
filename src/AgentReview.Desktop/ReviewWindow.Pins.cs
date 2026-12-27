@@ -369,7 +369,11 @@ public sealed partial class ReviewWindow
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null, string? CurrentName = null);
+        RepositoryRecord? NewRepository = null, string? CurrentName = null)
+    {
+        /// <summary>Whether a target view asked for this when it started, so its failures never show gh's own output.</summary>
+        public bool FromTarget { get; init; }
+    }
 
     internal ItemTarget? DescribeItem(object item)
     {

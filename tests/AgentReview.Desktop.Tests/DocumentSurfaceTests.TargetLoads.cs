@@ -50,6 +50,72 @@ public sealed partial class DocumentSurfaceTests
     private static Task<Button> LinkedIssueButton(Control overview) =>
         Find<Button>(overview, button => button.Content is TextBlock { Text: "else/renamed #7" });
 
+    /// <summary>A workspace holding another repository's issue, so whether it's restored shows in its tabs.</summary>
+    private static (WorkspaceCatalog Catalog, WorkspaceRecord Main) MainWithItems()
+    {
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", GitHubId: 903));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForIssue(third.Id, 10)]);
+        return (catalog.AddWorkspace(main), main);
+    }
+
+    /// <summary>Shows Main and gives it a layout of its own, saved, then returns its tabs and that layout.</summary>
+    private async Task<(string Tabs, string Layout)> ArrangeMainAsync(ReviewWindow window, WorkspaceRecord main)
+    {
+        SelectWorkspace(window, main.Id);
+        await IdleAsync(window);
+        var dock = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!;
+        dock.Commit(dock.Layout.Equalize());
+        Time.Advance(TimeSpan.FromSeconds(1));
+        await IdleAsync(window);
+        var tabs = TabsOf(window);
+        StringAssert.Contains(tabs, "#10", "Main shows its issue.");
+        return (tabs, dock.Layout.ToJson());
+    }
+
+    private static string TabsOf(ReviewWindow window) =>
+        string.Join("; ", window.FindControl<ListBox>("ItemTabs")!.Items.Select(item => item switch
+        {
+            Issue issue => $"{issue.Repository}#{issue.Number}",
+            PullRequest request => $"{request.Repository}#{request.Number}",
+            _ => item?.ToString(),
+        }));
+
+    private static void AssertMainRestored(ReviewWindow window, WorkspaceRecord main, string tabs, string layout, string when)
+    {
+        var active = typeof(ReviewWindow).GetField("_activeWorkspaceId",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window);
+        Assert.AreEqual(main.Id, active, $"Main is the active workspace {when}.");
+        Assert.AreEqual(tabs, TabsOf(window), $"Main's documents are restored {when}.");
+        Assert.AreEqual(layout, window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!.Layout.ToJson(),
+            $"Main's layout is restored {when}.");
+    }
+
+    /// <summary>
+    /// The catalog's and layouts' bytes, and the listing cache's rows apart from when each was fetched: restoring a
+    /// workspace lists it again as choosing it does, which rewrites the same rows.
+    /// </summary>
+    private static string StoreContents(string database)
+    {
+        var bytes = StoreBytes(database).Split(',');
+        var cache = Path.ChangeExtension(database, ".cache.db");
+        var rows = new List<string>();
+        if (File.Exists(cache))
+        {
+            Assert.AreEqual(SQLitePCL.raw.SQLITE_OK, SQLitePCL.raw.sqlite3_open_v2(cache, out var db, SQLitePCL.raw.SQLITE_OPEN_READONLY, null));
+            using (db)
+                foreach (var table in new[] { "sources", "items", "details" })
+                {
+                    Assert.AreEqual(SQLitePCL.raw.SQLITE_OK, SQLitePCL.raw.sqlite3_prepare_v2(db, $"SELECT * FROM {table} ORDER BY 1, 2, 3", out var statement));
+                    using (statement)
+                        while (SQLitePCL.raw.sqlite3_step(statement) == SQLitePCL.raw.SQLITE_ROW)
+                            rows.Add(table + ":" + string.Join("|", Enumerable.Range(0, SQLitePCL.raw.sqlite3_column_count(statement))
+                                .Where(column => SQLitePCL.raw.sqlite3_column_name(statement, column).utf8_to_string() != "fetched_at")
+                                .Select(column => SQLitePCL.raw.sqlite3_column_text(statement, column).utf8_to_string())));
+                }
+        }
+        return string.Join(",", bytes.Take(4)) + "\n" + string.Join("\n", rows);
+    }
+
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [TestMethod]
@@ -104,16 +170,16 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub();
         var failure = LeakyFailure(kind);
         Task<string> Fail() => Task.FromException<string>(failure);
-        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
-        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        var (catalog, main) = MainWithItems();
+        var (window, database) = TargetWindow(github, catalog);
         var diff = (Waiting: Signal(), Release: Signal());
         try
         {
             await IdleAsync(window);
-            SelectWorkspace(window, main.Id);
-            await IdleAsync(window);
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
+            var beforeOpen = StoreContents(database);
             var status = window.FindControl<TextBlock>("Status")!;
 
             if (path is "pull request details" or "diff")
@@ -141,10 +207,14 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains("Item 42", StringComparison.Ordinal) == true),
                     "Nothing of the pull request is left showing.");
                 AssertNoSecretShown(window);
+                Assert.AreEqual(beforeOpen, StoreContents(database), "The failed open wrote nothing.");
+                StringAssert.DoesNotMatch(beforeOpen, new System.Text.RegularExpressions.Regex("else/renamed|github.com/901"), "Nothing of the target was cached.");
+                AssertMainRestored(window, main, mainTabs, mainLayout, "behind the page");
                 SelectWorkspace(window, main.Id);
                 await IdleAsync(window);
-                Assert.AreEqual("Main", ShownWorkspace(window), "The workspace behind the page is still the one that was active.");
-                Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount);
+                Assert.AreEqual("Main", ShownWorkspace(window));
+                AssertMainRestored(window, main, mainTabs, mainLayout, "once chosen again");
+                Assert.AreEqual(beforeOpen, StoreContents(database));
                 return true;
             }
 
@@ -230,6 +300,68 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             diff.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("target, then returned")]
+    [DataRow("page, then target opened")]
+    public Task HandoffFailureIsWordedForWhereItStarted(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var lookup = (Waiting: Signal(), Release: Signal());
+        github.Overrides["--json closingIssuesReferences"] = async () =>
+        {
+            lookup.Waiting.TrySetResult();
+            await lookup.Release.Task;
+            throw LeakyFailure("other");
+        };
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            var fromTarget = order.StartsWith("target", StringComparison.Ordinal);
+            if (fromTarget)
+            {
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+                await IdleAsync(window);
+            }
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(Target(42), TestContext.CancellationToken);
+            await WaitForSignal(lookup.Waiting.Task);
+
+            // Where the handoff is when its lookup fails is not where it started.
+            if (fromTarget)
+            {
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+                await WaitFor(() => !TargetViewShown(window), window);
+            }
+            else
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(window.OpenGitHubTargetAsync(Target(9)))).Outcome);
+            lookup.Release.SetResult();
+            var created = await WaitForSignal(creating);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome, created.Message);
+            if (fromTarget)
+            {
+                StringAssert.EndsWith(created.Message, " Couldn't load linked issues from github.com.");
+                AssertNoSecretShown(window, created.Message);
+            }
+            else
+            {
+                // A page's own handoff keeps its existing wording, which a target opened meanwhile doesn't change.
+                StringAssert.Contains(created.Message, " Couldn't add linked issues: dial tcp: no such host");
+                Assert.IsTrue(TargetViewShown(window));
+                // The create's own report keeps gh's text in the hidden settings page, as an ordinary handoff does.
+                Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains(TargetSecret, StringComparison.Ordinal) == true),
+                    "The target opened meanwhile shows none of it.");
+            }
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);

@@ -89,8 +89,7 @@ public sealed partial class ReviewWindow
         {
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
-            // An item handed off from a target view names its lookup's failure without gh's own output.
-            return new(itemId, repositoryItemId, identity, remembered, [], _target is not null
+            return new(itemId, repositoryItemId, identity, remembered, [], target.FromTarget
                 ? $" Couldn't load linked issues from {knownRepository.Host}."
                 : $" Couldn't add linked issues: {OneLine(error.Message)}");
         }

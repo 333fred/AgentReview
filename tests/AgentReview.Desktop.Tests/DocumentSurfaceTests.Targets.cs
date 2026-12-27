@@ -446,7 +446,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new TargetGitHub();
         var leak = $"token {TargetSecret} https://x:{TargetSecret}@github.com/";
-        github.ItemFailure = failure switch
+        var itemFailure = failure switch
         {
             "auth" => new GitHubAuthException("github.com", $"HTTP 401 {leak}"),
             "network" => new CommandException($"dial tcp: no such host {leak}"),
@@ -454,18 +454,19 @@ public sealed partial class DocumentSurfaceTests
         };
         var gate = (Waiting: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
             Release: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
-        if (failure == "after leaving")
-            github.ItemGate = gate;
-        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
-        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        var (catalog, main) = MainWithItems();
+        var (window, database) = TargetWindow(github, catalog);
         try
         {
             await IdleAsync(window);
-            SelectWorkspace(window, main.Id);
-            await IdleAsync(window);
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
-            var before = StoreBytes(database);
+            var before = StoreContents(database);
+            // Set once Main has loaded its own issue, so only the target's load meets them.
+            github.ItemFailure = itemFailure;
+            if (failure == "after leaving")
+                github.ItemGate = gate;
 
             var opening = window.OpenGitHubTargetAsync(Target(number));
             if (failure == "after leaving")
@@ -482,7 +483,7 @@ public sealed partial class DocumentSurfaceTests
                 .Append(window.FindControl<TextBlock>("Status")?.Text).Append(DiscoveryStatusOf(window));
             Assert.IsFalse(shown.Any(text => text?.Contains(TargetSecret, StringComparison.Ordinal) == true), "gh's output isn't shown.");
             Assert.IsFalse(TargetViewShown(window));
-            Assert.AreEqual(before, StoreBytes(database));
+            Assert.AreEqual(before, StoreContents(database));
             if (message is null)
             {
                 Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
@@ -498,11 +499,13 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.Contains(DiscoveryStatusOf(window), message);
             Assert.AreEqual(result.Message, DiscoveryStatusOf(window));
 
-            // The workspace that was active before the view is still the one behind the page.
+            // The workspace that was active before the view is restored behind the page, documents and layout included.
+            AssertMainRestored(window, main, mainTabs, mainLayout, "behind the page");
             SelectWorkspace(window, main.Id);
             await IdleAsync(window);
             Assert.AreEqual("Main", ShownWorkspace(window));
-            Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount);
+            AssertMainRestored(window, main, mainTabs, mainLayout, "once chosen again");
+            Assert.AreEqual(before, StoreContents(database));
             return true;
         }
         finally

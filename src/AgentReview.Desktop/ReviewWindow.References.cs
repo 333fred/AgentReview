@@ -77,11 +77,11 @@ public sealed partial class ReviewWindow
     /// </param>
     private async Task<(DiscoveryHandoffOutcome Outcome, string Message)> AddResolvedAsync(Guid workspaceId, string? workspaceName,
         RepositoryRecord repository, ResolvedItem resolved, CancellationToken cancellationToken,
-        StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation)
+        StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation, bool fromTarget = false)
     {
         // Closing the dialog cancels a slow lookup, which mustn't then add the item anyway.
         cancellationToken.ThrowIfCancellationRequested();
-        var target = TargetFor(repository, resolved);
+        var target = TargetFor(repository, resolved) with { FromTarget = fromTarget };
         var workspace = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         if (workspace is null)
             return (DiscoveryHandoffOutcome.Failed, workspaceName is null ? "The workspace was removed."
