@@ -136,14 +136,15 @@ public sealed class HotlistRulesStore(string filePath)
             if (ruleSet is null)
             {
                 return Invalid($"rule set {index} is invalid. " +
-                    string.Join(" ", errors.Select(error => $"{error.Field}: {error.Message}")));
+                    string.Join(" ", errors.Select(error => $"{error.Field}: {(error.Message == HotlistRuleSet.UnknownMatch
+                        ? "match must be \"prefix\" or \"whole\"." : error.Message)}")));
             }
             ruleSets.Add(ruleSet);
         }
 
         return HotlistRules.Create(ruleSets, out var duplicates) is { } rules
             ? new(rules, null)
-            : Invalid(string.Join(" ", duplicates.Select(error => error.Message)));
+            : Invalid(string.Join(" ", duplicates.Select(error => $"{error.Field}: {error.Message}")));
     }
 
     private HotlistRulesLoad Invalid(string reason) =>

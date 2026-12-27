@@ -78,6 +78,8 @@ public sealed partial class HotlistRuleSet
 {
     public const string GitHubHost = "github.com";
 
+    internal const string UnknownMatch = "The entry must match the start of a title or the whole title.";
+
     private HotlistRuleSet(HotlistRepositoryKey key, string repository, HotlistTeam eligibilityTeam,
         ImmutableArray<HotlistTeam> mentionAuthorTeams, ImmutableArray<HotlistTitleEntry> automatedTitles)
     {
@@ -148,7 +150,7 @@ public sealed partial class HotlistRuleSet
             else if (entry.Text.Trim().Length != entry.Text.Length)
                 problems.Add(new(field, "The title can't start or end with spaces."));
             else if (!Enum.IsDefined(entry.Match))
-                problems.Add(new(field, "The entry must match the start of a title or the whole title."));
+                problems.Add(new(field, UnknownMatch));
             else if (titles.Any(title => title.Match == entry.Match &&
                 string.Equals(title.Text, entry.Text, StringComparison.OrdinalIgnoreCase)))
                 problems.Add(new(field, $"'{entry.Text}' is already listed."));
@@ -192,19 +194,23 @@ public sealed class HotlistRules
     public static HotlistRules? Create(IEnumerable<HotlistRuleSet> ruleSets, out ImmutableArray<HotlistRuleError> errors)
     {
         var problems = ImmutableArray.CreateBuilder<HotlistRuleError>();
-        var sets = ImmutableArray.CreateBuilder<HotlistRuleSet>();
+        var sets = new List<HotlistRuleSet>();
         var index = 0;
         foreach (var ruleSet in ruleSets)
         {
-            if (sets.Any(existing => existing.Key == ruleSet.Key))
-                problems.Add(new($"RuleSets[{index}]", $"{ruleSet.Repository} already has rules."));
-            else
-                sets.Add(ruleSet);
+            var earlier = sets.FindIndex(existing => existing.Key == ruleSet.Key);
+            if (earlier >= 0)
+            {
+                problems.Add(new($"RuleSets[{index}]",
+                    $"Repository {ruleSet.Key} already has rules in RuleSets[{earlier}] ({sets[earlier].Repository})."));
+            }
+
+            sets.Add(ruleSet);
             index++;
         }
 
         errors = problems.ToImmutable();
-        return errors.IsEmpty ? new(sets.ToImmutable()) : null;
+        return errors.IsEmpty ? new([.. sets]) : null;
     }
 
     public HotlistRuleSet? Find(HotlistRepositoryKey key) => RuleSets.FirstOrDefault(ruleSet => ruleSet.Key == key);
