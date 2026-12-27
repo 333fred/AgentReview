@@ -297,10 +297,17 @@ public sealed class HotlistEvaluatorTests
         CollectionAssert.DoesNotContain(fixture.RequestedTeams, Ide);
 
         fixture.Add(4, 4, Pr(posts: [post]), reason: "mention");
+        fixture.Add(5, 5, Pr(posts: [new("someone", "@333fred"), new("someone", Mention("333fred"), Pending: true)]),
+            reason: "mention");
+        fixture.Add(6, 6, Pr(posts: [new("someone", Mention("333fred"))]), reason: "mention");
+        if (truncated)
+            fixture.Add(7, 7, Pr(posts: [new("ide-member", Mention("333fred"))]), reason: "mention");
         var result = fixture.Run();
-        CollectionAssert.AreEqual(new[] { 2, 1 }, result.Entries.Select(entry => entry.Group.Key.Number).ToArray());
+        CollectionAssert.AreEqual(truncated ? new[] { (7, true), (4, true), (5, false), (2, false), (1, false) }
+                : [(4, true), (5, false), (2, false), (1, false)],
+            result.Entries.Select(entry => (entry.Group.Key.Number, entry.MentionedUnreviewed)).ToArray());
         var unresolved = Assert.ContainsSingle(result.Unresolved);
-        Assert.AreEqual(4, unresolved.Group.Key.Number);
+        Assert.AreEqual(6, unresolved.Group.Key.Number);
         CollectionAssert.AreEqual(new[] { Ide }, unresolved.MissingTeams.ToArray());
     }
 }

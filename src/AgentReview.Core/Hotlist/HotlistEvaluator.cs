@@ -87,17 +87,20 @@ public static partial class HotlistEvaluator
         IEnumerable<HotlistNotification> notifications, Func<HotlistPullRequestKey, HotlistActivity?> activity,
         Func<HotlistTeam, HotlistMembership?> membership)
     {
-        var teams = new Dictionary<HotlistTeam, HashSet<string>?>();
-        HashSet<string>? Members(HotlistTeam team)
+        // Each team's known members, and whether they're all of them.
+        var teams = new Dictionary<HotlistTeam, (HashSet<string> Known, bool Complete)>();
+        (HashSet<string> Known, bool Complete) Lookup(HotlistTeam team)
         {
             if (!teams.TryGetValue(team, out var members))
             {
-                teams[team] = members = membership(team) is { IsComplete: true } found
-                    ? new(found.Members, StringComparer.OrdinalIgnoreCase) : null;
+                var found = membership(team);
+                teams[team] = members = (new(found?.Members ?? [], StringComparer.OrdinalIgnoreCase), found?.IsComplete == true);
             }
 
             return members;
         }
+
+        HashSet<string>? Members(HotlistTeam team) => Lookup(team) is (var known, true) ? known : null;
 
         var entries = new List<HotlistEntry>();
         var unresolved = new List<HotlistUnresolved>();
@@ -133,16 +136,19 @@ public static partial class HotlistEvaluator
                 review.State is HotlistReviewState.Approved or HotlistReviewState.ChangesRequested or HotlistReviewState.Dismissed);
             if (group.Mentioned && !decided)
             {
-                var missing = ruleSet.MentionAuthorTeams.Where(team => Members(team) is null).ToImmutableArray();
-                if (!missing.IsEmpty)
+                var authors = pr.Posts.Where(post => !post.Pending && post.Author is not null &&
+                    MentionsViewer(post.BodyHtml, viewer)).Select(post => post.Author!).ToArray();
+                mentioned = authors.Any(author => ruleSet.MentionAuthorTeams.Any(team => Lookup(team).Known.Contains(author)));
+                // Unknown members matter only when they could have written one of the mentions.
+                if (!mentioned && authors.Length != 0)
                 {
-                    unresolved.Add(new(group, missing));
-                    continue;
+                    var missing = ruleSet.MentionAuthorTeams.Where(team => !Lookup(team).Complete).ToImmutableArray();
+                    if (!missing.IsEmpty)
+                    {
+                        unresolved.Add(new(group, missing));
+                        continue;
+                    }
                 }
-
-                mentioned = pr.Posts.Any(post => !post.Pending && post.Author is { } author &&
-                    ruleSet.MentionAuthorTeams.Any(team => Members(team)!.Contains(author)) &&
-                    MentionsViewer(post.BodyHtml, viewer));
             }
 
             entries.Add(new(group, mentioned));

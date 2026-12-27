@@ -59,6 +59,17 @@ public sealed class HotlistRulesTests
     }
 
     [TestMethod]
+    [DataRow("dotnet/roslyn-compiler", true)]
+    [DataRow("dotnet/roslyn-compiler\n", false)]
+    [DataRow("dotnet\n/roslyn-compiler", false)]
+    [DataRow("dotnet/roslyn compiler", false)]
+    [DataRow("dotnet/rósly", false)]
+    [DataRow("-dotnet/roslyn", false)]
+    [DataRow("dotnet/roslyn/ide", false)]
+    public void TeamsMustBeOrganizationAndSlug(string text, bool valid) =>
+        Assert.AreEqual(valid, HotlistTeam.TryParse(text, out _));
+
+    [TestMethod]
     public void RepositoriesCanHaveOnlyOneRuleSet()
     {
         var first = HotlistRuleSet.Create("GitHub.com", 5, "o/one", "o/t", [], [], out _)!;
