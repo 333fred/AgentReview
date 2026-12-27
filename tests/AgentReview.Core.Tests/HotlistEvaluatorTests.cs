@@ -272,11 +272,14 @@ public sealed class HotlistEvaluatorTests
         CollectionAssert.DoesNotContain(fixture.RequestedTeams, Compiler);
 
         fixture.Add(6, 6);
+        fixture.Add(7, 7, Pr("teammate:Approved"));
+        fixture.Add(8, 8, Pr("teammate:Approved,reviewer:Approved"));
         var result = fixture.Run();
         CollectionAssert.AreEqual(new[] { 5, 4 }, result.Entries.Select(entry => entry.Group.Key.Number).ToArray());
-        var unresolved = Assert.ContainsSingle(result.Unresolved);
-        Assert.AreEqual(6, unresolved.Group.Key.Number);
-        CollectionAssert.AreEqual(new[] { Compiler }, unresolved.MissingTeams.ToArray());
+        // Two known approvals settle a pull request whoever else is on the team; anything less may not.
+        CollectionAssert.AreEqual(truncated ? new[] { 7, 6 } : [8, 7, 6],
+            result.Unresolved.Select(entry => entry.Group.Key.Number).ToArray());
+        Assert.IsTrue(result.Unresolved.All(entry => entry.MissingTeams.SequenceEqual([Compiler])));
     }
 
     [TestMethod]

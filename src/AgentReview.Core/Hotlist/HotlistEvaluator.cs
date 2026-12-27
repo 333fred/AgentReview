@@ -100,8 +100,6 @@ public static partial class HotlistEvaluator
             return members;
         }
 
-        HashSet<string>? Members(HotlistTeam team) => Lookup(team) is (var known, true) ? known : null;
-
         var entries = new List<HotlistEntry>();
         var unresolved = new List<HotlistUnresolved>();
         foreach (var group in Group(notifications))
@@ -121,13 +119,16 @@ public static partial class HotlistEvaluator
                 pr.Commenters.Any(commenter => Same(commenter, viewer));
             if (!viewerActive)
             {
-                if (Members(ruleSet.EligibilityTeam) is not { } team)
+                var (known, complete) = Lookup(ruleSet.EligibilityTeam);
+                var needed = TeamLeavesViewerNeeded(known, pr, out var approvals);
+                // Unknown members can't undo two known approvals, but could change any other outcome.
+                if (!complete && approvals < 2)
                 {
                     unresolved.Add(new(group, [ruleSet.EligibilityTeam]));
                     continue;
                 }
 
-                if (!TeamLeavesViewerNeeded(team, pr))
+                if (!needed)
                     continue;
             }
 
@@ -163,7 +164,7 @@ public static partial class HotlistEvaluator
     /// Whether the team hasn't settled the pull request: no one on it has reviewed or commented, or exactly one
     /// member's latest decision is an approval.
     /// </summary>
-    private static bool TeamLeavesViewerNeeded(HashSet<string> team, HotlistActivity pr)
+    private static bool TeamLeavesViewerNeeded(HashSet<string> team, HotlistActivity pr, out int approvals)
     {
         var active = false;
         var decisions = new Dictionary<string, HotlistReviewState>(StringComparer.OrdinalIgnoreCase);
@@ -177,7 +178,7 @@ public static partial class HotlistEvaluator
                 decisions[author] = review.State;
         }
 
-        var approvals = decisions.Values.Count(state => state == HotlistReviewState.Approved);
+        approvals = decisions.Values.Count(state => state == HotlistReviewState.Approved);
         if (approvals > 0)
             return approvals == 1;
         return !active && !pr.Commenters.Any(commenter => commenter is not null && team.Contains(commenter));
