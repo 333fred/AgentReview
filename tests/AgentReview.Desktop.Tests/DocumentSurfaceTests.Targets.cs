@@ -28,9 +28,12 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>When set, the next issue or pull request details load fails with it, after any gate.</summary>
         public Exception? ItemFailure { get; set; }
 
+        /// <summary>The commit of the viewer's last review of pull request 42, so the app looks up who the viewer is.</summary>
+        public char? Reviewed { get; init; }
+
         public ReviewService Service()
         {
-            var pullRequest = new MovingPullRequest().Service().Run;
+            var pullRequest = new MovingPullRequest { Reviewed = Reviewed }.Service().Run;
             return new ReviewService(async (directory, program, args, token) =>
             {
                 var line = $"{program} {string.Join(' ', args)}";
@@ -476,6 +479,91 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ViewerReviewFailureInATargetShowsNoDiagnostics() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub { Reviewed = '2' };
+        github.Overrides["user --jq .login"] = () =>
+            Task.FromException<string>(new CommandException($"dial tcp: no such host token {TargetSecret}"));
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+
+            Assert.IsTrue(github.Commands.Any(command => command.EndsWith("user --jq .login", StringComparison.Ordinal)),
+                "The viewer's last review is looked up.");
+            var hint = ToolTip.GetTip(window.FindControl<Button>("SinceReviewButton")!) as string;
+            StringAssert.StartsWith(hint, "Couldn't find your last review");
+            Assert.IsFalse(hint!.Contains(TargetSecret, StringComparison.Ordinal), hint);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("create fails first")]
+    [DataRow("open finishes first")]
+    public Task CreateFromThePageDropsAPendingOpensStatus(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var gates = new[] { "repositories/901", "repositories/903" }.ToDictionary(endpoint => endpoint, _ =>
+            (Waiting: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                Release: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)));
+        github.Overrides["repositories/901"] = async () =>
+        {
+            gates["repositories/901"].Waiting.TrySetResult();
+            await gates["repositories/901"].Release.Task;
+            return """{"id":901,"full_name":"else/renamed"}""";
+        };
+        github.Overrides["repositories/903"] = async () =>
+        {
+            gates["repositories/903"].Waiting.TrySetResult();
+            await gates["repositories/903"].Release.Task;
+            throw new CommandException("gh: Not Found (HTTP 404)");
+        };
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(gates["repositories/901"].Waiting.Task);
+            Assert.AreEqual("Opening old/hint#9...", DiscoveryStatusOf(window));
+
+            // Creating a workspace from the page is a newer choice than the open.
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitForSignal(gates["repositories/903"].Waiting.Task);
+            var (first, second) = order == "create fails first" ? ("repositories/903", "repositories/901") : ("repositories/901", "repositories/903");
+            gates[first].Release.SetResult();
+            if (order == "create fails first")
+                Assert.AreEqual(DiscoveryHandoffOutcome.Failed, (await WaitForSignal(creating)).Outcome);
+            else
+                Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
+            await IdleAsync(window);
+            gates[second].Release.SetResult();
+            Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, (await WaitForSignal(creating)).Outcome);
+            await IdleAsync(window);
+
+            Assert.IsNull(DiscoveryStatusOf(window), "Nothing is still opening.");
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            foreach (var gate in gates.Values)
+                gate.Release.TrySetResult();
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);

@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow
             return TargetFailed(open, error, target.Host, label);
         }
         if (!open.IsCurrent)
-            return Superseded();
+            return Superseded(open);
 
         var source = new ReviewWorkspace(Path.GetTempPath(), "", repository.Slug!, [], [], false)
         {
@@ -70,7 +70,7 @@ public sealed partial class ReviewWindow
                     return TargetFailed(open, error, target.Host, label);
             }
             if (!open.IsCurrent)
-                return Superseded();
+                return Superseded(open);
         }
 
         object shown = item.Kind == WorkspaceItemKind.PullRequest
@@ -86,7 +86,7 @@ public sealed partial class ReviewWindow
                 _target = view;
                 DiscoveryStatus.Text = null;
             }))
-            return Superseded();
+            return Superseded(open);
         await SwitchWorkspaceAsync(previous, null);
         WorkspaceTitle.Text = view.Destination.Name;
         RepositoryLabel.Text = source.Repository;
@@ -153,7 +153,7 @@ public sealed partial class ReviewWindow
     private TargetOpenResult TargetFailed(TargetOpen open, Exception error, string host, string label)
     {
         if (!open.IsCurrent || error is OperationCanceledException)
-            return Superseded();
+            return Superseded(open);
         if (error is GitHubAuthException auth)
             ShowAuthExpired(auth.Host);
         return ShowTargetOutcome(open, TargetFailureMessage(error, host, label, $"Couldn't reach {host} to open {label}."),
@@ -189,6 +189,14 @@ public sealed partial class ReviewWindow
     }
 
     private static TargetOpenResult Superseded() => new(TargetOpenOutcome.Superseded, "A newer choice replaced this one.");
+
+    /// <summary>A replaced open that no newer open followed takes back its pending status, which nothing else replaces.</summary>
+    private TargetOpenResult Superseded(TargetOpen open)
+    {
+        if (open.Stamp.IsCurrent && _target is null)
+            DiscoveryStatus.Text = null;
+        return Superseded();
+    }
 
     private static string TargetLabel(GitHubItemTarget target) =>
         $"{(target.RepositoryHint is { } hint ? OneLine(hint) : target.Kind == WorkspaceItemKind.PullRequest ? "pull request " : "issue ")}#{target.Number}";

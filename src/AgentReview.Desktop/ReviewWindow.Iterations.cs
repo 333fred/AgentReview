@@ -179,7 +179,9 @@ public partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             if (!token.IsCancellationRequested && _shownReview == document)
-                document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
+                document.ReviewIterationHint = _target is { } view
+                    ? $"Couldn't find your last review: {TargetFailureMessage(error, view.Host, view.Label, $"Couldn't reach {view.Host}.")}"
+                    : $"Couldn't find your last review: {OneLine(error.Message)}";
         }
         finally
         {
