@@ -46,7 +46,8 @@ public sealed partial class ReviewWindow
                 : target.NewRepository;
         var identity = knownRepository?.GitHubIdentity;
         var live = identity is null ? null : ReviewFor(identity);
-        var repository = live is { IsLive: true } ? live.Repository : null;
+        // A name GitHub just verified by ID beats the open review's, which may predate a rename and the old name's reuse.
+        var repository = target.CurrentName ?? (live is { IsLive: true } ? live.Repository : null);
         var itemId = Guid.NewGuid();
         var repositoryItemId = Guid.NewGuid();
         string? remembered = null;

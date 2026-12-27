@@ -769,10 +769,10 @@ public sealed partial class ReviewWindow
         CancellationToken cancellationToken = default)
     {
         var id = Guid.NewGuid();
+        // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
+        var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
         try
         {
-            // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace.
-            var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
             var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
             var creationOwnsSelection = false;
@@ -815,7 +815,8 @@ public sealed partial class ReviewWindow
         {
             SettingsStatus.Text = error.Message;
             var failure = $"Couldn't create a workspace: {error.Message}";
-            Status.Text = failure;
+            if (ownSelection == _workspaceSelectionVersion)
+                Status.Text = failure;
             return (null, failure);
         }
     }

@@ -47,16 +47,16 @@ public sealed partial class DocumentSurfaceTests
     }
 
     private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false,
-        string? checkout = null) =>
+        string? checkout = null, Func<string, string>? linkedIssues = null) =>
         new(null, FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) when checkout is not null => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) when checkout is not null => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) when checkout is not null => Task.FromResult("https://github.com/org/main.git\n"),
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => failLinkedIssues
+            ("gh", ["pr", "view", _, "--repo", var repository, .., "closingIssuesReferences"]) => failLinkedIssues
                 ? Task.FromException<string>(new CommandException("gh: links unavailable"))
-                : Task.FromResult("""{"closingIssuesReferences":[]}"""),
+                : Task.FromResult(linkedIssues?.Invoke(repository) ?? """{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
 
@@ -263,37 +263,73 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ACreateSavedButNotShownLeavesANewerChoicesStatus() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("create isn't shown")]
+    [DataRow("create fails to save")]
+    [DataRow("create lookup fails")]
+    [DataRow("add lookup fails")]
+    public Task AnOlderHandoffLeavesANewerChoicesStatus(string outcome) => s_session.Dispatch(async Task<bool> () =>
     {
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        if (outcome == "create fails to save")
+        {
+            using var seed = new WorkspaceCatalogStore(database);
+            seed.Load();
+            seed.ExecuteForTesting("CREATE TRIGGER fail_save BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        }
         var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
-        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        if (outcome.EndsWith("lookup fails", StringComparison.Ordinal))
+            lookups.Fail("repositories/113", new CommandException("gh: connection reset"));
+        else
+            lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
         lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
         var window = HandoffWindow(database, lookups);
         window.Show();
         try
         {
             await IdleAsync(window);
-            var gate = lookups.Hold();
-            var creating = window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
-            await WaitForSignal(gate.Waiting.Task);
             SelectDestination(window, "Notifications");
+            var gate = lookups.Hold();
+            var handoff = outcome.StartsWith("add", StringComparison.Ordinal)
+                ? window.AddDiscoveryItemAsync(first.Id, s_destIssue, TestContext.CancellationToken)
+                : window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(gate.Waiting.Task);
+            SelectDestination(window, "Insertions and flows");
             var status = window.FindControl<TextBlock>("Status")!;
             status.Text = "Newer choice's status";
-            window.WorkspaceListsUpdatingForTesting = () =>
-            {
-                window.WorkspaceListsUpdatingForTesting = null;
-                throw new InvalidOperationException("render failed");
-            };
+            if (outcome == "create isn't shown")
+                window.WorkspaceListsUpdatingForTesting = () =>
+                {
+                    window.WorkspaceListsUpdatingForTesting = null;
+                    throw new InvalidOperationException("render failed");
+                };
             gate.Release.SetResult();
-            var result = await WaitForSignal(creating);
+            var result = await WaitForSignal(handoff);
             await IdleAsync(window);
 
-            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
-            Assert.AreEqual("Created Crash, but the window couldn't be updated: render failed", result.Message);
+            switch (outcome)
+            {
+                case "create isn't shown":
+                    Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
+                    Assert.AreEqual("Created Crash, but the window couldn't be updated: render failed", result.Message);
+                    break;
+                case "create fails to save":
+                    Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome);
+                    StringAssert.StartsWith(result.Message, "Couldn't create a workspace: ");
+                    StringAssert.Contains(result.Message, "disk full");
+                    using (var cleanup = new WorkspaceCatalogStore(database))
+                    {
+                        cleanup.Load();
+                        cleanup.ExecuteForTesting("DROP TRIGGER fail_save");
+                    }
+                    break;
+                default:
+                    Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Failed,
+                        "Couldn't add org/dest#3: gh: connection reset"), result);
+                    break;
+            }
             Assert.AreEqual("Newer choice's status", status.Text);
-            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual("Insertions and flows", ShownDestination(window));
             return true;
         }
         finally
@@ -684,7 +720,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
-    public Task SimultaneousDiscoveryAddsKeepOneRepository(bool firstResolvesFirst) => s_session.Dispatch(async Task<bool> () =>
+    public Task SimultaneousDiscoveryAddsKeepOneRepository(bool firstSavesFirst) => s_session.Dispatch(async Task<bool> () =>
     {
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [dest]));
@@ -693,6 +729,8 @@ public sealed partial class DocumentSurfaceTests
         lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
         var window = HandoffWindow(database, lookups);
         window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
         try
         {
             await IdleAsync(window);
@@ -704,18 +742,79 @@ public sealed partial class DocumentSurfaceTests
             var second = window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
             await WaitForSignal(secondGate.Waiting.Task);
 
-            // Neither has added the repository when the other resolves it.
-            (firstResolvesFirst ? firstGate : secondGate).Release.SetResult();
-            (firstResolvesFirst ? secondGate : firstGate).Release.SetResult();
+            // The store is held busy so both edits queue, in the order the case names, before either is saved. Each
+            // builds its target while the repository is still unknown, so the later edit must find the earlier's record.
+            blocker.Load();
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var (earlierGate, laterGate) = firstSavesFirst ? (firstGate, secondGate) : (secondGate, firstGate);
+            var idle = window.CatalogEditsForTesting;
+            earlierGate.Release.SetResult();
+            await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
+            var earlierEdit = window.CatalogEditsForTesting;
+            laterGate.Release.SetResult();
+            await WaitFor(() => !ReferenceEquals(earlierEdit, window.CatalogEditsForTesting), window);
+            Assert.IsEmpty(window.CatalogForTesting.Repositories, "Neither edit is saved while both targets are built.");
+            blocker.ExecuteForTesting("ROLLBACK");
+            transaction = false;
+
             var results = await WaitForSignal(Task.WhenAll(first, second));
             await IdleAsync(window);
-
-            CollectionAssert.AreEquivalent(new[] { DiscoveryHandoffOutcome.Added, DiscoveryHandoffOutcome.AlreadyPresent },
-                results.Select(result => result.Outcome).ToArray());
+            var (earlier, later) = firstSavesFirst ? (results[0], results[1]) : (results[1], results[0]);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added, "Added issue org/dest#3 to Dest."), earlier);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.AlreadyPresent,
+                "Issue org/dest#3 is already in Dest."), later);
             var saved = Saved(database);
             var record = saved.Repositories.Single();
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
                 { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.Issue, record.Id, 3) }, Items(saved, dest.Id));
+            return true;
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiscoveryLinksIssuesUnderTheRepositorysCurrentName() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Path.Combine(Path.GetTempPath(), $"handoff-checkout-{Guid.NewGuid():N}");
+        var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "First", [])]));
+        var lookups = new TargetLookups();
+        var asked = new ConcurrentQueue<string>();
+        var window = HandoffWindow(database, lookups, checkout: checkout, linkedIssues: repository =>
+        {
+            asked.Enqueue(repository);
+            return repository == "github.com/org/main"
+                ? """{"closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}"""
+                : """{"closingIssuesReferences":[]}""";
+        });
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            await window.AddCheckoutAsync(checkout);
+            await IdleAsync(window);
+            var workspace = window.CatalogForTesting.Workspaces.Single(entry => entry.Name == Path.GetFileName(checkout));
+            // Repository 101 is open as org/main, but GitHub has since renamed it org/new and given org/main to 202.
+            lookups.Answer("repositories/101", """{"id":101,"full_name":"org/new"}""");
+            lookups.Answer("repos/org/new", """{"id":101,"full_name":"org/new"}""");
+            lookups.Answer("repos/org/main", """{"id":202,"full_name":"org/main"}""");
+            lookups.Answer("repos/org/new/issues/5", ItemJson("org/new", 5, "Fix the parser", pullRequest: true));
+            asked.Clear();
+
+            var result = await window.AddDiscoveryItemAsync(workspace.Id,
+                new GitHubItemTarget("github.com", 101, 5, WorkspaceItemKind.PullRequest, "Fix the parser", "org/main"),
+                TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Added, result.Outcome, result.Message);
+            CollectionAssert.AreEqual(new[] { "github.com/org/new" }, asked.ToArray());
+            var saved = Saved(database);
+            Assert.AreEqual(101L, saved.Repositories.Single().GitHubId, "Nothing from the name's new owner is added.");
             return true;
         }
         finally

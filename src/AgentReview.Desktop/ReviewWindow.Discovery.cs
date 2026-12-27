@@ -28,7 +28,9 @@ public sealed partial class ReviewWindow
     internal async Task<DiscoveryHandoffResult> AddDiscoveryItemAsync(Guid workspaceId, GitHubItemTarget target,
         CancellationToken cancellationToken)
     {
-        var statusAuthority = CaptureStatus();
+        // Another page or workspace chosen meanwhile owns the status bar, though the result still goes to this page.
+        var selectionVersion = _workspaceSelectionVersion;
+        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var statusNavigation = _statusNavigation.Capture();
         var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
             ?? "the workspace";
@@ -59,7 +61,7 @@ public sealed partial class ReviewWindow
     {
         // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
         var selectionVersion = ++_workspaceSelectionVersion;
-        var statusAuthority = CaptureStatus();
+        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         try
         {
             var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
