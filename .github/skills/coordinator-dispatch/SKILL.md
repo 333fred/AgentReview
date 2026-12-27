@@ -28,13 +28,12 @@ description: Coordinator only. Design gate, implementer and judge session creati
 - When the issue went through the design gate, also give both the approved design's state list, out-of-scope list and size estimate.
 - Give both the ledger's current decisions list, marked as context that later work must stay consistent with, not as added scope. If a decision conflicts with the issue, stop and bring the conflict to the maintainer before dispatch.
 - The implementer adds no behavior beyond the Done when; anything else it finds becomes a proposed issue in its report.
-- Load `coordinator-review` before creating the implementer, and include its step 1 requirements in the kickoff: working locally, the local code review and report, and no push, PR, or other GitHub write until you release it.
 
 ## Verification plan
 
 Agree how each Done-when item will be verified before code is written, so the bar doesn't move between review rounds.
 
-1. Tell the implementer at kickoff to read the issue and the code it will change, then send you a verification plan before committing any product code. For each Done-when item the plan names how it will be verified: for new behavior or a fixed bug, the tests that will show it and the plausible wrong implementation each test rejects; for an outcome that only removes something, inspection of the diff or existing validation, since the trusted instructions forbid tests that only prove something is absent. For asynchronous changes it names which completion orders each test forces and with which gates. It lists any change in where a fact is identified or stored, and the inputs from the trusted review checklist it expects to matter.
+1. Tell the implementer at kickoff to read the issue and the code it will change, then send you a verification plan before committing any product code. For each Done-when item the plan names the tests that will show it, the plausible wrong implementation each test rejects, and, for asynchronous changes, which completion orders each test forces and with which gates. It lists any change in where a fact is identified or stored, and the inputs from the trusted review checklist it expects to matter.
 2. Forward the plan to the judge with the issue scope. The judge replies `PLAN APPROVED` or lists the gaps. Forward gaps to the implementer and repeat. Record each exchange and the approved plan in the ledger.
 3. The implementer starts product code only after `PLAN APPROVED`. The plan is a floor: it may add tests. To drop or weaken a planned test, the implementer sends a revised plan through this same gate and waits for `PLAN APPROVED` before reporting the candidate. The judge always reviews against the latest approved plan.
 4. If the plan isn't approved after three exchanges, bring the disagreement to the maintainer with both positions. Plan exchanges do not count as judge review rounds.
