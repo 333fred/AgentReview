@@ -124,6 +124,10 @@ public sealed class AzureDevOpsClientTests
     [DataRow("GET", "https://dev.azure.com/devdiv/a%2/x")]
     [DataRow("GET", "https://dev.azure.com/devdiv/%20/x")]
     [DataRow("GET", "https://dev.azure.com/devdiv/%20%20/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/..%20/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/%20../x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/.%20/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/Name%20/x")]
     [DataRow("GET", "https://dev.azure.com/dev%20div/x")]
     public async Task RequestsOutsideTheAllowedReadsGetNoToken(string method, string url)
     {

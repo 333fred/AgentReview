@@ -76,7 +76,8 @@ internal static class AdoRequestGuard
         }
 
         var text = decoded.ToString();
-        return text.Trim().Length != 0 && text is not ("." or "..");
+        // A server that trims spaces would read ".. " as a dot segment.
+        return text.Length != 0 && text.Trim().Length == text.Length && text is not ("." or "..");
     }
 }
 
