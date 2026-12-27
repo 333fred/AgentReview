@@ -1,0 +1,375 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using AgentReview.Core;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.VisualTree;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    private const string TargetSecret = "ghp_TargetSecret123";
+
+    /// <summary>gh for repository 901, now <c>else/renamed</c>, which no catalog record knows by that name.</summary>
+    private sealed class TargetGitHub
+    {
+        public ConcurrentQueue<string> Commands { get; } = new();
+        public ConcurrentDictionary<string, Func<Task<string>>> Overrides { get; } = new();
+        public ConcurrentDictionary<string, string> Remotes { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public ReviewService Service()
+        {
+            var pullRequest = new MovingPullRequest().Service().Run;
+            return new ReviewService(async (directory, program, args, token) =>
+            {
+                var line = $"{program} {string.Join(' ', args)}";
+                Commands.Enqueue($"{directory}|{line}");
+                foreach (var (key, response) in Overrides)
+                    if (line.EndsWith(key, StringComparison.Ordinal))
+                        return await response();
+                return (program, args) switch
+                {
+                    ("gh", ["api", "--hostname", "github.com", "repositories/901"]) => """{"id":901,"full_name":"else/renamed"}""",
+                    ("gh", ["api", "--hostname", "github.com", "repositories/903"]) => """{"id":903,"full_name":"else/third"}""",
+                    ("gh", ["api", "--hostname", "github.com", "repos/else/renamed"]) => """{"id":901,"full_name":"else/renamed"}""",
+                    ("gh", ["api", "--hostname", var host, var endpoint]) when endpoint.Split('/') is ["repos", var owner, var name, "issues", var number] =>
+                        $$"""{"number":{{number}},"title":"Item {{number}}","html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
+                    ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"OPEN","body":"Body"}""",
+                    ("gh", ["pr" or "issue", "list", ..]) => "[]",
+                    ("git", ["rev-parse", "--show-toplevel"]) => directory + "\n",
+                    ("git", ["remote"]) => "origin\n",
+                    ("git", ["remote", "get-url", "origin"]) when Remotes.TryGetValue(directory, out var remote) => remote + "\n",
+                    _ => await pullRequest(directory, program, args, token),
+                };
+            });
+        }
+    }
+
+    private static GitHubItemTarget Target(int number = 9, long id = 901, string host = "github.com", string hint = "old/hint") =>
+        new(host, id, number, number == 42 ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue, "Listed",
+            hint, new Uri($"https://{host}/{hint}/issues/{number}"));
+
+    /// <summary>The bytes of every store opening a target mustn't write: the catalog, layouts and listing cache.</summary>
+    private static string StoreBytes(string database) => string.Join(",", new[] { "", ".layouts", ".cache" }
+        .Select(kind => kind.Length == 0 ? database : Path.ChangeExtension(database, kind + ".db"))
+        .SelectMany(path => new[] { path, path + "-wal" })
+        .Select(path =>
+        {
+            if (!File.Exists(path))
+                return "-";
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexString(SHA256.HashData(stream));
+        }));
+
+    private static string? DiscoveryStatusOf(ReviewWindow window) =>
+        window.FindControl<SelectableTextBlock>("DiscoveryStatus")!.Text;
+
+    private static bool TargetViewShown(ReviewWindow window) =>
+        window.FindControl<Grid>("WorkspacePage")!.IsVisible && !window.FindControl<Border>("DiscoveryPage")!.IsVisible;
+
+    private (ReviewWindow Window, string Database) TargetWindow(TargetGitHub github, WorkspaceCatalog catalog,
+        Func<Uri, Task<bool>>? launch = null)
+    {
+        var database = SeedCatalog(catalog);
+        var window = new ReviewWindow(null, github.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { LaunchTargetUri = launch ?? (_ => Task.FromResult(true)) };
+        window.Show();
+        return (window, database);
+    }
+
+    [TestMethod]
+    [DataRow(9)]
+    [DataRow(42)]
+    public Task UnknownRepositoryTargetOpensByIdWithoutSaving(int number) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            var before = StoreBytes(database);
+
+            var result = await window.OpenGitHubTargetAsync(Target(number));
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreEqual("Notifications", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.AreEqual("github.com/else/renamed", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
+            Assert.IsInstanceOfType<IDiscoveryDestination>(window.FindControl<ListBox>("DiscoveryRail")!.SelectedItem);
+            Assert.IsNull(window.FindControl<ListBox>("WorkspaceRail")!.SelectedItem);
+            Assert.AreEqual(number == 42 ? "#42 Item 42" : "#9 Item 9", number == 42
+                ? window.FindControl<TextBlock>("DiffTitle")!.Text : window.FindControl<TextBlock>("IssueTitle")!.Text);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            Assert.AreEqual(1, tabs.ItemCount);
+            Assert.AreSame(tabs.Items[0], tabs.SelectedItem);
+
+            var commands = github.Commands.Select(command => command[(command.IndexOf('|') + 1)..]).ToArray();
+            Assert.AreEqual("gh api --hostname github.com repositories/901", commands[0], "The repository resolves by ID first.");
+            Assert.IsFalse(commands.Any(command => command.Contains("old/hint", StringComparison.Ordinal)), "The hint is never looked up.");
+            Assert.IsFalse(commands.Any(command => command.StartsWith("git ", StringComparison.Ordinal)), "No checkout is used.");
+            Assert.AreEqual(before, StoreBytes(database), "Opening a target must not write the catalog, layouts or cache.");
+
+            // Returning to the destination ends the view and its repository context.
+            var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+            var row = rail.GetVisualDescendants().OfType<ListBoxItem>().First(item => item.IsSelected);
+            var center = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+            await IdleAsync(window);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            using var store = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(0, store.Load().Repositories.Length);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TargetReusesOnlyTheCheckoutWithItsHostAndId() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-identity-").FullName;
+        var (renamed, sameName, otherHost) = (Path.Combine(root, "renamed"), Path.Combine(root, "same-name"), Path.Combine(root, "other-host"));
+        var github = new TargetGitHub();
+        github.Remotes[renamed] = "https://github.com/else/renamed.git";
+        github.Remotes[sameName] = "https://github.com/else/renamed.git";
+        github.Remotes[otherHost] = "https://ghe.example.com/else/renamed.git";
+        var (catalog, old) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "old-name", renamed, GitHubId: 901));
+        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", sameName, GitHubId: 902));
+        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "ghe.example.com", "else", "renamed", otherHost, GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(old.Id)]);
+        var (window, database) = TargetWindow(github, catalog.AddWorkspace(main));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            github.Commands.Clear();
+
+            var result = await window.OpenGitHubTargetAsync(Target());
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+            var commands = github.Commands.ToArray();
+            Assert.IsTrue(commands.Any(command => command.StartsWith(renamed + "|gh issue view 9 --repo github.com/else/renamed",
+                StringComparison.OrdinalIgnoreCase)), "The renamed record's checkout loads the issue.");
+            Assert.IsFalse(commands.Any(command => command.StartsWith(sameName + "|", StringComparison.OrdinalIgnoreCase)
+                || command.StartsWith(otherHost + "|", StringComparison.OrdinalIgnoreCase)), "Other records' checkouts aren't used.");
+            Assert.AreEqual(before, StoreBytes(database), "The renamed record isn't renamed by opening.");
+
+            // Choosing the workspace again is an ordinary switch away from the target.
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("Main", ShownWorkspace(window));
+            Assert.IsNull(ShownDestination(window));
+            Assert.IsTrue(window.FindControl<Button>("AddWorkspaceItemsButton")!.IsVisible);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("repository 404", "Failed", "doesn't exist, or you don't have access")]
+    [DataRow("item 404", "Failed", "doesn't exist, or you don't have access")]
+    [DataRow("auth", "Failed", "Sign in to github.com again")]
+    [DataRow("rate limit", "Failed", "rate limit was reached")]
+    [DataRow("network", "Failed", "Couldn't reach github.com")]
+    [DataRow("malformed", "Failed", "unexpected answer")]
+    [DataRow("different id", "Failed", "unexpected answer")]
+    [DataRow("moved", "Failed", "has moved")]
+    [DataRow("wrong kind", "Failed", "has moved or isn't the item this page listed")]
+    [DataRow("unchosen host", "External", "in your browser because unknown.example.com isn't a GitHub host")]
+    [DataRow("unchosen host without link", "Failed", "no link on unknown.example.com")]
+    [DataRow("unsupported refused", "Failed", "Couldn't open else/renamed discussion 3 in your browser")]
+    [DataRow("unsupported", "External", "in your browser because it can't be shown in the app")]
+    [DataRow("unsupported http", "Failed", "no link on github.com")]
+    [DataRow("unsupported other host", "Failed", "no link on github.com")]
+    [DataRow("unsupported credentials", "Failed", "no link on github.com")]
+    public Task FailedTargetsStayOnTheDestination(string failure, string outcome, string message) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var expected = Enum.Parse<TargetOpenOutcome>(outcome);
+        var github = new TargetGitHub();
+        Task<string> Fail(Exception error) => Task.FromException<string>(error);
+        var leak = $"token {TargetSecret} https://x:{TargetSecret}@github.com/";
+        switch (failure)
+        {
+            case "repository 404":
+                github.Overrides["repositories/901"] = () => Fail(new CommandException($"gh: Not Found (HTTP 404) {leak}"));
+                break;
+            case "item 404":
+                github.Overrides["repos/else/renamed/issues/9"] = () => Fail(new CommandException($"gh: Not Found (HTTP 404) {leak}"));
+                break;
+            case "auth":
+                github.Overrides["repositories/901"] = () => Fail(new GitHubAuthException("github.com", $"HTTP 401 {leak}"));
+                break;
+            case "rate limit":
+                github.Overrides["repositories/901"] = () => Fail(new CommandException($"gh: API rate limit exceeded (HTTP 403) {leak}"));
+                break;
+            case "network":
+                github.Overrides["repositories/901"] = () => Fail(new CommandException($"dial tcp: lookup api.github.com: no such host {leak}"));
+                break;
+            case "malformed":
+                github.Overrides["repositories/901"] = () => Task.FromResult("{");
+                break;
+            case "different id":
+                github.Overrides["repositories/901"] = () => Task.FromResult("""{"id":902,"full_name":"else/renamed"}""");
+                break;
+            case "moved":
+                github.Overrides["repos/else/renamed/issues/9"] = () => Task.FromResult(
+                    """{"number":9,"title":"Moved","html_url":"https://github.com/else/elsewhere/issues/9"}""");
+                github.Overrides["repos/else/elsewhere"] = () => Task.FromResult("""{"id":904,"full_name":"else/elsewhere"}""");
+                break;
+            case "wrong kind":
+                github.Overrides["repos/else/renamed/issues/9"] = () => Task.FromResult(
+                    """{"number":9,"title":"Pull","html_url":"https://github.com/else/renamed/pull/9","pull_request":{}}""");
+                break;
+        }
+        var launched = new List<Uri>();
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty, uri =>
+        {
+            launched.Add(uri);
+            return Task.FromResult(failure != "unsupported refused");
+        });
+        try
+        {
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            var link = failure switch
+            {
+                "unsupported" or "unsupported refused" => new Uri("https://github.com/else/renamed/discussions/3"),
+                "unsupported http" => new Uri("http://github.com/else/renamed/discussions/3"),
+                "unsupported other host" => new Uri("https://evil.example.com/else/renamed/discussions/3"),
+                "unsupported credentials" => new Uri($"https://x:{TargetSecret}@github.com/else/renamed/discussions/3"),
+                _ => null,
+            };
+            var result = failure.StartsWith("unsupported", StringComparison.Ordinal)
+                ? await window.OpenTargetInBrowserAsync("github.com", link, "else/renamed discussion 3")
+                : failure.StartsWith("unchosen host", StringComparison.Ordinal)
+                    ? await window.OpenGitHubTargetAsync(new("unknown.example.com", 901, 9, WorkspaceItemKind.Issue, "",
+                        "old/hint", failure.EndsWith("link", StringComparison.Ordinal) ? null : new Uri("https://unknown.example.com/old/hint/issues/9")))
+                    : await window.OpenGitHubTargetAsync(Target());
+            await IdleAsync(window);
+
+            Assert.AreEqual(expected, result.Outcome, result.Message);
+            Assert.AreEqual("Notifications", ShownDestination(window), "A failed open never switches the view.");
+            Assert.IsFalse(window.FindControl<Grid>("WorkspacePage")!.IsVisible);
+            StringAssert.Contains(DiscoveryStatusOf(window), message);
+            Assert.IsFalse(DiscoveryStatusOf(window)!.Contains(TargetSecret, StringComparison.Ordinal), "gh's output isn't shown.");
+            Assert.IsFalse(github.Commands.Any(command => command.Contains("issue view", StringComparison.Ordinal)));
+            if (failure.StartsWith("unchosen", StringComparison.Ordinal))
+                Assert.IsEmpty(github.Commands, "An unchosen host is never asked.");
+            Assert.AreEqual(expected == TargetOpenOutcome.External || failure == "unsupported refused" ? 1 : 0, launched.Count);
+            Assert.IsTrue(launched.All(uri => uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0));
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("older open finishes first")]
+    [DataRow("newer open finishes first")]
+    [DataRow("other destination")]
+    [DataRow("workspace")]
+    public Task StaleTargetResolutionsNeverSwitchTheView(string race) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        // The gates ignore cancellation, so a stale resolution really does finish after it's replaced.
+        var gates = new[] { "repositories/901", "repositories/903" }.ToDictionary(endpoint => endpoint, endpoint =>
+            (Waiting: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                Release: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)));
+        foreach (var (endpoint, gate) in gates)
+        {
+            var name = endpoint.EndsWith("901", StringComparison.Ordinal) ? "else/renamed" : "else/third";
+            github.Overrides[endpoint] = async () =>
+            {
+                gate.Waiting.TrySetResult();
+                await gate.Release.Task;
+                return $$"""{"id":{{endpoint[^3..]}},"full_name":"{{name}}"}""";
+            };
+        }
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var before = StoreBytes(database);
+            var older = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(gates["repositories/901"].Waiting.Task);
+            Task<TargetOpenResult>? newer = null;
+            switch (race)
+            {
+                case "older open finishes first" or "newer open finishes first":
+                    newer = window.OpenGitHubTargetAsync(Target(10, 903, hint: "else/third"));
+                    await WaitForSignal(gates["repositories/903"].Waiting.Task);
+                    break;
+                case "other destination":
+                    SelectDestination(window, "Insertions and flows");
+                    break;
+                default:
+                    SelectWorkspace(window, main.Id);
+                    break;
+            }
+
+            if (race == "newer open finishes first")
+            {
+                gates["repositories/903"].Release.TrySetResult();
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(newer!)).Outcome);
+            }
+            gates["repositories/901"].Release.TrySetResult();
+            Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(older)).Outcome);
+            if (race == "older open finishes first")
+            {
+                Assert.IsFalse(TargetViewShown(window), "The replaced open didn't switch the view before the newer one resolved.");
+                gates["repositories/903"].Release.TrySetResult();
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(newer!)).Outcome);
+            }
+            await IdleAsync(window);
+
+            Assert.IsFalse(github.Commands.Any(command => command.Contains("issue view 9 ", StringComparison.Ordinal)),
+                "The replaced target never loads.");
+            switch (race)
+            {
+                case "other destination":
+                    Assert.AreEqual("Insertions and flows", ShownDestination(window));
+                    Assert.IsNull(DiscoveryStatusOf(window));
+                    break;
+                case "workspace":
+                    Assert.AreEqual("Main", ShownWorkspace(window));
+                    break;
+                default:
+                    Assert.IsTrue(TargetViewShown(window));
+                    Assert.AreEqual("#10 Item 10", window.FindControl<TextBlock>("IssueTitle")!.Text);
+                    Assert.AreEqual("github.com/else/third", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
+                    break;
+            }
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            foreach (var gate in gates.Values)
+                gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+}

@@ -281,7 +281,8 @@ public sealed partial class ReviewWindow
         };
 
     private bool IsActiveIssueRepository(string identity) =>
-        _workspace?.RepositoryIdentity == identity || _activeWorkspace?.Repository?.GitHubIdentity == identity
+        _target?.Source.RepositoryIdentity == identity
+            || _workspace?.RepositoryIdentity == identity || _activeWorkspace?.Repository?.GitHubIdentity == identity
             || OtherRepositories().Any(repository => repository.GitHubIdentity == identity);
 
     private async Task<ReviewWorkspace?> ResolveIssueSourceAsync(string identity, ReviewWorkspace? referenceSource)

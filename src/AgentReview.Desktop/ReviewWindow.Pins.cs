@@ -239,7 +239,7 @@ public sealed partial class ReviewWindow
                 AddRemoteItems(repository.Id, source);
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
         var workspace = ShownWorkspaceRecord;
-        var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
+        var tabs = _target is { } view ? new List<object> { view.Item } : (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
         var hideFinished = workspace?.HideFinishedItems == true;
         var hidden = hideFinished ? tabs.RemoveAll(IsFinished) : 0;
         UpdateFinishedItemFilter(hideFinished, hidden);
@@ -339,7 +339,7 @@ public sealed partial class ReviewWindow
     private void SelectItemTab(object item)
     {
         _activeItemTab = DescribeItem(item)?.Item;
-        ItemTabs.SelectedItem = ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
+        ItemTabs.SelectedItem = _target?.Item ?? ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
         foreach (var row in ItemTabs.GetVisualDescendants().OfType<ListBoxItem>())
             MarkActiveTab(row, row.DataContext);
     }

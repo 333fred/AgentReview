@@ -99,7 +99,8 @@ public sealed partial class ReviewWindow
         _catalog = catalog;
         var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
-        _activeWorkspaceId = nextActive;
+        // A target view has no active workspace; leaving it picks the workspace to return to.
+        _activeWorkspaceId = _target is null ? nextActive : null;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
@@ -195,11 +196,14 @@ public sealed partial class ReviewWindow
         if (_updatingLists || DiscoveryRail.SelectedItem is not IDiscoveryDestination destination)
             return;
         // Choosing a destination is a selection, so a workspace being created or added doesn't take it over.
-        if (_discovery != destination)
+        var changed = _discovery != destination;
+        if (changed)
             _workspaceSelectionVersion++;
         _discovery = destination;
         SetRailSelection(WorkspaceRail, null);
         ShowSettings(false);
+        if (changed)
+            LeaveTarget(restore: true);
         UpdateDestinationVisibility();
     }
 
@@ -222,6 +226,7 @@ public sealed partial class ReviewWindow
         if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
             var leavingDiscovery = _discovery is not null;
+            LeaveTarget(restore: false);
             _discovery = null;
             SetRailSelection(DiscoveryRail, null);
             ShowSettings(false);
@@ -277,7 +282,7 @@ public sealed partial class ReviewWindow
 
     private void UpdateSidebarVisibility()
     {
-        Sidebar.IsVisible = _activeWorkspace is not null;
+        Sidebar.IsVisible = _activeWorkspace is not null || _target is not null;
         SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
     }
 
@@ -285,14 +290,16 @@ public sealed partial class ReviewWindow
     private void UpdateDestinationVisibility()
     {
         var workspaceWasShown = WorkspacePage.IsVisible;
-        DiscoveryPage.IsVisible = _discovery is not null;
+        var targetShown = _target is not null;
+        DiscoveryPage.IsVisible = _discovery is not null && !targetShown;
         if (_discovery is { } destination)
         {
             DiscoveryTitle.Text = destination.Name;
             DiscoveryMessage.Text = destination.Placeholder;
         }
-        WorkspacePage.IsVisible = _discovery is null && _workspaceSwitchedTo;
-        Welcome.IsVisible = _discovery is null && !_workspaceSwitchedTo;
+        WorkspacePage.IsVisible = targetShown || _discovery is null && _workspaceSwitchedTo;
+        Welcome.IsVisible = !targetShown && _discovery is null && !_workspaceSwitchedTo;
+        AddWorkspaceItemsButton.IsVisible = HideFinishedItems.IsVisible = !targetShown;
         UpdateSidebarVisibility();
         if (!workspaceWasShown && WorkspacePage.IsVisible)
             QueueCurrentVisit();

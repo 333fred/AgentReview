@@ -110,6 +110,7 @@ public sealed partial class ReviewWindow : Window
             _conversationLoad?.Cancel();
             CancelPrimaryRefresh();
             _navigation.Invalidate();
+            _targetOpen.Invalidate();
             _itemChangeStatus.Invalidate();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();

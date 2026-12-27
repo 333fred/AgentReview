@@ -343,7 +343,7 @@
           <!-- Built-in destinations sit outside the workspace list so they stay on screen while workspaces scroll. -->
           <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,0,0,6" Margin="0,0,0,6">
             <ListBox x:Name="DiscoveryRail" Classes="rail" SelectionChanged="DiscoverySelectionChanged"
-                     Tapped="WorkspaceTapped" IsEnabled="False"
+                     Tapped="DiscoveryTapped" IsEnabled="False"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
                      AutomationProperties.Name="Discovery">
               <ListBox.ItemTemplate>
@@ -398,6 +398,9 @@
           <StackPanel Spacing="12">
             <SelectableTextBlock x:Name="DiscoveryTitle" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
             <SelectableTextBlock x:Name="DiscoveryMessage" Classes="muted" TextWrapping="Wrap" />
+            <SelectableTextBlock x:Name="DiscoveryStatus" TextWrapping="Wrap" Foreground="{StaticResource Base05}"
+                                 AutomationProperties.LiveSetting="Polite"
+                                 IsVisible="{Binding Text, RelativeSource={RelativeSource Self}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
           </StackPanel>
         </Border>
         <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
