@@ -90,7 +90,7 @@ public sealed class HotlistRulesStore(string filePath)
             using (var document = JsonDocument.Parse(json))
             {
                 if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("version", out var version) ||
+                    !document.RootElement.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number ||
                     !version.TryGetInt32(out var number))
                     return Invalid("it has no version.");
                 if (number > Version)

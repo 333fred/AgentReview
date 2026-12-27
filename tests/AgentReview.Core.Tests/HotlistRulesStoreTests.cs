@@ -55,6 +55,8 @@ public sealed class HotlistRulesStoreTests
     [DataRow("""{"version":1,"ruleSets":[""", "couldn't be read", DisplayName = "Truncated")]
     [DataRow("null", "couldn't be read", DisplayName = "JSON null")]
     [DataRow("""{"ruleSets":[]}""", "couldn't be read", DisplayName = "No version")]
+    [DataRow("""{"version":"1","ruleSets":[]}""", "couldn't be read", DisplayName = "Version as text")]
+    [DataRow("""{"version":null,"ruleSets":[]}""", "couldn't be read", DisplayName = "Null version")]
     [DataRow("""{"version":1}""", "couldn't be read", DisplayName = "No rule sets")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
         "Host", DisplayName = "Invalid rule set")]
