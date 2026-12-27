@@ -105,7 +105,9 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             case DiscoveryResult.Loaded { Snapshot: { } snapshot }:
                 // Content is built before the snapshot is committed, so a provider that can't render it keeps what
                 // the page showed before.
+                var current = _load.Capture();
                 Control? content = null;
+                string? renderError = null;
                 try
                 {
                     if (!snapshot.IsEmpty)
@@ -113,7 +115,14 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 }
                 catch (Exception error)
                 {
-                    Error = error.Message;
+                    renderError = error.Message;
+                }
+                // Content may refresh the page while it's built, which supersedes this result.
+                if (!current.IsCurrent)
+                    return;
+                if (renderError is not null)
+                {
+                    Error = renderError;
                     break;
                 }
                 Snapshot = _contentSnapshot = snapshot;

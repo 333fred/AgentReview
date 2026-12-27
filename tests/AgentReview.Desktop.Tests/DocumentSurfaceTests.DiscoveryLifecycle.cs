@@ -35,6 +35,7 @@ public sealed partial class DocumentSurfaceTests
         public List<(GatedSnapshot Snapshot, bool OnUiThread)> Created { get; } = [];
         // A cooperative provider stops when asked to; otherwise it finishes even after cancellation.
         public bool Cooperative { get; set; }
+        public Action<IDiscoveryHost>? WhileCreating { get; set; }
         public int CallCount => Volatile.Read(ref _callCount);
         private int _callCount;
 
@@ -57,6 +58,7 @@ public sealed partial class DocumentSurfaceTests
         protected override Control CreateContent(GatedSnapshot snapshot, IDiscoveryHost host)
         {
             Created.Add((snapshot, Dispatcher.UIThread.CheckAccess()));
+            WhileCreating?.Invoke(host);
             if (snapshot.Label == "Unrenderable")
                 throw new InvalidOperationException("Can't render this.");
             return new SelectableTextBlock { Text = snapshot.Label, Tag = snapshot };
@@ -640,6 +642,45 @@ public sealed partial class DocumentSurfaceTests
                 await reloadHandled;
             }
             Assert.AreSame(newAccount, ShownSnapshot(window));
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ContentRefreshingWhileBuiltSupersedesItsResult(bool renderFails) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var (first, firstHandled) = (await provider.NextAsync(), page.CurrentLoad);
+            provider.WhileCreating = host =>
+            {
+                provider.WhileCreating = null;
+                host.Refresh();
+            };
+            var superseded = new GatedSnapshot(renderFails ? "Unrenderable" : "Superseded", 1);
+            first.Release(superseded);
+            await firstHandled;
+            var second = await provider.NextAsync();
+            var secondHandled = page.CurrentLoad;
+            Assert.IsNull(ShownSnapshot(window), "A result whose content asked for a refresh must not be committed.");
+            Assert.IsNull(DiscoveryFailure(window));
+            Assert.AreEqual("Loading...", DiscoveryStatus(window), "The newer load is still running.");
+
+            var newer = new GatedSnapshot("Newer", 1);
+            second.Release(newer);
+            await secondHandled;
+            Assert.AreSame(newer, ShownSnapshot(window));
+            Assert.IsNull(DiscoveryStatus(window));
             return true;
         }
         finally
