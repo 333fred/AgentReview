@@ -500,7 +500,7 @@ public sealed partial class ReviewWindow
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
         bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? capturedStatusNavigation = null)
+        LatestOnly.Stamp? capturedStatusNavigation = null, bool nameItemInFailure = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var operationStatusAuthority = statusAuthority ?? CaptureStatus();
@@ -584,7 +584,9 @@ public sealed partial class ReviewWindow
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
-            var failure = $"Couldn't update {name}: {error.Message}";
+            var failure = nameItemInFailure && include == true
+                ? $"Couldn't add {target.Label} to {name}: {error.Message}"
+                : $"Couldn't update {name}: {error.Message}";
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {

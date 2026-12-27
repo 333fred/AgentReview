@@ -71,7 +71,10 @@ public sealed partial class ReviewWindow
     /// Adds a pull request or issue GitHub has resolved, with its repository. A repository the catalog knows by the same
     /// host and ID keeps its record, whatever it's called now.
     /// </summary>
-    /// <param name="workspaceName">The destination's name when the caller started, to explain its removal since.</param>
+    /// <param name="workspaceName">
+    /// The destination's name when a discovery page asked, to explain its removal since and to name the item if saving
+    /// fails. Null for pasted references, which keep the workspace-level failure text.
+    /// </param>
     private async Task<(DiscoveryHandoffOutcome Outcome, string Message)> AddResolvedAsync(Guid workspaceId, string? workspaceName,
         RepositoryRecord repository, ResolvedItem resolved, CancellationToken cancellationToken,
         StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation)
@@ -85,7 +88,7 @@ public sealed partial class ReviewWindow
                 : $"Couldn't add {target.Label}: {workspaceName} was removed.");
         var result = await SetWorkspaceItemResultAsync(workspaceId, target, include: true, pin: false,
             cancellationToken: cancellationToken, statusAuthority: statusAuthority,
-            capturedStatusNavigation: statusNavigation);
+            capturedStatusNavigation: statusNavigation, nameItemInFailure: workspaceName is not null);
         return result.Changed ? (DiscoveryHandoffOutcome.Added, result.Message!)
             : result.Message is { } failure ? (DiscoveryHandoffOutcome.Failed, failure)
             : (DiscoveryHandoffOutcome.AlreadyPresent,

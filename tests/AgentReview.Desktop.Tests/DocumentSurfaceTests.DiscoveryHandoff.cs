@@ -293,7 +293,7 @@ public sealed partial class DocumentSurfaceTests
                     break;
                 default:
                     StringAssert.StartsWith(result.Message,
-                        create ? "Couldn't create a workspace: " : "Couldn't update Dest: ");
+                        create ? "Couldn't create a workspace: " : "Couldn't add issue org/dest#3 to Dest: ");
                     StringAssert.Contains(result.Message, "disk full");
                     using (var cleanup = new WorkspaceCatalogStore(database))
                     {
