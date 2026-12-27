@@ -543,6 +543,47 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task AccountChangeDropsAHiddenPagesResults() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var window = opened.Window;
+        try
+        {
+            await IdleAsync(window);
+            var notifications = Page(window, "Notifications");
+            var insertions = Page(window, "Insertions and flows");
+            var (initial, initialHandled) = (await opened.Notifications.NextAsync(), notifications.CurrentLoad);
+            initial.Release(new GatedSnapshot("Notifications", 1));
+            await initialHandled;
+            var oldAccount = await Populate(opened.Insertions, insertions,
+                () => SelectDestination(window, "Insertions and flows"), "Old account");
+            Assert.AreSame(oldAccount, ShownSnapshot(window));
+
+            var (shown, shownHandled) = await StartLoad(opened.Notifications, notifications,
+                () => SelectDestination(window, "Notifications"));
+            shown.Release(new GatedSnapshot("Notifications again", 1));
+            await shownHandled;
+            var (signedIn, signedInHandled) = await StartLoad(opened.Notifications, notifications, window.ReloadAfterSignIn);
+            signedIn.Release(new GatedSnapshot("Notifications, new account", 1));
+            await signedInHandled;
+
+            var (reload, reloadHandled) = await StartLoad(opened.Insertions, insertions,
+                () => SelectDestination(window, "Insertions and flows"));
+            Assert.IsNull(ShownSnapshot(window), "A page hidden during the account change must not keep its old result.");
+            Assert.AreEqual("Loading...", DiscoveryStatus(window));
+            var newAccount = new GatedSnapshot("New account", 1);
+            reload.Release(newAccount);
+            await reloadHandled;
+            Assert.AreSame(newAccount, ShownSnapshot(window));
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("during load, new account finishes first")]
     [DataRow("during load, old account finishes first")]
     [DataRow("after load")]
