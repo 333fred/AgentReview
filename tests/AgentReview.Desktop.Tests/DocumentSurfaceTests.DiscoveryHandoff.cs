@@ -125,6 +125,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("issue")]
     [DataRow("pull request with a warning")]
     [DataRow("pin")]
+    [DataRow("create")]
     public Task ItemChangesSavedButNotShownAreReported(string change) => s_session.Dispatch(async Task<bool> () =>
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
@@ -134,7 +135,8 @@ public sealed partial class DocumentSurfaceTests
         var lookups = new TargetLookups();
         lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
         lookups.Answer("repos/org/dest/issues/5", ItemJson("org/dest", 5, "Fix the parser", pullRequest: true));
-        var window = HandoffWindow(database, lookups, failLinkedIssues: change == "pull request with a warning");
+        var window = HandoffWindow(database, lookups,
+            failLinkedIssues: change is "pull request with a warning" or "create");
         window.Show();
         try
         {
@@ -147,8 +149,20 @@ public sealed partial class DocumentSurfaceTests
 
             string? message;
             (WorkspaceItemKind, Guid?, int?) item;
+            var workspace = dest.Id;
             switch (change)
             {
+                case "create":
+                    var created = await window.CreateWorkspaceFromDiscoveryAsync(
+                        new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                        TestContext.CancellationToken);
+                    Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome);
+                    Assert.AreEqual("Created Fix the parser, but the window couldn't be updated: render failed"
+                        + " Couldn't add linked issues: gh: links unavailable", created.Message);
+                    message = created.Message;
+                    workspace = created.Workspace!.Value;
+                    item = (WorkspaceItemKind.PullRequest, repository.Id, 5);
+                    break;
                 case "pin":
                     message = await window.SetWorkspaceItemAsync(dest.Id, new ReviewWindow.ItemTarget(
                         WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "Crash"), include: true, pin: true);
@@ -177,7 +191,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(message, window.FindControl<TextBlock>("Status")!.Text);
             var saved = Saved(database);
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
-                { (WorkspaceItemKind.Repository, repository.Id, null), item }, Items(saved, dest.Id));
+                { (WorkspaceItemKind.Repository, repository.Id, null), item }, Items(saved, workspace));
             Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
             return true;
         }

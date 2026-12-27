@@ -799,8 +799,12 @@ public sealed partial class ReviewWindow
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
             updateFailed: error => updateError = error);
-            return (id, message
-                ?? $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning);
+            if (message is null)
+            {
+                message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
+                Status.Text = message;
+            }
+            return (id, message);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
