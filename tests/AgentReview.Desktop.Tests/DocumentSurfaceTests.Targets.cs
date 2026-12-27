@@ -162,6 +162,51 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("git: not a git repository")]
+    [DataRow("")]
+    public Task CheckoutFailureAfterLeavingIsSuperseded(string failure) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-checkout-").FullName;
+        var github = new TargetGitHub();
+        var (waiting, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        // The checkout check ignores cancellation, so it fails only after the user has left the destination.
+        github.Overrides["git rev-parse --show-toplevel"] = async () =>
+        {
+            waiting.TrySetResult();
+            await release.Task;
+            throw failure.Length == 0 ? new IOException("The folder is gone.") : new CommandException(failure);
+        };
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, database) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(waiting.Task);
+            SelectDestination(window, "Insertions and flows");
+            release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.AreEqual("Insertions and flows", ShownDestination(window));
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task TargetReusesOnlyTheCheckoutWithItsHostAndId() => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-identity-").FullName;

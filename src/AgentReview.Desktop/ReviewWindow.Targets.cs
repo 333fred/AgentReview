@@ -60,14 +60,11 @@ public sealed partial class ReviewWindow
             {
                 source = await Task.Run(() => _reviews.UseCheckoutAsync(source, checkout, lease.Token), lease.Token);
             }
-            catch (Exception error) when (error is CommandException or IOException or JsonException && !lease.Token.IsCancellationRequested)
+            catch (Exception error) when (error is CommandException or IOException or JsonException or OperationCanceledException)
             {
-                if (error is GitHubAuthException auth)
-                    return TargetFailed(open, auth, target.Host, label);
-            }
-            catch (OperationCanceledException)
-            {
-                return Superseded();
+                // A checkout that fails for any other reason leaves the target GitHub-only.
+                if (!open.IsCurrent || error is OperationCanceledException or GitHubAuthException)
+                    return TargetFailed(open, error, target.Host, label);
             }
             if (!open.IsCurrent)
                 return Superseded();
