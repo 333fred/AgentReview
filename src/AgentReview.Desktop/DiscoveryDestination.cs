@@ -13,6 +13,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     : IDiscoveryDestination, IDiscoveryHost
 {
     private readonly LatestOnly _load = new();
+    private bool _shown;
     private DiscoverySnapshot? _contentSnapshot;
     private Control? _content;
 
@@ -29,13 +30,16 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
     public void Show()
     {
+        if (State == DiscoveryState.Closed)
+            return;
+        _shown = true;
         if (!_load.IsRunning)
             Refresh();
     }
 
     public void Refresh()
     {
-        if (State == DiscoveryState.Closed)
+        if (!_shown)
             return;
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
@@ -46,6 +50,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     /// <summary>Abandons the load in flight; the page keeps what it last showed.</summary>
     public void Leave()
     {
+        _shown = false;
         if (!_load.IsRunning)
             return;
         _load.Invalidate();
@@ -67,9 +72,10 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
     public void Close()
     {
-        _load.Invalidate();
+        _shown = false;
         State = DiscoveryState.Closed;
         Snapshot = null;
+        _load.Invalidate();
     }
 
     private async Task RunAsync(LatestOnly.Lease lease, long epoch)
