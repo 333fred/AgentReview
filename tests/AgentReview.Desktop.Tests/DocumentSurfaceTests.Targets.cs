@@ -21,6 +21,9 @@ public sealed partial class DocumentSurfaceTests
         public ConcurrentDictionary<string, Func<Task<string>>> Overrides { get; } = new();
         public ConcurrentDictionary<string, string> Remotes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>When set, the next issue or pull request details load signals and waits for it.</summary>
+        public (TaskCompletionSource Waiting, TaskCompletionSource Release)? ItemGate { get; set; }
+
         public ReviewService Service()
         {
             var pullRequest = new MovingPullRequest().Service().Run;
@@ -31,6 +34,13 @@ public sealed partial class DocumentSurfaceTests
                 foreach (var (key, response) in Overrides)
                     if (line.EndsWith(key, StringComparison.Ordinal))
                         return await response();
+                // The held item load ignores cancellation, so it really does finish after the view is left.
+                if (ItemGate is { } gate && args is ["issue" or "pr", "view", ..])
+                {
+                    ItemGate = null;
+                    gate.Waiting.TrySetResult();
+                    await gate.Release.Task;
+                }
                 return (program, args) switch
                 {
                     ("gh", ["api", "--hostname", "github.com", "repositories/901"]) => """{"id":901,"full_name":"else/renamed"}""",
@@ -310,6 +320,64 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(9, "workspace")]
+    [DataRow(42, "workspace")]
+    [DataRow(9, "other destination")]
+    [DataRow(42, "other destination")]
+    public Task LateItemLoadAfterLeavingTheTargetShowsNowhere(int number, string leave) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var gate = (Waiting: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            Release: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        github.ItemGate = gate;
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            var before = StoreBytes(database);
+            var open = window.OpenGitHubTargetAsync(Target(number));
+            await WaitForSignal(gate.Waiting.Task);
+            Assert.IsTrue(TargetViewShown(window), "The view switches once the repository resolves.");
+
+            if (leave == "workspace")
+                SelectWorkspace(window, main.Id);
+            else
+                SelectDestination(window, "Insertions and flows");
+            gate.Release.TrySetResult();
+            Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(open)).Outcome);
+            await IdleAsync(window);
+
+            T? Field<T>(string name) where T : class => (T?)typeof(ReviewWindow)
+                .GetField(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window);
+            Assert.IsNull(Field<object>("_shownReview"), "The late pull request isn't shown.");
+            Assert.IsNull(Field<object>("_shownIssue"), "The late issue isn't shown.");
+            Assert.IsEmpty(window.FindControl<StackPanel>("IssueContent")!.Children.OfType<Grid>(), "The late issue isn't rendered.");
+            if (leave == "workspace")
+            {
+                Assert.AreEqual("Main", ShownWorkspace(window));
+                Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount);
+            }
+            else
+            {
+                Assert.AreEqual("Insertions and flows", ShownDestination(window));
+            }
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("older open finishes first")]
     [DataRow("newer open finishes first")]
     [DataRow("other destination")]
@@ -340,6 +408,8 @@ public sealed partial class DocumentSurfaceTests
             var before = StoreBytes(database);
             var older = window.OpenGitHubTargetAsync(Target());
             await WaitForSignal(gates["repositories/901"].Waiting.Task);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual("Opening old/hint#9...", DiscoveryStatusOf(window), "A pending open shows that it's resolving.");
             Task<TargetOpenResult>? newer = null;
             switch (race)
             {
@@ -377,9 +447,19 @@ public sealed partial class DocumentSurfaceTests
                 case "other destination":
                     Assert.AreEqual("Insertions and flows", ShownDestination(window));
                     Assert.IsNull(DiscoveryStatusOf(window));
+                    // Returning to the destination the open started on doesn't bring the dropped open back.
+                    SelectDestination(window, "Notifications");
+                    await IdleAsync(window);
+                    Assert.AreEqual("Notifications", ShownDestination(window));
+                    Assert.IsNull(DiscoveryStatusOf(window));
+                    Assert.IsFalse(TargetViewShown(window));
                     break;
                 case "workspace":
                     Assert.AreEqual("Main", ShownWorkspace(window));
+                    SelectDestination(window, "Notifications");
+                    await IdleAsync(window);
+                    Assert.IsNull(DiscoveryStatusOf(window));
+                    Assert.IsFalse(TargetViewShown(window));
                     break;
                 default:
                     Assert.IsTrue(TargetViewShown(window));
