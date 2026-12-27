@@ -146,8 +146,9 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void ReloadAfterSignIn()
+    internal void ReloadAfterSignIn()
     {
+        AdvanceAccountEpoch();
         if (_activeWorkspace is not { } shown)
         {
             return;

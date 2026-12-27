@@ -72,6 +72,9 @@ public sealed partial class DocumentSurfaceTests
             }
 
             Assert.AreEqual("Notifications", ShownDestination(window));
+            await window.DiscoveryPagesForTesting[0].CurrentLoad;
+            Assert.AreEqual("Notifications will appear here.",
+                (window.FindControl<ContentControl>("DiscoveryContent")!.Content as SelectableTextBlock)?.Text);
             Assert.IsNull(ShownWorkspace(window));
             Assert.IsFalse(window.FindControl<Border>("Welcome")!.IsVisible);
             using var store = new WorkspaceCatalogStore(database);

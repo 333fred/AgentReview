@@ -1,0 +1,87 @@
+using Avalonia.Controls;
+using Avalonia.Media;
+
+namespace AgentReview.Desktop;
+
+/// <summary>A built-in rail destination. Destinations aren't catalog workspaces and are never saved.</summary>
+public interface IDiscoveryDestination
+{
+    string Name { get; }
+    string Icon { get; }
+}
+
+/// <summary>The data a discovery page shows. Each provider returns its own subtype.</summary>
+public abstract record DiscoverySnapshot
+{
+    public abstract bool IsEmpty { get; }
+}
+
+public abstract record DiscoveryResult
+{
+    private DiscoveryResult()
+    {
+    }
+
+    public sealed record Loaded(DiscoverySnapshot Snapshot) : DiscoveryResult;
+
+    public sealed record Failed(string Message) : DiscoveryResult;
+}
+
+/// <summary>What a load runs against. A load for an earlier account epoch never publishes.</summary>
+public sealed record DiscoveryContext(long AccountEpoch);
+
+/// <summary>The page hosting a provider's content.</summary>
+public interface IDiscoveryHost
+{
+    void Refresh();
+}
+
+/// <summary>
+/// Supplies one discovery page's data and content. The app owns navigation and lifetimes: it runs
+/// <see cref="LoadAsync"/> off the UI thread and calls <see cref="CreateContent"/> on it.
+/// </summary>
+public interface IDiscoveryProvider
+{
+    string Kind { get; }
+    string Name { get; }
+    string Icon { get; }
+    Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken);
+    Control CreateContent(DiscoverySnapshot snapshot, IDiscoveryHost host);
+}
+
+public abstract class DiscoveryProvider<TSnapshot> : IDiscoveryProvider where TSnapshot : DiscoverySnapshot
+{
+    public abstract string Kind { get; }
+    public abstract string Name { get; }
+    public abstract string Icon { get; }
+    public abstract Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken);
+    protected abstract Control CreateContent(TSnapshot snapshot, IDiscoveryHost host);
+
+    Control IDiscoveryProvider.CreateContent(DiscoverySnapshot snapshot, IDiscoveryHost host) =>
+        CreateContent((TSnapshot)snapshot, host);
+}
+
+internal sealed record PlaceholderSnapshot(string Message) : DiscoverySnapshot
+{
+    public override bool IsEmpty => false;
+}
+
+internal sealed class PlaceholderDiscoveryProvider(string kind, string name, string icon, string message)
+    : DiscoveryProvider<PlaceholderSnapshot>
+{
+    internal static IDiscoveryProvider[] BuiltIn =>
+    [
+        new PlaceholderDiscoveryProvider("notifications", "Notifications", "N", "Notifications will appear here."),
+        new PlaceholderDiscoveryProvider("insertions", "Insertions and flows", "I", "Insertions and flows will appear here."),
+    ];
+
+    public override string Kind => kind;
+    public override string Name => name;
+    public override string Icon => icon;
+
+    public override Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken) =>
+        Task.FromResult<DiscoveryResult>(new DiscoveryResult.Loaded(new PlaceholderSnapshot(message)));
+
+    protected override Control CreateContent(PlaceholderSnapshot snapshot, IDiscoveryHost host) =>
+        new SelectableTextBlock { Text = snapshot.Message, TextWrapping = TextWrapping.Wrap, Classes = { "muted" } };
+}
