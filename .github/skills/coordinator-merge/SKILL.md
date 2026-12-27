@@ -23,7 +23,7 @@ description: Coordinator only. Releasing judge-approved Agent Review issue PRs, 
 
 When the milestone PR is ready, report to the maintainer from the ledger:
 
-- per issue: verification-plan exchanges, judge rounds, pivots, the longest run of missed refinements, and blocking findings by category;
+- per issue: verification-plan exchanges, judge rounds, pivots, the longest run of missed refinements, the models the sessions and specialist reviewers ran on, and blocking findings by category;
 - each Copilot finding the judge missed, with the reviewer category that should have caught it;
 - the decisions list, marking entries that look durable enough for `.github/copilot-instructions.md`.
 

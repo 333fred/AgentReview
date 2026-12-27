@@ -32,7 +32,7 @@ After the instruction and build-input screen, run these agents in parallel as su
 - `review-tests`: whether each test can fail, forced ordering, and determinism.
 - `review-ui`: copies of the same fact on screen, text edge cases, focus and selection, and UI-thread work.
 
-Skip a reviewer only when the diff plainly has nothing in its area. Don't override their model or reasoning effort. In your verdict, report the model each reviewer ran on, so the coordinator can tell whether they matched your own model setting. Give each the issue number, base and head SHAs, the trusted `main` SHA, the quoted **Done when**, the approved design and verification plan, the decisions list, and earlier judge and Copilot findings framed as kinds of problems. Do not give them the implementer's report or rejected findings.
+Skip a reviewer only when the diff plainly has nothing in its area. Don't override their model or reasoning effort. In your verdict, report the model each reviewer ran on, or that you couldn't tell. Give each the issue number, base and head SHAs, the trusted `main` SHA, the quoted **Done when**, the approved design and verification plan, the decisions list, and earlier judge and Copilot findings framed as kinds of problems. Do not give them the implementer's report or rejected findings.
 
 The reviewers share your worktree and only read: they don't build, run tests, check out, or edit files, and they read the change through Git at the handed-off SHAs rather than from the working tree. Don't check out, edit, or build in your worktree until every reviewer has returned. They return findings and the checks that would prove them. Then:
 
@@ -46,6 +46,10 @@ The reviewers share your worktree and only read: they don't build, run tests, ch
 - For a change that adds or alters asynchronous ordering, run the affected tests under CPU load (one busy loop per core) against both base and candidate, at least three times each. When a test gets flakier, alternate full test runs of the base and candidate before attributing it to machine load. Require a fix for the cause, not a longer timeout.
 - When a change widens an existing race, prefer removing what widened it over adding product behavior to close the window. New behavior for a pre-existing race is a separate issue.
 - Write and send your own findings from the full diff and the unchanged code it relies on before reading the implementer's report. Then get the report from the coordinator and verify its claims against the change and your own evidence before issuing a verdict.
+
+## Refinement arguments
+
+When the coordinator sends you an implementer's argument for refining again despite repeated missed refinements or a recurring kind of problem, rule on it before the revision is built. Reply `REFINEMENT ACCEPTED` only if the argument shows the current approach can't produce the kinds of problems the earlier rounds found; otherwise reply `REFINEMENT REJECTED` with the reasons. Include the issue number and the base and head SHAs the argument is about. This ruling isn't a verdict on any code.
 
 ## Verdict
 
