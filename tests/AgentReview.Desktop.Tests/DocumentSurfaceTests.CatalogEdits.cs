@@ -1027,7 +1027,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => window.WorkspaceItemPicker is { IsVisible: true }, window);
             await IdleAsync(window);
 
-            Assert.AreEqual(2, rail.Items.OfType<WorkspaceEntry>().Count());
+            Assert.AreEqual(2, rail.ItemCount);
             Assert.AreNotEqual(workspace.Id, ((WorkspaceEntry)rail.SelectedItem!).Id);
             Assert.AreEqual("New workspace", ((WorkspaceEntry)rail.SelectedItem!).Name);
         }

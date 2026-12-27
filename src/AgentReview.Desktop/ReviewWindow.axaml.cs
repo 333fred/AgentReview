@@ -61,17 +61,12 @@ public sealed partial class ReviewWindow : Window
         ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
-        WorkspaceRail.ContainerPrepared += (_, args) =>
+        DiscoveryRail.ContainerPrepared += (_, args) =>
         {
-            if (WorkspaceRail.Items[args.Index] is IRailEntry entry)
-                AutomationProperties.SetName(args.Container, entry.Name);
+            if (DiscoveryRail.Items[args.Index] is IDiscoveryDestination destination)
+                AutomationProperties.SetName(args.Container, destination.Name);
         };
-        _discovery = DiscoveryDestination.All[0];
-        _updatingLists = true;
-        WorkspaceRail.ItemsSource = DiscoveryDestination.All;
-        WorkspaceRail.SelectedItem = _discovery;
-        _updatingLists = false;
-        UpdateDestinationVisibility();
+        DiscoveryRail.ItemsSource = DiscoveryDestination.All;
         InitializeEditors();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();

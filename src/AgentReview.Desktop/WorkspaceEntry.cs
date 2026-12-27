@@ -4,7 +4,7 @@ using AgentReview.Core;
 namespace AgentReview.Desktop;
 
 /// <summary>A catalog workspace as shown in the rail and settings, with the repository it opens by default.</summary>
-public sealed record WorkspaceEntry(WorkspaceRecord Workspace, RepositoryRecord? Repository) : IRailEntry
+public sealed record WorkspaceEntry(WorkspaceRecord Workspace, RepositoryRecord? Repository)
 {
     public Guid Id => Workspace.Id;
     public string Name => Workspace.Name;

@@ -26,6 +26,7 @@ public sealed partial class ReviewWindow
     private WorkspaceEntry? _deferredWorkspace;
     private bool _settingsReady;
     private bool _updatingLists;
+    private bool _catalogLoadSettled;
 
     private async Task InitializeWorkspacesAsync(string? checkout, TaskCompletionSource startup)
     {
@@ -40,9 +41,10 @@ public sealed partial class ReviewWindow
                 return;
             Track(PruneCacheAsync());
             _settingsReady = true;
+            _catalogLoadSettled = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
-            if (_workspaceSelectionVersion == 0)
-                _discovery = first is null ? DiscoveryDestination.All[0] : null;
+            // Both rails stay disabled until now, so nothing the user chose can be overridden here.
+            _discovery = first is null ? DiscoveryDestination.All[0] : null;
             SetWorkspaceLists(catalog, first, first);
             WelcomeMessage.Text = "Add a local Git checkout in Settings to start reviewing pull requests.";
         }
@@ -51,6 +53,8 @@ public sealed partial class ReviewWindow
         {
             WelcomeMessage.Text = "Saved workspaces couldn't be loaded. See Settings for details.";
             SettingsStatus.Text = $"Couldn't load workspace settings from {_store.FilePath}: {error.Message}";
+            _catalogLoadSettled = true;
+            UpdateSettingsActions();
             return;
         }
         finally
@@ -100,9 +104,10 @@ public sealed partial class ReviewWindow
         _updatingLists = true;
         try
         {
-            WorkspaceRail.ItemsSource = workspaces.Cast<IRailEntry>().Concat(DiscoveryDestination.All).ToArray();
-            WorkspaceRail.SelectedItem = (object?)_discovery
-                ?? workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId);
+            WorkspaceRail.ItemsSource = workspaces;
+            WorkspaceRail.SelectedItem = _discovery is null
+                ? workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId) : null;
+            DiscoveryRail.SelectedItem = _discovery;
             SavedWorkspaces.ItemsSource = workspaces;
             SavedWorkspaces.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
             SavedWorkspacesHint.IsVisible = workspaces.Length == 0;
@@ -183,26 +188,44 @@ public sealed partial class ReviewWindow
         _workspaceSwitchDeferred = false;
         ReconcileWorkspace(previous, initial);
     }
+    private void DiscoverySelectionChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (_updatingLists || DiscoveryRail.SelectedItem is not IDiscoveryDestination destination)
+            return;
+        // Choosing a destination is a selection, so a workspace being created or added doesn't take it over.
+        if (_discovery != destination)
+            _workspaceSelectionVersion++;
+        _discovery = destination;
+        SetRailSelection(WorkspaceRail, null);
+        ShowSettings(false);
+        UpdateDestinationVisibility();
+    }
+
+    private void SetRailSelection(ListBox rail, object? item)
+    {
+        _updatingLists = true;
+        try
+        {
+            rail.SelectedItem = item;
+        }
+        finally
+        {
+            _updatingLists = false;
+        }
+    }
+
     private async void WorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (_updatingLists)
-            return;
-        if (WorkspaceRail.SelectedItem is IDiscoveryDestination destination)
+        if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
-            if (_discovery != destination)
-                _workspaceSelectionVersion++;
-            _discovery = destination;
-            ShowSettings(false);
-            UpdateDestinationVisibility();
-        }
-        else if (WorkspaceRail.SelectedItem is WorkspaceEntry target)
-        {
-            var wasDiscovery = _discovery is not null;
+            var leavingDiscovery = _discovery is not null;
             _discovery = null;
+            SetRailSelection(DiscoveryRail, null);
             ShowSettings(false);
             var previous = _activeWorkspace;
-            if (wasDiscovery || _activeWorkspaceId != target.Id)
+            // Returning from a destination to the active workspace is still a choice that a pending create must respect.
+            if (leavingDiscovery || _activeWorkspaceId != target.Id)
             {
                 _activeWorkspaceId = target.Id;
                 _workspaceSelectionVersion++;
@@ -572,7 +595,8 @@ public sealed partial class ReviewWindow
     {
         var canChange = _settingsReady && !_catalogEditsSealed;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
-        WorkspaceRail.IsEnabled = !_catalogEditsSealed;
+        WorkspaceRail.IsEnabled = canChange;
+        DiscoveryRail.IsEnabled = _catalogLoadSettled && !_catalogEditsSealed;
         HideFinishedItems.IsEnabled = canChange;
         CreateWorkspaceButton.IsEnabled = AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;

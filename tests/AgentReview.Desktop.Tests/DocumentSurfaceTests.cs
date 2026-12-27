@@ -3046,8 +3046,7 @@ public sealed partial class DocumentSurfaceTests
             }
             else if (scenario == "discovery")
             {
-                var rail = window.FindControl<ListBox>("WorkspaceRail")!;
-                rail.SelectedItem = rail.Items.OfType<IDiscoveryDestination>().First();
+                window.FindControl<ListBox>("DiscoveryRail")!.SelectedIndex = 0;
                 Assert.IsFalse(diff.IsEffectivelyVisible);
             }
             else
@@ -3627,7 +3626,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("github.com/org/main", Saved().FindRepository(main.Id)?.Slug);
             await IdleAsync(window);
             Assert.IsTrue(rail.IsEnabled);
-            Assert.AreEqual(2, rail.Items.OfType<WorkspaceEntry>().Count());
+            Assert.AreEqual(2, rail.ItemCount);
             Assert.AreEqual("github.com/org/main", window.FindControl<TextBlock>("RepositoryLabel")!.Text);
 
             rail.SelectedIndex = 1;
@@ -3648,7 +3647,7 @@ public sealed partial class DocumentSurfaceTests
             settings.SelectedIndex = 1;
             window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
             await IdleAsync(window);
-            Assert.AreEqual(1, rail.Items.OfType<WorkspaceEntry>().Count());
+            Assert.IsTrue(rail.ItemCount == 1);
             Assert.AreEqual(mainId, Saved().Workspaces.Single().Id);
             Assert.AreEqual(2, Saved().Repositories.Length, "Removing a workspace keeps its repositories in the catalog.");
 
@@ -3701,7 +3700,7 @@ public sealed partial class DocumentSurfaceTests
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
             await IdleAsync(window);
             Assert.IsTrue(rail.IsEnabled && repositories.Items.OfType<RepositoryEntry>().FirstOrDefault()?.Repository.OtherCheckouts.Length == 1);
-            Assert.AreEqual(2, rail.Items.OfType<WorkspaceEntry>().Count(), "The checkout opens the workspace that has its repository.");
+            Assert.AreEqual(2, rail.ItemCount, "The checkout opens the workspace that has its repository.");
             var shown = (WorkspaceEntry)rail.SelectedItem!;
             Assert.AreEqual("Main", shown.Name);
             Assert.AreEqual(Path.GetFullPath(first), shown.Directory);
@@ -3742,7 +3741,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(rail.IsEnabled && rail.SelectedItem is not null);
             Assert.AreEqual("Legacy tree", ((WorkspaceEntry)rail.SelectedItem!).Name,
                 "A checkout an earlier build saved as local-only still opens its workspace.");
-            Assert.AreEqual(2, rail.Items.OfType<WorkspaceEntry>().Count());
+            Assert.AreEqual(2, rail.ItemCount);
         }
         finally
         {
@@ -3787,7 +3786,7 @@ public sealed partial class DocumentSurfaceTests
             var rail = window.FindControl<ListBox>("WorkspaceRail")!;
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
             await IdleAsync(window);
-            Assert.IsTrue(rail.Items.OfType<WorkspaceEntry>().Count() == 2 && rail.IsEnabled);
+            Assert.IsTrue(rail.ItemCount == 2 && rail.IsEnabled);
             Assert.AreEqual(2, repositories.ItemCount);
 
             await window.AddRepositoryAsync(Path.Combine(root, "docs"));

@@ -339,15 +339,31 @@
     <Grid ColumnDefinitions="60,Auto,*">
       <!-- Workspace rail -->
       <Border Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
-        <Grid RowDefinitions="*,Auto,Auto" Margin="6,12">
-          <Button x:Name="CreateWorkspaceButton" Grid.Row="1" Classes="ghost" Content="+" FontSize="22" Width="44" Height="40"
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="6,12">
+          <!-- Built-in destinations sit outside the workspace list so they stay on screen while workspaces scroll. -->
+          <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,0,0,6" Margin="0,0,0,6">
+            <ListBox x:Name="DiscoveryRail" Classes="rail" SelectionChanged="DiscoverySelectionChanged"
+                     Tapped="WorkspaceTapped" IsEnabled="False"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Discovery">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="desktop:IDiscoveryDestination">
+                  <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
+                          AutomationProperties.Name="{Binding Name}">
+                    <TextBlock Text="{Binding Icon}" />
+                  </Border>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+          <Button x:Name="CreateWorkspaceButton" Grid.Row="2" Classes="ghost" Content="+" FontSize="22" Width="44" Height="40"
                   HorizontalAlignment="Center" HorizontalContentAlignment="Center" Click="CreateFromRail"
                   ToolTip.Tip="Create workspace" AutomationProperties.Name="Create workspace" />
-          <ListBox x:Name="WorkspaceRail" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
+          <ListBox x:Name="WorkspaceRail" Grid.Row="1" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
                    Tapped="WorkspaceTapped"
-                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Navigation">
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
             <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="desktop:IRailEntry">
+              <DataTemplate x:DataType="desktop:WorkspaceEntry">
                 <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
                         AutomationProperties.Name="{Binding Name}">
                   <TextBlock Text="{Binding Icon}" />
@@ -355,7 +371,7 @@
               </DataTemplate>
             </ListBox.ItemTemplate>
           </ListBox>
-          <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="2" Click="ToggleSettings" Width="44" Height="40"
+          <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="3" Click="ToggleSettings" Width="44" Height="40"
                         HorizontalAlignment="Center" HorizontalContentAlignment="Center"
                         ToolTip.Tip="Workspace settings" ToolTip.Placement="Right"
                         AutomationProperties.Name="Workspace settings">
