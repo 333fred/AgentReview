@@ -7,6 +7,9 @@ public sealed partial class ReviewWindow
 {
     private Task _catalogEdits = Task.CompletedTask;
     internal Task CatalogEditsForTesting => _catalogEdits;
+    internal WorkspaceCatalog CatalogForTesting => _catalog;
+    /// <summary>Runs after a catalog edit is saved, before the window shows it.</summary>
+    internal Action? WorkspaceListsUpdatingForTesting { get; set; }
     internal Task BackgroundWritesForTesting => _backgroundWrites;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
@@ -101,7 +104,9 @@ public sealed partial class ReviewWindow
         bool keepName = false,
         StatusAuthority? reloadStatusAuthority = null,
         Func<bool>? switchMayPublish = null,
-        Func<StatusAuthority?>? reloadStatusAuthorityFactory = null)
+        Func<StatusAuthority?>? reloadStatusAuthorityFactory = null,
+        Action<Exception>? updateFailed = null,
+        CancellationToken cancellationToken = default)
     {
         if (!_settingsReady || _catalogEditsSealed)
             throw new InvalidOperationException("Workspace settings are not available for editing.");
@@ -117,6 +122,8 @@ public sealed partial class ReviewWindow
             try
             {
                 await previous;
+                // A request given up while earlier edits saved changes nothing, and isn't a failure to save.
+                cancellationToken.ThrowIfCancellationRequested();
                 WorkspaceCatalog next;
                 T result;
                 bool changed;
@@ -140,6 +147,7 @@ public sealed partial class ReviewWindow
                 {
                     if (changed)
                     {
+                        WorkspaceListsUpdatingForTesting?.Invoke();
                         var chosen = selection?.Invoke(result)
                             ?? (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
                         SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName,
@@ -159,6 +167,8 @@ public sealed partial class ReviewWindow
                     SettingsStatus.Text = changed
                         ? $"Workspace settings were saved, but the window couldn't be updated: {error.Message}"
                         : $"The window couldn't be updated: {error.Message}";
+                    if (changed)
+                        updateFailed?.Invoke(error);
                 }
                 return result;
             }

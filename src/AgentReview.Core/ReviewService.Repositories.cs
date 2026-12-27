@@ -5,6 +5,9 @@ namespace AgentReview.Core;
 
 internal sealed class NoReviewRemoteException(string message, Exception? inner = null) : CommandException(message, inner);
 
+/// <summary>GitHub answered, but the item it found isn't the target: it moved, or has another number or kind.</summary>
+public sealed class GitHubTargetMismatchException(string message) : CommandException(message);
+
 public sealed partial class ReviewService
 {
     internal Task<RepositoryRecord> ResolveRepositoryAsync(string slug, CancellationToken token)
@@ -24,6 +27,35 @@ public sealed partial class ReviewService
         if (resolved.GitHubId != id)
             throw new JsonException("GitHub returned a different repository ID.");
         return resolved with { Id = repository.Id, LocalPath = repository.LocalPath, OtherCheckouts = repository.OtherCheckouts };
+    }
+
+    /// <summary>
+    /// Looks a target up by its repository's ID, then the item under the repository's current name. An item now in
+    /// another repository, or that GitHub numbers or classifies differently, isn't the one that was found.
+    /// </summary>
+    public async Task<(RepositoryRecord Repository, ResolvedItem Item)> ResolveTargetAsync(GitHubItemTarget target,
+        CancellationToken token)
+    {
+        var repository = await ReadRepositoryAsync(target.Host,
+            $"repositories/{target.RepositoryId.ToString(CultureInfo.InvariantCulture)}", token).ConfigureAwait(false);
+        if (repository.GitHubId != target.RepositoryId)
+            throw new JsonException("GitHub returned a different repository ID.");
+        var reference = new ItemReference(repository.Slug!, target.Number, target.Kind);
+        var item = await ResolveReferenceAsync(reference, token).ConfigureAwait(false);
+        // Names can change hands between the lookups, so even an unchanged name is checked by ID. A rename is the same
+        // repository; a different ID under any name means the item isn't in the one that was found.
+        var current = await ResolveRepositoryAsync(item.Repository, token).ConfigureAwait(false);
+        if (current.GitHubId != target.RepositoryId)
+            throw new GitHubTargetMismatchException(
+                string.Equals(item.Repository, repository.Slug, StringComparison.OrdinalIgnoreCase)
+                    ? $"{reference.Display} now belongs to a different repository with that name."
+                    : $"{reference.Display} moved to {ItemReference.ShortRepository(item.Repository)}.");
+        repository = current;
+
+        if (item.Number != target.Number || item.Kind != target.Kind)
+            throw new GitHubTargetMismatchException($"{reference.Display} isn't the "
+                + (target.Kind == WorkspaceItemKind.PullRequest ? "pull request" : "issue") + " that was found.");
+        return (repository, item);
     }
 
     private async Task<RepositoryRecord> ReadRepositoryAsync(string host, string endpoint, CancellationToken token)

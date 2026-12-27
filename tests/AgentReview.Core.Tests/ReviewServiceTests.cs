@@ -298,6 +298,109 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public void GitHubItemTargetsNormalizeTheHostAndShareTheCatalogIdentity()
+    {
+        var target = new GitHubItemTarget("GitHub.Example.COM", 1234567, 5, WorkspaceItemKind.PullRequest, null, "org/main",
+            new Uri("https://github.example.com/org/main/pull/5"));
+        Assert.AreEqual("github.example.com", target.Host);
+        Assert.AreEqual("", target.Title);
+        Assert.AreEqual(new RepositoryRecord(Guid.NewGuid(), "github.example.com", "org", "main", GitHubId: 1234567).GitHubIdentity,
+            target.RepositoryIdentity);
+    }
+
+    [TestMethod]
+    [DataRow("github.com:443", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("me@github.com", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com/org", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("gïthub.com", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 0L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 1L, 0, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Repository, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Session, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "https://evil.example/org/main/issues/1")]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "file://github.com/org/main/issues/1")]
+    public void InvalidGitHubItemTargetsAreRejected(string host, long repositoryId, int number, WorkspaceItemKind kind, string? url)
+    {
+        var web = url is null ? null : new Uri(url);
+        Assert.IsFalse(GitHubItemTarget.TryCreate(host, repositoryId, number, kind, "Title", null, web, out var target, out var error));
+        Assert.IsNull(target);
+        Assert.AreNotEqual("", error);
+        Assert.ThrowsExactly<ArgumentException>(() => new GitHubItemTarget(host, repositoryId, number, kind, "Title", null, web));
+    }
+
+    [TestMethod]
+    public async Task TargetsResolveByRepositoryIdNotByTheirHint()
+    {
+        var renamedBetweenLookups = false;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(renamedBetweenLookups
+                ? """{"number":3,"title":"Bug","html_url":"https://github.com/org/renamed/issues/3"}"""
+                : """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/renamed"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+        var target = new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Old title", "org/old");
+        var token = TestContext.CancellationToken;
+
+        var (repository, item) = await service.ResolveTargetAsync(target, token);
+        Assert.AreEqual(("github.com/org/main", 101L), (repository.Slug, repository.GitHubId), "The hint is never looked up.");
+        Assert.AreEqual(new ResolvedItem("github.com/org/main", 3, WorkspaceItemKind.Issue, "Bug"), item);
+
+        renamedBetweenLookups = true;
+        (repository, _) = await service.ResolveTargetAsync(target, token);
+        Assert.AreEqual(("github.com/org/renamed", 101L), (repository.Slug, repository.GitHubId),
+            "A rename between the lookups is the same repository.");
+    }
+
+    [TestMethod]
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/other/issues/3"}""", 101, "org/main#3 moved to org/other.")]
+    [DataRow("""{"number":9,"title":"Bug","html_url":"https://github.com/org/main/issues/9"}""", 101, "org/main#3 isn't the issue that was found.")]
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/pull/3","pull_request":{}}""", 101,
+        "org/main#3 isn't the issue that was found.")]
+    // Repository 101 was renamed and 202 took its name between the repository and item lookups.
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}""", 202,
+        "org/main#3 now belongs to a different repository with that name.")]
+    public async Task TargetsThatMovedOrChangedAreMismatches(string issue, long mainId, string message)
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(issue),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult($$"""{"id":{{mainId}},"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/other"]) =>
+                Task.FromResult("""{"id":303,"full_name":"org/other"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubTargetMismatchException>(() => service.ResolveTargetAsync(
+            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+        Assert.AreEqual(message, error.Message);
+    }
+
+    [TestMethod]
+    public async Task TargetsRejectAnotherRepositoryAnsweringForTheirId()
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":202,"full_name":"org/main"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        await Assert.ThrowsExactlyAsync<System.Text.Json.JsonException>(() => service.ResolveTargetAsync(
+            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+    }
+
+    [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
         string Sha(char c) => new(c, 40);
