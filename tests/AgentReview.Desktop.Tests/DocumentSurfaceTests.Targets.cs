@@ -215,9 +215,10 @@ public sealed partial class DocumentSurfaceTests
         github.Remotes[renamed] = "https://github.com/else/renamed.git";
         github.Remotes[sameName] = "https://github.com/else/renamed.git";
         github.Remotes[otherHost] = "https://ghe.example.com/else/renamed.git";
-        var (catalog, old) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "old-name", renamed, GitHubId: 901));
+        // The other host's record comes first, so a lookup that ignored the host would find it.
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "ghe.example.com", "else", "renamed", otherHost, GitHubId: 901));
+        (catalog, var old) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "old-name", renamed, GitHubId: 901));
         (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", sameName, GitHubId: 902));
-        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "ghe.example.com", "else", "renamed", otherHost, GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(old.Id)]);
         var (window, database) = TargetWindow(github, catalog.AddWorkspace(main));
         try
