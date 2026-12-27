@@ -46,7 +46,8 @@ public sealed partial class ReviewWindow
                 : target.NewRepository;
         var identity = knownRepository?.GitHubIdentity;
         var live = identity is null ? null : ReviewFor(identity);
-        var repository = live is { IsLive: true } ? live.Repository : null;
+        // A name GitHub just verified by ID beats the open review's, which may predate a rename and the old name's reuse.
+        var repository = target.CurrentName ?? (live is { IsLive: true } ? live.Repository : null);
         var itemId = Guid.NewGuid();
         var repositoryItemId = Guid.NewGuid();
         string? remembered = null;
@@ -66,7 +67,9 @@ public sealed partial class ReviewWindow
         {
             repository ??= (await _reviews.ReadRepositoryAsync(knownRepository, cancellationToken)).Slug
                 ?? throw new InvalidOperationException("The repository has no GitHub name.");
-            var linked = _shownReview is { } review && review.Request.Number == number
+            // The open review's links name repositories as they were when its details loaded, which a rename since may
+            // have handed to another repository, so an item GitHub just verified asks for them again.
+            var linked = target.CurrentName is null && _shownReview is { } review && review.Request.Number == number
                 && review.Workspace?.RepositoryIdentity == identity
                 && review.Details.LinkedIssues is { } known
                 ? known

@@ -62,24 +62,50 @@ public sealed partial class ReviewWindow
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
+        var result = await AddResolvedAsync(workspaceId, null, repository, resolved, cancellationToken, statusAuthority,
+            statusNavigation.Value);
+        return (result.Outcome == DiscoveryHandoffOutcome.Added, result.Message);
+    }
+
+    /// <summary>
+    /// Adds a pull request or issue GitHub has resolved, with its repository. A repository the catalog knows by the same
+    /// host and ID keeps its record, whatever it's called now.
+    /// </summary>
+    /// <param name="workspaceName">
+    /// The destination's name when a discovery page asked, to explain its removal since and to name the item if saving
+    /// fails. Null for pasted references, which keep the workspace-level failure text.
+    /// </param>
+    private async Task<(DiscoveryHandoffOutcome Outcome, string Message)> AddResolvedAsync(Guid workspaceId, string? workspaceName,
+        RepositoryRecord repository, ResolvedItem resolved, CancellationToken cancellationToken,
+        StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation)
+    {
         // Closing the dialog cancels a slow lookup, which mustn't then add the item anyway.
         cancellationToken.ThrowIfCancellationRequested();
-        var known = _catalog.FindRepositoryByIdentity(repository.Host!, repository.GitHubId!.Value);
-        if (known is not null)
+        var target = TargetFor(repository, resolved);
+        var workspace = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
+        if (workspace is null)
+            return (DiscoveryHandoffOutcome.Failed, workspaceName is null ? "The workspace was removed."
+                : $"Couldn't add {target.Label}: {workspaceName} was removed.");
+        var result = await SetWorkspaceItemResultAsync(workspaceId, target, include: true, pin: false,
+            cancellationToken: cancellationToken, statusAuthority: statusAuthority,
+            capturedStatusNavigation: statusNavigation, nameItemInFailure: workspaceName is not null);
+        return result.Changed ? (DiscoveryHandoffOutcome.Added, result.Message!)
+            : result.Message is { } failure ? (DiscoveryHandoffOutcome.Failed, failure)
+            : (DiscoveryHandoffOutcome.AlreadyPresent,
+                $"{char.ToUpperInvariant(target.Label[0])}{target.Label[1..]} is already in {workspace.Name}.");
+    }
+
+    private ItemTarget TargetFor(RepositoryRecord repository, ResolvedItem resolved)
+    {
+        if (_catalog.FindRepositoryByIdentity(repository.Host!, repository.GitHubId!.Value) is { } known)
             repository = repository with { Id = known.Id };
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
             : WorkspaceItem.ForIssue(repository.Id, resolved.Number);
         var display = new ItemReference(repository.Slug!, resolved.Number, resolved.Kind).Display;
         var label = $"{(resolved.Kind == WorkspaceItemKind.PullRequest ? "pull request" : "issue")} {display}";
-        var workspace = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
-        if (workspace is null)
-            return (false, "The workspace was removed.");
-        var result = await SetWorkspaceItemResultAsync(workspaceId, new ItemTarget(item, repository.Id, label, resolved.Title,
-            repository, resolved.Repository), include: true, pin: false,
-            cancellationToken: cancellationToken, statusAuthority: statusAuthority,
-            capturedStatusNavigation: statusNavigation);
-        return (result.Changed, result.Message ?? $"{char.ToUpperInvariant(label[0])}{label[1..]} is already in {workspace.Name}.");
+        // The repository was looked up after the item, so its name is the newer one if it was renamed in between.
+        return new ItemTarget(item, repository.Id, label, resolved.Title, repository, repository.Slug);
     }
 
     /// <summary>
