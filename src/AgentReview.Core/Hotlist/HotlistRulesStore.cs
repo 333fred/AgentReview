@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -90,16 +91,16 @@ public sealed class HotlistRulesStore(string filePath)
             using (var document = JsonDocument.Parse(json))
             {
                 if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
+                    !document.RootElement.TryGetProperty("version", out var version) || version.ValueKind == JsonValueKind.Null)
                     return Invalid("it has no version.");
-                // Versions too large for a decimal are still whole numbers from a newer build.
-                var exact = version.TryGetDecimal(out var value);
-                if (exact ? value != decimal.Truncate(value) || value < 1 : version.GetRawText().StartsWith('-'))
-                    return Invalid("its version must be a positive whole number.");
-                if (!exact || value > Version)
+                // Read from the text, since conversions round fractions and reject numbers that are merely large.
+                var text = version.ValueKind == JsonValueKind.Number ? version.GetRawText() : "";
+                if (text.Length == 0 || text[0] == '0' || !text.All(char.IsAsciiDigit))
+                    return Invalid("its version must be a positive whole number, such as 1.");
+                if (text.Length > 9 || int.Parse(text, CultureInfo.InvariantCulture) > Version)
                 {
                     return new(null, $"The hotlist rules in {FilePath} were saved by a newer version of AgentReview " +
-                        $"(format {version.GetRawText()}); this version reads format {Version}.");
+                        $"(format {text}); this version reads format {Version}.");
                 }
             }
 
@@ -162,7 +163,7 @@ public sealed class HotlistRulesStore(string filePath)
 
     internal sealed class RulesFile
     {
-        public decimal Version { get; set; }
+        public int Version { get; set; }
 
         public RuleSetEntry?[]? RuleSets { get; set; }
     }
