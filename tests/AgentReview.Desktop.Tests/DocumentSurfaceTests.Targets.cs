@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 using AgentReview.Core;
 using Avalonia;
 using Avalonia.Controls;
@@ -41,6 +42,14 @@ public sealed partial class DocumentSurfaceTests
                     gate.Waiting.TrySetResult();
                     await gate.Release.Task;
                 }
+                // The shown pull request's details link issue 7, as they did when it loaded; a fresh lookup finds 9.
+                if (args is ["pr", "view", _, "--repo", _, "--json", var fields] && fields != "closingIssuesReferences"
+                    && fields.Contains("closingIssuesReferences", StringComparison.Ordinal))
+                {
+                    var details = JsonNode.Parse(await pullRequest(directory, program, args, token))!;
+                    details["closingIssuesReferences"] = JsonNode.Parse("""[{"url":"https://github.com/else/renamed/issues/7"}]""");
+                    return details.ToJsonString();
+                }
                 return (program, args) switch
                 {
                     ("gh", ["api", "--hostname", "github.com", "repositories/901"]) => """{"id":901,"full_name":"else/renamed"}""",
@@ -49,6 +58,10 @@ public sealed partial class DocumentSurfaceTests
                     ("gh", ["api", "--hostname", "github.com", "repos/else/third"]) => """{"id":903,"full_name":"else/third"}""",
                     ("gh", ["api", "--hostname", var host, var endpoint]) when endpoint.Split('/') is ["repos", var owner, var name, "issues", var number] =>
                         $$"""{"number":{{number}},"title":"Item {{number}}","html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
+                    ("gh", ["pr", "view", "42", "--repo", "github.com/else/renamed" or "else/renamed", "--json", "closingIssuesReferences"]) =>
+                        """{"closingIssuesReferences":[{"url":"https://github.com/else/renamed/issues/9"}]}""",
+                    ("gh", ["pr", "view", _, "--repo", var other, "--json", "closingIssuesReferences"]) =>
+                        throw new CommandException($"Linked issues were asked of {other}, not the name verified by ID."),
                     ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"OPEN","body":"Body"}""",
                     ("gh", ["pr" or "issue", "list", ..]) => "[]",
                     ("git", ["rev-parse", "--show-toplevel"]) => directory + "\n",
@@ -290,6 +303,43 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(expected == TargetOpenOutcome.External || failure == "unsupported refused" ? 1 : 0, launched.Count);
             Assert.IsTrue(launched.All(uri => uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0));
             Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HandingOffTheShownPullRequestLinksIssuesUnderTheVerifiedName() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            Assert.AreEqual("#42 Item 42", window.FindControl<TextBlock>("DiffTitle")!.Text, "The pull request is shown.");
+
+            var result = await window.CreateWorkspaceFromDiscoveryAsync(Target(42), TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome, result.Message);
+            var asked = github.Commands.Select(command => command[(command.IndexOf('|') + 1)..])
+                .Where(command => command.EndsWith("--json closingIssuesReferences", StringComparison.Ordinal)).ToArray();
+            Assert.AreEqual(1, asked.Length, "The shown review's links aren't reused for an item GitHub just verified.");
+            StringAssert.Contains(asked[0], "gh pr view 42 --repo ");
+            StringAssert.EndsWith(asked[0], "else/renamed --json closingIssuesReferences");
+            var catalog = window.CatalogForTesting;
+            var repository = catalog.Repositories.Single();
+            Assert.AreEqual(901L, repository.GitHubId);
+            var items = catalog.Workspaces.Single(workspace => workspace.Id == result.Workspace).Items;
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.PullRequest, Number: 42 } && item.RepositoryId == repository.Id));
+            Assert.IsTrue(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 9 } && item.RepositoryId == repository.Id),
+                "The linked issue comes from the repository GitHub verified by ID.");
+            Assert.IsFalse(items.Any(item => item is { Kind: WorkspaceItemKind.Issue, Number: 7 }), "The shown review's links aren't reused.");
             return true;
         }
         finally
