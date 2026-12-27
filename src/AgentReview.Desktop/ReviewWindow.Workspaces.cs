@@ -94,6 +94,9 @@ public sealed partial class ReviewWindow
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false,
         StatusAuthority? reloadStatusAuthority = null, Func<bool>? switchMayPublish = null)
     {
+        // A create or add that took the selection from the shown target replaces it.
+        if (_discovery is null)
+            LeaveTarget(restore: false);
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;

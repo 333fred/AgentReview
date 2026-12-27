@@ -285,6 +285,31 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task CreatingAWorkspaceFromTheTargetViewShowsIt() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (window, _) = TargetWindow(new TargetGitHub(), WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target())).Outcome);
+
+            var created = await window.CreateWorkspaceAsync(null);
+            await IdleAsync(window);
+
+            Assert.IsNotNull(created);
+            Assert.AreEqual(created, (window.FindControl<ListBox>("WorkspaceRail")!.SelectedItem as WorkspaceEntry)?.Id);
+            Assert.IsNull(window.FindControl<ListBox>("DiscoveryRail")!.SelectedItem);
+            Assert.IsNotNull(ShownWorkspace(window));
+            Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount, "The target doesn't follow into the workspace.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("older open finishes first")]
     [DataRow("newer open finishes first")]
     [DataRow("other destination")]
