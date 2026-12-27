@@ -771,6 +771,9 @@ public sealed partial class ReviewWindow
         var id = Guid.NewGuid();
         // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
         var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
+        // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
+        // callers drop the message, so the status bar is the only place a failure can show.
+        bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;
         try
         {
             var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
@@ -804,8 +807,7 @@ public sealed partial class ReviewWindow
             if (message is null)
             {
                 message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
-                // A rail choice or create since this was asked owns the status bar, as it does when the window updates.
-                if (ownSelection == _workspaceSelectionVersion)
+                if (MayShowOutcome())
                     Status.Text = message;
             }
             return (id, message);
@@ -815,8 +817,7 @@ public sealed partial class ReviewWindow
         {
             SettingsStatus.Text = error.Message;
             var failure = $"Couldn't create a workspace: {error.Message}";
-            // Other callers drop the returned message, so only a discovery page, which shows it, may go unannounced here.
-            if (selectionVersion is null || ownSelection == _workspaceSelectionVersion)
+            if (MayShowOutcome())
                 Status.Text = failure;
             return (null, failure);
         }

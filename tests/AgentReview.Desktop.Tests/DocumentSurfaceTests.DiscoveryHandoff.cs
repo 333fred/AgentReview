@@ -339,12 +339,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ACreateFromTheRailThatFailsToSaveSaysSoAfterANewerChoice() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ACreateFromTheRailSaysHowItEndedAfterANewerChoice(bool saveFails) => s_session.Dispatch(async Task<bool> () =>
     {
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [first]));
-        using (var seed = new WorkspaceCatalogStore(database))
+        if (saveFails)
         {
+            using var seed = new WorkspaceCatalogStore(database);
             seed.Load();
             seed.ExecuteForTesting("CREATE TRIGGER fail_save BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT, 'disk full'); END");
         }
@@ -364,12 +367,27 @@ public sealed partial class DocumentSurfaceTests
             var creating = window.CreateWorkspaceAsync(null);
             await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
             SelectDestination(window, "Notifications");
+            if (!saveFails)
+                window.WorkspaceListsUpdatingForTesting = () =>
+                {
+                    window.WorkspaceListsUpdatingForTesting = null;
+                    throw new InvalidOperationException("render failed");
+                };
             blocker.ExecuteForTesting("ROLLBACK");
             transaction = false;
 
-            Assert.IsNull(await WaitForSignal(creating));
+            var created = await WaitForSignal(creating);
             await IdleAsync(window);
             var status = window.FindControl<TextBlock>("Status")!.Text;
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            if (!saveFails)
+            {
+                Assert.AreEqual("Created New workspace, but the window couldn't be updated: render failed", status);
+                Assert.IsTrue(Saved(database).Workspaces.Any(workspace => workspace.Id == created));
+                return true;
+            }
+
+            Assert.IsNull(created);
             StringAssert.StartsWith(status, "Couldn't create a workspace: ");
             StringAssert.Contains(status, "disk full");
             using (var cleanup = new WorkspaceCatalogStore(database))
@@ -380,7 +398,6 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(before, Snapshot(window.CatalogForTesting));
             Assert.AreEqual(before, Snapshot(Saved(database)));
             Assert.AreEqual(1, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
-            Assert.AreEqual("Notifications", ShownDestination(window));
             return true;
         }
         finally
