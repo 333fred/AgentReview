@@ -42,15 +42,15 @@ public sealed partial class ReviewService
             throw new JsonException("GitHub returned a different repository ID.");
         var reference = new ItemReference(repository.Slug!, target.Number, target.Kind);
         var item = await ResolveReferenceAsync(reference, token).ConfigureAwait(false);
-        if (!string.Equals(item.Repository, repository.Slug, StringComparison.OrdinalIgnoreCase))
-        {
-            // The repository may have been renamed between the two lookups; only a different ID means the item moved.
-            var current = await ResolveRepositoryAsync(item.Repository, token).ConfigureAwait(false);
-            if (current.GitHubId != target.RepositoryId)
-                throw new GitHubTargetMismatchException(
-                    $"{reference.Display} moved to {ItemReference.ShortRepository(item.Repository)}.");
-            repository = current;
-        }
+        // Names can change hands between the lookups, so even an unchanged name is checked by ID. A rename is the same
+        // repository; a different ID under any name means the item isn't in the one that was found.
+        var current = await ResolveRepositoryAsync(item.Repository, token).ConfigureAwait(false);
+        if (current.GitHubId != target.RepositoryId)
+            throw new GitHubTargetMismatchException(
+                string.Equals(item.Repository, repository.Slug, StringComparison.OrdinalIgnoreCase)
+                    ? $"{reference.Display} now belongs to a different repository with that name."
+                    : $"{reference.Display} moved to {ItemReference.ShortRepository(item.Repository)}.");
+        repository = current;
 
         if (item.Number != target.Number || item.Kind != target.Kind)
             throw new GitHubTargetMismatchException($"{reference.Display} isn't the "

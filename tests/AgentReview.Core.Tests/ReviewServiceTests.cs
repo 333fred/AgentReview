@@ -342,6 +342,8 @@ public sealed class ReviewServiceTests
                 : """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/renamed"]) =>
                 Task.FromResult("""{"id":101,"full_name":"org/renamed"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
         });
         var target = new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Old title", "org/old");
@@ -358,17 +360,22 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
-    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/other/issues/3"}""", "org/main#3 moved to org/other.")]
-    [DataRow("""{"number":9,"title":"Bug","html_url":"https://github.com/org/main/issues/9"}""", "org/main#3 isn't the issue that was found.")]
-    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/pull/3","pull_request":{}}""",
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/other/issues/3"}""", 101, "org/main#3 moved to org/other.")]
+    [DataRow("""{"number":9,"title":"Bug","html_url":"https://github.com/org/main/issues/9"}""", 101, "org/main#3 isn't the issue that was found.")]
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/pull/3","pull_request":{}}""", 101,
         "org/main#3 isn't the issue that was found.")]
-    public async Task TargetsThatMovedOrChangedAreMismatches(string issue, string message)
+    // Repository 101 was renamed and 202 took its name between the repository and item lookups.
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}""", 202,
+        "org/main#3 now belongs to a different repository with that name.")]
+    public async Task TargetsThatMovedOrChangedAreMismatches(string issue, long mainId, string message)
     {
         var service = new ReviewService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
                 Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(issue),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult($$"""{"id":{{mainId}},"full_name":"org/main"}"""),
             ("gh", ["api", "--hostname", "github.com", "repos/org/other"]) =>
                 Task.FromResult("""{"id":303,"full_name":"org/other"}"""),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),

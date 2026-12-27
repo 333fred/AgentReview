@@ -564,7 +564,8 @@ public sealed partial class ReviewWindow
             }, switchMayPublish: () =>
                 statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
                     && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
-            reloadStatusAuthorityFactory: () => reloadStatusAuthority, updateFailed: error => updateError = error);
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority, updateFailed: error => updateError = error,
+            cancellationToken: cancellationToken);
             // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
             if (saved is { } savedAdd && updateError is not null)
             {
@@ -799,11 +800,13 @@ public sealed partial class ReviewWindow
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
-            updateFailed: error => updateError = error);
+            updateFailed: error => updateError = error, cancellationToken: cancellationToken);
             if (message is null)
             {
                 message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
-                Status.Text = message;
+                // A rail choice or create since this was asked owns the status bar, as it does when the window updates.
+                if (ownSelection == _workspaceSelectionVersion)
+                    Status.Text = message;
             }
             return (id, message);
         }

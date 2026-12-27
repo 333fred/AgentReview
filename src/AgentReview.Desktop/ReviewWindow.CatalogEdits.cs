@@ -104,7 +104,8 @@ public sealed partial class ReviewWindow
         StatusAuthority? reloadStatusAuthority = null,
         Func<bool>? switchMayPublish = null,
         Func<StatusAuthority?>? reloadStatusAuthorityFactory = null,
-        Action<Exception>? updateFailed = null)
+        Action<Exception>? updateFailed = null,
+        CancellationToken cancellationToken = default)
     {
         if (!_settingsReady || _catalogEditsSealed)
             throw new InvalidOperationException("Workspace settings are not available for editing.");
@@ -120,6 +121,8 @@ public sealed partial class ReviewWindow
             try
             {
                 await previous;
+                // A request given up while earlier edits saved changes nothing, and isn't a failure to save.
+                cancellationToken.ThrowIfCancellationRequested();
                 WorkspaceCatalog next;
                 T result;
                 bool changed;

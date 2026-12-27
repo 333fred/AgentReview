@@ -206,6 +206,103 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task DiscoveryCancelledWhileQueuedBehindAnotherEditChangesNothing(bool create) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest, other]));
+        var lookups = new TargetLookups();
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var statusBefore = window.FindControl<TextBlock>("Status")!.Text;
+            // An earlier edit holds the queue while the store is busy, so the handoff's edit waits behind it.
+            blocker.Load();
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == other.Id);
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var removing = window.CatalogEditsForTesting;
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+            var handoff = create
+                ? window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, cancel.Token)
+                : window.AddDiscoveryItemAsync(dest.Id, s_destIssue, cancel.Token);
+            await WaitFor(() => !ReferenceEquals(removing, window.CatalogEditsForTesting), window);
+            cancel.Cancel();
+            blocker.ExecuteForTesting("ROLLBACK");
+            transaction = false;
+
+            var result = await WaitForSignal(handoff);
+            await WaitForSignal(window.CatalogEditsForTesting);
+            await IdleAsync(window);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Cancelled, null), result);
+            var saved = Saved(database);
+            CollectionAssert.AreEqual(new[] { main.Id, dest.Id }, saved.Workspaces.Select(workspace => workspace.Id).ToArray(),
+                "The earlier removal lands; the cancelled handoff adds no workspace.");
+            Assert.IsEmpty(saved.Repositories);
+            Assert.IsEmpty(saved.Workspaces.Single(workspace => workspace.Id == dest.Id).Items);
+            Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            Assert.AreEqual(statusBefore, window.FindControl<TextBlock>("Status")!.Text);
+            return true;
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ACreateSavedButNotShownLeavesANewerChoicesStatus() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var gate = lookups.Hold();
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(gate.Waiting.Task);
+            SelectDestination(window, "Notifications");
+            var status = window.FindControl<TextBlock>("Status")!;
+            status.Text = "Newer choice's status";
+            window.WorkspaceListsUpdatingForTesting = () =>
+            {
+                window.WorkspaceListsUpdatingForTesting = null;
+                throw new InvalidOperationException("render failed");
+            };
+            gate.Release.SetResult();
+            var result = await WaitForSignal(creating);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
+            Assert.AreEqual("Created Crash, but the window couldn't be updated: render failed", result.Message);
+            Assert.AreEqual("Newer choice's status", status.Text);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public Task TheLatestCreateRequestIsShownWhicheverFinishesFirst(bool olderFirst) => s_session.Dispatch(async Task<bool> () =>
@@ -323,6 +420,8 @@ public sealed partial class DocumentSurfaceTests
         var lookups = new TargetLookups();
         // Repository 202 now has the name the catalog knows 101 by. Nothing answers for org/old, the renamed name.
         lookups.Answer("repositories/202", """{"id":202,"full_name":"org/main"}""");
+        lookups.Answer("repos/org/main", identity == "same name, other id"
+            ? """{"id":202,"full_name":"org/main"}""" : """{"id":101,"full_name":"org/main"}""");
         lookups.Answer("repos/org/main/issues/3", ItemJson("org/main", 3, "Crash"));
         var window = HandoffWindow(database, lookups);
         window.Show();
