@@ -1,18 +1,140 @@
+using Avalonia.Controls;
+using AgentReview.Core;
+
 namespace AgentReview.Desktop;
 
-/// <summary>A built-in rail destination. Destinations aren't catalog workspaces and are never saved.</summary>
-public interface IDiscoveryDestination
-{
-    string Name { get; }
-    string Icon { get; }
-    string Placeholder { get; }
-}
+internal enum DiscoveryState { Idle, Loading, Populated, Empty, Failed, Refreshing, Stale, Closed }
 
-internal sealed record DiscoveryDestination(string Name, string Icon, string Placeholder) : IDiscoveryDestination
+/// <summary>
+/// The app-owned lifetime of one built-in discovery page. Only the UI thread may use it. A load publishes only while it
+/// is the page's latest, the page is open, and the account it started under is still current.
+/// </summary>
+internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<long> accountEpoch, CancellationToken windowLifetime)
+    : IDiscoveryDestination, IDiscoveryHost
 {
-    internal static readonly IDiscoveryDestination[] All =
-    [
-        new DiscoveryDestination("Notifications", "N", "Notifications will appear here."),
-        new DiscoveryDestination("Insertions and flows", "I", "Insertions and flows will appear here."),
-    ];
+    private readonly LatestOnly _load = new();
+    private DiscoverySnapshot? _contentSnapshot;
+    private Control? _content;
+
+    public string Name => provider.Name;
+    public string Icon => provider.Icon;
+    public DiscoveryState State { get; private set; }
+    public DiscoverySnapshot? Snapshot { get; private set; }
+    public string? Error { get; private set; }
+    public Task CurrentLoad { get; private set; } = Task.CompletedTask;
+    public event Action<DiscoveryDestination>? Changed;
+
+    /// <summary>The provider's content for the current snapshot, created on first use so it's made on the UI thread.</summary>
+    public Control? Content
+    {
+        get
+        {
+            if (Snapshot is not { IsEmpty: false } snapshot)
+                return null;
+            if (!ReferenceEquals(snapshot, _contentSnapshot))
+            {
+                _content = provider.CreateContent(snapshot, this);
+                _contentSnapshot = snapshot;
+            }
+            return _content;
+        }
+    }
+
+    public void Show()
+    {
+        if (!_load.IsRunning)
+            Refresh();
+    }
+
+    public void Refresh()
+    {
+        if (State == DiscoveryState.Closed)
+            return;
+        var lease = _load.Begin(windowLifetime);
+        State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
+        CurrentLoad = RunAsync(lease, accountEpoch());
+        Changed?.Invoke(this);
+    }
+
+    /// <summary>Abandons the load in flight; the page keeps what it last showed.</summary>
+    public void Leave()
+    {
+        if (!_load.IsRunning)
+            return;
+        _load.Invalidate();
+        State = Settled();
+        Changed?.Invoke(this);
+    }
+
+    /// <summary>Drops everything loaded under the previous account.</summary>
+    public void ResetForAccount()
+    {
+        if (State == DiscoveryState.Closed)
+            return;
+        _load.Invalidate();
+        Snapshot = null;
+        Error = null;
+        State = DiscoveryState.Idle;
+        Changed?.Invoke(this);
+    }
+
+    public void Close()
+    {
+        _load.Invalidate();
+        State = DiscoveryState.Closed;
+        Snapshot = null;
+    }
+
+    private async Task RunAsync(LatestOnly.Lease lease, long epoch)
+    {
+        using (lease)
+        {
+            var token = lease.Token;
+            DiscoveryResult? result;
+            try
+            {
+                result = await Task.Run(() => provider.LoadAsync(new DiscoveryContext(epoch), token), token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            // A provider failing in any other way, including canceling on its own, is a failure the page shows.
+            catch (Exception error)
+            {
+                result = new DiscoveryResult.Failed(error.Message);
+            }
+
+            if (State == DiscoveryState.Closed || epoch != accountEpoch())
+                return;
+            lease.TryApply(() => Publish(result));
+        }
+    }
+
+    private void Publish(DiscoveryResult? result)
+    {
+        switch (result)
+        {
+            case DiscoveryResult.Loaded { Snapshot: { } snapshot }:
+                Snapshot = snapshot;
+                Error = null;
+                break;
+            case DiscoveryResult.Failed failed:
+                Error = failed.Message;
+                break;
+            default:
+                Error = $"{Name} returned no result.";
+                break;
+        }
+        State = Settled();
+        Changed?.Invoke(this);
+    }
+
+    private DiscoveryState Settled() => Snapshot switch
+    {
+        null => Error is null ? DiscoveryState.Idle : DiscoveryState.Failed,
+        _ when Error is not null => DiscoveryState.Stale,
+        { IsEmpty: true } => DiscoveryState.Empty,
+        _ => DiscoveryState.Populated,
+    };
 }
