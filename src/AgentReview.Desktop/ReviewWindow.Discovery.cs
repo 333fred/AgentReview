@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow
         page?.Show();
     }
 
-    internal void AdvanceAccountEpoch()
+    private void AdvanceAccountEpoch()
     {
         _accountEpoch++;
         foreach (var page in _discoveryPages)
@@ -64,18 +64,23 @@ public sealed partial class ReviewWindow
         if (_discovery is not { } page)
             return;
         DiscoveryTitle.Text = page.Name;
+        var earlierShown = page.Content is not null;
         DiscoveryMessage.Text = page.State switch
         {
             DiscoveryState.Loading => "Loading...",
             DiscoveryState.Refreshing => "Refreshing...",
             DiscoveryState.Empty => "Nothing to show yet.",
+            DiscoveryState.Stale when !earlierShown => "Nothing to show yet.",
             _ => null,
         };
         DiscoveryMessage.IsVisible = DiscoveryMessage.Text is not null;
         DiscoveryError.IsVisible = page.State is DiscoveryState.Failed or DiscoveryState.Stale;
-        DiscoveryErrorText.Text = page.State == DiscoveryState.Stale
-            ? $"Couldn't refresh {page.Name}; showing earlier results. {page.Error}"
-            : $"Couldn't load {page.Name}. {page.Error}";
+        DiscoveryErrorText.Text = page.State switch
+        {
+            DiscoveryState.Stale when earlierShown => $"Couldn't refresh {page.Name}; showing earlier results. {page.Error}",
+            DiscoveryState.Stale => $"Couldn't refresh {page.Name}. {page.Error}",
+            _ => $"Couldn't load {page.Name}. {page.Error}",
+        };
         DiscoveryContent.Content = page.Content;
     }
 }

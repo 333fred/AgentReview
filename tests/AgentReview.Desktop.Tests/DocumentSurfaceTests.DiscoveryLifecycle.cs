@@ -497,7 +497,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task DiscoveryRefreshFailureKeepsTheEarlierResult() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task DiscoveryRefreshFailureKeepsTheEarlierResult(bool earlierEmpty) => s_session.Dispatch(async Task<bool> () =>
     {
         var opened = OpenDiscoveryWindow();
         var (window, provider) = (opened.Window, opened.Notifications);
@@ -506,18 +508,28 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             var page = Page(window, "Notifications");
             var (initial, initialHandled) = (await provider.NextAsync(), page.CurrentLoad);
-            var earlier = new GatedSnapshot("Earlier", 1);
+            var earlier = new GatedSnapshot("Earlier", earlierEmpty ? 0 : 1);
             initial.Release(earlier);
             await initialHandled;
 
             var (failing, failingHandled) = await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
             failing.Gate.TrySetResult(new DiscoveryResult.Failed("boom"));
             await failingHandled;
-            Assert.AreSame(earlier, ShownSnapshot(window));
             var failure = DiscoveryFailure(window);
-            StringAssert.Contains(failure, "showing earlier results");
             StringAssert.Contains(failure, "boom");
-            Assert.IsNull(DiscoveryStatus(window));
+            if (earlierEmpty)
+            {
+                Assert.IsNull(ShownSnapshot(window));
+                Assert.AreEqual("Nothing to show yet.", DiscoveryStatus(window));
+                Assert.IsFalse(failure!.Contains("showing earlier results", StringComparison.Ordinal),
+                    "Nothing earlier is on screen to point at.");
+            }
+            else
+            {
+                Assert.AreSame(earlier, ShownSnapshot(window));
+                StringAssert.Contains(failure, "showing earlier results");
+                Assert.IsNull(DiscoveryStatus(window));
+            }
 
             var recovered = await Populate(provider, page, () => ClickNamed(window, "DiscoveryRetry"), "Recovered");
             Assert.AreSame(recovered, ShownSnapshot(window));
@@ -549,7 +561,7 @@ public sealed partial class DocumentSurfaceTests
 
             (LoadCall Call, Task Handled)? inFlight = scenario == "after load"
                 ? null : await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
-            var (reload, reloadHandled) = await StartLoad(provider, page, window.AdvanceAccountEpoch);
+            var (reload, reloadHandled) = await StartLoad(provider, page, window.ReloadAfterSignIn);
             Assert.IsTrue(inFlight is null || inFlight.Value.Call.Token.IsCancellationRequested);
             Assert.IsNull(ShownSnapshot(window), "Nothing loaded for the previous account stays on screen.");
             Assert.IsNull(DiscoveryFailure(window));
