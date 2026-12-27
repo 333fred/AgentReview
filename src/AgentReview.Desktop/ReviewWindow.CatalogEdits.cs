@@ -64,6 +64,7 @@ public sealed partial class ReviewWindow
 
         IsEnabled = false;
         Volatile.Write(ref _closed, true);
+        CloseDiscovery();
         CancelLoad();
         CancelPrimaryRefresh();
         await Task.Run(() =>
