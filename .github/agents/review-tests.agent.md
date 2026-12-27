@@ -17,7 +17,7 @@ You review the tests in one Agent Review change, or a verification plan before c
 
 ## Method
 
-For each new or changed guard, branch, ordering rule, and key in the product change, find the test that fails when it is removed or done wrong. Name the plausible wrong implementation, then trace whether the test would reject it. A guard with no such test is a finding. For a verification plan, do the same against each Done-when item before any code exists.
+For each new or changed guard, branch, ordering rule, and key in the product change, find the test that fails when it is removed or done wrong. Name the plausible wrong implementation, then trace whether the test would reject it. A guard with no such test is a finding. For a verification plan, do the same before any code exists for each Done-when item that adds behavior or fixes a bug. For an item that only removes something, check that the plan names an inspection of the diff or existing validation instead; a proposed test that only proves something is absent is itself a finding.
 
 ## Known patterns
 
