@@ -215,14 +215,25 @@ public sealed class AzureCliTests
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         var run = Resolve().RunAsync(cancel ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(10), cancellation.Token);
         var started = Stopwatch.StartNew();
-        while (!File.Exists(pidFile))
+        string? pid = null;
+        while (pid is null)
         {
             Assert.IsLessThan(TimeSpan.FromSeconds(60), started.Elapsed, "The fake never started its child.");
             Assert.IsFalse(run.IsCompleted, "The fake ended before starting its child.");
-            await Task.Delay(50, TestContext.CancellationToken);
+            try
+            {
+                pid = File.Exists(pidFile) ? File.ReadAllText(pidFile) : null;
+            }
+            // Something such as a virus scanner can still have the new file open.
+            catch (IOException)
+            {
+            }
+
+            if (pid is null)
+                await Task.Delay(50, TestContext.CancellationToken);
         }
 
-        using var child = Process.GetProcessById(int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture));
+        using var child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
         if (cancel)
         {
             cancellation.Cancel();
