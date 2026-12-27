@@ -500,7 +500,7 @@ public sealed partial class ReviewWindow
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
         bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? capturedStatusNavigation = null)
+        LatestOnly.Stamp? capturedStatusNavigation = null, bool nameItemInFailure = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var operationStatusAuthority = statusAuthority ?? CaptureStatus();
@@ -526,10 +526,11 @@ public sealed partial class ReviewWindow
                 _pendingItemRemovals.Add(reservation);
                 reserved = true;
             }
-            await EditCatalogAsync(catalog =>
+            Exception? updateError = null;
+            var saved = await EditCatalogAsync(catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
-                    ?? throw new InvalidOperationException($"{name} was removed.");
+                    ?? throw new WorkspaceRemovedException($"{name} was removed.");
                 var matchingTarget = target.Item;
                 if (target.NewRepository is { Host: { } host, GitHubId: { } githubId }
                     && catalog.FindRepositoryByIdentity(host, githubId) is { } kept)
@@ -557,25 +558,39 @@ public sealed partial class ReviewWindow
             {
                 if (outcome is not { } added)
                     return;
-                message = ((added, pin) switch
-                {
-                    (true, true) => $"Pinned {target.Label} to {name}.",
-                    (false, true) => $"Unpinned {target.Label} from {name}.",
-                    (true, false) => $"Added {target.Label} to {name}.",
-                    (false, false) => $"Removed {target.Label} from {name}.",
-                }) + (added ? prepared?.Warning : null);
+                message = Outcome(added) + "." + (added ? prepared?.Warning : null);
                 PublishItemChange(message, workspaceId, status, statusNavigation, statusMayFollowSwitch, operationStatusAuthority,
                     reloadStatusAuthority);
             }, switchMayPublish: () =>
                 statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
                     && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
-            reloadStatusAuthorityFactory: () => reloadStatusAuthority);
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority, updateFailed: error => updateError = error,
+            cancellationToken: cancellationToken);
+            // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
+            if (saved is { } savedAdd && updateError is not null)
+            {
+                message = $"{Outcome(savedAdd)}, but the window couldn't be updated: {updateError.Message}"
+                    + (savedAdd ? prepared?.Warning : null);
+                if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
+                    Status.Text = message;
+            }
+
+            string Outcome(bool added) => (added, pin) switch
+            {
+                (true, true) => $"Pinned {target.Label} to {name}",
+                (false, true) => $"Unpinned {target.Label} from {name}",
+                (true, false) => $"Added {target.Label} to {name}",
+                (false, false) => $"Removed {target.Label} from {name}",
+            };
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
-            var failure = $"Couldn't update {name}: {error.Message}";
+            var failure = !nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
+                // Removal is reported the same whether it landed before or after the caller's own check.
+                : error is WorkspaceRemovedException ? $"Couldn't add {target.Label}: {error.Message}"
+                : $"Couldn't add {target.Label} to {name}: {error.Message}";
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {
@@ -743,19 +758,32 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target) => (await CreateWorkspaceResultAsync(target)).Id;
+
+    /// <param name="selectionVersion">
+    /// The rail selection version this request claimed when the user asked, if that was before this call, such as
+    /// before looking the item up. A later choice or request keeps the window where it is, and the new workspace is
+    /// only listed.
+    /// </param>
+    private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
+        CancellationToken cancellationToken = default)
     {
         var id = Guid.NewGuid();
+        // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
+        var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
+        // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
+        // callers drop the message, so the status bar is the only place a failure can show.
+        bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;
         try
         {
-            var selectionVersion = _workspaceSelectionVersion;
-            var prepared = target is not null ? await PrepareItemAsync(target) : null;
+            var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
+            cancellationToken.ThrowIfCancellationRequested();
             var creationOwnsSelection = false;
-            await EditCatalogAsync(catalog =>
+            string? message = null;
+            Exception? updateError = null;
+            var created = await EditCatalogAsync(catalog =>
             {
-                var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
-                    ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
-                    : "New workspace");
+                var name = UniqueWorkspaceName(catalog, WorkspaceNameFor(target?.WorkspaceName));
                 var workspace = new WorkspaceRecord(id, name, []);
                 catalog = catalog.AddWorkspace(workspace);
                 if (target is not null)
@@ -763,27 +791,46 @@ public sealed partial class ReviewWindow
                 return (catalog, name);
             }, name =>
             {
-                var message = $"Created {name}." + prepared?.Warning;
+                message = $"Created {name}." + prepared?.Warning;
                 SettingsStatus.Text = message;
                 if (creationOwnsSelection && _activeWorkspaceId == id)
                     Status.Text = message;
             }, _ =>
             {
-                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
                 if (creationOwnsSelection)
                     SetDiscovery(null);
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
-            return id;
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
+            updateFailed: error => updateError = error, cancellationToken: cancellationToken);
+            if (message is null)
+            {
+                message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
+                if (MayShowOutcome())
+                    Status.Text = message;
+            }
+            return (id, message);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
             SettingsStatus.Text = error.Message;
-            Status.Text = $"Couldn't create a workspace: {error.Message}";
-            return null;
+            var failure = $"Couldn't create a workspace: {error.Message}";
+            if (MayShowOutcome())
+                Status.Text = failure;
+            return (null, failure);
         }
+    }
+
+    /// <summary>A workspace name from an item's title, which may be blank or hold text a name can't.</summary>
+    private static string WorkspaceNameFor(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title) || title.Contains('\0'))
+            return "New workspace";
+        var text = new System.Globalization.StringInfo(title.Trim());
+        // Cutting between text elements would split a surrogate pair or a combining sequence.
+        return text.LengthInTextElements > 40 ? text.SubstringByTextElements(0, 40).TrimEnd() + "…" : text.String;
     }
 
     private static string UniqueWorkspaceName(WorkspaceCatalog catalog, string name)

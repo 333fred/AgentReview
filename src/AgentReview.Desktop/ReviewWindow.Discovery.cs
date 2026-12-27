@@ -1,8 +1,24 @@
+using System.Text.Json;
+using AgentReview.Core;
 using Avalonia.Automation;
 using Avalonia.Interactivity;
 
 namespace AgentReview.Desktop;
 
+internal enum DiscoveryHandoffOutcome
+{
+    Added,
+    AlreadyPresent,
+    Created,
+    Cancelled,
+    Failed,
+}
+
+/// <param name="Message">What happened, for the page that asked to show; null when cancelled.</param>
+/// <param name="Workspace">The workspace created, when one was.</param>
+internal sealed record DiscoveryHandoffResult(DiscoveryHandoffOutcome Outcome, string? Message, Guid? Workspace = null);
+
+/// <summary>Discovery pages, and adding the pull requests and issues they find to workspaces.</summary>
 public sealed partial class ReviewWindow
 {
     private readonly CancellationTokenSource _discoveryLifetime = new();
@@ -89,5 +105,92 @@ public sealed partial class ReviewWindow
             _ => $"Couldn't load {page.Name}. {page.Error}",
         };
         DiscoveryContent.Content = page.Content;
+    }
+
+    private sealed class WorkspaceRemovedException(string message) : InvalidOperationException(message);
+
+    /// <summary>
+    /// Adds the item, with its repository, to a workspace. The window stays where it is, on the discovery page or
+    /// another workspace.
+    /// </summary>
+    internal async Task<DiscoveryHandoffResult> AddDiscoveryItemAsync(Guid workspaceId, GitHubItemTarget target,
+        CancellationToken cancellationToken)
+    {
+        // Another page or workspace chosen meanwhile owns the status bar, though the result still goes to this page.
+        var selectionVersion = _workspaceSelectionVersion;
+        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
+        var statusNavigation = _statusNavigation.Capture();
+        var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
+            ?? "the workspace";
+        try
+        {
+            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
+            var (outcome, message) = resolved is { } found
+                ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, cancellationToken,
+                    statusAuthority, statusNavigation)
+                : (DiscoveryHandoffOutcome.Failed, failure!);
+            // A successful add has already reported itself, and may be waiting for the workspace's listing to show it.
+            if (outcome != DiscoveryHandoffOutcome.Added && statusAuthority.IsCurrent)
+                Status.Text = message;
+            return new(outcome, message);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new(DiscoveryHandoffOutcome.Cancelled, null);
+        }
+    }
+
+    /// <summary>
+    /// Creates a workspace holding the item and its repository. It's shown only if nothing else was chosen in the rail
+    /// since this was asked; otherwise it's only listed.
+    /// </summary>
+    internal async Task<DiscoveryHandoffResult> CreateWorkspaceFromDiscoveryAsync(GitHubItemTarget target,
+        CancellationToken cancellationToken)
+    {
+        // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
+        var selectionVersion = ++_workspaceSelectionVersion;
+        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
+        try
+        {
+            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
+            if (resolved is not { } found)
+            {
+                if (statusAuthority.IsCurrent)
+                    Status.Text = failure;
+                return new(DiscoveryHandoffOutcome.Failed, failure);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item), selectionVersion,
+                cancellationToken);
+            return id is null ? new(DiscoveryHandoffOutcome.Failed, message) : new(DiscoveryHandoffOutcome.Created, message, id);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new(DiscoveryHandoffOutcome.Cancelled, null);
+        }
+    }
+
+    private async Task<((RepositoryRecord Repository, ResolvedItem Item)? Resolved, string? Failure)> ResolveDiscoveryTargetAsync(
+        GitHubItemTarget target, StatusAuthority statusAuthority, CancellationToken cancellationToken)
+    {
+        var repository = target.RepositoryHint is { } hint
+            ? ItemReference.ShortRepository($"{target.Host}/{hint}")
+            : $"{target.Host} repository {target.RepositoryId}";
+        var display = $"{repository}#{target.Number}";
+        // gh hands an inherited enterprise token to whatever host a command names, as for pasted references.
+        if (!IsChosenHost(target.Host))
+            return (null, $"Couldn't add {display}: {target.Host} isn't a GitHub host you work with yet. "
+                + $"Register a local checkout from {target.Host} first.");
+        try
+        {
+            return (await Task.Run(() => _reviews.ResolveTargetAsync(target, cancellationToken), cancellationToken), null);
+        }
+        catch (Exception failure) when (failure is CommandException or IOException or JsonException)
+        {
+            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
+                ShowAuthExpired(auth.Host);
+            return (null, $"Couldn't add {display}: {OneLine(failure.Message)}");
+        }
     }
 }
