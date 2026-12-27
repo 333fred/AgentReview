@@ -56,6 +56,7 @@ internal static class KeyInput
             "Space" => Key.Space,
             "Up" => Key.Up,
             "Down" => Key.Down,
+            "Left" => Key.Left,
             _ when inner.Length == 1 && char.IsAsciiLetter(inner[0]) => Key.A + (char.ToLowerInvariant(inner[0]) - 'a'),
             _ => throw new ArgumentException($"Unsupported key {key}.", nameof(key)),
         };

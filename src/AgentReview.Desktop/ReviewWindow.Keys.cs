@@ -54,6 +54,7 @@ public sealed partial class ReviewWindow
         MapCommentKeys();
         MapCodeKeys();
         MapWindowKeys();
+        MapTargetKeys();
     }
 
     private static ReviewWindow? WindowOf(KeyRequest request) => request.Router.Top as ReviewWindow;
@@ -83,6 +84,7 @@ public sealed partial class ReviewWindow
     {
         KeyRouter.SetContext(ItemTabs, "list item-tabs");
         KeyRouter.SetContext(RepositoryList, "repositories");
+        KeyRouter.SetContext(DiscoveryRail, "discovery-rail");
         KeyRouter.SetContext(ReviewFiles, "list review-files");
         KeyRouter.SetContext(Diff, "document diff code");
         KeyRouter.SetContext(OutputView, "document output");

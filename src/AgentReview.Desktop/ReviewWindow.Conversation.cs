@@ -64,7 +64,8 @@ public sealed partial class ReviewWindow
             ? new OverviewThreads(loaded, thread => Track(OpenThreadInDiffAsync(document, thread)))
             : null;
         ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads,
-            () => OpenPullRequestOnGitHubAsync(document));
+            () => OpenPullRequestOnGitHubAsync(document),
+            _target is { } view ? $"Couldn't load linked issues from {view.Host}." : null);
     }
 
     internal Func<Uri, Task<bool>>? LaunchPullRequestUri { get; init; }
@@ -174,6 +175,7 @@ public sealed partial class ReviewWindow
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
+        var subject = CaptureTargetSubject(workspace.Repository, document.Request.Number);
 
         if (!onlyWhileShown)
             _deferredConversation = null;
@@ -225,7 +227,10 @@ public sealed partial class ReviewWindow
                 return;
             if (onlyWhileShown)
                 _deferredConversation = null;
-            document.ConversationError = $"Couldn't load review state: {CommentSurface.Describe(error)}";
+            if (subject is null)
+                document.ConversationError = $"Couldn't load review state: {CommentSurface.Describe(error)}";
+            else if (DescribeTargetFailure(subject, error) is { } failure)
+                document.ConversationError = failure;
         }
         finally
         {

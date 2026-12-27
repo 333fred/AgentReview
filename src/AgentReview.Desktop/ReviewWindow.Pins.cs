@@ -247,7 +247,7 @@ public sealed partial class ReviewWindow
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
             ItemTabs.ItemsSource = tabs;
-            ItemTabs.SelectedItem = tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
+            ItemTabs.SelectedItem = _target?.Item ?? tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
             if (focused)
                 RestoreFocus(ItemTabs);
         }

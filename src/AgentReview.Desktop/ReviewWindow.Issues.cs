@@ -29,6 +29,7 @@ public sealed partial class ReviewWindow
     private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
         StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
+        var loadSubject = CaptureTargetSubject(issue.Repository, issue.Number);
         if (issue.RepositoryIdentity is not { } identity)
         {
             if (statusAuthority?.IsCurrent != false && (activate || _showingIssue))
@@ -44,9 +45,11 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent && sourceStatus.IsCurrent && (activate || _showingIssue))
+            if (navigation.IsCurrent && sourceStatus.IsCurrent && (activate || _showingIssue)
+                && (loadSubject is null ? $"Couldn't open issue: {OneLine(error.Message)}" : DescribeTargetFailure(loadSubject, error, "open"))
+                    is { } failure)
             {
-                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }
@@ -107,6 +110,13 @@ public sealed partial class ReviewWindow
 
                 var details = view.Details;
                 _shownIssue = issue with { Title = details.Title };
+                // A target's tab starts as the page listed it, so it takes the issue's state from its details.
+                if (loadSubject?.View is { Item: Issue listed } target && _target == target
+                    && listed.Number == issue.Number && listed.RepositoryIdentity == identity)
+                {
+                    target.Item = listed with { Title = details.Title, State = details.State };
+                    DisplayItemTabs();
+                }
                 IssueTitle.Text = $"#{issue.Number} {details.Title}";
                 IssueContent.Children.Clear();
                 var heading = IssueText($"{details.Title} #{issue.Number}", 24);
@@ -208,7 +218,7 @@ public sealed partial class ReviewWindow
             {
                 _shownIssueFailed = true;
                 SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
-            }, statusAuthority: statusAuthority, itemLoad: true);
+            }, statusAuthority: statusAuthority, itemLoad: true, subject: loadSubject);
     }
 
     private void SetIssueStatus(string? message, bool publish = true)
@@ -382,6 +392,7 @@ public sealed partial class ReviewWindow
 
     private async Task OpenIssueReferenceAsync(string slug, int number)
     {
+        var subject = CaptureTargetSubject(slug, number);
         var navigation = ReserveNavigation();
         var status = CaptureStatus();
         try
@@ -402,9 +413,11 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
-            if (navigation.IsCurrent && status.IsCurrent)
+            if (navigation.IsCurrent && status.IsCurrent
+                && (subject is null ? $"Couldn't open issue: {OneLine(error.Message)}" : DescribeTargetFailure(subject, error, "open"))
+                    is { } failure)
             {
-                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }

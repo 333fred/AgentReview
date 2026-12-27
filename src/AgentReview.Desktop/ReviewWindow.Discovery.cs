@@ -44,7 +44,8 @@ public sealed partial class ReviewWindow
         DiscoveryRail.ContainerPrepared += (_, args) =>
         {
             if (DiscoveryRail.Items[args.Index] is IDiscoveryDestination destination)
-                AutomationProperties.SetName(args.Container, destination.Name);
+                AutomationProperties.SetName(args.Container,
+                    _target?.Destination == destination ? $"Back to {destination.Name}" : destination.Name);
         };
         DiscoveryRail.ItemsSource = _discoveryPages;
         Closed += (_, _) => CloseDiscovery();

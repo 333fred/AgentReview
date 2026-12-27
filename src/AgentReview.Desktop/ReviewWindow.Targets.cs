@@ -1,5 +1,7 @@
 using System.Text.Json;
 using AgentReview.Core;
+using AgentReview.Desktop.Input;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.VisualTree;
@@ -16,8 +18,20 @@ internal sealed record TargetOpenResult(TargetOpenOutcome Outcome, string Messag
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private sealed record TargetView(IDiscoveryDestination Destination, ReviewWorkspace Source, object Item, Guid? ReturnTo,
-        string Host, string Label);
+    private sealed class TargetView(IDiscoveryDestination destination, ReviewWorkspace source, object item, Guid? returnTo,
+        string host, string label)
+    {
+        public IDiscoveryDestination Destination { get; } = destination;
+        public ReviewWorkspace Source { get; } = source;
+        /// <summary>The item as listed until its details load, then as GitHub describes it.</summary>
+        public object Item { get; set; } = item;
+        public Guid? ReturnTo { get; } = returnTo;
+        public string Host { get; } = host;
+        public string Label { get; } = label;
+    }
+
+    /// <summary>What a load in a target view is of, taken from validated values before the load starts.</summary>
+    private sealed record TargetSubject(TargetView View, string Label);
 
     private readonly LatestOnly _targetOpen = new();
     private TargetView? _target;
@@ -77,12 +91,13 @@ public sealed partial class ReviewWindow
         object shown = item.Kind == WorkspaceItemKind.PullRequest
             ? new PullRequest(item.Number, item.Title, "", false) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity }
             : new Issue(item.Number, item.Title, "", []) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity };
+        var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
+        if (verified != LinkedItem)
+            label = verified;
         var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, target.Host, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
             {
-                // Opening a target is a choice, so a workspace being created or added doesn't take it over.
-                _workspaceSelectionVersion++;
                 _activeWorkspaceId = null;
                 _target = view;
                 DiscoveryStatus.Text = null;
@@ -92,6 +107,7 @@ public sealed partial class ReviewWindow
         WorkspaceTitle.Text = view.Destination.Name;
         RepositoryLabel.Text = source.Repository;
         DisplayItemTabs();
+        NameDiscoveryRows();
         var ownLoad = _itemLoads + 1;
         if (shown is PullRequest request)
             await OpenPullRequestAsync(source, request);
@@ -100,16 +116,17 @@ public sealed partial class ReviewWindow
         // An item load started in the view since owns it, whichever finishes first.
         if (_target != view || _itemLoads != ownLoad)
             return Superseded();
+        // Details can load and the diff after them still fail, which is a failed open, not a shown one.
+        if (_targetLoadFailure is { } failure && failure.Load == ownLoad)
+        {
+            LeaveTarget(restore: true);
+            DiscoveryStatus.Text = failure.Message;
+            return new(TargetOpenOutcome.Failed, failure.Message);
+        }
         var loaded = shown is PullRequest
             ? _shownReview?.Request is { } opened && opened.Number == item.Number && opened.RepositoryIdentity == source.RepositoryIdentity
             : _shownIssue?.Number == item.Number && !_shownIssueFailed;
-        if (loaded)
-            return new(TargetOpenOutcome.Opened, $"Opened {label}.");
-        if (_targetLoadFailure is not { } failure || failure.Load != ownLoad)
-            return Superseded();
-        LeaveTarget(restore: true);
-        DiscoveryStatus.Text = failure.Message;
-        return new(TargetOpenOutcome.Failed, failure.Message);
+        return loaded ? new(TargetOpenOutcome.Opened, $"Opened {label}.") : Superseded();
     }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>
@@ -133,7 +150,8 @@ public sealed partial class ReviewWindow
         if (_discovery is not { } destination || _target is not null || _closing || _closed || !_catalogLoadSettled)
             return null;
         var lease = _targetOpen.Begin();
-        return new(this, destination, lease, _targetOpen.Capture(), _workspaceSelectionVersion);
+        // Opening a target is a choice, so a workspace whose creation began earlier doesn't take the window from it.
+        return new(this, destination, lease, _targetOpen.Capture(), ++_workspaceSelectionVersion);
     }
 
     private async Task<TargetOpenResult> LaunchTargetAsync(TargetOpen open, string host, Uri? url, string label, string reason)
@@ -158,29 +176,59 @@ public sealed partial class ReviewWindow
             return Superseded(open);
         if (error is GitHubAuthException auth)
             ShowAuthExpired(auth.Host);
-        return ShowTargetOutcome(open, TargetFailureMessage(error, host, label, $"Couldn't reach {host} to open {label}."),
-            TargetOpenOutcome.Failed);
+        return ShowTargetOutcome(open, TargetFailureMessage(error, host, label, "open"), TargetOpenOutcome.Failed);
     }
 
+    private const string LinkedItem = "a linked item";
+
     /// <summary>
-    /// What a target failure was, never gh's own output, which can name tokens or internal hosts.
+    /// What failed, from a closed set of sentences. The exception is read only to pick one, so gh's own output, which
+    /// can name tokens or internal hosts, never shows; the host and label come from validated values.
     /// </summary>
-    private static string TargetFailureMessage(Exception error, string host, string label, string otherwise)
+    private static string TargetFailureMessage(Exception error, string host, string label, string verb)
     {
         return error switch
         {
-            GitHubAuthException => $"Sign in to {host} again to open {label}.",
+            GitHubAuthException => $"Sign in to {host} again to {verb} {label}.",
             GitHubTargetMismatchException => $"{label} has moved or isn't the item this page listed.",
             JsonException => $"GitHub gave an unexpected answer for {label}.",
-            _ when Mentions(error, "rate limit") => $"GitHub's rate limit was reached, so {label} couldn't open. Try again later.",
+            _ when Mentions(error, "rate limit") => $"GitHub's rate limit was reached, so {label} couldn't {verb}. Try again later.",
             _ when Mentions(error, "(HTTP 404)") || Mentions(error, "Could not resolve to") =>
                 $"{label} doesn't exist, or you don't have access to it.",
-            _ => otherwise,
+            _ => $"Couldn't {verb} {label} from {host}.",
         };
 
         static bool Mentions(Exception? error, string text) =>
             error is not null && (error.Message.Contains(text, StringComparison.OrdinalIgnoreCase) || Mentions(error.InnerException, text));
     }
+
+    /// <summary>
+    /// The subject of a load starting now in the shown target view, or null when no target is shown and the load keeps
+    /// its ordinary wording.
+    /// </summary>
+    private TargetSubject? CaptureTargetSubject(string? repository, int? number, string? noun = null) =>
+        _target is { } view ? new(view, TargetSubjectLabel(view.Host, repository, number, noun)) : null;
+
+    /// <summary>
+    /// <c>owner/name#number</c>, or the noun applied to <c>owner/name</c>, when the repository is on the view's host and
+    /// its name is plainly GitHub's; anything else is described without naming it.
+    /// </summary>
+    internal static string TargetSubjectLabel(string host, string? repository, int? number, string? noun)
+    {
+        if (repository?.Split('/') is not [var on, var owner, var name]
+            || !string.Equals(on, host, StringComparison.OrdinalIgnoreCase) || !IsPlainName(owner) || !IsPlainName(name))
+            return LinkedItem;
+        return noun is not null ? $"{noun} {owner}/{name}" : number is { } item ? $"{owner}/{name}#{item}" : $"{owner}/{name}";
+    }
+
+    private static bool IsPlainName(string part) =>
+        part.Length > 0 && part.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    /// <summary>
+    /// The failure to show for a load in a target view, or null to drop it because the view it was for is gone.
+    /// </summary>
+    private string? DescribeTargetFailure(TargetSubject subject, Exception error, string verb = "load") =>
+        _target == subject.View ? TargetFailureMessage(error, subject.View.Host, subject.Label, verb) : null;
 
     private TargetOpenResult ShowTargetOutcome(TargetOpen open, string message,
         TargetOpenOutcome outcome = TargetOpenOutcome.Opened)
@@ -200,8 +248,11 @@ public sealed partial class ReviewWindow
         return Superseded();
     }
 
+    // The hint is the page's display text, so it names the item only while it looks like a repository name.
     private static string TargetLabel(GitHubItemTarget target) =>
-        $"{(target.RepositoryHint is { } hint ? OneLine(hint) : target.Kind == WorkspaceItemKind.PullRequest ? "pull request " : "issue ")}#{target.Number}";
+        target.RepositoryHint?.Split('/') is [var owner, var name] && IsPlainName(owner) && IsPlainName(name)
+            ? $"{owner}/{name}#{target.Number}"
+            : $"{(target.Kind == WorkspaceItemKind.PullRequest ? "pull request" : "issue")} #{target.Number}";
 
     /// <summary>Ends a target open or view, returning the window to the workspace that was active before the view.</summary>
     /// <param name="restore">Whether to switch back to that workspace; false when the caller switches somewhere itself.</param>
@@ -212,10 +263,29 @@ public sealed partial class ReviewWindow
         if (_target is not { } view)
             return;
         _target = null;
+        NameDiscoveryRows();
         if (!restore)
             return;
         _activeWorkspaceId = _catalog.Workspaces.Any(workspace => workspace.Id == view.ReturnTo) ? view.ReturnTo : null;
         Track(SwitchWorkspaceAsync(null, _activeWorkspace));
+    }
+
+    /// <summary>Returns from the shown target to the list of the destination that owns it, with focus on that destination.</summary>
+    private bool ReturnFromTarget()
+    {
+        if (_target is null || _closing)
+            return false;
+        LeaveTarget(restore: true);
+        RestoreFocus(DiscoveryRail);
+        return true;
+    }
+
+    /// <summary>While a target is shown, its destination's row says that choosing it goes back to the list.</summary>
+    private void NameDiscoveryRows()
+    {
+        foreach (var page in _discoveryPages)
+            if (DiscoveryRail.ContainerFromItem(page) is { } row)
+                AutomationProperties.SetName(row, _target?.Destination == page ? $"Back to {page.Name}" : page.Name);
     }
 
     private void DiscoveryTapped(object? sender, TappedEventArgs args)
@@ -226,5 +296,15 @@ public sealed partial class ReviewWindow
             && args.Source is Avalonia.Visual visual
             && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { IsSelected: true })
             LeaveTarget(restore: true);
+    }
+
+    private static void MapTargetKeys()
+    {
+        // Normal mode only, so typing in a text box never leaves the target.
+        KeyMap.Map<ReviewWindow>("global", "<M-Left>", "Back to the page's list", (window, _) => window.ReturnFromTarget());
+        foreach (var key in (string[])["<CR>", "<Space>"])
+            KeyMap.Map<ListBox>("discovery-rail", key, "Back to the page's list", (_, request) =>
+                WindowOf(request) is { } window && window.DiscoveryRail.SelectedItem == window._target?.Destination
+                && window.ReturnFromTarget());
     }
 }

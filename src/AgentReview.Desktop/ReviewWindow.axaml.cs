@@ -508,6 +508,7 @@ public sealed partial class ReviewWindow : Window
     internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true,
         bool foreground = true, StatusAuthority? statusAuthority = null)
     {
+        var subject = CaptureTargetSubject(workspace.Repository, request.Number);
         if (request.RepositoryIdentity != workspace.RepositoryIdentity
             || ReviewFor(workspace.RepositoryIdentity) is not { IsLive: true } current)
         {
@@ -561,10 +562,18 @@ public sealed partial class ReviewWindow : Window
                     _ => workspace,
                 };
                 var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
-                return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
+                // A target's tab starts as the page listed it, so it takes the pull request's state from its details.
+                var shown = subject is null ? request : request with { State = details.State, IsDraft = details.IsDraft };
+                return new ReviewDocument(title, shown, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
             }, document =>
             {
                 DisplayPullRequest(document, _reviewStatusAuthority.IsCurrent);
+                if (subject?.View is { Item: PullRequest listed } view && _target == view
+                    && listed.Number == request.Number && listed.RepositoryIdentity == request.RepositoryIdentity)
+                {
+                    view.Item = document.Request;
+                    DisplayItemTabs();
+                }
                 if (document.Workspace!.RepositoryIdentity is { } identity)
                 {
                     if (ReviewVisible)
@@ -594,7 +603,7 @@ public sealed partial class ReviewWindow : Window
             showStatus: () => DocumentShown, onErrorStatus: failure =>
             {
                 _reviewLoadStatus = failure;
-            }, statusAuthority: statusAuthority, itemLoad: true);
+            }, statusAuthority: statusAuthority, itemLoad: true, subject: subject);
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
@@ -1174,11 +1183,12 @@ public sealed partial class ReviewWindow : Window
     private async Task RunLoadAsync(string message, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
         Action? onFailure = null, bool issueSlot = false,
         string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null,
-        StatusAuthority? statusAuthority = null, bool itemLoad = false)
+        StatusAuthority? statusAuthority = null, bool itemLoad = false, TargetSubject? subject = null)
     {
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
         var itemLoadNumber = itemLoad ? ++_itemLoads : 0;
+        subject ??= _target is { } shownTarget ? new(shownTarget, shownTarget.Label) : null;
         var authority = slot.Capture();
         var status = statusAuthority ?? CaptureStatus();
         if (!issueSlot)
@@ -1205,11 +1215,12 @@ public sealed partial class ReviewWindow : Window
         {
             load.TryApply(() =>
             {
-                // Everything loading while a target is shown is the target's, which never shows gh's own output.
-                var described = _target is { } view
-                    ? TargetFailureMessage(error, view.Host, view.Label, $"Couldn't load {view.Label} from {view.Host}.")
+                // A load in a target view is described only by its subject, and not at all once that view is gone.
+                var described = subject is not null ? DescribeTargetFailure(subject, error)
                     : error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
-                if (_target is not null && itemLoad)
+                if (described is null)
+                    return;
+                if (subject is not null && itemLoad)
                     _targetLoadFailure = (itemLoadNumber, described);
                 var failure = WithCheckoutNotice(described, checkoutNotice);
                 if (status.IsCurrent && showStatus?.Invoke() != false)

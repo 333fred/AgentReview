@@ -34,9 +34,21 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>The commit of the viewer's last review of pull request 42, so the app looks up who the viewer is.</summary>
         public char? Reviewed { get; init; }
 
+        /// <summary>The state the details of pull request 42 report, and whether they report it as a draft.</summary>
+        public string? PullRequestState { get; set; }
+        public bool Draft { get; set; }
+        public string IssueState { get; set; } = "OPEN";
+
+        /// <summary>The issues the details of pull request 42 link, or null to leave them out as when GitHub can't list them.</summary>
+        public string? LinkedIssues { get; set; } = """[{"url":"https://github.com/else/renamed/issues/7"}]""";
+
+        /// <summary>The pull request fixture behind everything this fake doesn't answer itself, such as its diff.</summary>
+        public MovingPullRequest Moving { get; private set; } = null!;
+
         public ReviewService Service()
         {
-            var pullRequest = new MovingPullRequest { Reviewed = Reviewed }.Service().Run;
+            Moving = new MovingPullRequest { Reviewed = Reviewed };
+            var pullRequest = Moving.Service().Run;
             return new ReviewService(async (directory, program, args, token) =>
             {
                 var line = $"{program} {string.Join(' ', args)}";
@@ -69,7 +81,13 @@ public sealed partial class DocumentSurfaceTests
                     && fields.Contains("closingIssuesReferences", StringComparison.Ordinal))
                 {
                     var details = JsonNode.Parse(await pullRequest(directory, program, args, token))!;
-                    details["closingIssuesReferences"] = JsonNode.Parse("""[{"url":"https://github.com/else/renamed/issues/7"}]""");
+                    if (LinkedIssues is { } linked)
+                        details["closingIssuesReferences"] = JsonNode.Parse(linked);
+                    else
+                        details.AsObject().Remove("closingIssuesReferences");
+                    if (PullRequestState is { } state)
+                        details["state"] = state;
+                    details["isDraft"] = Draft;
                     return details.ToJsonString();
                 }
                 return (program, args) switch
@@ -84,7 +102,7 @@ public sealed partial class DocumentSurfaceTests
                         """{"closingIssuesReferences":[{"url":"https://github.com/else/renamed/issues/9"}]}""",
                     ("gh", ["pr", "view", _, "--repo", var other, "--json", "closingIssuesReferences"]) =>
                         throw new CommandException($"Linked issues were asked of {other}, not the name verified by ID."),
-                    ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"OPEN","body":"Body"}""",
+                    ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"{{IssueState}}","body":"Body"}""",
                     ("gh", ["pr" or "issue", "list", ..]) => "[]",
                     ("git", ["rev-parse", "--show-toplevel"]) => directory + "\n",
                     ("git", ["remote"]) => "origin\n",
@@ -282,7 +300,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("item 404", "Failed", "doesn't exist, or you don't have access")]
     [DataRow("auth", "Failed", "Sign in to github.com again")]
     [DataRow("rate limit", "Failed", "rate limit was reached")]
-    [DataRow("network", "Failed", "Couldn't reach github.com")]
+    [DataRow("network", "Failed", "Couldn't open old/hint#9 from github.com")]
     [DataRow("malformed", "Failed", "unexpected answer")]
     [DataRow("different id", "Failed", "unexpected answer")]
     [DataRow("moved", "Failed", "has moved")]
@@ -419,7 +437,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow(9, "not found", "doesn't exist, or you don't have access")]
     [DataRow(42, "not found", "doesn't exist, or you don't have access")]
-    [DataRow(9, "network", "Couldn't load old/hint#9 from github.com")]
+    [DataRow(9, "network", "Couldn't load else/renamed#9 from github.com")]
     [DataRow(42, "auth", "Sign in to github.com again")]
     [DataRow(9, "after leaving", null)]
     [DataRow(42, "after leaving", null)]
@@ -563,7 +581,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(before, StoreBytes(database));
             if (order == "newer fails first")
             {
-                StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "Couldn't load old/hint#");
+                StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "Couldn't load else/renamed#");
                 return true;
             }
             Assert.AreEqual(number == 42 ? "#42 Item 42" : "#9 Item 9", number == 42
