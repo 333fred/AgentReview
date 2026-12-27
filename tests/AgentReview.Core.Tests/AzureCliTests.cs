@@ -277,20 +277,20 @@ public sealed class AzureCliTests
         // A slow machine can time out before the fake starts its child; that run proves nothing about the tree, so
         // the timeout grows until the child is seen.
         Task run = Task.CompletedTask;
-        string? pid = null;
+        Process? child = null;
         foreach (var timeout in cancel ? [TimeSpan.FromMinutes(5)] : new[] { 10, 30, 90 }.Select(seconds => TimeSpan.FromSeconds(seconds)))
         {
             File.Delete(pidFile);
             run = Resolve().RunAsync(timeout, cancellation.Token);
-            pid = await ChildPidAsync(pidFile, run);
-            if (pid is not null)
+            child = await ChildAsync(pidFile, run);
+            if (child is not null)
                 break;
             Assert.IsFalse(cancel, "The fake ended before starting its child.");
             Assert.AreEqual(AdoFailure.CliFailed, (await Assert.ThrowsExactlyAsync<AdoFailureException>(() => run)).Failure);
         }
 
-        Assert.IsNotNull(pid, "The fake never started its child before timing out.");
-        using var child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
+        Assert.IsNotNull(child, "The fake never started its child before timing out.");
+        using var _ = child;
         if (cancel)
         {
             cancellation.Cancel();
@@ -304,24 +304,45 @@ public sealed class AzureCliTests
         Assert.IsTrue(child.WaitForExit(TimeSpan.FromSeconds(10)), "The child process is still running.");
     }
 
-    private async Task<string?> ChildPidAsync(string pidFile, Task run)
+    private async Task<Process?> ChildAsync(string pidFile, Task run)
     {
         var started = Stopwatch.StartNew();
         while (true)
         {
             Assert.IsLessThan(TimeSpan.FromSeconds(120), started.Elapsed, "The fake never started its child.");
+            if (run.IsCompleted)
+                return null;
+            string? pid = null;
             try
             {
                 if (File.Exists(pidFile))
-                    return File.ReadAllText(pidFile);
+                    pid = File.ReadAllText(pidFile);
             }
             // Something such as a virus scanner can still have the new file open.
             catch (IOException)
             {
             }
 
-            if (run.IsCompleted)
+            if (pid is not null)
+            {
+                Process child;
+                try
+                {
+                    child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
+                }
+                // The timeout already stopped it.
+                catch (ArgumentException)
+                {
+                    return null;
+                }
+
+                // A run that ended may have stopped the child before the handle was taken.
+                if (!run.IsCompleted)
+                    return child;
+                child.Dispose();
                 return null;
+            }
+
             await Task.Delay(50, TestContext.CancellationToken);
         }
     }
