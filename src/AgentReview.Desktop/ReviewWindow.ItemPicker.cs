@@ -19,7 +19,8 @@ public sealed partial class ReviewWindow
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (await CreateWorkspaceAsync(null) is { } workspaceId && _activeWorkspaceId == workspaceId)
+        // A destination chosen while the workspace was saved keeps the window, even if the new workspace became active.
+        if (await CreateWorkspaceAsync(null) is { } workspaceId && _activeWorkspaceId == workspaceId && _discovery is null)
         {
             ShowSettings(false);
             await ShowItemPickerAsync(workspaceId);

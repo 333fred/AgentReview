@@ -770,6 +770,8 @@ public sealed partial class ReviewWindow
             }, _ =>
             {
                 creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                if (creationOwnsSelection)
+                    _discovery = null;
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);

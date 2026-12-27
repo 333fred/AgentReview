@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Automation;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
@@ -60,6 +61,12 @@ public sealed partial class ReviewWindow : Window
         ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
+        DiscoveryRail.ContainerPrepared += (_, args) =>
+        {
+            if (DiscoveryRail.Items[args.Index] is IDiscoveryDestination destination)
+                AutomationProperties.SetName(args.Container, destination.Name);
+        };
+        DiscoveryRail.ItemsSource = DiscoveryDestination.All;
         InitializeEditors();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
@@ -195,9 +202,8 @@ public sealed partial class ReviewWindow : Window
         UpdateDocumentPane();
         LoadLayout(target?.Id);
         UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
-        WorkspacePage.IsVisible = target is not null;
-        Welcome.IsVisible = target is null;
-        UpdateSidebarVisibility();
+        _workspaceSwitchedTo = target is not null;
+        UpdateDestinationVisibility();
         if (target is null)
         {
             _sessionLoad?.Cancel();
