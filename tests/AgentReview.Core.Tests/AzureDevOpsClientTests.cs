@@ -194,6 +194,7 @@ public sealed class AzureDevOpsClientTests
     [DataRow("Link: <a>;rel=NEXT", false)]
     [DataRow("Link: <a>; title=\"x\"; rel=\"next\"", false)]
     [DataRow("Link: <a>; rel=\"prev\", <b>; rel=next", false)]
+    [DataRow("Link: <a>; title=\"x; y\"; rel=\"next\"", false)]
     [DataRow("empty header", false)]
     [DataRow("nextLink", true)]
     public async Task ANextPageOnlyALinkReachesIsNeverFollowedOrCalledComplete(string signal, bool onLaterPage)
@@ -245,6 +246,9 @@ public sealed class AzureDevOpsClientTests
     [TestMethod]
     [DataRow("<a>; rel=\"prev\"")]
     [DataRow("<https://dev.azure.com/x?rel=next>; rel=\"first nextish\"")]
+    [DataRow("<a>; title=\"x; rel=next\"")]
+    [DataRow("<a>; title=\"x\\\"; rel=next\"; rel=\"prev\"")]
+    [DataRow("<https://dev.azure.com/x;rel=next;a=b>; rel=\"prev\"")]
     public async Task LinksWithoutANextRelationLeaveTheResultComplete(string link)
     {
         var (client, tokens, _, _) = Create((_, _) =>

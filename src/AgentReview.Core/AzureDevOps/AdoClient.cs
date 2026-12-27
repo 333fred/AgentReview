@@ -271,12 +271,15 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
         }
     }
 
-    /// <summary>Whether a Link header lists a next relation, in any of the forms RFC 8288 allows.</summary>
+    /// <summary>
+    /// Whether a Link header lists a next relation, in any of the forms RFC 8288 allows. Link targets and quoted values
+    /// are matched whole, so text inside them is never read as a rel parameter.
+    /// </summary>
     private static bool SignalsNextPage(string link) => RelParameter().Matches(link).Any(match =>
         match.Groups["rel"].Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .Contains("next", StringComparer.OrdinalIgnoreCase));
 
-    [System.Text.RegularExpressions.GeneratedRegex(""";\s*rel\s*=\s*(?:"(?<rel>[^"]*)"|(?<rel>[^\s;,"]+))""",
+    [System.Text.RegularExpressions.GeneratedRegex("""<[^>]*>|"(?:[^"\\]|\\.)*"|;\s*rel\s*=\s*(?:"(?<rel>(?:[^"\\]|\\.)*)"|(?<rel>[^\s;,"]+))""",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
     private static partial System.Text.RegularExpressions.Regex RelParameter();
 
