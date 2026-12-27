@@ -207,6 +207,38 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task DestinationKeepsAMaximizedGroup() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
+        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var items = dock.Layout.GroupOf(ReviewWindow.Panes.Items)!.Id;
+            dock.ToggleMaximized(items);
+            Assert.AreEqual(items, dock.Maximized);
+
+            SelectDestination(window, "Notifications");
+            SelectDestination(window, "Insertions and flows");
+            await IdleAsync(window);
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("First", ShownWorkspace(window));
+            Assert.AreEqual(items, dock.Maximized, "Returning keeps the maximized group.");
+            Assert.IsTrue(dock.IsShown(ReviewWindow.Panes.Items));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task CreatingAWorkspaceFromADestinationShowsIt() => s_session.Dispatch(async Task<bool> () =>
     {
         var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "First", [])]));

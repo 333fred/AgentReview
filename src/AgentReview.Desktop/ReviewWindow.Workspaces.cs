@@ -275,12 +275,14 @@ public sealed partial class ReviewWindow
 
     private void UpdateSidebarVisibility()
     {
-        Sidebar.IsVisible = _discovery is null && _activeWorkspace is not null;
+        Sidebar.IsVisible = _activeWorkspace is not null;
         SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
     }
 
+    // The workspace page hides its panes without making them unavailable, so the dock keeps a maximized group.
     private void UpdateDestinationVisibility()
     {
+        var workspaceWasShown = WorkspacePage.IsVisible;
         DiscoveryPage.IsVisible = _discovery is not null;
         if (_discovery is { } destination)
         {
@@ -290,6 +292,8 @@ public sealed partial class ReviewWindow
         WorkspacePage.IsVisible = _discovery is null && _activeWorkspace is not null;
         Welcome.IsVisible = _discovery is null && _activeWorkspace is null;
         UpdateSidebarVisibility();
+        if (!workspaceWasShown && WorkspacePage.IsVisible)
+            QueueCurrentVisit();
     }
 
     private static void FocusList(ListBox list)
