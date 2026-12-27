@@ -58,20 +58,25 @@ public sealed class HotlistRulesStoreTests
     [DataRow("""{"version":"1","ruleSets":[]}""", "couldn't be read", DisplayName = "Version as text")]
     [DataRow("""{"version":null,"ruleSets":[]}""", "couldn't be read", DisplayName = "Null version")]
     [DataRow("""{"version":1}""", "couldn't be read", DisplayName = "No rule sets")]
+    [DataRow("""{"version":1.5,"ruleSets":[]}""", "its version must be a positive whole number", DisplayName = "Fractional version")]
+    [DataRow("""{"version":0,"ruleSets":[]}""", "its version must be a positive whole number", DisplayName = "Zero version")]
+    [DataRow("""{"version":3000000000,"ruleSets":[]}""", "newer", DisplayName = "Version beyond 32 bits")]
+    [DataRow("""{"version":1,"ruleSets":[{"Host":"github.com","RepositoryId":1,"Repository":"o/r","EligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
+        "rule set 0 has no host, repositoryId, repository, eligibilityTeam.", DisplayName = "Keys in another case")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
-        "Host", DisplayName = "Invalid rule set")]
+        "host: Only github.com", DisplayName = "Invalid rule set")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[{"text":"x","match":"middle"}]}]}""",
-        "AutomatedTitles[0]: match must be \"prefix\" or \"whole\".", DisplayName = "Unknown title match")]
+        "automatedTitles[0]: match must be \"prefix\" or \"whole\".", DisplayName = "Unknown title match")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[{"text":"x","match":"Whole"}]}]}""",
-        "AutomatedTitles[0]: match must be", DisplayName = "Title match in another case")]
+        "automatedTitles[0]: match must be", DisplayName = "Title match in another case")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[{"match":"whole"}]}]}""",
-        "AutomatedTitles[0]: The title can't be empty.", DisplayName = "Title without text")]
+        "automatedTitles[0]: The title can't be empty.", DisplayName = "Title without text")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","automatedTitles":[]}]}""",
-        "no mentionAuthorTeams list", DisplayName = "Missing mention teams")]
+        "rule set 0 has no mentionAuthorTeams.", DisplayName = "Missing mention teams")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":0,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
-        "Host: Only github.com repositories are supported. RepositoryId:", DisplayName = "Every invalid field")]
+        "host: Only github.com repositories are supported. repositoryId:", DisplayName = "Every invalid field")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"github.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]},{"host":"GITHUB.COM","repositoryId":1,"repository":"o/s","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
-        "RuleSets[1]: Repository github.com/1 already has rules in RuleSets[0] (o/r).", DisplayName = "Duplicate repository")]
+        "ruleSets[1]: Repository github.com/1 already has rules in rule set 0 (o/r).", DisplayName = "Duplicate repository")]
     public void UnusableFilesAreReportedAndNeverOverwritten(string content, string reason)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);

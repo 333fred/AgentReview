@@ -202,7 +202,7 @@ public sealed class HotlistRules
             if (earlier >= 0)
             {
                 problems.Add(new($"RuleSets[{index}]",
-                    $"Repository {ruleSet.Key} already has rules in RuleSets[{earlier}] ({sets[earlier].Repository})."));
+                    $"Repository {ruleSet.Key} already has rules in rule set {earlier} ({sets[earlier].Repository})."));
             }
 
             sets.Add(ruleSet);

@@ -90,17 +90,15 @@ public sealed class HotlistRulesStore(string filePath)
             using (var document = JsonDocument.Parse(json))
             {
                 if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number ||
-                    !version.TryGetInt32(out var number))
+                    !document.RootElement.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
                     return Invalid("it has no version.");
-                if (number > Version)
+                if (!version.TryGetDecimal(out var value) || value != decimal.Truncate(value) || value < 1)
+                    return Invalid("its version must be a positive whole number.");
+                if (value > Version)
                 {
                     return new(null, $"The hotlist rules in {FilePath} were saved by a newer version of AgentReview " +
-                        $"(format {number}); this version reads format {Version}.");
+                        $"(format {value}); this version reads format {Version}.");
                 }
-
-                if (number != Version)
-                    return Invalid($"format {number} isn't supported.");
             }
 
             file = JsonSerializer.Deserialize(json, HotlistRulesJsonContext.Default.RulesFile);
@@ -127,16 +125,23 @@ public sealed class HotlistRulesStore(string filePath)
 
             if (entry is null)
                 return Invalid($"rule set {index} is empty.");
-            if (entry.MentionAuthorTeams is null)
-                return Invalid($"rule set {index} has no mentionAuthorTeams list.");
-            if (entry.AutomatedTitles is null)
-                return Invalid($"rule set {index} has no automatedTitles list.");
-            var ruleSet = HotlistRuleSet.Create(entry.Host, entry.RepositoryId, entry.Repository, entry.EligibilityTeam,
-                entry.MentionAuthorTeams, entry.AutomatedTitles.Select(Title), out var errors);
+            string[] missing =
+            [
+                .. entry.Host is null ? ["host"] : Array.Empty<string>(),
+                .. entry.RepositoryId is null ? ["repositoryId"] : Array.Empty<string>(),
+                .. entry.Repository is null ? ["repository"] : Array.Empty<string>(),
+                .. entry.EligibilityTeam is null ? ["eligibilityTeam"] : Array.Empty<string>(),
+                .. entry.MentionAuthorTeams is null ? ["mentionAuthorTeams"] : Array.Empty<string>(),
+                .. entry.AutomatedTitles is null ? ["automatedTitles"] : Array.Empty<string>(),
+            ];
+            if (missing.Length != 0)
+                return Invalid($"rule set {index} has no {string.Join(", ", missing)}.");
+            var ruleSet = HotlistRuleSet.Create(entry.Host, entry.RepositoryId!.Value, entry.Repository, entry.EligibilityTeam,
+                entry.MentionAuthorTeams!, entry.AutomatedTitles!.Select(Title), out var errors);
             if (ruleSet is null)
             {
                 return Invalid($"rule set {index} is invalid. " +
-                    string.Join(" ", errors.Select(error => $"{error.Field}: {(error.Message == HotlistRuleSet.UnknownMatch
+                    string.Join(" ", errors.Select(error => $"{JsonName(error.Field)}: {(error.Message == HotlistRuleSet.UnknownMatch
                         ? "match must be \"prefix\" or \"whole\"." : error.Message)}")));
             }
             ruleSets.Add(ruleSet);
@@ -144,15 +149,18 @@ public sealed class HotlistRulesStore(string filePath)
 
         return HotlistRules.Create(ruleSets, out var duplicates) is { } rules
             ? new(rules, null)
-            : Invalid(string.Join(" ", duplicates.Select(error => $"{error.Field}: {error.Message}")));
+            : Invalid(string.Join(" ", duplicates.Select(error => $"{JsonName(error.Field)}: {error.Message}")));
     }
+
+    /// <summary>A rule field as the file names it, such as <c>automatedTitles[1]</c>.</summary>
+    private static string JsonName(string field) => char.ToLowerInvariant(field[0]) + field[1..];
 
     private HotlistRulesLoad Invalid(string reason) =>
         new(null, $"The hotlist rules in {FilePath} couldn't be read: {reason}");
 
     internal sealed class RulesFile
     {
-        public int Version { get; set; }
+        public decimal Version { get; set; }
 
         public RuleSetEntry?[]? RuleSets { get; set; }
     }
@@ -161,7 +169,7 @@ public sealed class HotlistRulesStore(string filePath)
     {
         public string? Host { get; set; }
 
-        public long RepositoryId { get; set; }
+        public long? RepositoryId { get; set; }
 
         public string? Repository { get; set; }
 
