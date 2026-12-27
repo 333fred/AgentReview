@@ -274,26 +274,22 @@ public sealed class AzureCliTests
             ? $"@powershell -NoProfile -NonInteractive -Command \"$PID | Out-File -Encoding ascii '{pidFile}.tmp'; Move-Item '{pidFile}.tmp' '{pidFile}'; Start-Sleep 120\"\r\n"
             : $"#!/bin/sh\nsleep 120 &\necho $! > '{pidFile}.tmp'\nmv '{pidFile}.tmp' '{pidFile}'\nwait\n");
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        var run = Resolve().RunAsync(cancel ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(10), cancellation.Token);
-        var started = Stopwatch.StartNew();
+        // A slow machine can time out before the fake starts its child; that run proves nothing about the tree, so
+        // the timeout grows until the child is seen.
+        Task run = Task.CompletedTask;
         string? pid = null;
-        while (pid is null)
+        foreach (var timeout in cancel ? [TimeSpan.FromMinutes(5)] : new[] { 10, 30, 90 }.Select(seconds => TimeSpan.FromSeconds(seconds)))
         {
-            Assert.IsLessThan(TimeSpan.FromSeconds(60), started.Elapsed, "The fake never started its child.");
-            Assert.IsFalse(run.IsCompleted, "The fake ended before starting its child.");
-            try
-            {
-                pid = File.Exists(pidFile) ? File.ReadAllText(pidFile) : null;
-            }
-            // Something such as a virus scanner can still have the new file open.
-            catch (IOException)
-            {
-            }
-
-            if (pid is null)
-                await Task.Delay(50, TestContext.CancellationToken);
+            File.Delete(pidFile);
+            run = Resolve().RunAsync(timeout, cancellation.Token);
+            pid = await ChildPidAsync(pidFile, run);
+            if (pid is not null)
+                break;
+            Assert.IsFalse(cancel, "The fake ended before starting its child.");
+            Assert.AreEqual(AdoFailure.CliFailed, (await Assert.ThrowsExactlyAsync<AdoFailureException>(() => run)).Failure);
         }
 
+        Assert.IsNotNull(pid, "The fake never started its child before timing out.");
         using var child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
         if (cancel)
         {
@@ -306,5 +302,27 @@ public sealed class AzureCliTests
         }
 
         Assert.IsTrue(child.WaitForExit(TimeSpan.FromSeconds(10)), "The child process is still running.");
+    }
+
+    private async Task<string?> ChildPidAsync(string pidFile, Task run)
+    {
+        var started = Stopwatch.StartNew();
+        while (true)
+        {
+            Assert.IsLessThan(TimeSpan.FromSeconds(120), started.Elapsed, "The fake never started its child.");
+            try
+            {
+                if (File.Exists(pidFile))
+                    return File.ReadAllText(pidFile);
+            }
+            // Something such as a virus scanner can still have the new file open.
+            catch (IOException)
+            {
+            }
+
+            if (run.IsCompleted)
+                return null;
+            await Task.Delay(50, TestContext.CancellationToken);
+        }
     }
 }
