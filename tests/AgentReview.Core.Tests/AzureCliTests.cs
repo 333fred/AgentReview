@@ -325,14 +325,17 @@ public sealed class AzureCliTests
 
             if (pid is not null)
             {
-                Process child;
+                Process? child = null;
                 try
                 {
                     child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
+                    // Opens the handle now, so a reused PID can't stand in for the child later.
+                    _ = child.SafeHandle;
                 }
                 // The timeout already stopped it.
-                catch (ArgumentException)
+                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
                 {
+                    child?.Dispose();
                     return null;
                 }
 
