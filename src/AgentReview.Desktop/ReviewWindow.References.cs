@@ -104,7 +104,8 @@ public sealed partial class ReviewWindow
             : WorkspaceItem.ForIssue(repository.Id, resolved.Number);
         var display = new ItemReference(repository.Slug!, resolved.Number, resolved.Kind).Display;
         var label = $"{(resolved.Kind == WorkspaceItemKind.PullRequest ? "pull request" : "issue")} {display}";
-        return new ItemTarget(item, repository.Id, label, resolved.Title, repository, resolved.Repository);
+        // The repository was looked up after the item, so its name is the newer one if it was renamed in between.
+        return new ItemTarget(item, repository.Id, label, resolved.Title, repository, repository.Slug);
     }
 
     /// <summary>

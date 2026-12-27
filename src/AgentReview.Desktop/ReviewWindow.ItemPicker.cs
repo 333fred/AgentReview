@@ -69,6 +69,8 @@ public sealed partial class ReviewWindow
                 ?? throw new InvalidOperationException("The repository has no GitHub name.");
             var linked = _shownReview is { } review && review.Request.Number == number
                 && review.Workspace?.RepositoryIdentity == identity
+                // The open review's links name repositories as they were when it loaded, which a rename may have reused.
+                && string.Equals(review.Workspace.Repository, repository, StringComparison.OrdinalIgnoreCase)
                 && review.Details.LinkedIssues is { } known
                 ? known
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(

@@ -2,7 +2,10 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using AgentReview.Core;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using AgentReview.Desktop.Editor;
 
 namespace AgentReview.Desktop.Tests;
 
@@ -885,6 +888,114 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { "github.com/org/new" }, asked.ToArray());
             var saved = Saved(database);
             Assert.AreEqual(101L, saved.Repositories.Single().GitHubId, "Nothing from the name's new owner is added.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiscoveryLinksIssuesUnderANameFromARenameDuringTheLookup() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [dest]));
+        // The item is found under org/dest, which GitHub renames to org/renamed before the repository's last lookup.
+        var lookups = new TargetLookups();
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/5", ItemJson("org/dest", 5, "Fix", pullRequest: true));
+        lookups.Answer("repos/org/dest", """{"id":113,"full_name":"org/renamed"}""");
+        var asked = new ConcurrentQueue<string>();
+        var window = HandoffWindow(database, lookups, linkedIssues: repository =>
+        {
+            asked.Enqueue(repository);
+            return """{"closingIssuesReferences":[]}""";
+        });
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var result = await window.AddDiscoveryItemAsync(dest.Id,
+                new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Added, result.Outcome, result.Message);
+            CollectionAssert.AreEqual(new[] { "github.com/org/renamed" }, asked.ToArray());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiscoveryReloadsLinksAnOpenReviewListedUnderAnOldName() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var shown = new WorkspaceRecord(Guid.NewGuid(), "Main",
+            [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5)]);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(catalog.AddWorkspace(shown).AddWorkspace(dest));
+        var renamed = false;
+        var asked = new ConcurrentQueue<string>();
+        var service = FixtureService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":5,"title":"Fix","author":{"login":"dev"}}]"""),
+            ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
+            ("gh", ["pr", "view", "5", "--repo", var repository, .., "closingIssuesReferences"]) => Links(repository),
+            ("gh", ["pr", "view", "5", ..]) => Task.FromResult($$"""
+                {"baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}","state":"OPEN","body":"",
+                 "closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}
+                """),
+            ("gh", ["pr", "diff", ..]) => Task.FromResult(""),
+            _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
+        }, (endpoint, _) => endpoint.ToLowerInvariant() switch
+        {
+            // Repository 101 is open as org/main; GitHub then renames it org/new and gives org/main to 202.
+            "repositories/101" => Task.FromResult(renamed ? """{"id":101,"full_name":"org/new"}""" : """{"id":101,"full_name":"org/main"}"""),
+            "repos/org/main" => Task.FromResult(renamed ? """{"id":202,"full_name":"org/main"}""" : """{"id":101,"full_name":"org/main"}"""),
+            "repos/org/new" => Task.FromResult("""{"id":101,"full_name":"org/new"}"""),
+            "repos/org/new/issues/5" => Task.FromResult(ItemJson("org/new", 5, "Fix", pullRequest: true)),
+            _ => null,
+        });
+        Task<string> Links(string repository)
+        {
+            asked.Enqueue(repository);
+            return Task.FromResult(repository == "github.com/org/main"
+                ? """{"closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}"""
+                : """{"closingIssuesReferences":[]}""");
+        }
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var requests = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => requests.Items.OfType<PullRequest>().Any(), window);
+            requests.SelectedItem = requests.Items.OfType<PullRequest>().Single();
+            requests.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter, Source = requests });
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            await WaitFor(() => overview.GetVisualDescendants().OfType<Button>()
+                .Any(button => button.Content is TextBlock { Text: "org/main #9" }), window);
+
+            renamed = true;
+            asked.Clear();
+            var result = await window.AddDiscoveryItemAsync(dest.Id,
+                new GitHubItemTarget("github.com", 101, 5, WorkspaceItemKind.PullRequest, "Fix", "org/main"),
+                TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Added, result.Outcome, result.Message);
+            CollectionAssert.AreEqual(new[] { "github.com/org/new" }, asked.ToArray(), "The links are asked for again.");
+            var saved = Saved(database);
+            Assert.IsNull(saved.FindRepositoryByIdentity("github.com", 202), "Nothing from the name's new owner is added.");
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                { (WorkspaceItemKind.Repository, main.Id, null), (WorkspaceItemKind.PullRequest, main.Id, 5) }, Items(saved, dest.Id));
             return true;
         }
         finally
