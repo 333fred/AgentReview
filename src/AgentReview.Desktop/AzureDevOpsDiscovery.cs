@@ -40,6 +40,7 @@ internal static class AzureDevOpsText
         AdoFailure.CliFailed => "Azure CLI couldn't provide an Azure DevOps token. Check Azure CLI in a terminal outside AgentReview, then refresh.",
         AdoFailure.NotSignedIn => "Azure CLI needs you to sign in. Run \"az login\" in a terminal outside AgentReview, then refresh.",
         AdoFailure.Expired => "Your Azure DevOps sign-in expired. Run \"az login\" in a terminal outside AgentReview, then refresh.",
+        AdoFailure.Rejected => "Azure DevOps didn't accept your Azure CLI sign-in. Run \"az login\" in a terminal outside AgentReview, or check that this account can access the organization, then refresh.",
         AdoFailure.PermissionDenied => "Your Azure CLI account doesn't have access to this Azure DevOps data.",
         AdoFailure.NetworkFailure => "Couldn't reach Azure DevOps. Check your connection, then refresh.",
         AdoFailure.InvalidResponse => "Azure DevOps returned something AgentReview couldn't read.",

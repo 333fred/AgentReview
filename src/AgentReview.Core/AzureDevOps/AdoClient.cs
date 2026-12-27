@@ -201,7 +201,9 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
             {
                 result = await SendAsync(HttpMethod.Get, next, cancellationToken).ConfigureAwait(false);
             }
-            catch (AdoFailureException failure) when (page > 1 && !failure.EndsLoad)
+            // Sign-in and access failures need their own guidance, so they end the load rather than reading as partial.
+            catch (AdoFailureException failure) when (page > 1 && !failure.EndsLoad && failure.Failure is not
+                (AdoFailure.NotSignedIn or AdoFailure.Expired or AdoFailure.Rejected or AdoFailure.PermissionDenied))
             {
                 return new(items.ToImmutable(), failure.Failure);
             }
@@ -236,7 +238,7 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
         if (retry.StatusCode != HttpStatusCode.Unauthorized)
             return await ReadAsync(retry, cancellationToken).ConfigureAwait(false);
         session.Invalidate(retryToken);
-        throw new AdoFailureException(AdoFailure.Expired);
+        throw new AdoFailureException(AdoFailure.Rejected);
     }
 
     private async Task<HttpResponseMessage> SendOnceAsync(HttpMethod method, Uri uri, AccessToken token,

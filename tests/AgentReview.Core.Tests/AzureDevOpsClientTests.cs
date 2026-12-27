@@ -241,7 +241,7 @@ public sealed class AzureDevOpsClientTests
     [DataRow(203, "application/json", AdoFailure.NotSignedIn, 1, 1)]
     [DataRow(302, "text/html", AdoFailure.NotSignedIn, 1, 1)]
     [DataRow(200, "text/plain", AdoFailure.InvalidResponse, 1, 1)]
-    [DataRow(401, "application/json", AdoFailure.Expired, 2, 2)]
+    [DataRow(401, "application/json", AdoFailure.Rejected, 2, 2)]
     [DataRow(403, "application/json", AdoFailure.PermissionDenied, 1, 1)]
     [DataRow(404, "application/json", AdoFailure.PermissionDenied, 1, 1)]
     [DataRow(429, "application/json", AdoFailure.NetworkFailure, 1, 1)]

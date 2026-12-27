@@ -7,6 +7,8 @@ public enum AdoFailure
     CliFailed,
     NotSignedIn,
     Expired,
+    /// <summary>Azure DevOps refused a freshly issued token, either because the sign-in is stale or because the account lacks access.</summary>
+    Rejected,
     PermissionDenied,
     NetworkFailure,
     InvalidResponse,

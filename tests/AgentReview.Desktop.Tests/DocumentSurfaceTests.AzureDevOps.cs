@@ -416,7 +416,8 @@ public sealed partial class DocumentSurfaceTests
                 tokens.Next("x");
                 handler.Respond = (_, _) => new HttpResponseMessage(HttpStatusCode.Found);
             }, null),
-            (AdoFailure.Expired, (tokens, handler) =>
+            (AdoFailure.Expired, (tokens, _) => tokens.Next(null, error: new AdoFailureException(AdoFailure.Expired)), null),
+            (AdoFailure.Rejected, (tokens, handler) =>
             {
                 tokens.Next("x");
                 tokens.Next("x");
@@ -467,10 +468,43 @@ public sealed partial class DocumentSurfaceTests
         }
 
         Assert.HasCount(messages.Count, messages.Distinct());
-        foreach (var kind in new[] { AdoFailure.CliMissing, AdoFailure.NotSignedIn, AdoFailure.Expired })
+        foreach (var kind in new[] { AdoFailure.CliMissing, AdoFailure.NotSignedIn, AdoFailure.Expired, AdoFailure.Rejected })
         {
             Assert.Contains("\"az login\" in a terminal outside AgentReview", AzureDevOpsText.For(kind));
         }
+    }
+
+    [TestMethod]
+    [DataRow("401", AdoFailure.Rejected)]
+    [DataRow("302", AdoFailure.NotSignedIn)]
+    [DataRow("203 html", AdoFailure.NotSignedIn)]
+    [DataRow("403", AdoFailure.PermissionDenied)]
+    public async Task ASignInOrAccessFailureOnALaterPageKeepsItsOwnText(string response, AdoFailure expected)
+    {
+        var clock = new AdoClock();
+        var tokens = new AdoTokens(clock);
+        tokens.Next("x");
+        tokens.Next("x");
+        var handler = new AdoHandler
+        {
+            Respond = (label, count) => count == 1 ? AdoJson(label, continuation: "next") : response switch
+            {
+                "401" => new HttpResponseMessage(HttpStatusCode.Unauthorized),
+                "302" => new HttpResponseMessage(HttpStatusCode.Found),
+                "203 html" => new HttpResponseMessage(HttpStatusCode.NonAuthoritativeInformation)
+                {
+                    Content = new StringContent("<html></html>", Encoding.UTF8, "text/html"),
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.Forbidden),
+            },
+        };
+
+        var result = await new AdoTestProvider(tokens, handler, clock).LoadAsync(new DiscoveryContext(0),
+            TestContext.CancellationToken);
+
+        var failed = Assert.IsInstanceOfType<DiscoveryResult.Failed>(result);
+        Assert.AreEqual(AzureDevOpsText.For(expected), failed.Message);
+        Assert.AreEqual(expected == AdoFailure.Rejected ? 3 : 2, handler.Labels.Count, "A 401 is retried once with a new token; nothing else is.");
     }
 
     [TestMethod]
