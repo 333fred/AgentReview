@@ -61,6 +61,8 @@ public sealed class HotlistRulesStoreTests
     [DataRow("""{"version":1.5,"ruleSets":[]}""", "its version must be a positive whole number", DisplayName = "Fractional version")]
     [DataRow("""{"version":0,"ruleSets":[]}""", "its version must be a positive whole number", DisplayName = "Zero version")]
     [DataRow("""{"version":3000000000,"ruleSets":[]}""", "newer", DisplayName = "Version beyond 32 bits")]
+    [DataRow("""{"version":1e30,"ruleSets":[]}""", "newer", DisplayName = "Version beyond decimal")]
+    [DataRow("""{"version":-1e30,"ruleSets":[]}""", "its version must be a positive whole number", DisplayName = "Huge negative version")]
     [DataRow("""{"version":1,"ruleSets":[{"Host":"github.com","RepositoryId":1,"Repository":"o/r","EligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
         "rule set 0 has no host, repositoryId, repository, eligibilityTeam.", DisplayName = "Keys in another case")]
     [DataRow("""{"version":1,"ruleSets":[{"host":"ghe.example.com","repositoryId":1,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":[],"automatedTitles":[]}]}""",
