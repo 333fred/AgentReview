@@ -6,6 +6,9 @@
 # dotenv files
 .env
 
+# Coordinator milestone ledgers
+.coordinator/
+
 # User-specific files
 *.rsuser
 *.suo
