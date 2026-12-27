@@ -8,6 +8,8 @@ public sealed partial class ReviewWindow
     private Task _catalogEdits = Task.CompletedTask;
     internal Task CatalogEditsForTesting => _catalogEdits;
     internal WorkspaceCatalog CatalogForTesting => _catalog;
+    /// <summary>Runs after a catalog edit is saved, before the window shows it.</summary>
+    internal Action? WorkspaceListsUpdatingForTesting { get; set; }
     internal Task BackgroundWritesForTesting => _backgroundWrites;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
@@ -141,6 +143,7 @@ public sealed partial class ReviewWindow
                 {
                     if (changed)
                     {
+                        WorkspaceListsUpdatingForTesting?.Invoke();
                         var chosen = selection?.Invoke(result)
                             ?? (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
                         SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName,

@@ -790,7 +790,11 @@ public sealed partial class ReviewWindow
             {
                 creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
                 if (creationOwnsSelection)
+                {
                     _discovery = null;
+                    // Showing this workspace is a newer choice than any create still looking its item up.
+                    _workspaceSelectionVersion++;
+                }
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,

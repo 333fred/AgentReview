@@ -120,9 +120,47 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task DiscoveryAddSavedButNotShownIsReportedAsAdded() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
+        var lookups = new TargetLookups();
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            window.WorkspaceListsUpdatingForTesting = () =>
+            {
+                window.WorkspaceListsUpdatingForTesting = null;
+                throw new InvalidOperationException("render failed");
+            };
+
+            var added = await window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            await IdleAsync(window);
+            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added,
+                "Added issue org/dest#3 to Dest, but the window couldn't be updated: render failed"), added);
+            Assert.AreEqual(added.Message, window.FindControl<TextBlock>("Status")!.Text);
+            var saved = Saved(database);
+            var record = saved.Repositories.Single();
+            CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
+                { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.Issue, record.Id, 3) }, Items(saved, dest.Id));
+            Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("nothing")]
     [DataRow("destination")]
     [DataRow("workspace")]
+    [DataRow("newer create")]
     public Task DiscoveryCreatesAWorkspaceShownOnlyIfTheRailDidntChange(string chosen) => s_session.Dispatch(async Task<bool> () =>
     {
         var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
@@ -135,7 +173,9 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
-            SelectDestination(window, "Notifications");
+            // Leaving a destination counts as a rail choice of its own, so the newer create starts from a workspace.
+            if (chosen != "newer create")
+                SelectDestination(window, "Notifications");
             var gate = lookups.Hold();
             var creating = window.CreateWorkspaceFromDiscoveryAsync(
                 new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Old title", "org/dest"),
@@ -145,6 +185,8 @@ public sealed partial class DocumentSurfaceTests
                 SelectDestination(window, "Insertions and flows");
             else if (chosen == "workspace")
                 SelectWorkspace(window, first.Id);
+            else if (chosen == "newer create")
+                Assert.IsNotNull(await window.CreateWorkspaceAsync(null));
             gate.Release.SetResult();
             var result = await WaitForSignal(creating);
             await IdleAsync(window);
@@ -157,8 +199,14 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
                 { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.PullRequest, record.Id, 5) },
                 Items(saved, result.Workspace!.Value));
-            Assert.AreEqual(2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
-            Assert.AreEqual(chosen switch { "nothing" => "Fix the parser", "workspace" => "First", _ => null }, ShownWorkspace(window));
+            Assert.AreEqual(chosen == "newer create" ? 3 : 2, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual(chosen switch
+            {
+                "nothing" => "Fix the parser",
+                "workspace" => "First",
+                "newer create" => "New workspace",
+                _ => null,
+            }, ShownWorkspace(window));
             Assert.AreEqual(chosen == "destination" ? "Insertions and flows" : null, ShownDestination(window));
             return true;
         }
