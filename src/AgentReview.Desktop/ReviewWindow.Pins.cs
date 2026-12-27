@@ -558,13 +558,7 @@ public sealed partial class ReviewWindow
             {
                 if (outcome is not { } added)
                     return;
-                message = ((added, pin) switch
-                {
-                    (true, true) => $"Pinned {target.Label} to {name}.",
-                    (false, true) => $"Unpinned {target.Label} from {name}.",
-                    (true, false) => $"Added {target.Label} to {name}.",
-                    (false, false) => $"Removed {target.Label} from {name}.",
-                }) + (added ? prepared?.Warning : null);
+                message = Outcome(added) + "." + (added ? prepared?.Warning : null);
                 PublishItemChange(message, workspaceId, status, statusNavigation, statusMayFollowSwitch, operationStatusAuthority,
                     reloadStatusAuthority);
             }, switchMayPublish: () =>
@@ -574,11 +568,19 @@ public sealed partial class ReviewWindow
             // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
             if (saved is { } savedAdd && updateError is not null)
             {
-                message = $"{(savedAdd ? "Added" : "Removed")} {target.Label} {(savedAdd ? "to" : "from")} {name}, "
-                    + $"but the window couldn't be updated: {updateError.Message}";
+                message = $"{Outcome(savedAdd)}, but the window couldn't be updated: {updateError.Message}"
+                    + (savedAdd ? prepared?.Warning : null);
                 if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
                     Status.Text = message;
             }
+
+            string Outcome(bool added) => (added, pin) switch
+            {
+                (true, true) => $"Pinned {target.Label} to {name}",
+                (false, true) => $"Unpinned {target.Label} from {name}",
+                (true, false) => $"Added {target.Label} to {name}",
+                (false, false) => $"Removed {target.Label} from {name}",
+            };
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
@@ -757,8 +759,9 @@ public sealed partial class ReviewWindow
     internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target) => (await CreateWorkspaceResultAsync(target)).Id;
 
     /// <param name="selectionVersion">
-    /// The rail selection when the user asked, if that was before this call, such as before looking the item up. A
-    /// choice made since keeps the window where it is, and the new workspace is only listed.
+    /// The rail selection version this request claimed when the user asked, if that was before this call, such as
+    /// before looking the item up. A later choice or request keeps the window where it is, and the new workspace is
+    /// only listed.
     /// </param>
     private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
         CancellationToken cancellationToken = default)
@@ -766,7 +769,8 @@ public sealed partial class ReviewWindow
         var id = Guid.NewGuid();
         try
         {
-            var ownSelection = selectionVersion ?? _workspaceSelectionVersion;
+            // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace.
+            var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
             var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
             cancellationToken.ThrowIfCancellationRequested();
             var creationOwnsSelection = false;
@@ -790,16 +794,13 @@ public sealed partial class ReviewWindow
             {
                 creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
                 if (creationOwnsSelection)
-                {
                     _discovery = null;
-                    // Showing this workspace is a newer choice than any create still looking its item up.
-                    _workspaceSelectionVersion++;
-                }
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
             }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
             updateFailed: error => updateError = error);
-            return (id, message ?? $"Created {created}, but the window couldn't be updated: {updateError?.Message}");
+            return (id, message
+                ?? $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)

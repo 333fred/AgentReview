@@ -55,8 +55,8 @@ public sealed partial class ReviewWindow
     internal async Task<DiscoveryHandoffResult> CreateWorkspaceFromDiscoveryAsync(GitHubItemTarget target,
         CancellationToken cancellationToken)
     {
-        // The lookup can take as long as GitHub does, and a choice made meanwhile is newer than this request.
-        var selectionVersion = _workspaceSelectionVersion;
+        // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
+        var selectionVersion = ++_workspaceSelectionVersion;
         var statusAuthority = CaptureStatus();
         try
         {

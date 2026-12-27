@@ -46,11 +46,13 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
-    private ReviewWindow HandoffWindow(string database, TargetLookups lookups) =>
+    private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false) =>
         new(null, FixtureService((_, program, args, _) => (program, args) switch
         {
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => Task.FromResult("""{"closingIssuesReferences":[]}"""),
+            ("gh", ["pr", "view", _, .., "closingIssuesReferences"]) => failLinkedIssues
+                ? Task.FromException<string>(new CommandException("gh: links unavailable"))
+                : Task.FromResult("""{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
 
@@ -120,14 +122,19 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task DiscoveryAddSavedButNotShownIsReportedAsAdded() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("issue")]
+    [DataRow("pull request with a warning")]
+    [DataRow("pin")]
+    public Task ItemChangesSavedButNotShownAreReported(string change) => s_session.Dispatch(async Task<bool> () =>
     {
-        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "dest", GitHubId: 113));
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
-        var database = SeedCatalog(new WorkspaceCatalog([], [main, dest]));
+        var database = SeedCatalog(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [])).AddWorkspace(dest));
         var lookups = new TargetLookups();
         lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
-        var window = HandoffWindow(database, lookups);
+        lookups.Answer("repos/org/dest/issues/5", ItemJson("org/dest", 5, "Fix the parser", pullRequest: true));
+        var window = HandoffWindow(database, lookups, failLinkedIssues: change == "pull request with a warning");
         window.Show();
         try
         {
@@ -138,16 +145,81 @@ public sealed partial class DocumentSurfaceTests
                 throw new InvalidOperationException("render failed");
             };
 
-            var added = await window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+            string? message;
+            (WorkspaceItemKind, Guid?, int?) item;
+            switch (change)
+            {
+                case "pin":
+                    message = await window.SetWorkspaceItemAsync(dest.Id, new ReviewWindow.ItemTarget(
+                        WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "Crash"), include: true, pin: true);
+                    Assert.AreEqual("Pinned issue #3 to Dest, but the window couldn't be updated: render failed", message);
+                    item = (WorkspaceItemKind.Issue, repository.Id, 3);
+                    break;
+                case "issue":
+                    var added = await window.AddDiscoveryItemAsync(dest.Id, s_destIssue, TestContext.CancellationToken);
+                    Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added,
+                        "Added issue org/dest#3 to Dest, but the window couldn't be updated: render failed"), added);
+                    message = added.Message;
+                    item = (WorkspaceItemKind.Issue, repository.Id, 3);
+                    break;
+                default:
+                    var pull = await window.AddDiscoveryItemAsync(dest.Id,
+                        new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                        TestContext.CancellationToken);
+                    Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added,
+                        "Added pull request org/dest#5 to Dest, but the window couldn't be updated: render failed"
+                        + " Couldn't add linked issues: gh: links unavailable"), pull);
+                    message = pull.Message;
+                    item = (WorkspaceItemKind.PullRequest, repository.Id, 5);
+                    break;
+            }
             await IdleAsync(window);
-            Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added,
-                "Added issue org/dest#3 to Dest, but the window couldn't be updated: render failed"), added);
-            Assert.AreEqual(added.Message, window.FindControl<TextBlock>("Status")!.Text);
+            Assert.AreEqual(message, window.FindControl<TextBlock>("Status")!.Text);
             var saved = Saved(database);
-            var record = saved.Repositories.Single();
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
-                { (WorkspaceItemKind.Repository, record.Id, null), (WorkspaceItemKind.Issue, record.Id, 3) }, Items(saved, dest.Id));
+                { (WorkspaceItemKind.Repository, repository.Id, null), item }, Items(saved, dest.Id));
             Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task TheLatestCreateRequestIsShownWhicheverFinishesFirst(bool olderFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        var lookups = new TargetLookups { HeldEndpoint = "repositories/113" };
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var window = HandoffWindow(database, lookups);
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var olderGate = lookups.Hold();
+            var newerGate = lookups.Hold();
+            var older = window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(olderGate.Waiting.Task);
+            var newer = window.CreateWorkspaceFromDiscoveryAsync(s_destIssue, TestContext.CancellationToken);
+            await WaitForSignal(newerGate.Waiting.Task);
+
+            var (firstGate, firstCreate, secondGate, secondCreate) = olderFirst
+                ? (olderGate, older, newerGate, newer) : (newerGate, newer, olderGate, older);
+            firstGate.Release.SetResult();
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, (await WaitForSignal(firstCreate)).Outcome);
+            secondGate.Release.SetResult();
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, (await WaitForSignal(secondCreate)).Outcome);
+            await IdleAsync(window);
+
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            Assert.AreEqual(3, rail.ItemCount);
+            Assert.AreEqual((await newer).Workspace, ((WorkspaceEntry)rail.SelectedItem!).Id);
             return true;
         }
         finally
