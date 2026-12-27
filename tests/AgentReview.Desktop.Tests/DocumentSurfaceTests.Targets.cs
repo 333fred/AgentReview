@@ -614,7 +614,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(github.Commands.Any(command => command.EndsWith("user --jq .login", StringComparison.Ordinal)),
                 "The viewer's last review is looked up.");
             var hint = ToolTip.GetTip(window.FindControl<Button>("SinceReviewButton")!) as string;
-            StringAssert.StartsWith(hint, "Couldn't find your last review");
+            Assert.AreEqual("Couldn't find your last review: Couldn't load else/renamed#42 from github.com.", hint);
             Assert.IsFalse(hint!.Contains(TargetSecret, StringComparison.Ordinal), hint);
             return true;
         }

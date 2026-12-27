@@ -180,7 +180,7 @@ public partial class ReviewWindow
         {
             if (!token.IsCancellationRequested && _shownReview == document)
                 document.ReviewIterationHint = _target is { } view
-                    ? $"Couldn't find your last review: {TargetFailureMessage(error, view.Host, view.Label, $"Couldn't reach {view.Host}.")}"
+                    ? $"Couldn't find your last review: {TargetFailureMessage(error, view.Host, view.Label, "load")}"
                     : $"Couldn't find your last review: {OneLine(error.Message)}";
         }
         finally
