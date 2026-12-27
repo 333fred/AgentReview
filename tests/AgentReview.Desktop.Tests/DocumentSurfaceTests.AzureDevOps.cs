@@ -96,6 +96,8 @@ public sealed partial class DocumentSurfaceTests
         : AzureDevOpsDiscoveryProvider<AdoTestSnapshot>(tokens, new HttpClient(handler), clock)
     {
         public bool RenderThrows { get; set; }
+        public int Created => Volatile.Read(ref _created);
+        private int _created;
 
         public override string Kind => "insertions";
         public override string Name => AdoPageName;
@@ -107,9 +109,13 @@ public sealed partial class DocumentSurfaceTests
             return new(string.Join(",", items.Select(item => item.GetProperty("label").GetString())), load.IdentityKey);
         }
 
-        protected override Control CreateAdoContent(AdoTestSnapshot snapshot, IDiscoveryHost host) => RenderThrows
-            ? throw new InvalidOperationException(AdoSentinel, new Exception(AdoSentinel)) { Data = { ["token"] = AdoSentinel } }
-            : new SelectableTextBlock { Text = snapshot.Label, Tag = snapshot };
+        protected override Control CreateAdoContent(AdoTestSnapshot snapshot, IDiscoveryHost host)
+        {
+            Interlocked.Increment(ref _created);
+            return RenderThrows
+                ? throw new InvalidOperationException(AdoSentinel, new Exception(AdoSentinel)) { Data = { ["token"] = AdoSentinel } }
+                : new SelectableTextBlock { Text = snapshot.Label, Tag = snapshot };
+        }
     }
 
     private sealed record AdoWindow(ReviewWindow Window, AdoTestProvider Provider, AdoTokens Tokens, AdoHandler Handler,
@@ -569,6 +575,56 @@ public sealed partial class DocumentSurfaceTests
             {
                 Assert.AreEqual("x", ShownLabel(opened.Window));
                 Assert.AreEqual(Stale(AzureDevOpsText.RenderFailed), DiscoveryFailure(opened.Window));
+            }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true, "failed page")]
+    [DataRow(false, "failed page")]
+    [DataRow(true, "next link")]
+    [DataRow(false, "next link")]
+    public Task PartialResultsAreNeverShown(bool firstLoad, string cause) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = await OpenAdoWindow(firstLoad ? null : "x");
+        try
+        {
+            var created = opened.Provider.Created;
+            var before = opened.Handler.Labels.Count;
+            opened.Handler.Respond = (label, count) =>
+            {
+                if (cause == "next link")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"value":[{"label":"partial"}],"nextLink":"https://evil.example/x"}""",
+                            Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                return count == before + 1
+                    ? AdoJson("partial", continuation: "next")
+                    : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            };
+            opened.Tokens.Next("x");
+            await RefreshAdo(opened);
+
+            Assert.AreEqual(created, opened.Provider.Created, "No content is built from partial results.");
+            if (firstLoad)
+            {
+                Assert.AreEqual(DiscoveryState.Failed, opened.Page.State);
+                Assert.IsNull(ShownSnapshot(opened.Window));
+                Assert.AreEqual(Couldnt(AzureDevOpsText.For(AdoFailure.Partial)), DiscoveryFailure(opened.Window));
+            }
+            else
+            {
+                Assert.AreEqual("x", ShownLabel(opened.Window));
+                Assert.AreEqual(Stale(AzureDevOpsText.For(AdoFailure.Partial)), DiscoveryFailure(opened.Window));
             }
             return true;
         }

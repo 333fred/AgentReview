@@ -112,6 +112,19 @@ public sealed class AzureDevOpsClientTests
     [DataRow("GET", "https://dev.azure.com/devdiv/")]
     [DataRow("GET", "https://dev.azure.com/devdiv/_apis/x#fragment")]
     [DataRow("GET", "https://dev.azure.com/devdiv/_apis/x?a=b c")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/Dev Div/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%2Fb/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%2fb/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/%2E%2E/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%25b/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%2520b/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%5Cb/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%20%2Fb/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%41b/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/a%2/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/%20/x")]
+    [DataRow("GET", "https://dev.azure.com/devdiv/%20%20/x")]
+    [DataRow("GET", "https://dev.azure.com/dev%20div/x")]
     public async Task RequestsOutsideTheAllowedReadsGetNoToken(string method, string url)
     {
         var (client, tokens, handler, _) = Create((_, _) => Json("{}"));
@@ -128,6 +141,8 @@ public sealed class AzureDevOpsClientTests
     [DataRow("https://dev.azure.com/devdiv/DevDiv/_apis/git/repositories?api-version=7.1")]
     [DataRow("https://dev.azure.com/dnceng/internal/_apis/build/builds")]
     [DataRow("HTTPS://DEV.AZURE.COM/DevDiv/_apis/projects")]
+    [DataRow("https://dev.azure.com/devdiv/Dev%20Div/_apis/git/repositories")]
+    [DataRow("https://dev.azure.com/dnceng/My%20Project%20Name/_apis/x")]
     public async Task ReadsFromTheAllowedOrganizationsCarryTheToken(string url)
     {
         var (client, tokens, handler, _) = Create((_, _) => Json("""{"value":[{"id":1}]}"""));
@@ -138,6 +153,7 @@ public sealed class AzureDevOpsClientTests
         Assert.HasCount(1, pages.Items);
         Assert.IsNull(pages.Failure);
         Assert.AreEqual("first", handler.Requests.Single().Token);
+        Assert.AreEqual(new Uri(url).AbsolutePath, handler.Requests.Single().Uri.AbsolutePath);
     }
 
     [TestMethod]
@@ -165,20 +181,54 @@ public sealed class AzureDevOpsClientTests
     }
 
     [TestMethod]
-    public async Task LinksInResponsesAreNeverFollowed()
+    [DataRow("nextLink", false)]
+    [DataRow("@odata.nextLink", false)]
+    [DataRow("continuationToken", false)]
+    [DataRow("Link", false)]
+    [DataRow("empty header", false)]
+    [DataRow("nextLink", true)]
+    public async Task ANextPageOnlyALinkReachesIsNeverFollowedOrCalledComplete(string signal, bool onLaterPage)
     {
-        var (client, tokens, handler, _) = Create((_, _) =>
+        HttpResponseMessage Signal()
         {
-            var response = Json("""{"value":[{"id":1}],"nextLink":"https://evil.com/next","@odata.nextLink":"https://dev.azure.com/other/x"}""");
-            response.Headers.Location = new Uri("https://evil.com/moved");
+            var body = signal is "nextLink" or "@odata.nextLink" or "continuationToken"
+                ? $$"""{"value":[{"id":1}],"{{signal}}":"https://evil.example/x"}"""
+                : """{"value":[{"id":1}]}""";
+            var response = Json(body);
+            if (signal == "Link")
+                response.Headers.TryAddWithoutValidation("Link", "<https://dev.azure.com/other/_apis/x>; rel=\"next\"");
+            if (signal == "empty header")
+                response.Headers.TryAddWithoutValidation("x-ms-continuationtoken", "");
+            response.Headers.Location = new Uri("https://evil.example/moved");
             return response;
-        });
+        }
+
+        var (client, tokens, handler, _) = Create((_, count) =>
+            onLaterPage && count == 1 ? Json("""{"value":[{"id":0}]}""", continuation: "next") : Signal());
         tokens.Then("x", TimeSpan.FromHours(1));
 
         var pages = await client.GetAllAsync(Url, TestContext.CancellationToken);
 
-        Assert.HasCount(1, pages.Items);
-        Assert.HasCount(1, handler.Requests);
+        Assert.HasCount(onLaterPage ? 2 : 1, handler.Requests);
+        Assert.IsTrue(handler.Requests.All(request => request.Uri.Host == "dev.azure.com" && request.Uri.AbsolutePath.StartsWith("/dnceng/", StringComparison.Ordinal)));
+        Assert.AreEqual(1, tokens.Count);
+        Assert.AreEqual(AdoFailure.InvalidResponse, pages.Failure);
+        Assert.AreEqual(AdoFailure.Partial, Assert.ThrowsExactly<AdoFailureException>(() => pages.EnsureComplete()).Failure);
+    }
+
+    [TestMethod]
+    public async Task LinksAlongsideTheContinuationHeaderAreIgnored()
+    {
+        var (client, tokens, handler, _) = Create((_, count) => count == 1
+            ? Json("""{"value":[{"id":1}],"nextLink":"https://evil.example/x"}""", continuation: "next")
+            : Json("""{"value":[{"id":2}]}"""));
+        tokens.Then("x", TimeSpan.FromHours(1));
+
+        var pages = await client.GetAllAsync(Url, TestContext.CancellationToken);
+
+        Assert.IsNull(pages.Failure);
+        Assert.HasCount(2, pages.Items);
+        Assert.AreEqual("dev.azure.com", handler.Requests[1].Uri.Host);
     }
 
     [TestMethod]

@@ -63,19 +63,24 @@ internal sealed class AzureCliCommand
     public string Path { get; }
 
     /// <summary>
-    /// Finds Azure CLI in the fully qualified directories of <paramref name="pathVariable"/>. Relative entries are skipped,
-    /// so a planted az in the working directory is never run.
+    /// Finds Azure CLI in the fully qualified directories of <paramref name="pathVariable"/>, then in
+    /// <paramref name="installFolders"/>. Relative entries are skipped, so a planted az in the working directory is
+    /// never run. Only executables and batch files are considered, never other associations such as .js.
     /// </summary>
-    internal static AzureCliCommand? Resolve(string? pathVariable, string? pathExtensions, bool windows)
+    internal static AzureCliCommand? Resolve(string? pathVariable, string? pathExtensions, bool windows,
+        IEnumerable<string> installFolders)
     {
-        string[] names = windows
-            ? [.. (string.IsNullOrEmpty(pathExtensions) ? ".EXE;.CMD" : pathExtensions).Split(';')
+        string[] pathNames = windows
+            ? [.. (string.IsNullOrEmpty(pathExtensions) ? ".EXE;.BAT;.CMD" : pathExtensions).Split(';')
                 .Select(extension => extension.Trim().ToLowerInvariant())
-                .Where(extension => extension is ".exe" or ".cmd")
+                .Where(extension => extension is ".exe" or ".cmd" or ".bat")
                 .Distinct()
                 .Select(extension => "az" + extension)]
             : ["az"];
-        foreach (var entry in (pathVariable ?? "").Split(windows ? ';' : ':'))
+        string[] installNames = windows ? ["az.cmd"] : ["az"];
+        var searched = (pathVariable ?? "").Split(windows ? ';' : ':').Select(entry => (entry, pathNames))
+            .Concat(installFolders.Select(folder => (entry: folder, pathNames: installNames)));
+        foreach (var (entry, names) in searched)
         {
             var directory = entry.Trim().Trim('"');
             if (directory.Length == 0 || !System.IO.Path.IsPathFullyQualified(directory))
@@ -86,11 +91,23 @@ internal sealed class AzureCliCommand
                 // cmd.exe would expand or misparse these, even inside quotes.
                 if (!File.Exists(candidate) || candidate.AsSpan().IndexOfAny("\"%!^") >= 0)
                     continue;
-                return new(candidate, windows && name.EndsWith(".cmd", StringComparison.Ordinal));
+                return new(candidate, windows && !name.EndsWith(".exe", StringComparison.Ordinal));
             }
         }
 
         return null;
+    }
+
+    /// <summary>Where Azure CLI's installers put it, for when it isn't on PATH.</summary>
+    internal static IEnumerable<string> StandardInstallFolders()
+    {
+        if (!OperatingSystem.IsWindows())
+            return ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+        return new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
+            .Select(Environment.GetFolderPath)
+            .Where(folder => folder.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(folder => System.IO.Path.Combine(folder, "Microsoft SDKs", "Azure", "CLI2", "wbin"));
     }
 
     internal ProcessStartInfo CreateStartInfo()
@@ -169,7 +186,7 @@ internal sealed class AzureCliTokenSource(RunAzureCli run) : IAdoTokenSource
 
     public AzureCliTokenSource() : this(cancellationToken =>
         (AzureCliCommand.Resolve(Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATHEXT"),
-            OperatingSystem.IsWindows()) ?? throw new AdoFailureException(AdoFailure.CliMissing))
+            OperatingSystem.IsWindows(), AzureCliCommand.StandardInstallFolders()) ?? throw new AdoFailureException(AdoFailure.CliMissing))
         .RunAsync(s_timeout, cancellationToken))
     {
     }

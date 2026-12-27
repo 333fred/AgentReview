@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 
 namespace AgentReview.Core.AzureDevOps;
@@ -29,8 +30,7 @@ internal static class AdoRequestGuard
             return null;
         foreach (var segment in segments)
         {
-            if (segment.Length == 0 || segment is "." or ".."
-                || !segment.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '~'))
+            if (!IsSafeSegment(segment))
                 return null;
         }
 
@@ -46,6 +46,37 @@ internal static class AdoRequestGuard
             || uri.AbsolutePath != "/" + path)
             return null;
         return uri;
+    }
+
+    /// <summary>
+    /// Whether a raw path segment is made only of safe characters. The only escape allowed is %20, for names with
+    /// spaces; any other escape could hide a separator, a dot segment or a second escape.
+    /// </summary>
+    private static bool IsSafeSegment(string segment)
+    {
+        var decoded = new StringBuilder(segment.Length);
+        for (var i = 0; i < segment.Length; i++)
+        {
+            var c = segment[i];
+            if (c == '%')
+            {
+                if (string.CompareOrdinal(segment, i, "%20", 0, 3) != 0)
+                    return false;
+                decoded.Append(' ');
+                i += 2;
+            }
+            else if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '~')
+            {
+                decoded.Append(c);
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        var text = decoded.ToString();
+        return text.Trim().Length != 0 && text is not ("." or "..");
     }
 }
 
@@ -175,6 +206,9 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
             }
 
             items.AddRange(result.Items);
+            // Another page exists but can only be reached through a link the response supplied, which is never followed.
+            if (result.UnfollowedNextPage)
+                return new(items.ToImmutable(), AdoFailure.InvalidResponse);
             if (result.Continuation is null)
                 return new(items.ToImmutable(), null);
             if (page == MaximumPages)
@@ -242,10 +276,17 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
                     && root.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.Array
                     ? [.. value.EnumerateArray().Select(item => item.Clone())]
                     : [root.Clone()];
-                var continuation = response.Headers.TryGetValues(ContinuationHeader, out var values)
-                    ? values.FirstOrDefault(token => token.Length > 0)
-                    : null;
-                return new(items, continuation);
+                string[] continuations = response.Headers.TryGetValues(ContinuationHeader, out var values) ? [.. values] : [];
+                var continuation = continuations.FirstOrDefault(token => token.Length > 0);
+                var unfollowed = continuation is null && (continuations.Length > 0
+                    || response.Headers.TryGetValues("Link", out var links)
+                        && links.Any(link => link.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase)
+                            || link.Contains("rel=next", StringComparison.OrdinalIgnoreCase))
+                    || root.ValueKind == JsonValueKind.Object
+                        && root.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.String
+                            && property.Value.GetString()!.Length > 0
+                            && property.Name is "nextLink" or "@odata.nextLink" or "continuationToken"));
+                return new(items, continuation, unfollowed);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -272,5 +313,5 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
         });
     }
 
-    internal readonly record struct Page(ImmutableArray<JsonElement> Items, string? Continuation);
+    internal readonly record struct Page(ImmutableArray<JsonElement> Items, string? Continuation, bool UnfollowedNextPage);
 }

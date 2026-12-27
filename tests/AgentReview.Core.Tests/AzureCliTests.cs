@@ -116,7 +116,7 @@ public sealed class AzureCliTests
     private string FakeName => OperatingSystem.IsWindows() ? "az.cmd" : "az";
 
     private AzureCliCommand Resolve(string? pathVariable = null) =>
-        AzureCliCommand.Resolve(pathVariable ?? _directory, ".COM;.EXE;.BAT;.CMD", OperatingSystem.IsWindows())
+        AzureCliCommand.Resolve(pathVariable ?? _directory, ".COM;.EXE;.BAT;.CMD", OperatingSystem.IsWindows(), [])
         ?? throw new AssertFailedException("The fake Azure CLI wasn't found.");
 
     [TestMethod]
@@ -133,10 +133,10 @@ public sealed class AzureCliTests
         Environment.CurrentDirectory = _directory;
         try
         {
-            Assert.IsNull(AzureCliCommand.Resolve($"relative{separator}.{separator}", null, OperatingSystem.IsWindows()));
+            Assert.IsNull(AzureCliCommand.Resolve($"relative{separator}.{separator}", null, OperatingSystem.IsWindows(), []));
             Assert.AreEqual(Path.Combine(installed, FakeName),
-                AzureCliCommand.Resolve($"relative{separator}{separator}\"{installed}\"", null, OperatingSystem.IsWindows())!.Path);
-            Assert.IsNull(AzureCliCommand.Resolve(null, null, OperatingSystem.IsWindows()));
+                AzureCliCommand.Resolve($"relative{separator}{separator}\"{installed}\"", null, OperatingSystem.IsWindows(), [])!.Path);
+            Assert.IsNull(AzureCliCommand.Resolve(null, null, OperatingSystem.IsWindows(), []));
         }
         finally
         {
@@ -152,8 +152,8 @@ public sealed class AzureCliTests
         Fake(unsafeDirectory, FakeName, "");
         var separator = OperatingSystem.IsWindows() ? ';' : ':';
 
-        Assert.IsNull(AzureCliCommand.Resolve($"{Path.Combine(_directory, "dir")}", null, OperatingSystem.IsWindows()));
-        Assert.IsNull(AzureCliCommand.Resolve($"{unsafeDirectory}{separator}", null, OperatingSystem.IsWindows()));
+        Assert.IsNull(AzureCliCommand.Resolve($"{Path.Combine(_directory, "dir")}", null, OperatingSystem.IsWindows(), []));
+        Assert.IsNull(AzureCliCommand.Resolve($"{unsafeDirectory}{separator}", null, OperatingSystem.IsWindows(), []));
     }
 
     [TestMethod]
@@ -162,10 +162,39 @@ public sealed class AzureCliTests
         Fake(_directory, "az.cmd", "");
         Fake(_directory, "az.exe", "");
         Fake(_directory, "az.bat", "");
+        Fake(_directory, "az.js", "");
 
-        Assert.AreEqual("az.cmd", Path.GetFileName(AzureCliCommand.Resolve(_directory, ".BAT;.CMD;.EXE", windows: true)!.Path));
-        Assert.AreEqual("az.exe", Path.GetFileName(AzureCliCommand.Resolve(_directory, ".EXE;.CMD", windows: true)!.Path));
-        Assert.IsNull(AzureCliCommand.Resolve(Path.Combine(_directory, "missing"), null, windows: true));
+        Assert.AreEqual("az.bat", Path.GetFileName(AzureCliCommand.Resolve(_directory, ".BAT;.CMD;.EXE", windows: true, installFolders: [])!.Path));
+        Assert.AreEqual("az.exe", Path.GetFileName(AzureCliCommand.Resolve(_directory, ".EXE;.CMD", windows: true, installFolders: [])!.Path));
+        Assert.AreEqual("az.cmd", Path.GetFileName(AzureCliCommand.Resolve(_directory, ".JS;.CMD", windows: true, installFolders: [])!.Path),
+            "Script associations other than batch files are skipped.");
+        Assert.IsNull(AzureCliCommand.Resolve(_directory, ".JS;.VBS", windows: true, installFolders: []));
+        Assert.IsNull(AzureCliCommand.Resolve(Path.Combine(_directory, "missing"), null, windows: true, installFolders: []));
+    }
+
+    [TestMethod]
+    public void AnEarlierPathEntryWinsWhateverItsExtension()
+    {
+        var first = Path.Combine(_directory, "first");
+        var second = Path.Combine(_directory, "second");
+        Fake(first, "az.cmd", "");
+        Fake(second, "az.exe", "");
+
+        Assert.AreEqual(Path.Combine(first, "az.cmd"),
+            AzureCliCommand.Resolve($"{first};{second}", ".EXE;.CMD", windows: true, installFolders: [])!.Path);
+    }
+
+    [TestMethod]
+    public void WindowsInstallFoldersOnlyUseTheInstalledCommandScript()
+    {
+        var installed = Path.Combine(_directory, "wbin");
+        Fake(installed, "az.exe", "");
+        Fake(installed, "az.bat", "");
+
+        Assert.IsNull(AzureCliCommand.Resolve(null, ".EXE;.BAT;.CMD", windows: true, installFolders: [installed]));
+        Fake(installed, "az.cmd", "");
+        Assert.AreEqual(Path.Combine(installed, "az.cmd"),
+            AzureCliCommand.Resolve(null, ".EXE;.BAT;.CMD", windows: true, installFolders: [installed])!.Path);
     }
 
     [TestMethod]
@@ -189,18 +218,50 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
-    public async Task AFailingCommandLeavesNoTraceOfItsOutput()
+    [DataRow("1", "ERROR: Please run 'az login'", AdoFailure.NotSignedIn)]
+    [DataRow("3", "ERROR: unrecognized failure", AdoFailure.CliFailed)]
+    public async Task AFailingCommandLeavesNoTraceOfItsOutput(string exitCode, string errors, AdoFailure expected)
     {
         Fake(_directory, FakeName, OperatingSystem.IsWindows()
-            ? $"@echo {Sentinel}\r\n@echo ERROR: Please run 'az login' {Sentinel} 1>&2\r\n@exit /b 1\r\n"
-            : $"#!/bin/sh\necho {Sentinel}\necho \"ERROR: Please run 'az login' {Sentinel}\" >&2\nexit 1\n");
+            ? $"@echo {Sentinel}\r\n@echo {errors} {Sentinel} 1>&2\r\n@exit /b {exitCode}\r\n"
+            : $"#!/bin/sh\necho {Sentinel}\necho \"{errors} {Sentinel}\" >&2\nexit {exitCode}\n");
 
         var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
             new AzureCliTokenSource(cancel => Resolve().RunAsync(TimeSpan.FromSeconds(30), cancel)).AcquireAsync(TestContext.CancellationToken));
 
-        Assert.AreEqual(AdoFailure.NotSignedIn, failure.Failure);
+        Assert.AreEqual(expected, failure.Failure);
         Assert.DoesNotContain(Sentinel, failure.ToString());
         Assert.IsFalse(OutputChannels.Shared.Channels.SelectMany(channel => channel.Lines).Any(line => line.Contains(Sentinel, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void InstallFoldersAreSearchedAfterPath()
+    {
+        var onPath = Path.Combine(_directory, "path");
+        var installed = Path.Combine(_directory, "installed");
+        Fake(installed, FakeName, "");
+        var unsafeInstall = Path.Combine(_directory, "100%");
+        Fake(unsafeInstall, FakeName, "");
+        Directory.CreateDirectory(onPath);
+        AzureCliCommand? Resolve(params string[] folders) =>
+            AzureCliCommand.Resolve(onPath, null, OperatingSystem.IsWindows(), folders);
+
+        Assert.AreEqual(Path.Combine(installed, FakeName), Resolve(installed)!.Path, "A PATH miss falls back to the install folder.");
+        var previous = Environment.CurrentDirectory;
+        Environment.CurrentDirectory = _directory;
+        try
+        {
+            Assert.IsNull(Resolve("installed", unsafeInstall), "Relative and unsafe install folders are skipped.");
+        }
+        finally
+        {
+            Environment.CurrentDirectory = previous;
+        }
+        Assert.IsNull(Resolve(), "Nothing anywhere means Azure CLI is missing.");
+
+        Fake(onPath, FakeName, "");
+        Assert.AreEqual(Path.Combine(onPath, FakeName), Resolve(installed)!.Path, "PATH wins over the install folder.");
     }
 
     [TestMethod]
