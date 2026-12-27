@@ -261,6 +261,9 @@ public sealed partial class ReviewWindow
     {
         CancelRemovalConfirmation();
         var leavingSettings = SettingsPage.IsVisible && !visible;
+        // Settings covers the destination, so its load stops until the destination is shown again.
+        if (visible && !SettingsPage.IsVisible)
+            _discovery?.Leave();
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
@@ -271,7 +274,10 @@ public sealed partial class ReviewWindow
                 ?? _savedWorkspaces.FirstOrDefault();
         }
         if (leavingSettings)
+        {
+            _discovery?.Show();
             QueueCurrentVisit();
+        }
     }
 
     private void UpdateSidebarVisibility()

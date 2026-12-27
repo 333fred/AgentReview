@@ -3,6 +3,7 @@ using AgentReview.Core;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Docking;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -56,6 +57,8 @@ public sealed partial class DocumentSurfaceTests
         protected override Control CreateContent(GatedSnapshot snapshot, IDiscoveryHost host)
         {
             Created.Add((snapshot, Dispatcher.UIThread.CheckAccess()));
+            if (snapshot.Label == "Unrenderable")
+                throw new InvalidOperationException("Can't render this.");
             return new SelectableTextBlock { Text = snapshot.Label, Tag = snapshot };
         }
 
@@ -77,7 +80,7 @@ public sealed partial class DocumentSurfaceTests
     }
 
     private sealed record DiscoveryWindow(ReviewWindow Window, GatedProvider Notifications, GatedProvider Insertions,
-        WorkspaceRecord? Workspace, WorkspaceLayoutStore? Layouts);
+        WorkspaceRecord? Workspace, WorkspaceLayoutStore? Layouts, ReviewStateStore StateStore);
 
     private DiscoveryWindow OpenDiscoveryWindow(bool withWorkspace = false, bool trackLayouts = false)
     {
@@ -86,10 +89,11 @@ public sealed partial class DocumentSurfaceTests
         var layouts = trackLayouts ? new WorkspaceLayoutStore(Path.ChangeExtension(database, ".layouts.db")) : null;
         var notifications = new GatedProvider("notifications", "Notifications");
         var insertions = new GatedProvider("insertions", "Insertions and flows");
-        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database), sessions: Sessions,
-            layouts: layouts, watchers: Watches.Service, time: Time, discovery: [notifications, insertions]);
+        var stateStore = new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db"));
+        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database), reviewState: stateStore,
+            sessions: Sessions, layouts: layouts, watchers: Watches.Service, time: Time, discovery: [notifications, insertions]);
         window.Show();
-        return new(window, notifications, insertions, workspace, layouts);
+        return new(window, notifications, insertions, workspace, layouts, stateStore);
     }
 
     private static async Task CloseDiscoveryWindow(DiscoveryWindow opened)
@@ -636,6 +640,136 @@ public sealed partial class DocumentSurfaceTests
                 await reloadHandled;
             }
             Assert.AreSame(newAccount, ShownSnapshot(window));
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task DiscoveryContentThatFailsToRenderIsAVisibleFailure(bool earlierShown) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var (first, firstHandled) = (await provider.NextAsync(), page.CurrentLoad);
+            GatedSnapshot? earlier = null;
+            var failing = first;
+            var failingHandled = firstHandled;
+            if (earlierShown)
+            {
+                earlier = new GatedSnapshot("Earlier", 1);
+                first.Release(earlier);
+                await firstHandled;
+                (failing, failingHandled) = await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
+            }
+            failing.Release(new GatedSnapshot("Unrenderable", 1));
+            await failingHandled;
+            StringAssert.Contains(DiscoveryFailure(window), "Can't render this.");
+            Assert.IsTrue(window.FindControl<Button>("DiscoveryRetry")!.IsEffectivelyVisible);
+            Assert.AreSame(earlier, ShownSnapshot(window), "A result that can't be shown doesn't replace the earlier one.");
+
+            var recovered = await Populate(provider, page, () => ClickNamed(window, "DiscoveryRetry"), "Recovered");
+            Assert.AreSame(recovered, ShownSnapshot(window));
+            Assert.IsNull(DiscoveryFailure(window));
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task DiscoveryStopsOnceClosingCanNoLongerBeAbandoned() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        using var holding = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // Holding the review state's lock keeps the window's final store disposal from finishing.
+        object stateLock = opened.StateStore;
+        var holder = new System.Threading.Thread(() =>
+        {
+            lock (stateLock)
+            {
+                holding.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        });
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var (load, handled) = (await provider.NextAsync(), page.CurrentLoad);
+            holder.Start();
+            holding.Wait(TimeSpan.FromSeconds(30));
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            window.Closed += (_, _) => closed.TrySetResult();
+            window.Close();
+            await WaitFor(() => load.Token.IsCancellationRequested, window);
+            Assert.IsFalse(closed.Task.IsCompleted, "Disposal is still held.");
+
+            load.Release(new GatedSnapshot("Late", 1));
+            await handled;
+            Assert.IsEmpty(provider.Created, "Nothing publishes once shutdown is committed.");
+            Assert.AreEqual(1, provider.CallCount);
+            release.Set();
+            await WaitForSignal(closed.Task);
+            return true;
+        }
+        finally
+        {
+            release.Set();
+            if (holder.IsAlive)
+                holder.Join();
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task SettingsCoversADiscoveryPageUntilItCloses(bool signInWhileOpen) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        provider.Cooperative = true;
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var (load, handled) = (await provider.NextAsync(), page.CurrentLoad);
+            var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.IsTrue(load.Token.IsCancellationRequested, "Settings covering the page stops its load.");
+            await handled;
+            if (signInWhileOpen)
+            {
+                window.ReloadAfterSignIn();
+                await IdleAsync(window);
+            }
+            Assert.AreEqual(1, provider.CallCount, "Nothing loads for a page Settings covers.");
+
+            var (returned, returnedHandled) = await StartLoad(provider, page, () =>
+            {
+                settings.IsChecked = false;
+                settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            });
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual("Loading...", DiscoveryStatus(window));
+            var shown = new GatedSnapshot("Shown", 1);
+            returned.Release(shown);
+            await returnedHandled;
+            Assert.AreSame(shown, ShownSnapshot(window));
             return true;
         }
         finally

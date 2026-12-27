@@ -24,21 +24,8 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
     public event Action<DiscoveryDestination>? Changed;
 
-    /// <summary>The provider's content for the current snapshot, created on first use so it's made on the UI thread.</summary>
-    public Control? Content
-    {
-        get
-        {
-            if (Snapshot is not { IsEmpty: false } snapshot)
-                return null;
-            if (!ReferenceEquals(snapshot, _contentSnapshot))
-            {
-                _content = provider.CreateContent(snapshot, this);
-                _contentSnapshot = snapshot;
-            }
-            return _content;
-        }
-    }
+    /// <summary>The provider's content for the current snapshot, or null when it's empty.</summary>
+    public Control? Content => ReferenceEquals(Snapshot, _contentSnapshot) ? _content : null;
 
     public void Show()
     {
@@ -116,7 +103,21 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         switch (result)
         {
             case DiscoveryResult.Loaded { Snapshot: { } snapshot }:
-                Snapshot = snapshot;
+                // Content is built before the snapshot is committed, so a provider that can't render it keeps what
+                // the page showed before.
+                Control? content = null;
+                try
+                {
+                    if (!snapshot.IsEmpty)
+                        content = provider.CreateContent(snapshot, this);
+                }
+                catch (Exception error)
+                {
+                    Error = error.Message;
+                    break;
+                }
+                Snapshot = _contentSnapshot = snapshot;
+                _content = content;
                 Error = null;
                 break;
             case DiscoveryResult.Failed failed:
