@@ -275,14 +275,57 @@ public sealed class HotlistEvaluatorTests
         fixture.Add(7, 7, Pr("teammate:Approved,outsider:Pending"));
         fixture.Add(8, 8, Pr("teammate:Approved,reviewer:Approved"));
         fixture.Add(9, 9, Pr("teammate:Approved", "stranger"));
+        fixture.Add(10, 10, Pr("teammate:Approved,stranger:Approved"));
+        fixture.Add(11, 11, Pr("teammate:Commented", "stranger"));
         var result = fixture.Run();
-        // Unknown members matter only when someone not known to be on the team reviewed or commented, and can't
-        // undo two known approvals.
-        CollectionAssert.AreEqual(truncated ? new[] { 7, 6, 5, 4 } : [6, 5, 4],
+        CollectionAssert.AreEqual(truncated ? new[] { 9, 7, 6, 5, 4 } : [7, 6, 5, 4],
             result.Entries.Select(entry => entry.Group.Key.Number).ToArray());
-        CollectionAssert.AreEqual(truncated ? new[] { 9 } : [9, 8, 7],
+        CollectionAssert.AreEqual(truncated ? new[] { 10 } : [11, 10, 9, 8],
             result.Unresolved.Select(entry => entry.Group.Key.Number).ToArray());
         Assert.IsTrue(result.Unresolved.All(entry => entry.MissingTeams.SequenceEqual([Compiler])));
+    }
+
+    [TestMethod]
+    public void IncompleteMembershipIsUnresolvedOnlyWhenTheMissingMembersCouldChangeTheAnswer()
+    {
+        string[] people = ["known", "a", "b"];
+        string[] actions = ["", "Approved", "Commented", "ChangesRequested", "comment", "Approved,Dismissed"];
+        foreach (var known in new[] { 0, 1 })
+        {
+            foreach (var combination in Enumerable.Range(0, actions.Length * actions.Length * actions.Length))
+            {
+                var reviews = new List<string>();
+                var commenters = new List<string>();
+                for (int index = 0, rest = combination; index < people.Length; index++, rest /= actions.Length)
+                {
+                    foreach (var action in Split(actions[rest % actions.Length]))
+                    {
+                        if (action == "comment")
+                            commenters.Add(people[index]);
+                        else
+                            reviews.Add($"{people[index]}:{action}");
+                    }
+                }
+
+                var pr = Pr(string.Join(",", reviews), string.Join(",", commenters));
+                bool? Evaluate(IEnumerable<string> members, bool complete)
+                {
+                    var fixture = new Fixture();
+                    fixture.Teams[Compiler] = new([.. members], complete);
+                    fixture.Add(1, 1, pr);
+                    var result = fixture.Run();
+                    return result.Unresolved.IsEmpty ? !result.Entries.IsEmpty : null;
+                }
+
+                var listed = people.Take(known).ToArray();
+                var unlisted = people.Skip(known).ToArray();
+                var possible = Enumerable.Range(0, 1 << unlisted.Length)
+                    .Select(subset => Evaluate([.. listed, .. unlisted.Where((_, index) => (subset >> index & 1) != 0)], true))
+                    .Distinct().ToArray();
+                Assert.AreEqual(possible.Length == 1 ? possible[0] : null, Evaluate(listed, false),
+                    $"Known: [{string.Join(",", listed)}], reviews: {string.Join(",", reviews)}, comments: {string.Join(",", commenters)}");
+            }
+        }
     }
 
     [TestMethod]

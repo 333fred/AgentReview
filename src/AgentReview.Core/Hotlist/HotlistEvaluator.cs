@@ -120,18 +120,14 @@ public static partial class HotlistEvaluator
             if (!viewerActive)
             {
                 var (known, complete) = Lookup(ruleSet.EligibilityTeam);
-                var needed = TeamLeavesViewerNeeded(known, pr, out var approvals);
-                // Unknown members matter only if one of them reviewed or commented, and even then can't undo two
-                // known approvals.
-                if (!complete && approvals < 2 && pr.Reviews.Where(review => review.State != HotlistReviewState.Pending)
-                    .Select(review => review.Author).Concat(pr.Commenters)
-                    .Any(author => author is not null && !known.Contains(author)))
+                var needed = TeamLeavesViewerNeeded(known, complete, pr);
+                if (needed is null)
                 {
                     unresolved.Add(new(group, [ruleSet.EligibilityTeam]));
                     continue;
                 }
 
-                if (!needed)
+                if (needed == false)
                     continue;
             }
 
@@ -165,26 +161,43 @@ public static partial class HotlistEvaluator
 
     /// <summary>
     /// Whether the team hasn't settled the pull request: no one on it has reviewed or commented, or exactly one
-    /// member's latest decision is an approval.
+    /// member's latest decision is an approval. Null when that depends on whether people missing from an incomplete
+    /// membership are on the team.
     /// </summary>
-    private static bool TeamLeavesViewerNeeded(HashSet<string> team, HotlistActivity pr, out int approvals)
+    private static bool? TeamLeavesViewerNeeded(HashSet<string> known, bool complete, HotlistActivity pr)
     {
-        var active = false;
+        var actors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var decisions = new Dictionary<string, HotlistReviewState>(StringComparer.OrdinalIgnoreCase);
         foreach (var review in pr.Reviews)
         {
-            if (review.State == HotlistReviewState.Pending || review.Author is not { } author || !team.Contains(author))
+            if (review.State == HotlistReviewState.Pending || review.Author is not { } author)
                 continue;
-            active = true;
+            actors.Add(author);
             // A comment-only review doesn't revoke an approval.
             if (review.State != HotlistReviewState.Commented)
                 decisions[author] = review.State;
         }
 
-        approvals = decisions.Values.Count(state => state == HotlistReviewState.Approved);
-        if (approvals > 0)
-            return approvals == 1;
-        return !active && !pr.Commenters.Any(commenter => commenter is not null && team.Contains(commenter));
+        actors.UnionWith(pr.Commenters.OfType<string>());
+        if (complete)
+            actors.IntersectWith(known);
+
+        var approvers = actors.Where(actor => decisions.GetValueOrDefault(actor) == HotlistReviewState.Approved).ToArray();
+        var knownApprovals = approvers.Count(known.Contains);
+        var knownActive = actors.Overlaps(known);
+        var unknownApprovers = approvers.Length - knownApprovals;
+        var unknownOthers = actors.Count(actor => !known.Contains(actor)) - unknownApprovers;
+
+        // Which answers some membership of the unknown actors would give.
+        bool canBeNeeded, canBeSettled;
+        if (knownApprovals >= 2)
+            (canBeNeeded, canBeSettled) = (false, true);
+        else if (knownApprovals == 1)
+            (canBeNeeded, canBeSettled) = (true, unknownApprovers > 0);
+        else
+            (canBeNeeded, canBeSettled) = (!knownActive || unknownApprovers > 0,
+                knownActive || unknownOthers > 0 || unknownApprovers > 1);
+        return canBeNeeded && canBeSettled ? null : canBeNeeded;
     }
 
     /// <summary>Who last acted, ignoring bots and unsubmitted reviews, which don't need a response.</summary>
