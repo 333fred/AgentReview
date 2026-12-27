@@ -33,6 +33,7 @@ public sealed record DiscoveryContext(long AccountEpoch);
 /// <summary>The page hosting a provider's content.</summary>
 public interface IDiscoveryHost
 {
+    /// <summary>Requests a refresh on the UI thread. Requests while the page is hidden or closed are ignored.</summary>
     void Refresh();
 }
 

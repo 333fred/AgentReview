@@ -778,6 +778,84 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
+    public Task RetainedDiscoveryHostRefreshesOnlyWhileShown(bool coveredBySettings) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        try
+        {
+            IDiscoveryHost? retainedHost = null;
+            provider.WhileCreating = host => retainedHost ??= host;
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var (initial, initialHandled) = (await provider.NextAsync(), page.CurrentLoad);
+            var earlier = new GatedSnapshot("Earlier", 1);
+            initial.Release(earlier);
+            await initialHandled;
+            Assert.IsNotNull(retainedHost);
+            Assert.AreSame(earlier, ShownSnapshot(window));
+
+            var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+            LoadCall? otherLoad = null;
+            Task? otherHandled = null;
+            if (coveredBySettings)
+            {
+                settings.IsChecked = true;
+                settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.IsTrue(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+                Assert.IsFalse(window.FindControl<Border>("DiscoveryPage")!.IsEffectivelyVisible);
+            }
+            else
+            {
+                (otherLoad, otherHandled) = await StartLoad(opened.Insertions, Page(window, "Insertions and flows"),
+                    () => SelectDestination(window, "Insertions and flows"));
+                Assert.AreEqual("Insertions and flows", ShownDestination(window));
+            }
+            retainedHost.Refresh();
+            Assert.AreSame(initialHandled, page.CurrentLoad, "A hidden host must not schedule a load.");
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryState.Populated, page.State);
+            Assert.AreEqual(1, provider.CallCount);
+
+            var (returned, returnedHandled) = await StartLoad(provider, page, () =>
+            {
+                if (coveredBySettings)
+                {
+                    settings.IsChecked = false;
+                    settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                else
+                {
+                    SelectDestination(window, "Notifications");
+                }
+            });
+            Assert.AreNotSame(initialHandled, returnedHandled);
+            Assert.AreSame(earlier, ShownSnapshot(window));
+            var fresh = new GatedSnapshot("Returned", 1);
+            returned.Release(fresh);
+            await returnedHandled;
+            Assert.AreSame(fresh, ShownSnapshot(window));
+
+            if (otherLoad is not null)
+            {
+                otherLoad.Release(new GatedSnapshot("Other destination", 1));
+                await otherHandled!;
+            }
+
+            var refreshed = await Populate(provider, page, retainedHost.Refresh, "Refreshed");
+            Assert.AreSame(refreshed, ShownSnapshot(window));
+            Assert.AreEqual(3, provider.CallCount, "The ignored refresh must not be replayed.");
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
     public Task SettingsCoversADiscoveryPageUntilItCloses(bool signInWhileOpen) => s_session.Dispatch(async Task<bool> () =>
     {
         var opened = OpenDiscoveryWindow();
