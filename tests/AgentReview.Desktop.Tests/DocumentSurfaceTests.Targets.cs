@@ -46,6 +46,7 @@ public sealed partial class DocumentSurfaceTests
                     ("gh", ["api", "--hostname", "github.com", "repositories/901"]) => """{"id":901,"full_name":"else/renamed"}""",
                     ("gh", ["api", "--hostname", "github.com", "repositories/903"]) => """{"id":903,"full_name":"else/third"}""",
                     ("gh", ["api", "--hostname", "github.com", "repos/else/renamed"]) => """{"id":901,"full_name":"else/renamed"}""",
+                    ("gh", ["api", "--hostname", "github.com", "repos/else/third"]) => """{"id":903,"full_name":"else/third"}""",
                     ("gh", ["api", "--hostname", var host, var endpoint]) when endpoint.Split('/') is ["repos", var owner, var name, "issues", var number] =>
                         $$"""{"number":{{number}},"title":"Item {{number}}","html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
                     ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"OPEN","body":"Body"}""",
@@ -123,6 +124,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("gh api --hostname github.com repositories/901", commands[0], "The repository resolves by ID first.");
             Assert.IsFalse(commands.Any(command => command.Contains("old/hint", StringComparison.Ordinal)), "The hint is never looked up.");
             Assert.IsFalse(commands.Any(command => command.StartsWith("git ", StringComparison.Ordinal)), "No checkout is used.");
+            Assert.IsTrue(commands.Where(command => command.Contains(" --repo ", StringComparison.Ordinal))
+                .All(command => command.Contains(" --repo github.com/else/renamed ", StringComparison.Ordinal)),
+                "Every item request names the repository GitHub verified by ID: " + string.Join("; ", commands));
             Assert.AreEqual(before, StoreBytes(database), "Opening a target must not write the catalog, layouts or cache.");
 
             // Returning to the destination ends the view and its repository context.
@@ -382,6 +386,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("newer open finishes first")]
     [DataRow("other destination")]
     [DataRow("workspace")]
+    [DataRow("account change")]
     public Task StaleTargetResolutionsNeverSwitchTheView(string race) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
@@ -420,6 +425,9 @@ public sealed partial class DocumentSurfaceTests
                 case "other destination":
                     SelectDestination(window, "Insertions and flows");
                     break;
+                case "account change":
+                    window.ReloadAfterSignIn();
+                    break;
                 default:
                     SelectWorkspace(window, main.Id);
                     break;
@@ -428,7 +436,8 @@ public sealed partial class DocumentSurfaceTests
             if (race == "newer open finishes first")
             {
                 gates["repositories/903"].Release.TrySetResult();
-                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(newer!)).Outcome);
+                var newerResult = await WaitForSignal(newer!);
+                Assert.AreEqual(TargetOpenOutcome.Opened, newerResult.Outcome, newerResult.Message);
             }
             gates["repositories/901"].Release.TrySetResult();
             Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(older)).Outcome);
@@ -436,7 +445,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 Assert.IsFalse(TargetViewShown(window), "The replaced open didn't switch the view before the newer one resolved.");
                 gates["repositories/903"].Release.TrySetResult();
-                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(newer!)).Outcome);
+                var newerResult = await WaitForSignal(newer!);
+                Assert.AreEqual(TargetOpenOutcome.Opened, newerResult.Outcome, newerResult.Message);
             }
             await IdleAsync(window);
 
@@ -459,6 +469,11 @@ public sealed partial class DocumentSurfaceTests
                     SelectDestination(window, "Notifications");
                     await IdleAsync(window);
                     Assert.IsNull(DiscoveryStatusOf(window));
+                    Assert.IsFalse(TargetViewShown(window));
+                    break;
+                case "account change":
+                    Assert.AreEqual("Notifications", ShownDestination(window));
+                    Assert.IsNull(DiscoveryStatusOf(window), "Nothing resolved for the previous account is reported.");
                     Assert.IsFalse(TargetViewShown(window));
                     break;
                 default:
