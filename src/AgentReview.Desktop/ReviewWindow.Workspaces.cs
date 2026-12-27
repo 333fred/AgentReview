@@ -16,7 +16,6 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _sessionLoad;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
-    private IDiscoveryDestination? _discovery;
     // The workspace page shows only a workspace whose layout and items have been switched to, not one still deferred.
     private bool _workspaceSwitchedTo;
     private Guid? _activeWorkspaceId;
@@ -46,7 +45,7 @@ public sealed partial class ReviewWindow
             _catalogLoadSettled = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
             // Both rails stay disabled until now, so nothing the user chose can be overridden here.
-            _discovery = first is null ? DiscoveryDestination.All[0] : null;
+            SetDiscovery(first is null ? _discoveryPages.FirstOrDefault() : null);
             SetWorkspaceLists(catalog, first, first);
             WelcomeMessage.Text = "Add a local Git checkout in Settings to start reviewing pull requests.";
         }
@@ -196,13 +195,13 @@ public sealed partial class ReviewWindow
     }
     private void DiscoverySelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
-        if (_updatingLists || DiscoveryRail.SelectedItem is not IDiscoveryDestination destination)
+        if (_updatingLists || DiscoveryRail.SelectedItem is not DiscoveryDestination destination)
             return;
         // Choosing a destination is a selection, so a workspace being created or added doesn't take it over.
         var changed = _discovery != destination;
         if (changed)
             _workspaceSelectionVersion++;
-        _discovery = destination;
+        SetDiscovery(destination);
         SetRailSelection(WorkspaceRail, null);
         ShowSettings(false);
         if (changed)
@@ -230,7 +229,7 @@ public sealed partial class ReviewWindow
         {
             var leavingDiscovery = _discovery is not null;
             LeaveTarget(restore: false);
-            _discovery = null;
+            SetDiscovery(null);
             SetRailSelection(DiscoveryRail, null);
             ShowSettings(false);
             var previous = _activeWorkspace;
@@ -270,6 +269,9 @@ public sealed partial class ReviewWindow
     {
         CancelRemovalConfirmation();
         var leavingSettings = SettingsPage.IsVisible && !visible;
+        // Settings covers the destination, so its load stops until the destination is shown again.
+        if (visible && !SettingsPage.IsVisible)
+            _discovery?.Leave();
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
@@ -280,7 +282,10 @@ public sealed partial class ReviewWindow
                 ?? _savedWorkspaces.FirstOrDefault();
         }
         if (leavingSettings)
+        {
+            _discovery?.Show();
             QueueCurrentVisit();
+        }
     }
 
     private void UpdateSidebarVisibility()
@@ -295,11 +300,7 @@ public sealed partial class ReviewWindow
         var workspaceWasShown = WorkspacePage.IsVisible;
         var targetShown = _target is not null;
         DiscoveryPage.IsVisible = _discovery is not null && !targetShown;
-        if (_discovery is { } destination)
-        {
-            DiscoveryTitle.Text = destination.Name;
-            DiscoveryMessage.Text = destination.Placeholder;
-        }
+        RenderDiscovery();
         WorkspacePage.IsVisible = targetShown || _discovery is null && _workspaceSwitchedTo;
         Welcome.IsVisible = !targetShown && _discovery is null && !_workspaceSwitchedTo;
         AddWorkspaceItemsButton.IsVisible = HideFinishedItems.IsVisible = !targetShown;
@@ -456,7 +457,8 @@ public sealed partial class ReviewWindow
 
     internal async Task AddCheckoutAsync(string path)
     {
-        var selectionVersion = _workspaceSelectionVersion;
+        // Adding a checkout can show a workspace, so asking for it is a rail choice that older requests yield to.
+        var selectionVersion = ++_workspaceSelectionVersion;
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();
@@ -478,7 +480,7 @@ public sealed partial class ReviewWindow
             if (selectionVersion == _workspaceSelectionVersion
                 && (_discovery is not null || _activeWorkspaceId != result.Item1))
             {
-                _discovery = null;
+                SetDiscovery(null);
                 SetWorkspaceLists(_catalog, result.Item1, result.Item1);
             }
             SettingsStatus.Text = result.Item2;
@@ -486,7 +488,7 @@ public sealed partial class ReviewWindow
         {
             if (selectionVersion == _workspaceSelectionVersion)
             {
-                _discovery = null;
+                SetDiscovery(null);
                 return (result.Item1, result.Item1);
             }
             return (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);

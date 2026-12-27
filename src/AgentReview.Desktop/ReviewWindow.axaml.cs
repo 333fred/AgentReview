@@ -47,7 +47,8 @@ public sealed partial class ReviewWindow : Window
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
         ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null,
-        WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null)
+        WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null,
+        IReadOnlyList<IDiscoveryProvider>? discovery = null)
     {
         _reviews = reviews;
         _watchers = watchers ?? Core.FileWatching.FileWatchService.Shared;
@@ -61,12 +62,7 @@ public sealed partial class ReviewWindow : Window
         ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
-        DiscoveryRail.ContainerPrepared += (_, args) =>
-        {
-            if (DiscoveryRail.Items[args.Index] is IDiscoveryDestination destination)
-                AutomationProperties.SetName(args.Container, destination.Name);
-        };
-        DiscoveryRail.ItemsSource = DiscoveryDestination.All;
+        InitializeDiscovery(discovery ?? PlaceholderDiscoveryProvider.BuiltIn);
         InitializeEditors();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
