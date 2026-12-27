@@ -121,8 +121,11 @@ public static partial class HotlistEvaluator
             {
                 var (known, complete) = Lookup(ruleSet.EligibilityTeam);
                 var needed = TeamLeavesViewerNeeded(known, pr, out var approvals);
-                // Unknown members can't undo two known approvals, but could change any other outcome.
-                if (!complete && approvals < 2)
+                // Unknown members matter only if one of them reviewed or commented, and even then can't undo two
+                // known approvals.
+                if (!complete && approvals < 2 && pr.Reviews.Where(review => review.State != HotlistReviewState.Pending)
+                    .Select(review => review.Author).Concat(pr.Commenters)
+                    .Any(author => author is not null && !known.Contains(author)))
                 {
                     unresolved.Add(new(group, [ruleSet.EligibilityTeam]));
                     continue;

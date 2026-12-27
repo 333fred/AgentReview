@@ -272,12 +272,15 @@ public sealed class HotlistEvaluatorTests
         CollectionAssert.DoesNotContain(fixture.RequestedTeams, Compiler);
 
         fixture.Add(6, 6);
-        fixture.Add(7, 7, Pr("teammate:Approved"));
+        fixture.Add(7, 7, Pr("teammate:Approved,outsider:Pending"));
         fixture.Add(8, 8, Pr("teammate:Approved,reviewer:Approved"));
+        fixture.Add(9, 9, Pr("teammate:Approved", "stranger"));
         var result = fixture.Run();
-        CollectionAssert.AreEqual(new[] { 5, 4 }, result.Entries.Select(entry => entry.Group.Key.Number).ToArray());
-        // Two known approvals settle a pull request whoever else is on the team; anything less may not.
-        CollectionAssert.AreEqual(truncated ? new[] { 7, 6 } : [8, 7, 6],
+        // Unknown members matter only when someone not known to be on the team reviewed or commented, and can't
+        // undo two known approvals.
+        CollectionAssert.AreEqual(truncated ? new[] { 7, 6, 5, 4 } : [6, 5, 4],
+            result.Entries.Select(entry => entry.Group.Key.Number).ToArray());
+        CollectionAssert.AreEqual(truncated ? new[] { 9 } : [9, 8, 7],
             result.Unresolved.Select(entry => entry.Group.Key.Number).ToArray());
         Assert.IsTrue(result.Unresolved.All(entry => entry.MissingTeams.SequenceEqual([Compiler])));
     }
