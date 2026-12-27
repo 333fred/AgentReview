@@ -157,9 +157,13 @@ internal sealed class AdoPages(ImmutableArray<JsonElement> items, AdoFailure? fa
 
     public AdoFailure? Failure { get; } = failure;
 
-    /// <summary>Returns the items, or fails as <see cref="AdoFailure.Partial"/> when only some pages were read.</summary>
-    public ImmutableArray<JsonElement> EnsureComplete() =>
-        Failure is null ? Items : throw new AdoFailureException(AdoFailure.Partial);
+    /// <summary>
+    /// Returns the items, or fails when only some pages were read: as <see cref="AdoFailure.InvalidResponse"/> when the
+    /// rest can't be read at all, otherwise as <see cref="AdoFailure.Partial"/>.
+    /// </summary>
+    public ImmutableArray<JsonElement> EnsureComplete() => Failure is null
+        ? Items
+        : throw new AdoFailureException(Failure == AdoFailure.InvalidResponse ? AdoFailure.InvalidResponse : AdoFailure.Partial);
 }
 
 /// <summary>Reads from Azure DevOps. Every request, including later pages and retries, passes the guard before a token is attached.</summary>

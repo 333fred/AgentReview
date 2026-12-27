@@ -217,7 +217,7 @@ public sealed class AzureDevOpsClientTests
         Assert.IsTrue(handler.Requests.All(request => request.Uri.Host == "dev.azure.com" && request.Uri.AbsolutePath.StartsWith("/dnceng/", StringComparison.Ordinal)));
         Assert.AreEqual(1, tokens.Count);
         Assert.AreEqual(AdoFailure.InvalidResponse, pages.Failure);
-        Assert.AreEqual(AdoFailure.Partial, Assert.ThrowsExactly<AdoFailureException>(() => pages.EnsureComplete()).Failure);
+        Assert.AreEqual(AdoFailure.InvalidResponse, Assert.ThrowsExactly<AdoFailureException>(() => pages.EnsureComplete()).Failure);
     }
 
     [TestMethod]

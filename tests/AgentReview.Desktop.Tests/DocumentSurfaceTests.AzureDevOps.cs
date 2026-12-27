@@ -649,16 +649,18 @@ public sealed partial class DocumentSurfaceTests
             await RefreshAdo(opened);
 
             Assert.AreEqual(created, opened.Provider.Created, "No content is built from partial results.");
+            // A link that's never followed can't be fixed by refreshing, so it isn't shown as partial.
+            var text = AzureDevOpsText.For(cause == "next link" ? AdoFailure.InvalidResponse : AdoFailure.Partial);
             if (firstLoad)
             {
                 Assert.AreEqual(DiscoveryState.Failed, opened.Page.State);
                 Assert.IsNull(ShownSnapshot(opened.Window));
-                Assert.AreEqual(Couldnt(AzureDevOpsText.For(AdoFailure.Partial)), DiscoveryFailure(opened.Window));
+                Assert.AreEqual(Couldnt(text), DiscoveryFailure(opened.Window));
             }
             else
             {
                 Assert.AreEqual("x", ShownLabel(opened.Window));
-                Assert.AreEqual(Stale(AzureDevOpsText.For(AdoFailure.Partial)), DiscoveryFailure(opened.Window));
+                Assert.AreEqual(Stale(text), DiscoveryFailure(opened.Window));
             }
             return true;
         }
