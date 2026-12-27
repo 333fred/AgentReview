@@ -74,9 +74,8 @@ public sealed partial class ReviewWindow
     private void AdvanceAccountEpoch()
     {
         _accountEpoch++;
-        // An open resolved for the previous account is stale, like the pages' loads.
-        if (_target is null)
-            LeaveTarget(restore: false);
+        // A target opened, or opening, for the previous account is stale, like the pages' loads.
+        LeaveTarget(restore: true);
         foreach (var page in _discoveryPages)
             page.ResetForAccount();
         if (!SettingsPage.IsVisible)

@@ -25,6 +25,9 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>When set, the next issue or pull request details load signals and waits for it.</summary>
         public (TaskCompletionSource Waiting, TaskCompletionSource Release)? ItemGate { get; set; }
 
+        /// <summary>When set, the next issue or pull request details load fails with it, after any gate.</summary>
+        public Exception? ItemFailure { get; set; }
+
         public ReviewService Service()
         {
             var pullRequest = new MovingPullRequest().Service().Run;
@@ -41,6 +44,11 @@ public sealed partial class DocumentSurfaceTests
                     ItemGate = null;
                     gate.Waiting.TrySetResult();
                     await gate.Release.Task;
+                }
+                if (ItemFailure is { } itemFailure && args is ["issue" or "pr", "view", ..])
+                {
+                    ItemFailure = null;
+                    throw itemFailure;
                 }
                 // The shown pull request's details link issue 7, as they did when it loaded; a fresh lookup finds 9.
                 if (args is ["pr", "view", _, "--repo", _, "--json", var fields] && fields != "closingIssuesReferences"
@@ -395,6 +403,146 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(9, "not found", "doesn't exist, or you don't have access")]
+    [DataRow(42, "not found", "doesn't exist, or you don't have access")]
+    [DataRow(9, "network", "Couldn't load old/hint#9 from github.com")]
+    [DataRow(42, "auth", "Sign in to github.com again")]
+    [DataRow(9, "after leaving", null)]
+    [DataRow(42, "after leaving", null)]
+    public Task FailedItemLoadReturnsToTheDestination(int number, string failure, string? message) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var leak = $"token {TargetSecret} https://x:{TargetSecret}@github.com/";
+        github.ItemFailure = failure switch
+        {
+            "auth" => new GitHubAuthException("github.com", $"HTTP 401 {leak}"),
+            "network" => new CommandException($"dial tcp: no such host {leak}"),
+            _ => new CommandException($"GraphQL: Could not resolve to an issue or pull request with the number of {number}. {leak}"),
+        };
+        var gate = (Waiting: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            Release: new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (failure == "after leaving")
+            github.ItemGate = gate;
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+
+            var opening = window.OpenGitHubTargetAsync(Target(number));
+            if (failure == "after leaving")
+            {
+                // The load fails only once a newer choice has replaced the view, which it mustn't override.
+                await WaitForSignal(gate.Waiting.Task);
+                SelectDestination(window, "Insertions and flows");
+                gate.Release.SetResult();
+            }
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            var shown = window.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text)
+                .Append(window.FindControl<TextBlock>("Status")?.Text).Append(DiscoveryStatusOf(window));
+            Assert.IsFalse(shown.Any(text => text?.Contains(TargetSecret, StringComparison.Ordinal) == true), "gh's output isn't shown.");
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            if (message is null)
+            {
+                Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+                Assert.AreEqual("Insertions and flows", ShownDestination(window));
+                Assert.IsNull(DiscoveryStatusOf(window));
+                SelectDestination(window, "Notifications");
+                await IdleAsync(window);
+                Assert.IsNull(DiscoveryStatusOf(window), "The dropped failure doesn't come back.");
+                return true;
+            }
+            Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+            Assert.AreEqual("Notifications", ShownDestination(window), "A failed load returns to the page that asked.");
+            StringAssert.Contains(DiscoveryStatusOf(window), message);
+            Assert.AreEqual(result.Message, DiscoveryStatusOf(window));
+
+            // The workspace that was active before the view is still the one behind the page.
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("Main", ShownWorkspace(window));
+            Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount);
+            return true;
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AccountChangeLeavesAnOpenedTarget() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (window, database) = TargetWindow(new TargetGitHub(), WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            Assert.IsTrue(TargetViewShown(window));
+
+            window.ReloadAfterSignIn();
+            await IdleAsync(window);
+
+            Assert.IsFalse(TargetViewShown(window), "What was opened for the previous account isn't shown for the next.");
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual(0, window.FindControl<ListBox>("ItemTabs")!.ItemCount);
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CheckoutOnAnotherHostIsNeverAsked() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-remote-").FullName;
+        var github = new TargetGitHub();
+        // The cataloged checkout's remote has since been pointed at a host the user never chose.
+        github.Remotes[root] = "https://unknown.example.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, database) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+
+            var result = await window.OpenGitHubTargetAsync(Target());
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+            var commands = github.Commands.ToArray();
+            Assert.IsFalse(commands.Any(command => command.Contains("unknown.example.com", StringComparison.Ordinal)
+                && !command.Contains("git remote get-url", StringComparison.Ordinal)), string.Join("; ", commands));
+            Assert.IsFalse(commands.Any(command => command.StartsWith(root + "|gh ", StringComparison.OrdinalIgnoreCase)),
+                "The target opens without the checkout.");
+            Assert.AreEqual(before, StoreBytes(database));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task CreatingAWorkspaceFromTheTargetViewShowsIt() => s_session.Dispatch(async Task<bool> () =>
     {
         var (window, _) = TargetWindow(new TargetGitHub(), WorkspaceCatalog.Empty);
@@ -424,6 +572,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow(42, "workspace")]
     [DataRow(9, "other destination")]
     [DataRow(42, "other destination")]
+    [DataRow(9, "account change")]
+    [DataRow(42, "account change")]
     public Task LateItemLoadAfterLeavingTheTargetShowsNowhere(int number, string leave) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
@@ -443,6 +593,8 @@ public sealed partial class DocumentSurfaceTests
 
             if (leave == "workspace")
                 SelectWorkspace(window, main.Id);
+            else if (leave == "account change")
+                window.ReloadAfterSignIn();
             else
                 SelectDestination(window, "Insertions and flows");
             gate.Release.TrySetResult();
@@ -461,7 +613,8 @@ public sealed partial class DocumentSurfaceTests
             }
             else
             {
-                Assert.AreEqual("Insertions and flows", ShownDestination(window));
+                Assert.AreEqual(leave == "account change" ? "Notifications" : "Insertions and flows", ShownDestination(window));
+                Assert.IsFalse(TargetViewShown(window));
             }
             SelectDestination(window, "Notifications");
             await IdleAsync(window);

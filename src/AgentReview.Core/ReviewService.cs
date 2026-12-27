@@ -178,6 +178,11 @@ public sealed partial class ReviewService(RunCommand run)
         try
         {
             var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
+            // gh hands an inherited token to whatever host it's asked about, and a remote on another host can't match.
+            var remoteHost = repository[..repository.IndexOf('/')];
+            if (workspace.RepositoryIdentity is { } identity && identity.LastIndexOf('/') is var slash and > 0
+                && !string.Equals(identity[..slash], remoteHost, StringComparison.OrdinalIgnoreCase))
+                throw new CommandException($"The '{remote}' remote is on {remoteHost}, not {identity[..slash]}.");
             var found = await ResolveRepositoryAsync(repository, token).ConfigureAwait(false);
             if (workspace.RepositoryIdentity is null ||
                 !string.Equals(found.GitHubIdentity, workspace.RepositoryIdentity, StringComparison.Ordinal))

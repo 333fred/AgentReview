@@ -1178,6 +1178,7 @@ public sealed partial class ReviewWindow : Window
     {
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
+        _targetLoadFailure = null;
         var authority = slot.Capture();
         var status = statusAuthority ?? CaptureStatus();
         if (!issueSlot)
@@ -1204,8 +1205,11 @@ public sealed partial class ReviewWindow : Window
         {
             load.TryApply(() =>
             {
-                var failure = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
-                    checkoutNotice);
+                // Everything loading while a target is shown is the target's, which never shows gh's own output.
+                var described = _target is { } view
+                    ? _targetLoadFailure = TargetFailureMessage(error, view.Host, view.Label, $"Couldn't load {view.Label} from {view.Host}.")
+                    : error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
+                var failure = WithCheckoutNotice(described, checkoutNotice);
                 if (status.IsCurrent && showStatus?.Invoke() != false)
                     Status.Text = failure;
                 onErrorStatus?.Invoke(failure);

@@ -16,10 +16,13 @@ internal sealed record TargetOpenResult(TargetOpenOutcome Outcome, string Messag
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private sealed record TargetView(IDiscoveryDestination Destination, ReviewWorkspace Source, object Item, Guid? ReturnTo);
+    private sealed record TargetView(IDiscoveryDestination Destination, ReviewWorkspace Source, object Item, Guid? ReturnTo,
+        string Host, string Label);
 
     private readonly LatestOnly _targetOpen = new();
     private TargetView? _target;
+    // The failure of the target view's latest detail load, worded without gh's own output.
+    private string? _targetLoadFailure;
 
     internal Func<Uri, Task<bool>>? LaunchTargetUri { get; init; }
 
@@ -73,7 +76,7 @@ public sealed partial class ReviewWindow
         object shown = item.Kind == WorkspaceItemKind.PullRequest
             ? new PullRequest(item.Number, item.Title, "", false) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity }
             : new Issue(item.Number, item.Title, "", []) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity };
-        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId);
+        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, target.Host, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
             {
@@ -97,8 +100,14 @@ public sealed partial class ReviewWindow
         var loaded = shown is PullRequest
             ? _shownReview?.Request is { } opened && opened.Number == item.Number && opened.RepositoryIdentity == source.RepositoryIdentity
             : _shownIssue?.Number == item.Number && !_shownIssueFailed;
-        return loaded ? new(TargetOpenOutcome.Opened, $"Opened {label}.")
-            : new(TargetOpenOutcome.Failed, $"Couldn't load {label}.");
+        if (loaded)
+            return new(TargetOpenOutcome.Opened, $"Opened {label}.");
+        // A load started in the view since owns it; otherwise the failure goes back to the page that asked.
+        if (_targetLoadFailure is not { } failure)
+            return Superseded();
+        LeaveTarget(restore: true);
+        DiscoveryStatus.Text = failure;
+        return new(TargetOpenOutcome.Failed, failure);
     }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>
@@ -147,17 +156,25 @@ public sealed partial class ReviewWindow
             return Superseded();
         if (error is GitHubAuthException auth)
             ShowAuthExpired(auth.Host);
-        // gh's own output can name tokens or internal hosts, so failures say only what kind of failure it was.
-        var message = error switch
+        return ShowTargetOutcome(open, TargetFailureMessage(error, host, label, $"Couldn't reach {host} to open {label}."),
+            TargetOpenOutcome.Failed);
+    }
+
+    /// <summary>
+    /// What a target failure was, never gh's own output, which can name tokens or internal hosts.
+    /// </summary>
+    private static string TargetFailureMessage(Exception error, string host, string label, string otherwise)
+    {
+        return error switch
         {
             GitHubAuthException => $"Sign in to {host} again to open {label}.",
             GitHubTargetMismatchException => $"{label} has moved or isn't the item this page listed.",
             JsonException => $"GitHub gave an unexpected answer for {label}.",
             _ when Mentions(error, "rate limit") => $"GitHub's rate limit was reached, so {label} couldn't open. Try again later.",
-            _ when Mentions(error, "(HTTP 404)") => $"{label} doesn't exist, or you don't have access to it.",
-            _ => $"Couldn't reach {host} to open {label}.",
+            _ when Mentions(error, "(HTTP 404)") || Mentions(error, "Could not resolve to") =>
+                $"{label} doesn't exist, or you don't have access to it.",
+            _ => otherwise,
         };
-        return ShowTargetOutcome(open, message, TargetOpenOutcome.Failed);
 
         static bool Mentions(Exception? error, string text) =>
             error is not null && (error.Message.Contains(text, StringComparison.OrdinalIgnoreCase) || Mentions(error.InnerException, text));
