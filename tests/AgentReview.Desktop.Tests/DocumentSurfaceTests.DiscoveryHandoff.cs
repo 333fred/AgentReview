@@ -339,6 +339,59 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ACreateFromTheRailThatFailsToSaveSaysSoAfterANewerChoice() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [first]));
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.ExecuteForTesting("CREATE TRIGGER fail_save BEFORE INSERT ON workspaces BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+        }
+        var window = HandoffWindow(database, new TargetLookups());
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            var before = Snapshot(window.CatalogForTesting);
+            // The store is held busy so the create is still saving when another destination is chosen.
+            blocker.Load();
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var idle = window.CatalogEditsForTesting;
+            var creating = window.CreateWorkspaceAsync(null);
+            await WaitFor(() => !ReferenceEquals(idle, window.CatalogEditsForTesting), window);
+            SelectDestination(window, "Notifications");
+            blocker.ExecuteForTesting("ROLLBACK");
+            transaction = false;
+
+            Assert.IsNull(await WaitForSignal(creating));
+            await IdleAsync(window);
+            var status = window.FindControl<TextBlock>("Status")!.Text;
+            StringAssert.StartsWith(status, "Couldn't create a workspace: ");
+            StringAssert.Contains(status, "disk full");
+            using (var cleanup = new WorkspaceCatalogStore(database))
+            {
+                cleanup.Load();
+                cleanup.ExecuteForTesting("DROP TRIGGER fail_save");
+            }
+            Assert.AreEqual(before, Snapshot(window.CatalogForTesting));
+            Assert.AreEqual(before, Snapshot(Saved(database)));
+            Assert.AreEqual(1, window.FindControl<ListBox>("WorkspaceRail")!.ItemCount);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            return true;
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public Task TheLatestCreateRequestIsShownWhicheverFinishesFirst(bool olderFirst) => s_session.Dispatch(async Task<bool> () =>

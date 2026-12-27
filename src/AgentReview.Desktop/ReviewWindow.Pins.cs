@@ -815,7 +815,8 @@ public sealed partial class ReviewWindow
         {
             SettingsStatus.Text = error.Message;
             var failure = $"Couldn't create a workspace: {error.Message}";
-            if (ownSelection == _workspaceSelectionVersion)
+            // Other callers drop the returned message, so only a discovery page, which shows it, may go unannounced here.
+            if (selectionVersion is null || ownSelection == _workspaceSelectionVersion)
                 Status.Text = failure;
             return (null, failure);
         }
