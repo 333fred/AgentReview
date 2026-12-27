@@ -28,6 +28,9 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>When set, the next issue or pull request details load fails with it, after any gate.</summary>
         public Exception? ItemFailure { get; set; }
 
+        /// <summary>One step per issue or pull request details load, in order: it signals, waits, then fails if it has a failure.</summary>
+        public ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, Exception? Failure)> ItemLoads { get; } = new();
+
         /// <summary>The commit of the viewer's last review of pull request 42, so the app looks up who the viewer is.</summary>
         public char? Reviewed { get; init; }
 
@@ -47,6 +50,14 @@ public sealed partial class DocumentSurfaceTests
                     ItemGate = null;
                     gate.Waiting.TrySetResult();
                     await gate.Release.Task;
+                }
+                if (args is ["issue" or "pr", "view", _, "--repo", _, "--json", var loaded] && loaded != "closingIssuesReferences"
+                    && ItemLoads.TryDequeue(out var step))
+                {
+                    step.Waiting.TrySetResult();
+                    await step.Release.Task;
+                    if (step.Failure is { } stepFailure)
+                        throw stepFailure;
                 }
                 if (ItemFailure is { } itemFailure && args is ["issue" or "pr", "view", ..])
                 {
@@ -479,6 +490,92 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(9, "initial fails first")]
+    [DataRow(42, "initial fails first")]
+    [DataRow(9, "newer loads first")]
+    [DataRow(42, "newer loads first")]
+    [DataRow(9, "newer fails first")]
+    [DataRow(42, "newer fails first")]
+    public Task NewerItemLoadInTheViewOwnsIt(int number, string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var leak = $"token {TargetSecret} https://x:{TargetSecret}@github.com/";
+        TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var initial = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)new CommandException($"initial {leak}"));
+        var newer = (Waiting: Signal(), Release: Signal(),
+            Failure: order == "newer fails first" ? new CommandException($"dial tcp: no such host {leak}") : (Exception?)null);
+        github.ItemLoads.Enqueue(initial);
+        github.ItemLoads.Enqueue(newer);
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (window, database) = TargetWindow(github, new WorkspaceCatalog([], [main]));
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+
+            var opening = window.OpenGitHubTargetAsync(Target(number));
+            await WaitForSignal(initial.Waiting.Task);
+            // Choosing the item's tab again while its first load is held starts a newer load in the view.
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            await WaitFor(() => tabs.GetVisualDescendants().OfType<ListBoxItem>().Any(), window);
+            var row = tabs.GetVisualDescendants().OfType<ListBoxItem>().First();
+            var center = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+            await WaitForSignal(newer.Waiting.Task);
+
+            if (order == "initial fails first")
+            {
+                initial.Release.SetResult();
+                var early = await WaitForSignal(opening);
+                Assert.AreEqual(TargetOpenOutcome.Superseded, early.Outcome, early.Message);
+                Assert.IsTrue(TargetViewShown(window), "The newer load keeps the view while it's running.");
+                newer.Release.SetResult();
+            }
+            else
+            {
+                newer.Release.SetResult();
+                var loading = window.FindControl<ProgressBar>("Loading")!;
+                await WaitFor(() => !loading.IsIndeterminate, window);
+                Assert.IsFalse(opening.IsCompleted, "The initial load is still held.");
+                initial.Release.SetResult();
+            }
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            var shown = window.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text)
+                .Append(window.FindControl<TextBlock>("Status")?.Text).Append(DiscoveryStatusOf(window));
+            Assert.IsFalse(shown.Any(text => text?.Contains(TargetSecret, StringComparison.Ordinal) == true), "gh's output isn't shown.");
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window), "The newer load owns the view.");
+            Assert.AreEqual("Notifications", window.FindControl<TextBlock>("WorkspaceTitle")!.Text);
+            Assert.IsInstanceOfType<IDiscoveryDestination>(window.FindControl<ListBox>("DiscoveryRail")!.SelectedItem);
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            if (order == "newer fails first")
+            {
+                StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text, "Couldn't load old/hint#");
+                return true;
+            }
+            Assert.AreEqual(number == 42 ? "#42 Item 42" : "#9 Item 9", number == 42
+                ? window.FindControl<TextBlock>("DiffTitle")!.Text : window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Assert.IsFalse(window.FindControl<TextBlock>("Status")!.Text?.Contains("Couldn't", StringComparison.Ordinal) == true,
+                "The stale initial failure doesn't apply.");
+            return true;
+        }
+        finally
+        {
+            initial.Release.TrySetResult();
+            newer.Release.TrySetResult();
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);

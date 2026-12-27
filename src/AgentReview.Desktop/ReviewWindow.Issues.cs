@@ -208,7 +208,7 @@ public sealed partial class ReviewWindow
             {
                 _shownIssueFailed = true;
                 SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
-            }, statusAuthority: statusAuthority);
+            }, statusAuthority: statusAuthority, itemLoad: true);
     }
 
     private void SetIssueStatus(string? message, bool publish = true)

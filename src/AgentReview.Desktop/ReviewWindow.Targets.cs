@@ -21,8 +21,9 @@ public sealed partial class ReviewWindow
 
     private readonly LatestOnly _targetOpen = new();
     private TargetView? _target;
-    // The failure of the target view's latest detail load, worded without gh's own output.
-    private string? _targetLoadFailure;
+    // Item loads started so far, and the failure of the latest one in the target view, worded without gh's own output.
+    private int _itemLoads;
+    private (int Load, string Message)? _targetLoadFailure;
 
     internal Func<Uri, Task<bool>>? LaunchTargetUri { get; init; }
 
@@ -91,23 +92,24 @@ public sealed partial class ReviewWindow
         WorkspaceTitle.Text = view.Destination.Name;
         RepositoryLabel.Text = source.Repository;
         DisplayItemTabs();
+        var ownLoad = _itemLoads + 1;
         if (shown is PullRequest request)
             await OpenPullRequestAsync(source, request);
         else
             await ShowIssueAsync((Issue)shown, refresh: false, referenceSource: source);
-        if (_target != view)
+        // An item load started in the view since owns it, whichever finishes first.
+        if (_target != view || _itemLoads != ownLoad)
             return Superseded();
         var loaded = shown is PullRequest
             ? _shownReview?.Request is { } opened && opened.Number == item.Number && opened.RepositoryIdentity == source.RepositoryIdentity
             : _shownIssue?.Number == item.Number && !_shownIssueFailed;
         if (loaded)
             return new(TargetOpenOutcome.Opened, $"Opened {label}.");
-        // A load started in the view since owns it; otherwise the failure goes back to the page that asked.
-        if (_targetLoadFailure is not { } failure)
+        if (_targetLoadFailure is not { } failure || failure.Load != ownLoad)
             return Superseded();
         LeaveTarget(restore: true);
-        DiscoveryStatus.Text = failure;
-        return new(TargetOpenOutcome.Failed, failure);
+        DiscoveryStatus.Text = failure.Message;
+        return new(TargetOpenOutcome.Failed, failure.Message);
     }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>

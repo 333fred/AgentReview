@@ -594,7 +594,7 @@ public sealed partial class ReviewWindow : Window
             showStatus: () => DocumentShown, onErrorStatus: failure =>
             {
                 _reviewLoadStatus = failure;
-            }, statusAuthority: statusAuthority);
+            }, statusAuthority: statusAuthority, itemLoad: true);
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
@@ -1174,11 +1174,11 @@ public sealed partial class ReviewWindow : Window
     private async Task RunLoadAsync(string message, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
         Action? onFailure = null, bool issueSlot = false,
         string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null,
-        StatusAuthority? statusAuthority = null)
+        StatusAuthority? statusAuthority = null, bool itemLoad = false)
     {
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
-        _targetLoadFailure = null;
+        var itemLoadNumber = itemLoad ? ++_itemLoads : 0;
         var authority = slot.Capture();
         var status = statusAuthority ?? CaptureStatus();
         if (!issueSlot)
@@ -1207,8 +1207,10 @@ public sealed partial class ReviewWindow : Window
             {
                 // Everything loading while a target is shown is the target's, which never shows gh's own output.
                 var described = _target is { } view
-                    ? _targetLoadFailure = TargetFailureMessage(error, view.Host, view.Label, $"Couldn't load {view.Label} from {view.Host}.")
+                    ? TargetFailureMessage(error, view.Host, view.Label, $"Couldn't load {view.Label} from {view.Host}.")
                     : error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
+                if (_target is not null && itemLoad)
+                    _targetLoadFailure = (itemLoadNumber, described);
                 var failure = WithCheckoutNotice(described, checkoutNotice);
                 if (status.IsCurrent && showStatus?.Invoke() != false)
                     Status.Text = failure;
