@@ -122,6 +122,10 @@ internal sealed class AdoTokenSession(IAdoTokenSource source, TimeProvider time)
                     endsLoad: true);
             }
 
+            // Using it would only turn a known expiry into an ambiguous rejection.
+            if (token.ExpiresOn <= time.GetUtcNow())
+                throw new AdoFailureException(AdoFailure.Expired, endsLoad: true);
+
             if (!_started)
             {
                 _started = true;
@@ -167,7 +171,7 @@ internal sealed class AdoPages(ImmutableArray<JsonElement> items, AdoFailure? fa
 }
 
 /// <summary>Reads from Azure DevOps. Every request, including later pages and retries, passes the guard before a token is attached.</summary>
-internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
+internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session)
 {
     internal const int MaximumPages = 50;
     private const string ContinuationHeader = "x-ms-continuationtoken";
@@ -267,6 +271,15 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
         }
     }
 
+    /// <summary>Whether a Link header lists a next relation, in any of the forms RFC 8288 allows.</summary>
+    private static bool SignalsNextPage(string link) => RelParameter().Matches(link).Any(match =>
+        match.Groups["rel"].Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Contains("next", StringComparer.OrdinalIgnoreCase));
+
+    [System.Text.RegularExpressions.GeneratedRegex(""";\s*rel\s*=\s*(?:"(?<rel>[^"]*)"|(?<rel>[^\s;,"]+))""",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex RelParameter();
+
     private static async Task<Page> ReadAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         var status = (int)response.StatusCode;
@@ -286,9 +299,7 @@ internal sealed class AdoClient(HttpClient http, AdoTokenSession session)
                 string[] continuations = response.Headers.TryGetValues(ContinuationHeader, out var values) ? [.. values] : [];
                 var continuation = continuations.FirstOrDefault(token => token.Length > 0);
                 var unfollowed = continuation is null && (continuations.Length > 0
-                    || response.Headers.TryGetValues("Link", out var links)
-                        && links.Any(link => link.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase)
-                            || link.Contains("rel=next", StringComparison.OrdinalIgnoreCase))
+                    || response.Headers.TryGetValues("Link", out var links) && links.Any(SignalsNextPage)
                     || root.ValueKind == JsonValueKind.Object
                         && root.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.String
                             && property.Value.GetString()!.Length > 0

@@ -189,6 +189,11 @@ public sealed class AzureDevOpsClientTests
     [DataRow("@odata.nextLink", false)]
     [DataRow("continuationToken", false)]
     [DataRow("Link", false)]
+    [DataRow("Link: <a>; rel=\"prev next\"", false)]
+    [DataRow("Link: <a>; rel = \"next\"", false)]
+    [DataRow("Link: <a>;rel=NEXT", false)]
+    [DataRow("Link: <a>; title=\"x\"; rel=\"next\"", false)]
+    [DataRow("Link: <a>; rel=\"prev\", <b>; rel=next", false)]
     [DataRow("empty header", false)]
     [DataRow("nextLink", true)]
     public async Task ANextPageOnlyALinkReachesIsNeverFollowedOrCalledComplete(string signal, bool onLaterPage)
@@ -201,6 +206,8 @@ public sealed class AzureDevOpsClientTests
             var response = Json(body);
             if (signal == "Link")
                 response.Headers.TryAddWithoutValidation("Link", "<https://dev.azure.com/other/_apis/x>; rel=\"next\"");
+            if (signal.StartsWith("Link: ", StringComparison.Ordinal))
+                response.Headers.TryAddWithoutValidation("Link", signal["Link: ".Length..]);
             if (signal == "empty header")
                 response.Headers.TryAddWithoutValidation("x-ms-continuationtoken", "");
             response.Headers.Location = new Uri("https://evil.example/moved");
@@ -233,6 +240,47 @@ public sealed class AzureDevOpsClientTests
         Assert.IsNull(pages.Failure);
         Assert.HasCount(2, pages.Items);
         Assert.AreEqual("dev.azure.com", handler.Requests[1].Uri.Host);
+    }
+
+    [TestMethod]
+    [DataRow("<a>; rel=\"prev\"")]
+    [DataRow("<https://dev.azure.com/x?rel=next>; rel=\"first nextish\"")]
+    public async Task LinksWithoutANextRelationLeaveTheResultComplete(string link)
+    {
+        var (client, tokens, _, _) = Create((_, _) =>
+        {
+            var response = Json("""{"value":[{"id":1}]}""");
+            response.Headers.TryAddWithoutValidation("Link", link);
+            return response;
+        });
+        tokens.Then("x", TimeSpan.FromHours(1));
+
+        var pages = await client.GetAllAsync(Url, TestContext.CancellationToken);
+
+        Assert.IsNull(pages.Failure);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ATokenThatHasAlreadyExpiredIsNeverSent(bool renewal)
+    {
+        var (client, tokens, handler, clock) = Create((_, _) => Json("{}"));
+        if (renewal)
+            tokens.Then("x", TimeSpan.FromMinutes(10));
+        tokens.Then("x", TimeSpan.Zero);
+        if (renewal)
+        {
+            await client.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken);
+            clock.Now += TimeSpan.FromMinutes(6);
+        }
+
+        var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
+            client.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken));
+
+        Assert.AreEqual(AdoFailure.Expired, failure.Failure);
+        Assert.IsTrue(failure.EndsLoad);
+        Assert.HasCount(renewal ? 1 : 0, handler.Requests);
     }
 
     [TestMethod]
