@@ -58,8 +58,18 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
             if (page > MaxPages)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
                     $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
-            var result = await client.GetPageAsync(credential, page, _pages.GetValueOrDefault(page), cancellationToken)
-                .ConfigureAwait(false);
+            NotificationPageResult result;
+            try
+            {
+                result = await client.GetPageAsync(credential, page, _pages.GetValueOrDefault(page), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent)
+            {
+                // Resending the same validators would get the same contradictory reply, so the next request is unconditional.
+                _pages.Remove(page);
+                throw;
+            }
             _pages[page] = result.Page;
             if (page == 1)
                 poll = result.PollInterval;

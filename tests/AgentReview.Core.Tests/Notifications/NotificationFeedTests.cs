@@ -130,7 +130,7 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
-    public async Task UnsolicitedOrContradictoryNotModifiedIsInconsistent()
+    public async Task UnsolicitedNotModifiedFailsAndContradictoryNotModifiedRetriesUnconditionally()
     {
         var github = new FakeGitHub();
         github.User();
@@ -145,11 +145,45 @@ public sealed class NotificationFeedTests
         github.On(Page(1), () => Json(Threads(Thread("1")), "\"a1\""));
         await feed.LoadAsync(Credential(), TestContext.CancellationToken);
         github.User();
-        for (var attempt = 0; attempt < 2; attempt++)
-            github.On(Page(1), () => { var response = NotModified(); response.Headers.TryAddWithoutValidation("Link", $"<{Page(2)}>; rel=\"next\""); return response; });
-        error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(), TestContext.CancellationToken));
-        Assert.AreEqual(NotificationFailureKind.Inconsistent, error.Kind);
-        Assert.IsEmpty(github.To(Page(2)));
+        github.On(Page(1), () => { var response = NotModified(); response.Headers.TryAddWithoutValidation("Link", $"<{Page(2)}>; rel=\"next\""); return response; });
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"b1\"", Page(2)));
+        github.On(Page(2), () => Json(Threads(Thread("2"))));
+        github.On(Page(1), NotModified);
+
+        var snapshot = await feed.LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "1", "2" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { null, "\"a1\"", null, "\"b1\"" }, github.To(Page(1)).Skip(2).Select(request => request.IfNoneMatch).ToArray());
+    }
+
+    [TestMethod]
+    public async Task InvalidatedPageThatFailsAgainPublishesNothing()
+    {
+        var github = new FakeGitHub();
+        var feed = new NotificationFeed(github.NotificationsClient());
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a1\"", Page(2)));
+        github.On(Page(2), () => Json(Threads(Thread("2")), "\"a2\""));
+        github.On(Page(1), NotModified);
+        await feed.LoadAsync(Credential(), TestContext.CancellationToken);
+
+        github.User();
+        github.On(Page(1), NotModified);
+        github.On(Page(2), () => { var response = NotModified(); response.Headers.TryAddWithoutValidation("Link", $"<{Page(3)}>; rel=\"next\""); return response; });
+        github.On(Page(1), NotModified);
+        github.On(Page(2), () => Status(HttpStatusCode.InternalServerError));
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(), TestContext.CancellationToken));
+        Assert.AreEqual(NotificationFailureKind.Network, error.Kind);
+        Assert.IsEmpty(github.To(Page(3)));
+
+        github.User();
+        github.On(Page(1), NotModified);
+        github.On(Page(2), () => Json(Threads(Thread("3")), "\"b2\""));
+        github.On(Page(1), NotModified);
+        var snapshot = await feed.LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "1", "3" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { null, "\"a2\"", null, null }, github.To(Page(2)).Select(request => request.IfNoneMatch).ToArray());
     }
 
     [TestMethod]
