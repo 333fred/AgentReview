@@ -5,6 +5,9 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 namespace AgentReview.Core.Tests;
 
 [TestClass]
+// These tests write scripts and then run them. A process started elsewhere in the test run while a script is still open
+// for writing can inherit that descriptor, and the script then can't be executed while it's held.
+[DoNotParallelize]
 public sealed class AzureCliTests
 {
     private const string Sentinel = "SENTINEL-143-9a2e";
@@ -52,6 +55,8 @@ public sealed class AzureCliTests
     [DataRow("""{"accessToken":"","expires_on":1900000000}""")]
     [DataRow("""{"accessToken":"a.b.SENTINEL-143-9a2e"}""")]
     [DataRow("""{"accessToken":"a.b.SENTINEL-143-9a2e","expiresOn":"soon"}""")]
+    [DataRow("""{"accessToken":"a.b.SENTINEL-143-9a2e","expires_on":9223372036854775807}""")]
+    [DataRow("""{"accessToken":"a.b.SENTINEL-143-9a2e","expires_on":-9223372036854775808}""")]
     public void UnreadableOutputIsAnInvalidResponse(string output)
     {
         var failure = Assert.ThrowsExactly<AdoFailureException>(() => AzureCliTokenSource.Parse(output));
@@ -214,6 +219,103 @@ public sealed class AzureCliTests
         var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() => command.RunAsync(TimeSpan.FromSeconds(30), TestContext.CancellationToken));
 
         Assert.AreEqual(AdoFailure.CliMissing, failure.Failure);
+    }
+
+    private static IEnumerable<AzureCliCommand> Candidates(params string[] directories) =>
+        AzureCliCommand.Candidates(string.Join(Path.PathSeparator, directories), ".EXE;.BAT;.CMD", OperatingSystem.IsWindows(), []);
+
+    private string? DeniedToThisUser(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+            return "Windows has no execute permission that another user can hold.";
+        if (Environment.IsPrivilegedProcess)
+            return "Root may execute a file with any execute bit set.";
+        // Only the group may execute it, and the owner's own permissions are the ones that apply to the owner.
+        File.SetUnixFileMode(Fake(directory, "az", "#!/bin/sh\nexit 9\n"),
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute);
+        return null;
+    }
+
+    [TestMethod]
+    public async Task AnAzureCliThisUserCantExecuteDoesntHideALaterOne()
+    {
+        var first = Path.Combine(_directory, "first");
+        var second = Path.Combine(_directory, "second");
+        if ((DeniedToThisUser(first) ?? DeniedToThisUser(second)) is { } reason)
+        {
+            Assert.Inconclusive(reason);
+            return;
+        }
+
+        var token = AzureDevOpsClientTests.Jwt("t", "a", Sentinel);
+        var later = Path.Combine(_directory, "later");
+        Fake(later, "az", $"#!/bin/sh\necho '{TokenJson(token)}'\n");
+
+        Assert.AreEqual(Path.Combine(first, "az"), Candidates(first, second, later).First().Path, "Some user may execute it.");
+        var acquired = await new AzureCliTokenSource(cancel => AzureCliCommand.RunFirstStartableAsync(
+            Candidates(first, second, later), TimeSpan.FromSeconds(30), cancel)).AcquireAsync(TestContext.CancellationToken);
+        Assert.AreEqual(token, acquired.Value);
+
+        var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() => AzureCliCommand.RunFirstStartableAsync(
+            Candidates(first, second), TimeSpan.FromSeconds(30), TestContext.CancellationToken));
+        Assert.AreEqual(AdoFailure.CliMissing, failure.Failure);
+
+        var broken = Path.Combine(_directory, "broken");
+        Fake(broken, "az", "#!/nonexistent/interpreter\n");
+        var other = await Assert.ThrowsExactlyAsync<AdoFailureException>(() => AzureCliCommand.RunFirstStartableAsync(
+            Candidates(broken, later), TimeSpan.FromSeconds(30), TestContext.CancellationToken));
+        Assert.AreEqual(AdoFailure.CliMissing, other.Failure, "Only a refused permission falls through.");
+    }
+
+    [TestMethod]
+    public async Task CancelingAfterARefusedAzureCliStopsBeforeTheNext()
+    {
+        var first = Path.Combine(_directory, "first");
+        if (DeniedToThisUser(first) is { } reason)
+        {
+            Assert.Inconclusive(reason);
+            return;
+        }
+
+        var later = Path.Combine(_directory, "later");
+        Fake(later, "az", "#!/bin/sh\nexit 0\n");
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var reached = 0;
+        IEnumerable<AzureCliCommand> CancelOnFirst()
+        {
+            foreach (var command in Candidates(first, later))
+            {
+                reached++;
+                cancellation.Cancel();
+                yield return command;
+            }
+        }
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            AzureCliCommand.RunFirstStartableAsync(CancelOnFirst(), TimeSpan.FromSeconds(30), cancellation.Token));
+
+        Assert.AreEqual(1, reached);
+    }
+
+    [TestMethod]
+    public async Task AnAzureCliThatRunsAndFailsIsTheAnswer()
+    {
+        var first = Path.Combine(_directory, "first");
+        var later = Path.Combine(_directory, "later");
+        var marker = Path.Combine(_directory, "marker");
+        Fake(first, FakeName, OperatingSystem.IsWindows()
+            ? "@echo ERROR: Please run 'az login' 1>&2\r\n@exit /b 1\r\n"
+            : "#!/bin/sh\necho \"ERROR: Please run 'az login'\" >&2\nexit 1\n");
+        Fake(later, FakeName, OperatingSystem.IsWindows()
+            ? $"@echo ran> \"{marker}\"\r\n@echo {TokenJson("a.b.c")}\r\n"
+            : $"#!/bin/sh\necho ran > '{marker}'\necho '{TokenJson("a.b.c")}'\n");
+
+        var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() => new AzureCliTokenSource(cancel =>
+            AzureCliCommand.RunFirstStartableAsync(Candidates(first, later), TimeSpan.FromSeconds(30), cancel))
+            .AcquireAsync(TestContext.CancellationToken));
+
+        Assert.AreEqual(AdoFailure.NotSignedIn, failure.Failure);
+        Assert.IsFalse(File.Exists(marker));
     }
 
     [TestMethod]

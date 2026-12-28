@@ -390,15 +390,18 @@ public sealed class AzureDevOpsClientTests
     }
 
     [TestMethod]
-    public async Task PagingStopsAtTheLimitAsPartial()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task PagingStopsAtTheLimitAsPartialUnlessTheLastTokenIsUnusable(bool oversizedLast)
     {
-        var (client, tokens, handler, _) = Create((_, count) => Json("""{"value":[{"id":1}]}""", continuation: $"page{count}"));
+        var (client, tokens, handler, _) = Create((_, count) => Json("""{"value":[{"id":1}]}""",
+            continuation: oversizedLast && count == AdoClient.MaximumPages ? new string('t', 4097) : $"page{count}"));
         tokens.Then("x", TimeSpan.FromHours(1));
 
         var pages = await client.GetAllAsync(Url, TestContext.CancellationToken);
 
         Assert.HasCount(AdoClient.MaximumPages, handler.Requests);
-        Assert.AreEqual(AdoFailure.Partial, pages.Failure);
+        Assert.AreEqual(oversizedLast ? AdoFailure.InvalidResponse : AdoFailure.Partial, pages.Failure);
     }
 
     [TestMethod]

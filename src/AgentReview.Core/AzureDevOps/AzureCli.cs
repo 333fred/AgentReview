@@ -69,6 +69,11 @@ internal sealed class AzureCliCommand
     /// never run. Only executables and batch files are considered, never other associations such as .js.
     /// </summary>
     internal static AzureCliCommand? Resolve(string? pathVariable, string? pathExtensions, bool windows,
+        IEnumerable<string> installFolders) =>
+        Candidates(pathVariable, pathExtensions, windows, installFolders).FirstOrDefault();
+
+    /// <summary>Every Azure CLI <see cref="Resolve"/> would consider, in the order it considers them.</summary>
+    internal static IEnumerable<AzureCliCommand> Candidates(string? pathVariable, string? pathExtensions, bool windows,
         IEnumerable<string> installFolders)
     {
         string[] pathNames = windows
@@ -96,11 +101,26 @@ internal sealed class AzureCliCommand
                 // Like a shell, a file nobody can execute doesn't hide a later Azure CLI.
                 if (!windows && !OperatingSystem.IsWindows() && !IsExecutable(candidate))
                     continue;
-                return new(candidate, throughCmd);
+                yield return new(candidate, throughCmd);
             }
         }
+    }
 
-        return null;
+    /// <summary>
+    /// Runs the first candidate that starts. A file whose execute permission belongs to another user is refused before it
+    /// starts, so like a shell it doesn't hide a later Azure CLI. Any other start failure, or any run once started, is final.
+    /// </summary>
+    internal static async Task<AzureCliOutput> RunFirstStartableAsync(IEnumerable<AzureCliCommand> candidates, TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        foreach (var command in candidates)
+        {
+            if (await command.TryRunAsync(timeout, cancellationToken).ConfigureAwait(false) is { } output)
+                return output;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        throw new AdoFailureException(AdoFailure.CliMissing);
     }
 
     [UnsupportedOSPlatform("windows")]
@@ -168,12 +188,22 @@ internal sealed class AzureCliCommand
     /// best-effort basis. Output is read only until <see cref="s_drainLimit"/> after the command exits or is stopped, since
     /// something it started can keep it open.
     /// </summary>
-    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        await TryRunAsync(timeout, cancellationToken).ConfigureAwait(false) ?? throw new AdoFailureException(AdoFailure.CliMissing);
+
+    private const int PermissionDenied = 13;
+
+    /// <summary>Like <see cref="RunAsync"/>, but returns null when Unix refuses to execute the file for this user.</summary>
+    private async Task<AzureCliOutput?> TryRunAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
         using var process = new Process { StartInfo = CreateStartInfo() };
         try
         {
             process.Start();
+        }
+        catch (Win32Exception error) when (!OperatingSystem.IsWindows() && error.NativeErrorCode == PermissionDenied)
+        {
+            return null;
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException)
         {
@@ -271,10 +301,9 @@ internal sealed class AzureCliTokenSource(RunAzureCli run) : IAdoTokenSource
 {
     private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(60);
 
-    public AzureCliTokenSource() : this(cancellationToken =>
-        (AzureCliCommand.Resolve(Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATHEXT"),
-            OperatingSystem.IsWindows(), AzureCliCommand.StandardInstallFolders()) ?? throw new AdoFailureException(AdoFailure.CliMissing))
-        .RunAsync(s_timeout, cancellationToken))
+    public AzureCliTokenSource() : this(cancellationToken => AzureCliCommand.RunFirstStartableAsync(
+        AzureCliCommand.Candidates(Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATHEXT"),
+            OperatingSystem.IsWindows(), AzureCliCommand.StandardInstallFolders()), s_timeout, cancellationToken))
     {
     }
 
@@ -313,7 +342,16 @@ internal sealed class AzureCliTokenSource(RunAzureCli run) : IAdoTokenSource
             throw new AdoFailureException(AdoFailure.InvalidResponse);
         DateTimeOffset expiresOn;
         if (token.ExpiresOnSeconds is { } seconds)
-            expiresOn = DateTimeOffset.FromUnixTimeSeconds(seconds);
+        {
+            try
+            {
+                expiresOn = DateTimeOffset.FromUnixTimeSeconds(seconds);
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                throw new AdoFailureException(AdoFailure.InvalidResponse);
+            }
+        }
         // Older Azure CLI versions only give the expiry as local time.
         else if (DateTime.TryParse(token.ExpiresOnLocal, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var local))
             expiresOn = new DateTimeOffset(local);

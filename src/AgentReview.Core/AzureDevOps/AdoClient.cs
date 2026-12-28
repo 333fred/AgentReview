@@ -222,10 +222,11 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
                 return new(items.ToImmutable(), AdoFailure.InvalidResponse);
             if (result.Continuation is null)
                 return new(items.ToImmutable(), null);
-            if (page == MaximumPages)
-                return new(items.ToImmutable(), AdoFailure.Partial);
+            // Refreshing can't fix an unusable token, so it isn't reported as partial even on the last page.
             if (result.Continuation.Length > MaximumContinuationLength)
                 return new(items.ToImmutable(), AdoFailure.InvalidResponse);
+            if (page == MaximumPages)
+                return new(items.ToImmutable(), AdoFailure.Partial);
             next = $"{url}{(url.Contains('?') ? '&' : '?')}continuationToken={Uri.EscapeDataString(result.Continuation)}";
         }
     }
