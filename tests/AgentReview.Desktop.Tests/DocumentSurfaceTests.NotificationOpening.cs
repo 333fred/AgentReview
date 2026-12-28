@@ -180,6 +180,82 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task NotificationsRetryAfterAPermissionFailureUsesTheRenewedSignIn() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.User();
+        api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.Forbidden));
+        var (window, page) = NotificationTargetsWindow(api, new TargetGitHub(), new());
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            StringAssert.Contains(DiscoveryFailure(window), "The sign-in needs the notifications or repo scope.");
+            Assert.AreEqual(1, api.TokenRuns);
+
+            // The user renews the sign-in in gh, then retries.
+            api.Load(null, [FakeNotificationsApi.Thread("3", title: "Other")]);
+            ClickNamed(window, "DiscoveryRetry");
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual(2, api.TokenRuns);
+            Assert.AreEqual("token2", api.Authorized.Last(request => request.Url == FakeNotificationsApi.Page(1)).Token);
+            Assert.IsNull(DiscoveryFailure(window));
+            CollectionAssert.AreEqual(new[] { "3" }, ShownThreadIds(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NotificationsMarkRefusedForPermissionRetriesWithTheReloadedSignIn() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [FakeNotificationsApi.Thread("3", title: "Other"),
+            FakeNotificationsApi.Thread("4", "Commit", title: "Change", subject: $"https://api.github.com/repos/octo/repo/commits/{Sha}")];
+        api.Load(null, threads);
+        var (window, page) = NotificationTargetsWindow(api, new TargetGitHub(), new());
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            api.On(MarkUrl("4"), () => new HttpResponseMessage(HttpStatusCode.Forbidden));
+            ClickRow(window, "Open Change");
+            await WaitFor(() => RowButton(window, "Retry marking Change as read") is not null, window);
+            Assert.AreEqual(NotificationSession.PermissionMessage,
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[^1]);
+
+            // The refused sign-in is dropped, so retrying before a reload asks for one instead of sending it again.
+            ClickRow(window, "Retry marking Change as read");
+            await WaitFor(() => ContentTexts(window).Contains(NotificationsProvider.NoSignInMessage), window);
+            Assert.AreEqual(1, Marks(api));
+
+            api.Load(null, threads);
+            page.Refresh();
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual(2, api.TokenRuns);
+
+            api.On(MarkUrl("4"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
+            ClickRow(window, "Retry marking Change as read");
+            await WaitFor(() => ShownThreadIds(window).SequenceEqual(["3"]), window);
+            Assert.AreEqual(2, Marks(api, "4"));
+            Assert.AreEqual(2, Marks(api));
+            Assert.AreEqual("token2", api.Authorized.Last(request => request.Url == MarkUrl("4")).Token);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NotificationsSubjectWithoutALinkOpensItsRepositoryAndStaysUnread() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();

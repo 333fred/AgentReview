@@ -16,6 +16,8 @@ public sealed partial class DocumentSurfaceTests
     {
         private readonly ConcurrentDictionary<string, ConcurrentQueue<Func<Task<HttpResponseMessage>>>> _routes = new();
         public ConcurrentQueue<string> Sent { get; } = new();
+        /// <summary>Each request with the token it was sent with; gh gives each run its own token, token1 first.</summary>
+        public ConcurrentQueue<(string Url, string? Token)> Authorized { get; } = new();
         public int TokenRuns => Volatile.Read(ref _tokenRuns);
         private int _tokenRuns;
 
@@ -46,8 +48,7 @@ public sealed partial class DocumentSurfaceTests
             var client = new GitHubNotificationsClient(new HttpClient(this), time);
             var credentials = new GitHubCredentialSource((_, _, _, _) =>
             {
-                Interlocked.Increment(ref _tokenRuns);
-                return Task.FromResult("token");
+                return Task.FromResult($"token{Interlocked.Increment(ref _tokenRuns)}");
             });
             return new(credentials, new NotificationSession(new NotificationFeed(client), client), time, preparation);
         }
@@ -56,6 +57,7 @@ public sealed partial class DocumentSurfaceTests
         {
             var url = request.RequestUri!.OriginalString;
             Sent.Enqueue(url);
+            Authorized.Enqueue((url, request.Headers.Authorization?.Parameter));
             return _routes.TryGetValue(url, out var queue) && queue.TryDequeue(out var respond)
                 ? respond()
                 : Task.FromResult(new HttpResponseMessage((HttpStatusCode)599));

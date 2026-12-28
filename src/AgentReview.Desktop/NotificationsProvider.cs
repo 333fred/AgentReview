@@ -23,7 +23,7 @@ internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> It
 
 /// <summary>
 /// The GitHub.com unread notifications of the account gh signs in as. One credential is used for each visit to the
-/// page, so a renewed sign-in takes effect the next time the page is shown, or on retry after a sign-in failure.
+/// page, so a renewed sign-in takes effect the next time the page is shown, or on retry after a sign-in or permission failure.
 /// </summary>
 internal sealed class NotificationsProvider(GitHubCredentialSource credentials, NotificationSession session, TimeProvider time,
     TaskScheduler? preparation = null)
@@ -92,7 +92,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             lock (_lock)
             {
                 failures = ++_failures;
-                if (failure.Kind == NotificationFailureKind.Auth && _credential == credential)
+                // The user may renew a rejected or under-scoped sign-in, which a retry should then use.
+                if ((failure.Kind is NotificationFailureKind.Auth or NotificationFailureKind.Permission) && _credential == credential)
                     _credential = null;
             }
             return new DiscoveryResult.Failed(Describe(failure), failure.AccountChanged)
@@ -226,8 +227,13 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         // Reloading gets a new sign-in.
         if (acquired is null)
             session.RecordMarkFailure(thread, NoSignInMessage);
-        else
-            await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false);
+        else if (await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false))
+        {
+            // The sign-in lacks permission, so a retry needs the renewed one that reloading gets.
+            lock (_lock)
+                if (_credential == credential)
+                    _credential = null;
+        }
     }
 
     /// <summary>

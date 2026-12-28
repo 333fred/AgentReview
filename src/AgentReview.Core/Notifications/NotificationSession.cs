@@ -108,7 +108,8 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     /// Marks the thread read for the account it was loaded for. A thread already being marked isn't marked again.
     /// Retrying a failure keeps the update time from the first attempt.
     /// </summary>
-    public async Task MarkReadAsync(NotificationThread thread, GitHubCredential credential, CancellationToken cancellationToken)
+    /// <returns>Whether GitHub refused the sign-in permission to mark it, so retrying needs a renewed sign-in.</returns>
+    public async Task<bool> MarkReadAsync(NotificationThread thread, GitHubCredential credential, CancellationToken cancellationToken)
     {
         GitHubAccount? account = null;
         long epoch = 0;
@@ -124,7 +125,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
                 credential.Generation, null);
         });
         if (account is null)
-            return;
+            return false;
 
         MarkStatus status;
         string? error = null;
@@ -170,6 +171,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
                 status = MarkStatus.Uncertain;
             _marks[thread.Id] = entry with { Status = status, Settled = ++_sequence, Error = status == MarkStatus.Failed ? error : null };
         });
+        return error == PermissionMessage;
     }
 
     /// <summary>Shows that the thread couldn't be marked without asking GitHub, as a failure that can be retried.</summary>
