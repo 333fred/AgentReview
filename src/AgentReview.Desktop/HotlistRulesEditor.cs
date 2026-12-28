@@ -26,7 +26,7 @@ internal sealed class HotlistRulesEditor : UserControl
     {
         public HotlistRepositoryKey Key { get; } = key;
 
-        /// <summary>The catalog's current name for the repository, or the saved name once it leaves the catalog.</summary>
+        /// <summary>The repository's saved name, kept current from the catalog while the repository is in it.</summary>
         public string Repository { get; set; } = repository;
 
         public string EligibilityTeam { get; set; } = eligibilityTeam;

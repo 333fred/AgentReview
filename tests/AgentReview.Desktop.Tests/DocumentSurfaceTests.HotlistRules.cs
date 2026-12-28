@@ -72,6 +72,12 @@ public sealed partial class DocumentSurfaceTests
 
         Assert.AreEqual("org/renamed", editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey))
             .GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text, "A renamed repository's rules show under its current name.");
+        editor.SetCatalog([catalog[0] with { Name = "current" }, .. catalog[1..]]);
+        Assert.AreEqual("org/current", editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey))
+            .GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text, "A rename while the editor is open updates the heading.");
+        HotlistBox(editor, editor.Drafts.Single(draft => draft.Key == s_mainKey), "Eligibility team").Text = "org/core-team";
+        HotlistClick(editor.SaveButton);
+        Assert.AreEqual("org/current", store.Load().Rules!.Find(s_mainKey)!.Repository, "The next save records the current name.");
         CollectionAssert.AreEqual(new long?[] { 29078997, 102, 103 }, editor.AddChoices.Select(choice => choice.GitHubId).ToArray());
 
         editor.AddChoicesBox.SelectedIndex = 1;
