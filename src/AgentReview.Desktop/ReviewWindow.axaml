@@ -413,6 +413,11 @@
                 <Button x:Name="DiscoveryRetry" Content="Retry" HorizontalAlignment="Left" Click="RefreshDiscovery" />
               </StackPanel>
             </Border>
+            <!-- Collapsed until wanted, so the page's list keeps its height; the rules scroll on their own. -->
+            <Expander x:Name="HotlistRulesSection" DockPanel.Dock="Bottom" Margin="0,16,0,0" IsVisible="False"
+                      HorizontalAlignment="Stretch" Header="Hotlist rules">
+              <ScrollViewer x:Name="HotlistRulesScroll" MaxHeight="360" HorizontalScrollBarVisibility="Disabled" />
+            </Expander>
             <ContentControl x:Name="DiscoveryContent" Margin="0,12,0,0" />
           </DockPanel>
         </Border>

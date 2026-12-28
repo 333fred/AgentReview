@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using Avalonia.Automation;
 using Avalonia.Interactivity;
 
@@ -30,6 +31,10 @@ public sealed partial class ReviewWindow : IDiscoveryOpener
     private long _accountEpoch;
     // The GitHub.com account discovery loads last verified, so one that verifies another resets every page.
     private string? _discoveryAccount;
+    private readonly HotlistRulesStore _hotlistRules;
+    private HotlistRulesEditor? _hotlistEditor;
+
+    internal HotlistRulesEditor? HotlistEditorForTesting => _hotlistEditor;
 
     internal IReadOnlyList<DiscoveryDestination> DiscoveryPagesForTesting => _discoveryPages;
 
@@ -141,6 +146,19 @@ public sealed partial class ReviewWindow : IDiscoveryOpener
             _ => $"Couldn't load {page.Name}. {page.Error}",
         };
         DiscoveryContent.Content = page.Content;
+
+        // The editor belongs to the window rather than the page's content, which each load can replace.
+        var notifications = page.Kind == "notifications";
+        if (notifications && _hotlistEditor is null)
+            HotlistRulesScroll.Content = _hotlistEditor = new HotlistRulesEditor(_hotlistRules, _catalog.Repositories);
+        HotlistRulesSection.IsVisible = notifications;
+    }
+
+    /// <summary>The only way the catalog changes, so the hotlist editor offers the repositories it has.</summary>
+    private void ReplaceCatalog(WorkspaceCatalog catalog)
+    {
+        _catalog = catalog;
+        _hotlistEditor?.SetCatalog(catalog.Repositories);
     }
 
     internal static string Ago(TimeSpan age) => age switch

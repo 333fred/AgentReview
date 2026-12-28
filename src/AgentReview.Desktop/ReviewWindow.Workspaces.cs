@@ -98,7 +98,7 @@ public sealed partial class ReviewWindow
             LeaveTarget(restore: false);
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
-        _catalog = catalog;
+        ReplaceCatalog(catalog);
         var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
         // A target view has no active workspace; leaving it picks the workspace to return to.

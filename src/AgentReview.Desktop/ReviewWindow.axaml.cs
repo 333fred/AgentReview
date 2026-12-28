@@ -6,6 +6,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Editor;
 
@@ -42,15 +43,17 @@ public sealed partial class ReviewWindow : Window
     public ReviewWindow(string? checkout)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
             MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault(),
-            discovery: [NotificationsProvider.Create(TimeProvider.System), PlaceholderDiscoveryProvider.Insertions])
+            discovery: [NotificationsProvider.Create(TimeProvider.System), PlaceholderDiscoveryProvider.Insertions],
+            hotlistRules: HotlistRulesStore.CreateDefault())
     {
     }
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
         ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null,
         WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null,
-        IReadOnlyList<IDiscoveryProvider>? discovery = null)
+        IReadOnlyList<IDiscoveryProvider>? discovery = null, HotlistRulesStore? hotlistRules = null)
     {
+        _hotlistRules = hotlistRules ?? new HotlistRulesStore(Path.ChangeExtension(store.FilePath, ".hotlist-rules.json"));
         _reviews = reviews;
         _watchers = watchers ?? Core.FileWatching.FileWatchService.Shared;
         _time = time ?? TimeProvider.System;
