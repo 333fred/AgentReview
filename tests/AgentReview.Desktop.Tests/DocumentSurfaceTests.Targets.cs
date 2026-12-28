@@ -304,9 +304,10 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public Task GoToFilesInATargetSearchItsCheckoutOrItsPullRequest(bool checkout) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(42, true)]
+    [DataRow(42, false)]
+    [DataRow(9, true)]
+    public Task GoToFilesInATargetSearchItsCheckoutOrItsPullRequest(int number, bool checkout) => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-goto-").FullName;
         var github = new TargetGitHub();
@@ -323,13 +324,13 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             // Every directory git is asked about lists this, so a file list from a directory that isn't a checkout would show it.
             github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
-            var opened = await window.OpenGitHubTargetAsync(Target(42));
+            var opened = await window.OpenGitHubTargetAsync(Target(number));
             Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
             await IdleAsync(window);
+            Assert.IsTrue(TargetViewShown(window));
             var pullRequestPaths = window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
                 .Where(item => !item.IsOverview && !item.IsDirectory && item.Change != FileChange.Deleted)
                 .Select(item => item.Path).Order(StringComparer.Ordinal).ToArray();
-            Assert.AreNotEqual(0, pullRequestPaths.Length);
 
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             List<GoToItem> Files() => [.. palette.Results.Items.OfType<GoToItem>()];
@@ -342,6 +343,7 @@ public sealed partial class DocumentSurfaceTests
             }
             else
             {
+                Assert.AreNotEqual(0, pullRequestPaths.Length);
                 await WaitFor(() => Files().Count == pullRequestPaths.Length, window);
                 await IdleAsync(window);
                 CollectionAssert.AreEqual(pullRequestPaths, Files().Select(item => item.Text).Order(StringComparer.Ordinal).ToArray());
@@ -355,9 +357,8 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.AreEqual("Main", ShownWorkspace(window));
             Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
-            await IdleAsync(window);
+            await WaitFor(() => ShowsNoCheckout(), window);
             Assert.AreEqual(0, Files().Count);
-            Assert.IsTrue(ShowsNoCheckout());
             return true;
         }
         finally
