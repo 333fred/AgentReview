@@ -252,6 +252,106 @@ public sealed class NotificationSessionTests
     }
 
     [TestMethod]
+    public async Task FailedLoadAsAnotherAccountDropsTheEarlierAccountsRowsAndMarks()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        var earlier = Hold(github, Mark1);
+        var held = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        await WaitForRequest(github, Mark1, 1);
+        var old = session.Rows[1].Thread;
+
+        github.User(2, "other");
+        github.On(Page(1), () => Status(HttpStatusCode.InternalServerError));
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => session.LoadAsync(Credential(2), token));
+        Assert.IsTrue(error.AccountChanged);
+        Assert.AreEqual(2, error.Account?.Id);
+        Assert.AreEqual("", Shown(session));
+        await session.MarkReadAsync(old, Credential(2), token);
+        Assert.AreEqual(0, github.To("https://api.github.com/notifications/threads/2").Count());
+
+        // The second account has a thread with the same ID; the first account's mark settling doesn't touch its mark.
+        github.User(2, "other");
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"e\""));
+        await session.LoadAsync(Credential(2), token);
+        var later = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(2), token);
+        await WaitForRequest(github, Mark1, 2);
+        earlier.SetResult(Status(HttpStatusCode.BadGateway));
+        await held;
+        Assert.AreEqual("1:Marking", Shown(session));
+        later.SetResult(Status(HttpStatusCode.ResetContent));
+        await mark;
+        Assert.AreEqual("", Shown(session));
+    }
+
+    [TestMethod]
+    [DataRow("same account")]
+    [DataRow("rejected sign-in")]
+    [DataRow("no answer")]
+    public async Task FailedLoadThatDoesntShowAnotherAccountKeepsTheRows(string failure)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+
+        if (failure == "same account")
+        {
+            github.User(1, "octo");
+            github.On(Page(1), () => Status(HttpStatusCode.InternalServerError));
+        }
+        else
+        {
+            github.On("https://api.github.com/user", _ => failure == "rejected sign-in"
+                ? Task.FromResult(Status(HttpStatusCode.Unauthorized))
+                : Task.FromException<HttpResponseMessage>(new HttpRequestException("refused")));
+        }
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => session.LoadAsync(Credential(2), token));
+
+        Assert.IsFalse(error.AccountChanged);
+        Assert.AreEqual(failure == "same account" ? 1 : null, error.Account?.Id);
+        Assert.AreEqual("1:None", Shown(session));
+    }
+
+    [TestMethod]
+    [DataRow("newer load")]
+    [DataRow("newer sign-in")]
+    public async Task FailedLoadAsAnotherAccountChangesNothingOnceSuperseded(string superseded)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        github.User(2, "other");
+        var page = Hold(github, Page(1));
+        var stale = session.LoadAsync(Credential(2), token);
+        await WaitForRequest(github, Page(1), 2);
+
+        Task newer;
+        if (superseded == "newer load")
+        {
+            Queue(github, 1, Thread("1"), Thread("2"));
+            newer = session.LoadAsync(Credential(2), token);
+        }
+        else
+        {
+            github.User(1, "octo");
+            github.On("https://api.github.com/notifications/threads/2", () => Status(HttpStatusCode.ResetContent));
+            await session.MarkReadAsync(session.Rows[1].Thread, Credential(3), token);
+            newer = Task.CompletedTask;
+        }
+        page.SetResult(Status(HttpStatusCode.InternalServerError));
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => stale);
+
+        Assert.IsFalse(error.AccountChanged);
+        Assert.AreEqual(superseded == "newer load" ? "1:None,2:None" : "1:None", Shown(session));
+        await newer;
+        Assert.AreEqual(superseded == "newer load" ? "1:None,2:None" : "1:None", Shown(session));
+    }
+    [TestMethod]
     [DataRow("connection")]
     [DataRow("timeout")]
     public async Task UnansweredSignInCheckSaysNoMarkWasSentAndRetries(string failure)

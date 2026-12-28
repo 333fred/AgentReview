@@ -33,6 +33,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private GitHubAccount? _account;
     private NotificationSnapshot? _latest;
     private long _latestStart = -1;
+    private long _loadStart;
 
     public ImmutableArray<NotificationRow> Rows { get; private set; } = [];
 
@@ -45,10 +46,32 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         long start;
         lock (_lock)
         {
-            start = ++_sequence;
+            start = _loadStart = ++_sequence;
             _generation = Math.Max(_generation, credential.Generation);
         }
-        var snapshot = await feed.LoadAsync(credential, cancellationToken).ConfigureAwait(false);
+        NotificationSnapshot snapshot;
+        try
+        {
+            snapshot = await feed.LoadAsync(credential, cancellationToken).ConfigureAwait(false);
+        }
+        // What was shown belongs to another account, even though this account's threads couldn't be loaded. Only the
+        // latest load with the current sign-in may decide that.
+        catch (GitHubNotificationsException failure) when (failure.Account is { } verified)
+        {
+            Update(() =>
+            {
+                if (start != _loadStart || credential.Generation != _generation || _account is not { } shown
+                    || shown.Id == verified.Id)
+                    return;
+                _marks.Clear();
+                _accountEpoch++;
+                _account = verified;
+                _latest = null;
+                _latestStart = start;
+                failure.AccountChanged = true;
+            });
+            throw;
+        }
         Update(() =>
         {
             if (start < _latestStart)

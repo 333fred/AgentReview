@@ -38,6 +38,11 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
                 catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent && attempt == 0)
                 {
                 }
+                catch (GitHubNotificationsException error)
+                {
+                    error.Account = account;
+                    throw;
+                }
             }
         }
         finally

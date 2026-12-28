@@ -86,7 +86,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 if (failure.Kind == NotificationFailureKind.Auth && _credential == credential)
                     _credential = null;
             }
-            return new DiscoveryResult.Failed(Describe(failure))
+            return new DiscoveryResult.Failed(Describe(failure), failure.AccountChanged)
             {
                 NextPoll = NotificationPollPolicy.AfterFailure(time.GetUtcNow(), failure, failures),
             };

@@ -46,6 +46,12 @@ public sealed class GitHubNotificationsException(NotificationFailureKind kind, s
 
     /// <summary>Whether the request got no response, so GitHub may or may not have acted on it.</summary>
     public bool Unanswered { get; init; }
+
+    /// <summary>The account the failing load verified before it failed, or null when it couldn't tell.</summary>
+    public GitHubAccount? Account { get; internal set; }
+
+    /// <summary>Whether the failure showed a different account, so what was shown for the earlier one was dropped.</summary>
+    public bool AccountChanged { get; internal set; }
 }
 
 internal sealed record NotificationJson(
