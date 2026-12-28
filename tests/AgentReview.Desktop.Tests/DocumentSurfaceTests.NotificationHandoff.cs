@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -198,7 +199,20 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             var first = lookups.Hold("repos/org/dest/issues/3");
             var second = lookups.Hold("repos/org/dest/issues/3");
+            // Raw input skips the jobs and render tick the public helpers run, so settle layout and commit the
+            // hit-test scene first, the same way those helpers do.
+            for (var i = 0; i < 10; i++)
+            {
+                Dispatcher.UIThread.RunJobs();
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+                if (!Dispatcher.UIThread.HasJobsWithPriority(DispatcherPriority.SystemIdle))
+                    break;
+            }
             var create = RowButton(window, "Create a workspace from Crash")!;
+            var center = create.TranslatePoint(new Point(create.Bounds.Width / 2, create.Bounds.Height / 2), window)!.Value;
+            var hit = window.InputHitTest(center) as Visual;
+            Assert.IsTrue(hit is not null && (ReferenceEquals(hit, create) || create.IsVisualAncestorOf(hit)),
+                $"The raw clicks would land on {hit?.GetType().Name ?? "nothing"}, not the create button.");
             // Nothing runs between the two clicks, so the second lands before the row is rebuilt.
             RawClick(window, create);
             RawClick(window, create);
