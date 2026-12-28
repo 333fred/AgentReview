@@ -89,7 +89,7 @@ public sealed partial class ReviewWindow
         {
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
-            return new(itemId, repositoryItemId, identity, remembered, [], target.FromTarget
+            return new(itemId, repositoryItemId, identity, remembered, [], target.Origin.Subject is not null
                 ? $" Couldn't load linked issues from {knownRepository.Host}."
                 : $" Couldn't add linked issues: {OneLine(error.Message)}");
         }
@@ -340,13 +340,13 @@ public sealed partial class ReviewWindow
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
                         return new PickerRow(session.Directory,
-                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
+                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title, LoadOrigin.Ordinary), session);
                     })];
                 }
                 else if (selectedKind == WorkspaceItemKind.Repository)
                 {
                     candidates = [.. repositories.Select(entry => new PickerRow(entry.Repository.Slug ?? entry.Repository.LocalPath ?? "",
-                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title), entry.Repository))];
+                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title, LoadOrigin.Ordinary), entry.Repository))];
                 }
                 else if (selected is { GitHubIdentity: not null })
                 {
@@ -359,9 +359,9 @@ public sealed partial class ReviewWindow
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(
                             pr.PushNotice is { } notice ? $"{notice} · {pr.Summary}" : pr.Summary,
-                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), pr, listing))]
+                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title, LoadOrigin.Ordinary), pr, listing))]
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
-                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];
+                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title, LoadOrigin.Ordinary), issue, listing))];
                 }
                 Hint(candidates.Length != 0 ? "" : selectedKind switch
                 {
@@ -515,7 +515,7 @@ public sealed partial class ReviewWindow
             StartCopilotChat(directory, id);
             _startingChats.Add(id, new CopilotSession(id, "New chat", directory, null, DateTimeOffset.UtcNow, true));
             Guid? repositoryId = _catalog.FindRepositoryByPath(directory)?.Id;
-            var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat");
+            var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat", LoadOrigin.Ordinary);
             await SetWorkspaceItemAsync(workspaceId, target, include: true);
             hint.Text = Contains(Current(), target.Item)
                 ? "Chat opened in your terminal. Refresh chats after Copilot finishes starting."

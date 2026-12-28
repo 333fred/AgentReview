@@ -172,7 +172,7 @@ public sealed partial class DocumentSurfaceTests
                     break;
                 case "pin":
                     message = await window.SetWorkspaceItemAsync(dest.Id, new ReviewWindow.ItemTarget(
-                        WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "Crash"), include: true, pin: true);
+                        WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "Crash", ReviewWindow.LoadOrigin.Ordinary), include: true, pin: true);
                     Assert.AreEqual("Pinned issue #3 to Dest, but the window couldn't be updated: render failed", message);
                     item = (WorkspaceItemKind.Issue, repository.Id, 3);
                     break;

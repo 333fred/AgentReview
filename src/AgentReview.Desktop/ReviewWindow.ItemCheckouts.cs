@@ -372,7 +372,7 @@ public sealed partial class ReviewWindow
                 source = ReviewFor(source.RepositoryIdentity) ?? source;
             }
 
-            await OpenPullRequestAsync(source, opening.Request, activate: DocumentShown, foreground: false,
+            await OpenPullRequestAsync(source, opening.Request, LoadOrigin.Ordinary, activate: DocumentShown, foreground: false,
                 statusAuthority: reloadStatusAuthority);
         }
 
@@ -388,7 +388,7 @@ public sealed partial class ReviewWindow
                     return;
             }
 
-            await ShowIssueAsync(current, refresh: false, activate: _showingIssue, foreground: false,
+            await ShowIssueAsync(current, LoadOrigin.Ordinary, refresh: false, activate: _showingIssue, foreground: false,
                 statusAuthority: reloadStatusAuthority);
         }
     }

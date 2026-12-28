@@ -122,7 +122,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("auth", "Sign in to github.com again to load else/renamed#9.")]
     [DataRow("missing", "else/renamed#9 doesn't exist, or you don't have access to it.")]
     [DataRow("moved", "else/renamed#9 has moved or isn't the item this page listed.")]
-    [DataRow("rate limit", "GitHub's rate limit was reached, so else/renamed#9 couldn't load. Try again later.")]
+    [DataRow("rate limit", "Couldn't load else/renamed#9: GitHub's rate limit was reached. Try again later.")]
     [DataRow("unexpected", "GitHub gave an unexpected answer for else/renamed#9.")]
     [DataRow("other", "Couldn't load else/renamed#9 from github.com.")]
     [DataRow("io", "Couldn't load else/renamed#9 from github.com.")]
@@ -249,7 +249,11 @@ public sealed partial class DocumentSurfaceTests
                     var files = window.FindControl<ListBox>("ReviewFiles")!;
                     var allFiles = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!;
                     if (path == "all files")
+                    {
                         await Click(allFiles, () => statuses.Contains(expected));
+                        await IdleAsync(window);
+                        Assert.AreEqual(expected, status.Text, "The failure isn't replaced by the diff's own summary.");
+                    }
                     else
                     {
                         await Click(allFiles, () => files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "readme.md"));

@@ -18,26 +18,49 @@ internal sealed record TargetOpenResult(TargetOpenOutcome Outcome, string Messag
 /// </summary>
 public sealed partial class ReviewWindow
 {
-    private sealed class TargetView(IDiscoveryDestination destination, ReviewWorkspace source, object item, Guid? returnTo,
-        string host, string label)
+    internal sealed class TargetView(IDiscoveryDestination destination, ReviewWorkspace source, object item, Guid? returnTo,
+        WorkspaceItem? returnItem, string host, string label)
     {
         public IDiscoveryDestination Destination { get; } = destination;
         public ReviewWorkspace Source { get; } = source;
         /// <summary>The item as listed until its details load, then as GitHub describes it.</summary>
         public object Item { get; set; } = item;
         public Guid? ReturnTo { get; } = returnTo;
+        /// <summary>The item that workspace had open, to reopen if the workspace still has it.</summary>
+        public WorkspaceItem? ReturnItem { get; } = returnItem;
         public string Host { get; } = host;
         public string Label { get; } = label;
     }
 
     /// <summary>What a load in a target view is of, taken from validated values before the load starts.</summary>
-    private sealed record TargetSubject(TargetView View, string Label);
+    internal sealed record TargetSubject(TargetView View, string Label);
+
+    /// <summary>
+    /// Where a load or handoff started. Callers state it, so none falls back to gh's own output in a target view; one that
+    /// started there words its failures from a fixed set.
+    /// </summary>
+    internal sealed class LoadOrigin
+    {
+        private LoadOrigin(TargetSubject? subject) => Subject = subject;
+
+        public static LoadOrigin Ordinary { get; } = new(null);
+
+        public static LoadOrigin InTarget(TargetSubject subject) => new(subject);
+
+        /// <summary>What a target view's load is of, or null for a load that started anywhere else.</summary>
+        public TargetSubject? Subject { get; }
+
+        /// <summary>The same origin for another subject in its view, named only from validated values.</summary>
+        public LoadOrigin For(string? repository, int? number, string? noun = null) => Subject is { View: var view }
+            ? InTarget(new(view, TargetSubjectLabel(view.Host, repository, number, noun))) : this;
+    }
 
     private readonly LatestOnly _targetOpen = new();
     private TargetView? _target;
-    // Item loads started so far, and the failure of the latest one in the target view, worded without gh's own output.
-    private int _itemLoads;
-    private (int Load, string Message)? _targetLoadFailure;
+    // Only ever increases: each choice in a target view that loads an item claims it before anything awaits, so an open
+    // that sees it move knows a newer choice owns the view.
+    private long _targetNavigation;
+    private (TargetView View, long Navigation, string Message)? _targetLoadFailure;
 
     internal Func<Uri, Task<bool>>? LaunchTargetUri { get; init; }
 
@@ -94,7 +117,7 @@ public sealed partial class ReviewWindow
         var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
         if (verified != LinkedItem)
             label = verified;
-        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, target.Host, label);
+        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, target.Host, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
             {
@@ -108,16 +131,17 @@ public sealed partial class ReviewWindow
         RepositoryLabel.Text = source.Repository;
         DisplayItemTabs();
         NameDiscoveryRows();
-        var ownLoad = _itemLoads + 1;
+        var ownNavigation = ++_targetNavigation;
+        var origin = LoadOrigin.InTarget(new(view, label));
         if (shown is PullRequest request)
-            await OpenPullRequestAsync(source, request);
+            await OpenPullRequestAsync(source, request, origin);
         else
-            await ShowIssueAsync((Issue)shown, refresh: false, referenceSource: source);
-        // An item load started in the view since owns it, whichever finishes first.
-        if (_target != view || _itemLoads != ownLoad)
+            await ShowIssueAsync((Issue)shown, origin, refresh: false, referenceSource: source);
+        // A choice made in the view since owns it, whichever finishes first.
+        if (_target != view || _targetNavigation != ownNavigation)
             return Superseded();
         // Details can load and the diff after them still fail, which is a failed open, not a shown one.
-        if (_targetLoadFailure is { } failure && failure.Load == ownLoad)
+        if (_targetLoadFailure is { } failure && failure.View == view && failure.Navigation == ownNavigation)
         {
             LeaveTarget(restore: true);
             DiscoveryStatus.Text = failure.Message;
@@ -192,7 +216,7 @@ public sealed partial class ReviewWindow
             GitHubAuthException => $"Sign in to {host} again to {verb} {label}.",
             GitHubTargetMismatchException => $"{label} has moved or isn't the item this page listed.",
             JsonException => $"GitHub gave an unexpected answer for {label}.",
-            _ when Mentions(error, "rate limit") => $"GitHub's rate limit was reached, so {label} couldn't {verb}. Try again later.",
+            _ when Mentions(error, "rate limit") => $"Couldn't {verb} {label}: GitHub's rate limit was reached. Try again later.",
             _ when Mentions(error, "(HTTP 404)") || Mentions(error, "Could not resolve to") =>
                 $"{label} doesn't exist, or you don't have access to it.",
             _ => $"Couldn't {verb} {label} from {host}.",
@@ -202,12 +226,17 @@ public sealed partial class ReviewWindow
             error is not null && (error.Message.Contains(text, StringComparison.OrdinalIgnoreCase) || Mentions(error.InnerException, text));
     }
 
-    /// <summary>
-    /// The subject of a load starting now in the shown target view, or null when no target is shown and the load keeps
-    /// its ordinary wording.
-    /// </summary>
-    private TargetSubject? CaptureTargetSubject(string? repository, int? number, string? noun = null) =>
-        _target is { } view ? new(view, TargetSubjectLabel(view.Host, repository, number, noun)) : null;
+    /// <summary>The origin of a load or handoff starting now, in whichever view is shown.</summary>
+    private LoadOrigin OriginHere(string? repository, int? number, string? noun = null) => _target is { } view
+        ? LoadOrigin.InTarget(new(view, TargetSubjectLabel(view.Host, repository, number, noun))) : LoadOrigin.Ordinary;
+
+    /// <summary>How to word gh failing during a handoff a target view started, or null to keep the ordinary wording.</summary>
+    private static string? TargetHandoffFailure(ItemTarget? target, Exception? error) =>
+        target?.Origin.Subject is { } subject && error is CommandException or JsonException
+            ? TargetFailureMessage(error, subject.View.Host, subject.Label, "add") : null;
+
+    /// <summary>Claims the target view for a choice that loads an item in it, before that load awaits anything.</summary>
+    private void ClaimTargetNavigation() => _targetNavigation++;
 
     /// <summary>
     /// <c>owner/name#number</c>, or the noun applied to <c>owner/name</c>, when the repository is on the view's host and
@@ -267,7 +296,21 @@ public sealed partial class ReviewWindow
         if (!restore)
             return;
         _activeWorkspaceId = _catalog.Workspaces.Any(workspace => workspace.Id == view.ReturnTo) ? view.ReturnTo : null;
-        Track(SwitchWorkspaceAsync(null, _activeWorkspace));
+        Track(RestoreAsync(view));
+    }
+
+    /// <summary>Lists the workspace the view replaced again and reopens its item, if it still has both.</summary>
+    private async Task RestoreAsync(TargetView view)
+    {
+        var selection = _workspaceSelectionVersion;
+        await SwitchWorkspaceAsync(null, _activeWorkspace);
+        if (view.ReturnItem is not { } item || _activeWorkspaceId is null || _activeWorkspaceId != view.ReturnTo
+            || _workspaceSelectionVersion != selection || _target is not null)
+            return;
+        // The item may have left the workspace while the view was shown, so only a tab it still lists reopens.
+        if (ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, item)) is { } row
+            && !MatchesTab(ShownItem, item))
+            await OpenItemTabAsync(row);
     }
 
     /// <summary>Returns from the shown target to the list of the destination that owns it, with focus on that destination.</summary>
@@ -275,6 +318,8 @@ public sealed partial class ReviewWindow
     {
         if (_target is null || _closing)
             return false;
+        // Returning is a choice, so a workspace whose creation began earlier doesn't take the window from it.
+        _workspaceSelectionVersion++;
         LeaveTarget(restore: true);
         RestoreFocus(DiscoveryRail);
         return true;
@@ -295,7 +340,7 @@ public sealed partial class ReviewWindow
         if (_target is not null && DiscoveryRail.SelectedItem == _target.Destination
             && args.Source is Avalonia.Visual visual
             && visual.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { IsSelected: true })
-            LeaveTarget(restore: true);
+            ReturnFromTarget();
     }
 
     private static void MapTargetKeys()

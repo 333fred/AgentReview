@@ -62,8 +62,8 @@ public sealed partial class ReviewWindow
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
-        var result = await AddResolvedAsync(workspaceId, null, repository, resolved, cancellationToken, statusAuthority,
-            statusNavigation.Value);
+        var result = await AddResolvedAsync(workspaceId, null, repository, resolved, LoadOrigin.Ordinary, cancellationToken,
+            statusAuthority, statusNavigation.Value);
         return (result.Outcome == DiscoveryHandoffOutcome.Added, result.Message);
     }
 
@@ -76,12 +76,12 @@ public sealed partial class ReviewWindow
     /// fails. Null for pasted references, which keep the workspace-level failure text.
     /// </param>
     private async Task<(DiscoveryHandoffOutcome Outcome, string Message)> AddResolvedAsync(Guid workspaceId, string? workspaceName,
-        RepositoryRecord repository, ResolvedItem resolved, CancellationToken cancellationToken,
-        StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation, bool fromTarget = false)
+        RepositoryRecord repository, ResolvedItem resolved, LoadOrigin origin, CancellationToken cancellationToken,
+        StatusAuthority statusAuthority, LatestOnly.Stamp statusNavigation)
     {
         // Closing the dialog cancels a slow lookup, which mustn't then add the item anyway.
         cancellationToken.ThrowIfCancellationRequested();
-        var target = TargetFor(repository, resolved) with { FromTarget = fromTarget };
+        var target = TargetFor(repository, resolved, origin);
         var workspace = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId);
         if (workspace is null)
             return (DiscoveryHandoffOutcome.Failed, workspaceName is null ? "The workspace was removed."
@@ -95,7 +95,7 @@ public sealed partial class ReviewWindow
                 $"{char.ToUpperInvariant(target.Label[0])}{target.Label[1..]} is already in {workspace.Name}.");
     }
 
-    private ItemTarget TargetFor(RepositoryRecord repository, ResolvedItem resolved)
+    private ItemTarget TargetFor(RepositoryRecord repository, ResolvedItem resolved, LoadOrigin origin)
     {
         if (_catalog.FindRepositoryByIdentity(repository.Host!, repository.GitHubId!.Value) is { } known)
             repository = repository with { Id = known.Id };
@@ -105,7 +105,8 @@ public sealed partial class ReviewWindow
         var display = new ItemReference(repository.Slug!, resolved.Number, resolved.Kind).Display;
         var label = $"{(resolved.Kind == WorkspaceItemKind.PullRequest ? "pull request" : "issue")} {display}";
         // The repository was looked up after the item, so its name is the newer one if it was renamed in between.
-        return new ItemTarget(item, repository.Id, label, resolved.Title, repository, repository.Slug);
+        return new ItemTarget(item, repository.Id, label, resolved.Title, origin.For(repository.Slug, resolved.Number), repository,
+            repository.Slug);
     }
 
     /// <summary>

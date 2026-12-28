@@ -123,15 +123,15 @@ public sealed partial class ReviewWindow
         var selectionVersion = _workspaceSelectionVersion;
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var statusNavigation = _statusNavigation.Capture();
-        var fromTarget = _target is not null;
+        var origin = HandoffOrigin(target);
         var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
             ?? "the workspace";
         try
         {
-            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
+            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
             var (outcome, message) = resolved is { } found
-                ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, cancellationToken,
-                    statusAuthority, statusNavigation, fromTarget)
+                ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, origin, cancellationToken,
+                    statusAuthority, statusNavigation)
                 : (DiscoveryHandoffOutcome.Failed, failure!);
             // A successful add has already reported itself, and may be waiting for the workspace's listing to show it.
             if (outcome != DiscoveryHandoffOutcome.Added && statusAuthority.IsCurrent)
@@ -154,10 +154,10 @@ public sealed partial class ReviewWindow
         // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
         var selectionVersion = ++_workspaceSelectionVersion;
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
-        var fromTarget = _target is not null;
+        var origin = HandoffOrigin(target);
         try
         {
-            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, statusAuthority, cancellationToken);
+            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
             if (resolved is not { } found)
             {
                 if (statusAuthority.IsCurrent)
@@ -166,7 +166,7 @@ public sealed partial class ReviewWindow
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item) with { FromTarget = fromTarget }, selectionVersion,
+            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item, origin), selectionVersion,
                 cancellationToken);
             return id is null ? new(DiscoveryHandoffOutcome.Failed, message) : new(DiscoveryHandoffOutcome.Created, message, id);
         }
@@ -176,8 +176,12 @@ public sealed partial class ReviewWindow
         }
     }
 
+    /// <summary>Where a handoff for the target starts, named from its validated host, hint and number.</summary>
+    private LoadOrigin HandoffOrigin(GitHubItemTarget target) =>
+        OriginHere(target.RepositoryHint is { } hint ? $"{target.Host}/{hint}" : null, target.Number);
+
     private async Task<((RepositoryRecord Repository, ResolvedItem Item)? Resolved, string? Failure)> ResolveDiscoveryTargetAsync(
-        GitHubItemTarget target, StatusAuthority statusAuthority, CancellationToken cancellationToken)
+        GitHubItemTarget target, LoadOrigin origin, StatusAuthority statusAuthority, CancellationToken cancellationToken)
     {
         var repository = target.RepositoryHint is { } hint
             ? ItemReference.ShortRepository($"{target.Host}/{hint}")
@@ -195,7 +199,8 @@ public sealed partial class ReviewWindow
         {
             if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
                 ShowAuthExpired(auth.Host);
-            return (null, $"Couldn't add {display}: {OneLine(failure.Message)}");
+            return (null, origin.Subject is { } subject ? TargetFailureMessage(failure, target.Host, subject.Label, "add")
+                : $"Couldn't add {display}: {OneLine(failure.Message)}");
         }
     }
 }

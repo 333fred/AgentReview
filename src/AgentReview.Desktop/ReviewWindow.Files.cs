@@ -130,7 +130,7 @@ public sealed partial class ReviewWindow
         }
 
         document.AllFilesFailed = false;
-        var subject = CaptureTargetSubject(workspace.Repository, null, "the files of");
+        var subject = document.Origin.For(workspace.Repository, null, "the files of").Subject;
         using var load = new CancellationTokenSource();
         document.AllFilesLoad = load;
         try
@@ -170,7 +170,9 @@ public sealed partial class ReviewWindow
         if (_shownReview == document)
         {
             UpdateReviewFiles();
-            UpdateDiffStatus(document);
+            // The diff's own status would replace the failure before anyone could read it.
+            if (!document.AllFilesFailed)
+                UpdateDiffStatus(document);
         }
     }
 
@@ -199,7 +201,7 @@ public sealed partial class ReviewWindow
 
         using var load = new CancellationTokenSource();
         _fileLoad = load;
-        var subject = CaptureTargetSubject(workspace.Repository, null, "a file of");
+        var subject = document.Origin.For(workspace.Repository, null, "a file of").Subject;
         Status.Text = $"Loading {page.Path}...";
         try
         {

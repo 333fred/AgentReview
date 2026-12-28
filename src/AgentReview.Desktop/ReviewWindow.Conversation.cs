@@ -65,7 +65,7 @@ public sealed partial class ReviewWindow
             : null;
         ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads,
             () => OpenPullRequestOnGitHubAsync(document),
-            _target is { } view ? $"Couldn't load linked issues from {view.Host}." : null);
+            document.Origin.Subject is { View: var view } ? $"Couldn't load linked issues from {view.Host}." : null);
     }
 
     internal Func<Uri, Task<bool>>? LaunchPullRequestUri { get; init; }
@@ -175,7 +175,7 @@ public sealed partial class ReviewWindow
     {
         if ((document.Workspace ?? _workspace) is not { } workspace)
             return;
-        var subject = CaptureTargetSubject(workspace.Repository, document.Request.Number);
+        var subject = document.Origin.For(workspace.Repository, document.Request.Number).Subject;
 
         if (!onlyWhileShown)
             _deferredConversation = null;

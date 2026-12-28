@@ -1,0 +1,620 @@
+using AgentReview.Core;
+using AgentReview.Desktop.Editor;
+using AgentReview.Desktop.Palette;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    [TestMethod]
+    [DataRow("add", "target", "auth", "Sign in to github.com again to add else/fourth#11.")]
+    [DataRow("add", "target", "missing", "else/fourth#11 doesn't exist, or you don't have access to it.")]
+    [DataRow("add", "target", "rate limit", "Couldn't add else/fourth#11: GitHub's rate limit was reached. Try again later.")]
+    [DataRow("add", "target", "other", "Couldn't add else/fourth#11 from github.com.")]
+    [DataRow("create", "target", "auth", "Sign in to github.com again to add else/fourth#11.")]
+    [DataRow("create", "target", "other", "Couldn't add else/fourth#11 from github.com.")]
+    [DataRow("add", "target, then returned", "other", "Couldn't add else/fourth#11 from github.com.")]
+    [DataRow("create", "target, then returned", "other", "Couldn't add else/fourth#11 from github.com.")]
+    [DataRow("add", "page, then target opened", "other", null)]
+    [DataRow("create", "page, then target opened", "other", null)]
+    public Task HandoffResolutionIsWordedForWhereItStarted(string handoff, string origin, string kind, string? expected) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var lookup = (Waiting: Signal(), Release: Signal());
+        var (catalog, main) = MainWithItems();
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var fromTarget = origin.StartsWith("target", StringComparison.Ordinal);
+            if (fromTarget)
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            github.Overrides["repositories/904"] = async () =>
+            {
+                lookup.Waiting.TrySetResult();
+                await lookup.Release.Task;
+                throw LeakyFailure(kind);
+            };
+            var target = Target(11, 904, hint: "else/fourth");
+            Task<DiscoveryHandoffResult> handing = handoff == "add"
+                ? window.AddDiscoveryItemAsync(main.Id, target, TestContext.CancellationToken)
+                : window.CreateWorkspaceFromDiscoveryAsync(target, TestContext.CancellationToken);
+            await WaitForSignal(lookup.Waiting.Task);
+
+            // Where the window is when the lookup fails is not where the handoff started.
+            if (origin == "target, then returned")
+            {
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+                await WaitFor(() => !TargetViewShown(window), window);
+            }
+            else if (!fromTarget)
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(window.OpenGitHubTargetAsync(Target(9)))).Outcome);
+            lookup.Release.SetResult();
+            var result = await WaitForSignal(handing);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome, result.Message);
+            if (expected is null)
+            {
+                StringAssert.StartsWith(result.Message, "Couldn't add else/fourth#11: dial tcp: no such host",
+                    "A page's own handoff keeps its existing wording.");
+                return true;
+            }
+            Assert.AreEqual(expected, result.Message);
+            AssertNoSecretShown(window, result.Message);
+            var workspaces = window.CatalogForTesting.Workspaces;
+            Assert.AreEqual(1, workspaces.Length, "A failed create saves nothing.");
+            Assert.AreEqual(main.Items.Length, workspaces[0].Items.Length, "A failed add saves nothing.");
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("Main")]
+    [DataRow("New workspace from this item…")]
+    public Task TargetTabMenuHandoffIsWordedForTheTarget(string choice) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id)]);
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var opened = await window.OpenGitHubTargetAsync(Target(42));
+            Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+            await IdleAsync(window);
+            // The shown pull request already lists its linked issue, so looking up that issue's repository is what fails.
+            github.Overrides["repos/else/renamed"] = () => Task.FromException<string>(LeakyFailure("other"));
+            var statuses = new List<string?>();
+            var status = window.FindControl<TextBlock>("Status")!;
+            status.PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty)
+                    statuses.Add(status.Text);
+            };
+
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            var row = tabs.ContainerFromIndex(0)!.GetVisualDescendants().OfType<Control>().First(control => control.ContextMenu is not null);
+            row.RaiseEvent(new ContextRequestedEventArgs { RoutedEvent = Control.ContextRequestedEvent, Source = row });
+            var add = row.ContextMenu!.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Add to workspace"));
+            add.Items.OfType<MenuItem>().Single(item => Equals(item.Header, choice)).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            row.ContextMenu.Close();
+            await WaitFor(() => statuses.Any(text => text?.Contains("linked issues", StringComparison.Ordinal) == true), window);
+            await IdleAsync(window);
+
+            var reported = statuses.Last(text => text?.Contains("linked issues", StringComparison.Ordinal) == true)!;
+            StringAssert.EndsWith(reported, " Couldn't load linked issues from github.com.");
+            AssertNoSecretShown(window, [.. statuses]);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AllFilesFailureStaysShownInAWorkspace() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        github.Overrides[$"repos/else/renamed/git/trees/{TargetHead}?recursive=1"] =
+            () => Task.FromException<string>(new CommandException("dial tcp: no such host", null, 1, ""));
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            StringAssert.StartsWith(window.FindControl<TextBlock>("DiffTitle")!.Text, "#42 ");
+
+            const string expected = "Couldn't list repository files: dial tcp: no such host";
+            var status = window.FindControl<TextBlock>("Status")!;
+            await Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!, () => status.Text == expected);
+            await IdleAsync(window);
+
+            Assert.AreEqual(expected, status.Text, "The failure isn't replaced by the diff's own summary.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("lookup finishes first")]
+    [DataRow("diff fails first")]
+    [DataRow("lookup fails")]
+    public Task LinkedItemChosenDuringTheFirstDiffOwnsTheView(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        var diff = (Waiting: Signal(), Release: Signal());
+        var lookup = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            github.Moving.HoldNextPullRequestDiff(diff.Waiting, diff.Release, LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target(42));
+            await WaitForSignal(diff.Waiting.Task);
+            await IdleAsync(window);
+            github.Overrides["repos/else/renamed"] = async () =>
+            {
+                lookup.Waiting.TrySetResult();
+                await lookup.Release.Task;
+                return order == "lookup fails" ? throw LeakyFailure("other") : """{"id":901,"full_name":"else/renamed"}""";
+            };
+            Click(await LinkedIssueButton(window.FindControl<ReviewOverviewView>("ReviewOverview")!));
+            await WaitForSignal(lookup.Waiting.Task);
+
+            if (order == "lookup finishes first")
+            {
+                lookup.Release.SetResult();
+                await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Item 7", window);
+                diff.Release.SetResult();
+            }
+            else
+            {
+                diff.Release.SetResult();
+                Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
+                Assert.IsTrue(TargetViewShown(window), "The linked item chosen since keeps the view.");
+                lookup.Release.SetResult();
+            }
+            var result = await WaitForSignal(opening);
+            var status = window.FindControl<TextBlock>("Status")!;
+            if (order == "lookup fails")
+                await WaitFor(() => status.Text == "Couldn't open else/renamed#7 from github.com.", window);
+            else
+                await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Item 7", window);
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            diff.Release.TrySetResult();
+            lookup.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(9, "click", "first load fails first")]
+    [DataRow(9, "click", "reopen finishes first")]
+    [DataRow(9, "<CR>", "first load fails first")]
+    [DataRow(9, "<CR>", "reopen finishes first")]
+    [DataRow(42, "click", "first load fails first")]
+    [DataRow(42, "click", "reopen finishes first")]
+    [DataRow(42, "<CR>", "first load fails first")]
+    [DataRow(42, "<CR>", "reopen finishes first")]
+    [DataRow(9, "click twice", "first load fails first")]
+    [DataRow(42, "click twice", "reopen finishes first")]
+    public Task ReopeningTheTabDuringTheFirstLoadOwnsTheView(int number, string how, string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)LeakyFailure("other"));
+        var reopen = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            var before = StoreBytes(database);
+            if (number == 42)
+                github.Moving.HoldNextPullRequestDiff(first.Waiting, first.Release, first.Failure);
+            else
+            {
+                github.ItemLoads.Enqueue(first);
+                github.ItemLoads.Enqueue(reopen);
+            }
+            var opening = window.OpenGitHubTargetAsync(Target(number));
+            await WaitForSignal(first.Waiting.Task);
+            await IdleAsync(window);
+
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedIndex = 0;
+            for (var times = how == "click twice" ? 2 : 1; times > 0; times--)
+                if (how == "<CR>")
+                    KeyInput.Send(tabs, "<CR>");
+                else
+                {
+                    var row = (ListBoxItem)tabs.ContainerFromIndex(0)!;
+                    row.RaiseEvent(new TappedEventArgs(InputElement.TappedEvent, null!) { Source = row });
+                }
+            if (number == 9)
+                await WaitForSignal(reopen.Waiting.Task);
+
+            if (order == "first load fails first")
+            {
+                first.Release.SetResult();
+                Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
+                Assert.IsTrue(TargetViewShown(window), "The reopened tab keeps the view.");
+                reopen.Release.SetResult();
+            }
+            else
+            {
+                reopen.Release.SetResult();
+                if (number == 42)
+                    await WaitFor(() => window.FindControl<ListBox>("ReviewFiles")!.ItemCount > 1, window);
+                else
+                    await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#9 Item 9", window);
+                first.Release.SetResult();
+            }
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreEqual($"#{number} Item {number}", window.FindControl<TextBlock>(number == 42 ? "DiffTitle" : "IssueTitle")!.Text);
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.AreEqual(before, StoreBytes(database));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            reopen.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("overview")]
+    [DataRow("all files")]
+    public Task ChoosingWithinTheFirstPullRequestStillFailsIt(string choice) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main) = MainWithItems();
+        var (window, database) = TargetWindow(github, catalog);
+        var diff = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreContents(database);
+            github.Moving.HoldNextPullRequestDiff(diff.Waiting, diff.Release, LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target(42));
+            await WaitForSignal(diff.Waiting.Task);
+            await IdleAsync(window);
+
+            if (choice == "overview")
+            {
+                var files = window.FindControl<ListBox>("ReviewFiles")!;
+                files.SelectedItem = files.Items.Cast<ReviewBrowserItem>().First();
+                files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            }
+            else
+                Click(window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!);
+            await IdleAsync(window);
+            diff.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            const string expected = "Couldn't load else/renamed#42 from github.com.";
+            Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+            Assert.AreEqual(expected, result.Message);
+            Assert.AreEqual(expected, DiscoveryStatusOf(window));
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains("Item 42", StringComparison.Ordinal) == true));
+            AssertNoSecretShown(window);
+            AssertMainRestored(window, main, mainTabs, mainLayout, "behind the page");
+            Assert.AreEqual(before, StoreContents(database));
+            return true;
+        }
+        finally
+        {
+            diff.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>Main with an issue of a repository it has no checkout of, or with a pull request in a checkout of one.</summary>
+    private (WorkspaceCatalog Catalog, WorkspaceRecord Main, string? Root) MainWithShownItem(TargetGitHub github, bool checkout)
+    {
+        if (!checkout)
+        {
+            var (plain, main) = MainWithItems();
+            return (plain, main, null);
+        }
+        var root = Directory.CreateTempSubdirectory("target-restore-").FullName;
+        github.Remotes[root] = "https://github.com/else/third.git";
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", root, GitHubId: 903));
+        var withCheckout = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForPullRequest(third.Id, 42)]);
+        return (catalog.AddWorkspace(withCheckout), withCheckout, root);
+    }
+
+    private static object? SelectedTab(ReviewWindow window) => window.FindControl<ListBox>("ItemTabs")!.SelectedItem;
+
+    private static string? ShownItemTitle(ReviewWindow window, bool pullRequest) =>
+        window.FindControl<TextBlock>(pullRequest ? "DiffTitle" : "IssueTitle")!.Text;
+
+    [TestMethod]
+    [DataRow(false, "failed open")]
+    [DataRow(false, "alt-left")]
+    [DataRow(false, "rail")]
+    [DataRow(true, "failed open")]
+    [DataRow(true, "alt-left")]
+    public Task LeavingATargetReopensTheWorkspacesItem(bool checkout, string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main, root) = MainWithShownItem(github, checkout);
+        var (window, database) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = checkout ? tabs.Items.OfType<PullRequest>().Single() : tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            var title = ShownItemTitle(window, checkout)!;
+            StringAssert.StartsWith(title, checkout ? "#42 " : "#10 ");
+            var layout = window.FindControl<AgentReview.Desktop.Docking.DockHost>("Dock")!.Layout.ToJson();
+            var mainTabs = TabsOf(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var before = StoreContents(database);
+
+            if (how == "failed open")
+                github.ItemFailure = LeakyFailure("other");
+            var result = await window.OpenGitHubTargetAsync(Target(9));
+            await IdleAsync(window);
+            if (how == "alt-left")
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            else if (how == "rail")
+            {
+                var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+                var row = (ListBoxItem)rail.ContainerFromItem(rail.SelectedItem!)!;
+                row.RaiseEvent(new TappedEventArgs(InputElement.TappedEvent, null!) { Source = row });
+            }
+            await IdleAsync(window);
+
+            Assert.AreEqual(how == "failed open" ? TargetOpenOutcome.Failed : TargetOpenOutcome.Opened, result.Outcome, result.Message);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            AssertMainRestored(window, main, mainTabs, layout, "behind the page");
+            Assert.AreEqual(title, ShownItemTitle(window, checkout), "Main's item is shown again behind the page.");
+            Assert.IsNotNull(SelectedTab(window));
+            Assert.AreEqual(before, StoreContents(database));
+
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("Main", ShownWorkspace(window));
+            Assert.AreEqual(title, ShownItemTitle(window, checkout));
+            Assert.IsTrue(window.FindControl<TextBlock>(checkout ? "DiffTitle" : "IssueTitle")!.IsEffectivelyVisible);
+            Assert.AreEqual(title[1..title.IndexOf(' ')], SelectedTab(window) switch
+            {
+                Issue issue => issue.Number.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                PullRequest request => request.Number.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                _ => null,
+            });
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            if (root is not null)
+                Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("item", "failed open")]
+    [DataRow("item", "alt-left")]
+    [DataRow("workspace", "failed open")]
+    [DataRow("workspace", "alt-left")]
+    public Task LeavingATargetSkipsWhatWasRemovedMeanwhile(string removed, string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main) = MainWithItems();
+        var third = catalog.Repositories.Single();
+        var (window, _) = TargetWindow(github, catalog);
+        var load = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            Assert.AreEqual("#10 Item 10", ShownItemTitle(window, false));
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+
+            github.ItemGate = load;
+            if (how == "failed open")
+                github.ItemFailure = LeakyFailure("other");
+            var opening = window.OpenGitHubTargetAsync(Target(9));
+            await WaitForSignal(load.Waiting.Task);
+            if (removed == "item")
+                Assert.AreEqual("Removed issue #10 from Main.", await window.SetWorkspaceItemAsync(main.Id, new ReviewWindow.ItemTarget(
+                    WorkspaceItem.ForIssue(third.Id, 10), third.Id, "issue #10", "Item 10", ReviewWindow.LoadOrigin.Ordinary), include: false));
+            else
+            {
+                var saved = window.FindControl<ListBox>("SavedWorkspaces")!;
+                saved.SelectedItem = saved.Items.OfType<WorkspaceEntry>().Single();
+                var previous = window.CatalogEditsForTesting;
+                window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                await WaitFor(() => !ReferenceEquals(previous, window.CatalogEditsForTesting), window);
+                await WaitForSignal(window.CatalogEditsForTesting);
+                Assert.AreEqual(0, window.CatalogForTesting.Workspaces.Length);
+            }
+            load.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+            if (how == "alt-left")
+            {
+                Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+                await IdleAsync(window);
+            }
+            else
+                Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            var active = typeof(ReviewWindow).GetField("_activeWorkspaceId",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window);
+            Assert.AreEqual(removed == "item" ? main.Id : null, active);
+            Assert.IsFalse(window.FindControl<ListBox>("ItemTabs")!.Items.OfType<Issue>().Any(), "Nothing removed comes back.");
+            Assert.IsNull(SelectedTab(window));
+            if (removed == "item")
+            {
+                SelectWorkspace(window, main.Id);
+                await IdleAsync(window);
+                Assert.AreEqual("Main", ShownWorkspace(window));
+            }
+            var stale = EverythingShown(window, visibleOnly: true).Where(text => text?.Contains("Item 10", StringComparison.Ordinal) == true
+                || text?.Contains("Item 9", StringComparison.Ordinal) == true).ToArray();
+            Assert.AreEqual(0, stale.Length, "No document is left from before: " + string.Join("; ", stale));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            load.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("auth", "Sign in to github.com again to load else/renamed#9.")]
+    [DataRow("other", "Couldn't load else/renamed#9 from github.com.")]
+    public Task GoToPreviewInATargetIsWordedForIt(string kind, string expected) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            github.Overrides["--json body"] = () => Task.FromException<string>(LeakyFailure(kind));
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Tabs));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.RichPreview.IsVisible && palette.RichPreview.GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.Text == expected), window);
+            await IdleAsync(window);
+
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("alt-left")]
+    [DataRow("rail <CR>")]
+    [DataRow("rail <Space>")]
+    [DataRow("rail tap")]
+    public Task ReturningDuringACreateKeepsTheDestination(string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var gate = (Waiting: Signal(), Release: Signal());
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            github.Overrides["repositories/903"] = async () =>
+            {
+                gate.Waiting.TrySetResult();
+                await gate.Release.Task;
+                return """{"id":903,"full_name":"else/third"}""";
+            };
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitForSignal(gate.Waiting.Task);
+
+            var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+            var row = (ListBoxItem)rail.ContainerFromItem(rail.SelectedItem!)!;
+            if (how == "alt-left")
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            else if (how == "rail tap")
+                row.RaiseEvent(new TappedEventArgs(InputElement.TappedEvent, null!) { Source = row });
+            else
+            {
+                row.Focus();
+                KeyInput.Send(row, how[5..]);
+            }
+            await IdleAsync(window);
+            Assert.IsFalse(TargetViewShown(window));
+            gate.Release.SetResult();
+            var created = await WaitForSignal(creating);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome, created.Message);
+            Assert.AreEqual("Notifications", ShownDestination(window), "Returning is newer than the create, so the page stays.");
+            Assert.IsNull(ShownWorkspace(window));
+            var workspaces = window.CatalogForTesting.Workspaces;
+            Assert.AreEqual(1, workspaces.Length, "The created workspace is saved.");
+            Assert.AreEqual(1, window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().Count(entry => entry.Id == workspaces[0].Id),
+                "It's listed once.");
+            using var store = new WorkspaceCatalogStore(database);
+            Assert.AreEqual(1, store.Load().Workspaces.Length);
+            return true;
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+}

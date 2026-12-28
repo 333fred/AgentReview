@@ -468,6 +468,7 @@ public sealed partial class ReviewWindow
     {
         var slug = repository ?? _workspace?.Repository;
         var label = $"{ShortRepository(slug)} {(pullRequest ? "pull request" : "issue")} #{number}";
+        var origin = OriginHere(slug, number);
         return new(label, () =>
         {
             var body = new StackPanel { Spacing = 8 };
@@ -479,12 +480,12 @@ public sealed partial class ReviewWindow
             if (!_goToBodies.TryGetValue((identity, pullRequest, number), out var load) || load.IsFaulted || load.IsCanceled)
                 _goToBodies[(identity, pullRequest, number)] = load = Task.Run(() =>
                     _reviews.LoadBodyAsync(review.Directory, review.Repository, pullRequest, number, _goToLifetime.Token));
-            Track(ShowBodyAsync(load, body));
+            Track(ShowBodyAsync(load, body, origin));
             return card;
         });
     }
 
-    private async Task ShowBodyAsync(Task<string> load, StackPanel host)
+    private async Task ShowBodyAsync(Task<string> load, StackPanel host, LoadOrigin origin)
     {
         Control content;
         try
@@ -499,7 +500,8 @@ public sealed partial class ReviewWindow
         {
             content = new SelectableTextBlock
             {
-                Text = $"Couldn't load the description: {OneLine(error.Message)}",
+                Text = origin.Subject is { } subject ? TargetFailureMessage(error, subject.View.Host, subject.Label, "load")
+                    : $"Couldn't load the description: {OneLine(error.Message)}",
                 Foreground = ThemeBrush("Base03"),
                 TextWrapping = TextWrapping.Wrap,
             };

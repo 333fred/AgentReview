@@ -24,12 +24,12 @@ public sealed partial class ReviewWindow
 
     private sealed record IssueView(GitHubIssue Details, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
-    internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
+    internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, OriginHere(issue.Repository, issue.Number), refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
+    private async Task ShowIssueAsync(Issue issue, LoadOrigin origin, bool refresh, bool activate = true, bool foreground = true,
         StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
-        var loadSubject = CaptureTargetSubject(issue.Repository, issue.Number);
+        var loadSubject = origin.Subject;
         if (issue.RepositoryIdentity is not { } identity)
         {
             if (statusAuthority?.IsCurrent != false && (activate || _showingIssue))
@@ -166,7 +166,10 @@ public sealed partial class ReviewWindow
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
                     if (_shownIssue?.Number == issue.Number && _shownIssue.RepositoryIdentity == identity
                         && UsesSameCheckout(issue, checkout, checkoutDirectory))
-                        return ShowIssueAsync(issue, refresh: true, referenceSource: referenceSource);
+                    {
+                        ClaimTargetNavigation();
+                        return ShowIssueAsync(issue, origin, refresh: true, referenceSource: referenceSource);
+                    }
                     _issueNotice = null;
                     return Task.CompletedTask;
                 };
@@ -200,7 +203,7 @@ public sealed partial class ReviewWindow
                 }
             };
 
-        await RunLoadAsync(loading, async (load, authority) =>
+        await RunLoadAsync(loading, origin, async (load, authority) =>
         {
             var (applied, _) = await FetchAsync(load, Fetch, display);
             if (!applied || !authority.IsCurrent)
@@ -218,7 +221,7 @@ public sealed partial class ReviewWindow
             {
                 _shownIssueFailed = true;
                 SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
-            }, statusAuthority: statusAuthority, itemLoad: true, subject: loadSubject);
+            }, statusAuthority: statusAuthority, itemLoad: true);
     }
 
     private void SetIssueStatus(string? message, bool publish = true)
@@ -382,17 +385,25 @@ public sealed partial class ReviewWindow
         if (identity is not null && !href.StartsWith("//", StringComparison.Ordinal)
             && (href.StartsWith('/') || Uri.TryCreate(href, UriKind.Relative, out _))
             && string.Equals(target, repository, StringComparison.OrdinalIgnoreCase))
-            return () => Tracked(ShowIssueAsync(new Issue(number, "Issue", "", [])
+            return () =>
             {
-                Repository = target,
-                RepositoryIdentity = identity,
-            }, refresh: false, referenceSource: referenceSource));
-        return () => Tracked(OpenIssueReferenceAsync(target, number));
+                ClaimTargetNavigation();
+                return Tracked(ShowIssueAsync(new Issue(number, "Issue", "", [])
+                {
+                    Repository = target,
+                    RepositoryIdentity = identity,
+                }, OriginHere(target, number), refresh: false, referenceSource: referenceSource));
+            };
+        return () =>
+        {
+            ClaimTargetNavigation();
+            return Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
+        };
     }
 
-    private async Task OpenIssueReferenceAsync(string slug, int number)
+    private async Task OpenIssueReferenceAsync(string slug, int number, LoadOrigin origin)
     {
-        var subject = CaptureTargetSubject(slug, number);
+        var subject = origin.Subject;
         var navigation = ReserveNavigation();
         var status = CaptureStatus();
         try
@@ -409,7 +420,7 @@ public sealed partial class ReviewWindow
             {
                 Repository = repository.Slug,
                 RepositoryIdentity = repository.GitHubIdentity,
-            }, refresh: false, referenceSource: source);
+            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {

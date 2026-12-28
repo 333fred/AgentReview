@@ -352,15 +352,21 @@ public sealed partial class ReviewWindow
             await OpenItemTabAsync(row.DataContext);
     }
 
-    private Task OpenItemTabAsync(object? item) => item switch
+    private Task OpenItemTabAsync(object? item)
     {
-        PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace => OpenPullRequestAsync(workspace, request),
-        Issue issue => OpenIssueAsync(issue),
-        CopilotSession session => OpenSessionAsync(session),
-        _ => Task.CompletedTask,
-    };
+        ClaimTargetNavigation();
+        return item switch
+        {
+            PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace =>
+                OpenPullRequestAsync(workspace, request, OriginHere(workspace.Repository, request.Number)),
+            Issue issue => OpenIssueAsync(issue),
+            CopilotSession session => OpenSessionAsync(session),
+            _ => Task.CompletedTask,
+        };
+    }
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
+    /// <param name="Origin">Where the entry was chosen, which a failure to add or open it is worded for.</param>
     /// <param name="NewRepository">
     /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
     /// </param>
@@ -369,23 +375,21 @@ public sealed partial class ReviewWindow
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null, string? CurrentName = null)
-    {
-        /// <summary>Whether a target view asked for this when it started, so its failures never show gh's own output.</summary>
-        public bool FromTarget { get; init; }
-    }
+        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
         return item switch
         {
             PullRequest request when RepositoryIdFor(request.RepositoryIdentity) is { } id => new(
-                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
+                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title,
+                OriginHere(request.Repository, request.Number)),
             Issue issue when RepositoryIdFor(issue.RepositoryIdentity) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
-                $"issue #{issue.Number}", issue.Title),
+                $"issue #{issue.Number}", issue.Title, OriginHere(issue.Repository, issue.Number)),
             CopilotSession session when SessionRepository(session) is var repository => new(
-                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),
-            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title),
+                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title, OriginHere(null, null)),
+            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title,
+                OriginHere(null, null)),
             _ => null,
         };
     }
@@ -573,7 +577,8 @@ public sealed partial class ReviewWindow
             // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
             if (saved is { } savedAdd && updateError is not null)
             {
-                message = $"{Outcome(savedAdd)}, but the window couldn't be updated: {updateError.Message}"
+                message = $"{Outcome(savedAdd)}, but the window couldn't be updated"
+                    + (TargetHandoffFailure(target, updateError) is null ? $": {updateError.Message}" : ".")
                     + (savedAdd ? prepared?.Warning : null);
                 if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
                     Status.Text = message;
@@ -590,11 +595,12 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            var failure = !nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
+            var safe = TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? (!nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
                 // Removal is reported the same whether it landed before or after the caller's own check.
                 : error is WorkspaceRemovedException ? $"Couldn't add {target.Label}: {error.Message}"
-                : $"Couldn't add {target.Label} to {name}: {error.Message}";
+                : $"Couldn't add {target.Label} to {name}: {error.Message}");
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {
@@ -810,7 +816,8 @@ public sealed partial class ReviewWindow
             updateFailed: error => updateError = error, cancellationToken: cancellationToken);
             if (message is null)
             {
-                message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
+                message = $"Created {created}, but the window couldn't be updated"
+                    + (TargetHandoffFailure(target, updateError) is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
                 if (MayShowOutcome())
                     Status.Text = message;
             }
@@ -819,8 +826,9 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            var failure = $"Couldn't create a workspace: {error.Message}";
+            var safe = TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? $"Couldn't create a workspace: {error.Message}";
             if (MayShowOutcome())
                 Status.Text = failure;
             return (null, failure);
