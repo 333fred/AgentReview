@@ -107,10 +107,6 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     {
         lock (_lock)
         {
-            // A credential verified as another account would act for that account, so nothing is sent with it.
-            if (account is not null && _verified.TryGetValue(credential.Generation, out var verified) && verified != account.Id)
-                throw new GitHubNotificationsException(NotificationFailureKind.Auth,
-                    "GitHub is now signed in as a different account. Reload notifications.");
             var notBefore = _generationNotBefore.GetValueOrDefault(credential.Generation);
             if (account is not null && _accountNotBefore.GetValueOrDefault(account.Id) is var accountNotBefore
                 && accountNotBefore > notBefore)
@@ -121,6 +117,10 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             }
             if (time.GetUtcNow() < notBefore)
                 throw RateLimited(notBefore);
+            // A credential not verified as the account could act for another one, so nothing is sent with it.
+            if (account is not null && (!_verified.TryGetValue(credential.Generation, out var verified) || verified != account.Id))
+                throw new GitHubNotificationsException(NotificationFailureKind.Auth,
+                    "The GitHub sign-in isn't confirmed for this account. Reload notifications.");
         }
 
         using var request = new HttpRequestMessage(method, url);

@@ -259,6 +259,11 @@ public sealed class GitHubNotificationsClientTests
         github.User(2, "second");
         github.On(Page(1), () => Json(Threads(Thread("9"))));
         Assert.AreEqual("9", (await new NotificationFeed(client).LoadAsync(Credential(2), TestContext.CancellationToken)).Threads.Single().Id);
+
+        // Nor does one not yet verified as any account.
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            client.MarkReadAsync(Credential(3), new(1, "first"), "5", TestContext.CancellationToken));
+        Assert.IsEmpty(github.To("https://api.github.com/notifications/threads/5"));
     }
 
     [TestMethod]
@@ -318,14 +323,17 @@ public sealed class GitHubNotificationsClientTests
     {
         var github = new FakeGitHub();
         github.On("https://api.github.com/notifications/threads/42", () => Status((HttpStatusCode)status));
+        var client = github.NotificationsClient();
+        github.User();
+        await client.GetAccountAsync(Credential(), TestContext.CancellationToken);
 
-        var marking = github.NotificationsClient().MarkReadAsync(Credential(), Octo, "42", TestContext.CancellationToken);
+        var marking = client.MarkReadAsync(Credential(), Octo, "42", TestContext.CancellationToken);
         if (failure is { } kind)
             Assert.AreEqual(kind, (await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => marking)).Kind);
         else
             await marking;
 
-        var request = github.Sent.Single();
+        var request = github.Sent.Single(sent => sent.Method == HttpMethod.Patch);
         Assert.AreEqual((HttpMethod.Patch, $"Bearer {Token}", "2022-11-28", null, null, null),
             (request.Method, request.Authorization, request.ApiVersion, request.IfNoneMatch, request.IfModifiedSince, request.Body));
     }
