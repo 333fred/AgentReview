@@ -233,6 +233,25 @@ public sealed class NotificationSessionTests
         Assert.AreEqual("", Shown(session));
     }
     [TestMethod]
+    [DataRow(1)]
+    [DataRow(2)]
+    public async Task MarkWithARenewedSignInChecksItIsStillTheSameAccount(long renewedAs)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        github.User(renewedAs, renewedAs == 1 ? "octo" : "other");
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(2), token);
+
+        Assert.AreEqual(renewedAs == 1 ? "" : "1:Failed", Shown(session));
+        Assert.AreEqual(renewedAs == 1 ? 1 : 0, github.To(Mark1).Count());
+        Assert.AreEqual(2, github.To("https://api.github.com/user").Count());
+    }
+
+    [TestMethod]
     public async Task ThreadBeingMarkedIsNotMarkedAgain()
     {
         var (github, session) = Create();

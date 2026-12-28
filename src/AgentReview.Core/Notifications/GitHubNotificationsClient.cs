@@ -60,6 +60,16 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         return new(user.Id, login);
     }
 
+    /// <summary>Checks which account the credential signs in as, unless that's already known.</summary>
+    internal async Task VerifyAsync(GitHubCredential credential, CancellationToken cancellationToken)
+    {
+        lock (_lock)
+        {
+            if (_verified.ContainsKey(credential.Generation))
+                return;
+        }
+        await GetAccountAsync(credential, cancellationToken).ConfigureAwait(false);
+    }
     internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, GitHubAccount account, int page, NotificationPage? cached,
         CancellationToken cancellationToken)
     {

@@ -106,6 +106,8 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         string? error = null;
         try
         {
+            // A renewed sign-in may not have loaded yet; marking with it needs to know it's still the same account.
+            await client.VerifyAsync(credential, cancellationToken).ConfigureAwait(false);
             await client.MarkReadAsync(credential, account, thread.Id, cancellationToken).ConfigureAwait(false);
             status = MarkStatus.Succeeded;
         }
