@@ -15,13 +15,24 @@ internal interface IDiscoveryOpener
     Task<TargetOpenResult> OpenInBrowserAsync(string host, Uri? webUrl, string label);
 }
 
+/// <summary>Hands what a page lists to workspaces, with the same handoff every page uses.</summary>
+internal interface IDiscoveryWorkspaces
+{
+    /// <summary>The workspaces there are now.</summary>
+    IReadOnlyList<(Guid Id, string Name)> Workspaces { get; }
+
+    Task<DiscoveryHandoffResult> AddAsync(Guid workspace, GitHubItemTarget target);
+
+    Task<DiscoveryHandoffResult> CreateWorkspaceAsync(GitHubItemTarget target);
+}
+
 /// <summary>
 /// The app-owned lifetime of one built-in discovery page. Only the UI thread may use it. A load publishes only while it
 /// is the page's latest, the page is open, and the account it started under is still current.
 /// </summary>
 internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<long> accountEpoch, CancellationToken windowLifetime,
-    TimeProvider time, Action<string> accountSeen, IDiscoveryOpener opener)
-    : IDiscoveryDestination, IDiscoveryHost, IDiscoveryOpener
+    TimeProvider time, Action<string> accountSeen, IDiscoveryOpener opener, IDiscoveryWorkspaces workspaces)
+    : IDiscoveryDestination, IDiscoveryHost, IDiscoveryOpener, IDiscoveryWorkspaces
 {
     // Timers can't wait longer than about 49 days, so a later poll waits again.
     private static readonly TimeSpan s_longestWait = TimeSpan.FromDays(1);
@@ -144,6 +155,14 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
     Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
         opener.OpenInBrowserAsync(host, webUrl, label);
+
+    IReadOnlyList<(Guid Id, string Name)> IDiscoveryWorkspaces.Workspaces => workspaces.Workspaces;
+
+    Task<DiscoveryHandoffResult> IDiscoveryWorkspaces.AddAsync(Guid workspace, GitHubItemTarget target) =>
+        workspaces.AddAsync(workspace, target);
+
+    Task<DiscoveryHandoffResult> IDiscoveryWorkspaces.CreateWorkspaceAsync(GitHubItemTarget target) =>
+        workspaces.CreateWorkspaceAsync(target);
 
     private void Publish(DiscoveryResult? result, long visit)
     {

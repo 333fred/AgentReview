@@ -20,7 +20,7 @@ internal enum DiscoveryHandoffOutcome
 internal sealed record DiscoveryHandoffResult(DiscoveryHandoffOutcome Outcome, string? Message, Guid? Workspace = null);
 
 /// <summary>Discovery pages, and adding the pull requests and issues they find to workspaces.</summary>
-public sealed partial class ReviewWindow : IDiscoveryOpener
+public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspaces
 {
     private readonly CancellationTokenSource _discoveryLifetime = new();
     private DiscoveryDestination[] _discoveryPages = [];
@@ -41,7 +41,7 @@ public sealed partial class ReviewWindow : IDiscoveryOpener
     private void InitializeDiscovery(IEnumerable<IDiscoveryProvider> providers)
     {
         _discoveryPages = [.. providers.Select(provider =>
-            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time, DiscoveryAccountSeen, this))];
+            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time, DiscoveryAccountSeen, this, this))];
         foreach (var page in _discoveryPages)
         {
             page.Changed += changed =>
@@ -118,6 +118,15 @@ public sealed partial class ReviewWindow : IDiscoveryOpener
 
     Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
         OpenTargetInBrowserAsync(host, webUrl, label);
+
+    IReadOnlyList<(Guid Id, string Name)> IDiscoveryWorkspaces.Workspaces =>
+        [.. _catalog.Workspaces.Select(workspace => (workspace.Id, workspace.Name))];
+
+    Task<DiscoveryHandoffResult> IDiscoveryWorkspaces.AddAsync(Guid workspace, GitHubItemTarget target) =>
+        AddDiscoveryItemAsync(workspace, target, _discoveryLifetime.Token);
+
+    Task<DiscoveryHandoffResult> IDiscoveryWorkspaces.CreateWorkspaceAsync(GitHubItemTarget target) =>
+        CreateWorkspaceFromDiscoveryAsync(target, _discoveryLifetime.Token);
 
     private void RefreshDiscovery(object? sender, RoutedEventArgs args) => _discovery?.Refresh();
 

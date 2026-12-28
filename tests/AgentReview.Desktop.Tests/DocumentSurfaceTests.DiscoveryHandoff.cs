@@ -16,6 +16,8 @@ public sealed partial class DocumentSurfaceTests
     {
         private readonly ConcurrentDictionary<string, Func<Task<string>>> _answers = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)> _holds = [];
+        private readonly ConcurrentDictionary<string, ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release)>> _endpointHolds =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public string? HeldEndpoint { get; set; }
 
@@ -32,9 +34,20 @@ public sealed partial class DocumentSurfaceTests
             return gate;
         }
 
+        /// <summary>Holds the next lookup of <paramref name="endpoint"/> until released, apart from any other endpoint's.</summary>
+        public (TaskCompletionSource Waiting, TaskCompletionSource Release) Hold(string endpoint)
+        {
+            var gate = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            _endpointHolds.GetOrAdd(endpoint, _ => new()).Enqueue(gate);
+            return gate;
+        }
+
         public Task<string>? Respond(string endpoint, CancellationToken token)
         {
             _answers.TryGetValue(endpoint, out var answer);
+            if (_endpointHolds.TryGetValue(endpoint, out var holds) && holds.TryDequeue(out var held))
+                return HeldAsync(held, answer);
             if (string.Equals(endpoint, HeldEndpoint, StringComparison.OrdinalIgnoreCase) && _holds.TryDequeue(out var gate))
                 return HeldAsync(gate, answer);
             return answer?.Invoke();
@@ -50,7 +63,7 @@ public sealed partial class DocumentSurfaceTests
     }
 
     private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false,
-        string? checkout = null, Func<string, string>? linkedIssues = null) =>
+        string? checkout = null, Func<string, string>? linkedIssues = null, IDiscoveryProvider? notifications = null) =>
         new(null, FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) when checkout is not null => Task.FromResult(checkout + "\n"),
@@ -61,7 +74,8 @@ public sealed partial class DocumentSurfaceTests
                 ? Task.FromException<string>(new CommandException("gh: links unavailable"))
                 : Task.FromResult(linkedIssues?.Invoke(repository) ?? """{"closingIssuesReferences":[]}"""),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
-        }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time);
+        }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time,
+            discovery: notifications is null ? null : [notifications, PlaceholderDiscoveryProvider.Insertions]);
 
     private static string ItemJson(string repository, int number, string title, bool pullRequest = false) =>
         $$"""{"number":{{number}},"title":"{{JsonEncodedText.Encode(title)}}","html_url":"https://github.com/{{repository}}/{{(pullRequest ? "pull" : "issues")}}/{{number}}"{{(pullRequest ? ""","pull_request":{}""" : "")}}}""";

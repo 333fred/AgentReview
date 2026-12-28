@@ -393,7 +393,9 @@ public sealed partial class DocumentSurfaceTests
         Assert.IsNotEmpty(rows);
         foreach (var (item, texts) in rows)
             CollectionAssert.AreEqual(new[] { item.Row.Thread.RepositoryFullName, item.Row.Thread.Title }
-                .Concat(item.Status is { } status ? [status] : []).ToArray(), texts[1..]);
+                .Concat(item.Status is { } status ? [status] : [])
+                .Concat(NotificationsProvider.WorkspaceUnavailableReason(item.Row.Thread) is { } reason ? [reason] : [])
+                .Concat(item.Handoff is { } handoff ? [handoff.Text] : []).ToArray(), texts[1..]);
     }
 
     [TestMethod]
