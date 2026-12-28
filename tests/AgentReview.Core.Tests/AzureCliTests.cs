@@ -145,11 +145,25 @@ public sealed class AzureCliTests
     {
         Directory.CreateDirectory(Path.Combine(_directory, "dir", FakeName));
         var unsafeDirectory = Path.Combine(_directory, "100%");
-        Fake(unsafeDirectory, FakeName, "");
-        var separator = OperatingSystem.IsWindows() ? ';' : ':';
+        Fake(unsafeDirectory, "az.cmd", "");
 
         Assert.IsNull(AzureCliCommand.Resolve($"{Path.Combine(_directory, "dir")}", null, OperatingSystem.IsWindows(), []));
-        Assert.IsNull(AzureCliCommand.Resolve($"{unsafeDirectory}{separator}", null, OperatingSystem.IsWindows(), []));
+        Assert.IsNull(AzureCliCommand.Resolve($"{unsafeDirectory};", ".CMD", windows: true, []));
+    }
+
+    [TestMethod]
+    public void PathsCmdWouldMisreadAreFineWhenCmdIsntInvolved()
+    {
+        var unsafeDirectory = Path.Combine(_directory, "100%");
+        Fake(unsafeDirectory, "az.cmd", "");
+        Fake(unsafeDirectory, "az.exe", "");
+        Fake(unsafeDirectory, "az", "");
+
+        Assert.AreEqual(Path.Combine(unsafeDirectory, "az.exe"),
+            AzureCliCommand.Resolve(unsafeDirectory, ".CMD;.EXE", windows: true, installFolders: [])?.Path);
+        if (!OperatingSystem.IsWindows())
+            Assert.AreEqual(Path.Combine(unsafeDirectory, "az"),
+                AzureCliCommand.Resolve(unsafeDirectory, null, windows: false, installFolders: [])?.Path);
     }
 
     [TestMethod]
@@ -231,12 +245,14 @@ public sealed class AzureCliTests
         Environment.CurrentDirectory = _directory;
         try
         {
-            Assert.IsNull(Resolve("installed", unsafeInstall), "Relative and unsafe install folders are skipped.");
+            Assert.IsNull(Resolve("installed"), "Relative install folders are skipped.");
         }
         finally
         {
             Environment.CurrentDirectory = previous;
         }
+        if (OperatingSystem.IsWindows())
+            Assert.IsNull(Resolve(unsafeInstall), "An install folder cmd.exe would misread is skipped.");
         Assert.IsNull(Resolve(), "Nothing anywhere means Azure CLI is missing.");
 
         Fake(onPath, FakeName, "");
