@@ -163,7 +163,7 @@ public sealed partial class ReviewWindow
                 {
                     if (changed)
                     {
-                        _catalog = next;
+                        ReplaceCatalog(next);
                         // A target view has no active workspace, and choosing one would act on it behind the target.
                         if (_target is null && !_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
                             _activeWorkspaceId = _catalog.Workspaces.FirstOrDefault()?.Id;
