@@ -168,6 +168,22 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task OutOfRangeResetStillWaitsInsteadOfThrowing()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        github.On("https://api.github.com/user", () => Status(HttpStatusCode.Forbidden, "",
+            ("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "99999999999999")));
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.GetAccountAsync(Credential(), TestContext.CancellationToken));
+
+        Assert.AreEqual(NotificationFailureKind.RateLimited, error.Kind);
+        Assert.IsGreaterThan(github.Time.Now.AddYears(1000), error.NotBefore!.Value);
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.MarkReadAsync(Credential(), "1", TestContext.CancellationToken));
+        Assert.HasCount(1, github.Sent);
+    }
+
+    [TestMethod]
     [DataRow(429, "Retry-After", "120", 120)]
     [DataRow(403, "Retry-After", "5", 60)]
     [DataRow(429, "X-Other", "1", 60)]

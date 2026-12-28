@@ -139,13 +139,14 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         var headers = response.Headers;
         var serverNow = headers.Date ?? time.GetUtcNow();
         var exhausted = headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0";
-        DateTimeOffset? declared = headers.RetryAfter switch
+        TimeSpan? declared = headers.RetryAfter switch
         {
-            { Delta: { } delta } => serverNow + delta,
-            { Date: { } date } => date,
+            { Delta: { } delta } => delta,
+            { Date: { } date } => date - serverNow,
             _ => exhausted && headers.TryGetValues("X-RateLimit-Reset", out var reset)
                 && long.TryParse(reset.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
-                ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null,
+                ? DateTimeOffset.FromUnixTimeSeconds(Math.Min(seconds, DateTimeOffset.MaxValue.ToUnixTimeSeconds())) - serverNow
+                : null,
         };
         // Headers decide; the message is only a tie-break for a secondary limit without them.
         if (status == HttpStatusCode.Forbidden && declared is null && !exhausted)
@@ -156,8 +157,9 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
                     "GitHub didn't allow reading notifications. The sign-in needs the notifications or repo scope.");
         }
 
-        var wait = declared is { } until && until - serverNow > MinimumWait ? until - serverNow : MinimumWait;
-        var notBefore = time.GetUtcNow() + wait;
+        var wait = declared > MinimumWait ? declared.Value : MinimumWait;
+        var now = time.GetUtcNow();
+        var notBefore = wait < DateTimeOffset.MaxValue - now ? now + wait : DateTimeOffset.MaxValue;
         lock (_lock)
         {
             if (notBefore > _notBefore)
