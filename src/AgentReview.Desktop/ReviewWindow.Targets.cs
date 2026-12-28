@@ -128,6 +128,8 @@ public sealed partial class ReviewWindow
                 DiscoveryStatus.Text = null;
             }))
             return Superseded(open);
+        // The target covers the page, which stops loading until the window returns to it.
+        RunDiscovery();
         await SwitchWorkspaceAsync(previous, null);
         WorkspaceTitle.Text = view.Destination.Name;
         RepositoryLabel.Text = source.Repository;
@@ -317,6 +319,7 @@ public sealed partial class ReviewWindow
         NameDiscoveryRows();
         if (!restore)
             return;
+        RunDiscovery();
         _activeWorkspaceId = _catalog.Workspaces.Any(workspace => workspace.Id == view.ReturnTo) ? view.ReturnTo : null;
         Track(RestoreAsync(view));
     }

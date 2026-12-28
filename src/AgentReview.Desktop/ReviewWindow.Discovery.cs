@@ -19,20 +19,24 @@ internal enum DiscoveryHandoffOutcome
 internal sealed record DiscoveryHandoffResult(DiscoveryHandoffOutcome Outcome, string? Message, Guid? Workspace = null);
 
 /// <summary>Discovery pages, and adding the pull requests and issues they find to workspaces.</summary>
-public sealed partial class ReviewWindow
+public sealed partial class ReviewWindow : IDiscoveryOpener
 {
     private readonly CancellationTokenSource _discoveryLifetime = new();
     private DiscoveryDestination[] _discoveryPages = [];
     private DiscoveryDestination? _discovery;
+    // The page that's loading and polling: the chosen one, only while no target or Settings covers it.
+    private DiscoveryDestination? _runningDiscovery;
     // Bumped when the signed-in account may have changed, so nothing loaded for the previous one is shown.
     private long _accountEpoch;
+    // The GitHub.com account discovery loads last verified, so one that verifies another resets every page.
+    private string? _discoveryAccount;
 
     internal IReadOnlyList<DiscoveryDestination> DiscoveryPagesForTesting => _discoveryPages;
 
     private void InitializeDiscovery(IEnumerable<IDiscoveryProvider> providers)
     {
         _discoveryPages = [.. providers.Select(provider =>
-            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time))];
+            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time, DiscoveryAccountSeen, this))];
         foreach (var page in _discoveryPages)
         {
             page.Changed += changed =>
@@ -66,22 +70,49 @@ public sealed partial class ReviewWindow
     {
         if (_discovery == page)
             return;
-        _discovery?.Leave();
         _discovery = page;
-        if (!SettingsPage.IsVisible)
-            page?.Show();
+        RunDiscovery();
+    }
+
+    /// <summary>
+    /// Starts the chosen page when nothing covers it and stops any other, so a page loads and polls only while it can be
+    /// seen. Call after anything that changes the chosen page, the target, or whether Settings is shown.
+    /// </summary>
+    private void RunDiscovery()
+    {
+        var runnable = _target is null && !SettingsPage.IsVisible ? _discovery : null;
+        if (_runningDiscovery == runnable)
+            return;
+        _runningDiscovery?.Leave();
+        _runningDiscovery = runnable;
+        runnable?.Show();
     }
 
     private void AdvanceAccountEpoch()
     {
         _accountEpoch++;
-        // A target opened, or opening, for the previous account is stale, like the pages' loads.
-        LeaveTarget(restore: true);
+        // The next showing is a new visit, so it gets the sign-in gh uses now.
+        _runningDiscovery?.Leave();
+        _runningDiscovery = null;
         foreach (var page in _discoveryPages)
             page.ResetForAccount();
-        if (!SettingsPage.IsVisible)
-            _discovery?.Show();
+        // A target opened, or opening, for the previous account is stale, like the pages' loads.
+        LeaveTarget(restore: true);
+        RunDiscovery();
     }
+
+    private void DiscoveryAccountSeen(string account)
+    {
+        var known = _discoveryAccount;
+        _discoveryAccount = account;
+        if (known is not null && known != account)
+            AdvanceAccountEpoch();
+    }
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenAsync(GitHubItemTarget target) => OpenGitHubTargetAsync(target);
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
+        OpenTargetInBrowserAsync(host, webUrl, label);
 
     private void RefreshDiscovery(object? sender, RoutedEventArgs args) => _discovery?.Refresh();
 

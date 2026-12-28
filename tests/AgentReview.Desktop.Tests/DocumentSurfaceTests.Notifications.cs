@@ -73,10 +73,12 @@ public sealed partial class DocumentSurfaceTests
             return response;
         }
 
-        public static string Thread(string id, string type = "PullRequest", string repository = "octo/repo", string title = "Title")
+        public static string Thread(string id, string type = "PullRequest", string repository = "octo/repo", string title = "Title",
+            long repositoryId = 7, string? subject = null)
         {
-            var url = type == "PullRequest" ? $"\"https://api.github.com/repos/{repository}/pulls/{id}\"" : "null";
-            return $$$"""{"id":"{{{id}}}","reason":"mention","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"{{{title}}}","url":{{{url}}},"type":"{{{type}}}"},"repository":{"id":7,"full_name":"{{{repository}}}"}}""";
+            var url = subject is not null ? $"\"{subject}\""
+                : type == "PullRequest" ? $"\"https://api.github.com/repos/{repository}/pulls/{id}\"" : "null";
+            return $$$"""{"id":"{{{id}}}","reason":"mention","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"{{{title}}}","url":{{{url}}},"type":"{{{type}}}"},"repository":{"id":{{{repositoryId}}},"full_name":"{{{repository}}}"}}""";
         }
     }
 
@@ -129,12 +131,14 @@ public sealed partial class DocumentSurfaceTests
             await page.CurrentLoad;
             await IdleAsync(window);
 
-            var texts = ContentTexts(window);
-            CollectionAssert.AreEqual(new[] { "Fix the parser", "Ideas", "Version 2" },
-                texts.Where((_, index) => index % 2 == 0).ToArray());
-            StringAssert.StartsWith(texts[1], "octo/repo · PullRequest · mention · ");
-            StringAssert.StartsWith(texts[3], "octo/repo · Discussion · mention · ");
-            StringAssert.StartsWith(texts[5], "octo/other · Release · mention · ");
+            var rows = RealizedRows(window);
+            CollectionAssert.AreEqual(new[] { "Fix the parser", "Ideas", "Version 2" }, rows.Select(row => row.Texts[0]).ToArray());
+            StringAssert.StartsWith(rows[0].Texts[1], "octo/repo · PullRequest · mention · ");
+            StringAssert.StartsWith(rows[1].Texts[1], "octo/repo · Discussion · mention · ");
+            StringAssert.StartsWith(rows[2].Texts[1], "octo/other · Release · mention · ");
+            Assert.HasCount(2, rows[0].Texts, "A pull request opens in the app, so it needs no reason.");
+            Assert.AreEqual("GitHub has no direct link for this Discussion notification.", rows[1].Texts[2]);
+            Assert.AreEqual("GitHub has no direct link for this Release notification.", rows[2].Texts[2]);
             Assert.IsNull(DiscoveryStatus(window));
             Assert.IsNull(DiscoveryFailure(window));
             return true;
@@ -514,15 +518,20 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(0, api.Sent.Count(url => url.StartsWith("https://api.github.com/notifications/threads/", StringComparison.Ordinal)));
 
             if (!sameAccount)
+            {
+                // The other account resets the page, whose one new load shows that account's list.
                 api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+                api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+                api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{FakeNotificationsApi.Thread("1", title: "One")},{FakeNotificationsApi.Thread("2", title: "Two")}]"));
+            }
             api.Load(null, [FakeNotificationsApi.Thread("1", title: "One"), FakeNotificationsApi.Thread("2", title: "Two")]);
             page.Refresh();
             await page.CurrentLoad;
             await IdleAsync(window);
-            Assert.IsNull(DiscoveryFailure(window));
             if (!sameAccount)
             {
-                await WaitFor(() => !ContentTexts(window).Contains(NotificationsProvider.NoSignInMessage), window);
+                await WaitFor(() => page.State == DiscoveryState.Populated && !ContentTexts(window).Contains(NotificationsProvider.NoSignInMessage), window);
+                Assert.IsNull(DiscoveryFailure(window));
                 CollectionAssert.IsSubsetOf(new[] { "One", "Two" }, ContentTexts(window));
                 Assert.AreEqual(0, api.Sent.Count(url => url.StartsWith("https://api.github.com/notifications/threads/", StringComparison.Ordinal)));
                 return true;
@@ -559,13 +568,15 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             var offset = Scroller().Offset;
             Assert.AreNotEqual(0, offset.Y);
-            var focused = content.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Text == "Row 18");
+            var realized = RealizedRows(window);
+            var marked = realized[1].Item.Row.Thread.Id;
+            var focused = content.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Text == realized[3].Item.Row.Thread.Title);
             focused.Focus();
             Assert.AreSame(focused, window.FocusManager!.GetFocusedElement());
 
             var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-            api.On("https://api.github.com/notifications/threads/16", () => held.Task);
-            var mark = provider.MarkReadAsync(ShownThread(window, "16"));
+            api.On($"https://api.github.com/notifications/threads/{marked}", () => held.Task);
+            var mark = provider.MarkReadAsync(ShownThread(window, marked));
             await WaitFor(() => ContentTexts(window).Contains("Marking as read..."), window);
             Assert.AreEqual(offset, Scroller().Offset);
             Assert.AreSame(focused, window.FocusManager!.GetFocusedElement());
@@ -614,7 +625,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             AssertRowsShowTheirItems(window);
             Assert.AreEqual("Couldn't mark as read. GitHub returned HTTP 502.",
-                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "16").Texts[^1]);
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == marked).Texts[^1]);
             return true;
         }
         finally
@@ -742,11 +753,17 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             Assert.Contains("One", ContentTexts(window));
 
+            // The failure verified another account, so every page resets and loads once more, as that account.
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
             api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            var sent = api.Sent.Count;
             page.Refresh();
+            await WaitFor(() => api.Sent.Count == sent + 4 && DiscoveryFailure(window) is not null, window);
             await page.CurrentLoad;
             await IdleAsync(window);
+            Assert.AreEqual(sent + 4, api.Sent.Count, "The same account failing again doesn't reset the page again.");
             Assert.IsNull(page.Snapshot);
             Assert.DoesNotContain("One", ContentTexts(window));
             Assert.AreEqual("Couldn't load Notifications. GitHub returned HTTP 500.", DiscoveryFailure(window));

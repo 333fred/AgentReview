@@ -1,0 +1,251 @@
+using System.Collections.Concurrent;
+using System.Net;
+using AgentReview.Core;
+using AgentReview.Core.Notifications;
+using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    private const string Sha = "0123456789abcdef0123456789abcdef01234567";
+
+    /// <summary>Issue 9 of repository 901, which the gh fake knows as <c>else/renamed</c>.</summary>
+    private static string IssueThread(string id, string title) => FakeNotificationsApi.Thread(id, "Issue", "else/renamed", title,
+        901, "https://api.github.com/repos/else/renamed/issues/9");
+
+    private static string MarkUrl(string id) => $"https://api.github.com/notifications/threads/{id}";
+
+    private int Marks(FakeNotificationsApi api, string? id = null) => api.Sent.Count(url => id is null
+        ? url.StartsWith("https://api.github.com/notifications/threads/", StringComparison.Ordinal) : url == MarkUrl(id));
+
+    private (ReviewWindow Window, DiscoveryDestination Page) NotificationTargetsWindow(FakeNotificationsApi api, TargetGitHub github,
+        ConcurrentQueue<Uri> launched)
+    {
+        var window = new ReviewWindow(null, github.Service(), new WorkspaceCatalogStore(SeedCatalog(WorkspaceCatalog.Empty)),
+            sessions: Sessions, watchers: Watches.Service, time: Time, discovery: [api.Provider(Time)])
+        {
+            Width = 1000,
+            Height = 700,
+            LaunchTargetUri = uri =>
+            {
+                launched.Enqueue(uri);
+                return Task.FromResult(true);
+            },
+        };
+        window.Show();
+        return (window, Page(window, "Notifications"));
+    }
+
+    private static Button? RowButton(ReviewWindow window, string name) =>
+        window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<Button>()
+            .SingleOrDefault(button => AutomationProperties.GetName(button) == name);
+
+    private static void ClickRow(ReviewWindow window, string name) =>
+        RowButton(window, name)!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    /// <summary>Clicks the selected destination, which returns from the target it shows to its list.</summary>
+    private static void ClickShownDestination(ReviewWindow window)
+    {
+        var row = window.FindControl<ListBox>("DiscoveryRail")!.GetVisualDescendants().OfType<ListBoxItem>().First(item => item.IsSelected);
+        var center = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
+        window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+        window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NotificationsOpenTheChosenThreadThenMarkOnlyIt(bool opens) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load("60", [FakeNotificationsApi.Thread("3", title: "Other"), IssueThread("5", "Nine")]);
+        var github = new TargetGitHub();
+        if (!opens)
+            github.Overrides["repositories/901"] = () => throw new CommandException("gh failed");
+        var (window, page) = NotificationTargetsWindow(api, github, new());
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "3", "5" }, ShownThreadIds(window));
+            api.On(MarkUrl("5"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+
+            ClickRow(window, "Open Nine");
+            if (!opens)
+            {
+                await WaitFor(() => DiscoveryStatusOf(window)?.StartsWith("Couldn't open", StringComparison.Ordinal) == true, window);
+                await IdleAsync(window);
+                Assert.IsFalse(TargetViewShown(window));
+                Assert.AreEqual(0, Marks(api), "A thread whose subject didn't open stays unread.");
+                CollectionAssert.AreEqual(new[] { "3", "5" }, ShownThreadIds(window));
+                Assert.AreEqual(NotificationMarkState.None, RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "5").Item.Row.Mark);
+                return true;
+            }
+
+            await WaitFor(() => TargetViewShown(window) && Marks(api, "5") == 1, window);
+            await IdleAsync(window);
+            Assert.IsTrue(TargetViewShown(window), "A failed mark leaves what it opened shown.");
+            Assert.AreEqual("#9 Item 9", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Assert.AreEqual(0, Marks(api, "3"));
+
+            // The target covers the page, so it doesn't poll until the window returns to it.
+            var sent = api.Sent.Count;
+            await AdvanceAsync(window, TimeSpan.FromMinutes(10));
+            Assert.AreEqual(sent, api.Sent.Count);
+
+            api.Load("60", [FakeNotificationsApi.Thread("3", title: "Other"), IssueThread("5", "Nine")]);
+            var loads = api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
+            ClickShownDestination(window);
+            await WaitFor(() => !TargetViewShown(window) && page.State == DiscoveryState.Populated, window);
+            await IdleAsync(window);
+            Assert.AreEqual(loads + 1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "Returning loads the page once.");
+            CollectionAssert.AreEqual(new[] { "5" }, ShownThreadIds(window, NotificationMarkState.Failed));
+            Assert.IsNotNull(RowButton(window, "Retry marking Nine as read"));
+            Assert.IsNull(RowButton(window, "Retry marking Other as read"));
+            Assert.AreEqual(1, Marks(api));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NotificationsRetryMarksTheSameThreadWithoutOpeningItAgain() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("3", title: "Other"),
+            FakeNotificationsApi.Thread("4", "Commit", title: "Change", subject: $"https://api.github.com/repos/octo/repo/commits/{Sha}")]);
+        var launched = new ConcurrentQueue<Uri>();
+        var (window, page) = NotificationTargetsWindow(api, new TargetGitHub(), launched);
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            api.On(MarkUrl("4"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+
+            ClickRow(window, "Open Change");
+            await WaitFor(() => RowButton(window, "Retry marking Change as read") is not null, window);
+            CollectionAssert.AreEqual(new[] { new Uri($"https://github.com/octo/repo/commit/{Sha}") }, launched.ToArray());
+            Assert.AreEqual($"Opened commit in octo/repo in your browser because it can't be shown in the app.", DiscoveryStatusOf(window));
+            Assert.AreEqual("Couldn't mark as read. GitHub returned HTTP 502.",
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[^1]);
+            Assert.IsNull(RowButton(window, "Retry marking Other as read"));
+
+            api.On(MarkUrl("4"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
+            ClickRow(window, "Retry marking Change as read");
+            await WaitFor(() => ShownThreadIds(window).SequenceEqual(["3"]), window);
+            Assert.HasCount(1, launched, "Retrying only marks the thread read.");
+            Assert.AreEqual(2, Marks(api, "4"));
+            Assert.AreEqual(2, Marks(api));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NotificationsSubjectWithoutALinkOpensItsRepositoryAndStaysUnread() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("6", "Discussion", title: "Talk"),
+            FakeNotificationsApi.Thread("7", "Issue", "not a name", "Broken")]);
+        var launched = new ConcurrentQueue<Uri>();
+        var (window, page) = NotificationTargetsWindow(api, new TargetGitHub(), launched);
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual("Open repository", RowButton(window, "Open Talk")!.Content);
+            Assert.IsNull(RowButton(window, "Open Broken"), "Nothing safe to open, so it says why instead.");
+            Assert.AreEqual("GitHub didn't give a safe link for this notification.",
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "7").Texts[^1]);
+
+            ClickRow(window, "Open Talk");
+            await WaitFor(() => !launched.IsEmpty, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { new Uri("https://github.com/octo/repo") }, launched.ToArray());
+            Assert.AreEqual(0, Marks(api), "The repository isn't what the notification is about.");
+            CollectionAssert.AreEqual(new[] { "6", "7" }, ShownThreadIds(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NotificationsPollFindingAnotherAccountResetsAndLoadsOnce(bool loads) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load("60", [IssueThread("5", "Nine")]);
+        var github = new TargetGitHub();
+        var (window, page) = NotificationTargetsWindow(api, github, new());
+        try
+        {
+            await IdleAsync(window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+
+            // An open waits on gh while the page, still shown, polls and finds another account.
+            var (resolving, resolve) = (new TaskCompletionSource(), new TaskCompletionSource());
+            github.Overrides["repositories/901"] = async () =>
+            {
+                resolving.TrySetResult();
+                await resolve.Task;
+                return """{"id":901,"full_name":"else/renamed"}""";
+            };
+            ClickRow(window, "Open Nine");
+            await resolving.Task;
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => loads
+                ? FakeNotificationsApi.Json($"[{FakeNotificationsApi.Thread("8", title: "Found by the poll")}]")
+                : new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+            var reloaded = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On(FakeNotificationsApi.Page(1), () => reloaded.Task);
+            var pages = api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
+            await AdvanceAsync(window, TimeSpan.FromSeconds(60));
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.Page(1)) == pages + 2, window);
+            await IdleAsync(window);
+
+            // What the poll found is for an account the page hadn't shown, so the page starts over rather than show it.
+            Assert.IsNull(page.Snapshot);
+            Assert.AreEqual(DiscoveryState.Loading, page.State);
+            Assert.IsNull(DiscoveryFailure(window));
+            Assert.IsEmpty(ShownThreadIds(window));
+            resolve.SetResult();
+            await IdleAsync(window);
+            Assert.IsFalse(TargetViewShown(window), "An open begun for the earlier account doesn't show.");
+
+            reloaded.SetResult(FakeNotificationsApi.Json($"[{FakeNotificationsApi.Thread("9", title: "Other account")}]"));
+            await WaitFor(() => page.State == DiscoveryState.Populated, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "9" }, ShownThreadIds(window));
+            Assert.AreEqual(pages + 2, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
+            Assert.AreEqual(0, Marks(api));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+}

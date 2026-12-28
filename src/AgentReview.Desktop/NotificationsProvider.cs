@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using AgentReview.Core.Notifications;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
@@ -29,6 +30,13 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     : DiscoveryProvider<NotificationsSnapshot>
 {
     internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
+
+    /// <summary>The page the app ships, signed in as gh is on this computer.</summary>
+    internal static NotificationsProvider Create(TimeProvider time)
+    {
+        var client = new GitHubNotificationsClient();
+        return new(new GitHubCredentialSource(), new NotificationSession(new NotificationFeed(client), client), time);
+    }
 
     private readonly Lock _lock = new();
     private (long Epoch, long Visit) _bound = (-1, -1);
@@ -75,6 +83,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             return new DiscoveryResult.Loaded(prepared)
             {
                 NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), snapshot.PollInterval),
+                AccountKey = snapshot.Account.Key,
             };
         }
         catch (GitHubNotificationsException failure)
@@ -89,6 +98,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             return new DiscoveryResult.Failed(Describe(failure), failure.AccountChanged)
             {
                 NextPoll = NotificationPollPolicy.AfterFailure(time.GetUtcNow(), failure, failures),
+                AccountKey = failure.Account?.Key,
             };
         }
     }
@@ -113,7 +123,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             {
                 NotificationMarkState.Marking => "Marking as read...",
                 NotificationMarkState.Failed => row.Error,
-                _ => null,
+                _ => (row.Thread.Target as NotificationTarget.None)?.Message,
             })).ToImmutableArray();
         lock (_lock)
         {
@@ -135,7 +145,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 ItemsSource = items,
                 ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
                 // Recycled containers can briefly have no item.
-                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel() : Row(item)),
+                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel() : Row(item, host as IDiscoveryOpener)),
             },
         };
         var empty = new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } };
@@ -220,7 +230,30 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false);
     }
 
-    private static Control Row(NotificationItem item)
+    /// <summary>
+    /// Opens the thread's subject and, only once it opened, marks the thread read. A repository page shown in place of a
+    /// subject GitHub gave no link for isn't the notification, so it never marks it read.
+    /// </summary>
+    internal async Task OpenAsync(NotificationThread thread, IDiscoveryOpener opener)
+    {
+        var result = thread.Target switch
+        {
+            NotificationTarget.Item { Target: var target } => await opener.OpenAsync(target),
+            NotificationTarget.Commit { WebUrl: var url } =>
+                await opener.OpenInBrowserAsync("github.com", url, Label(thread, "commit in")),
+            NotificationTarget.None { RepositoryPage: var page } =>
+                await opener.OpenInBrowserAsync("github.com", page, Label(thread, "repository")),
+            _ => null,
+        };
+        if (thread.Target is not NotificationTarget.None
+            && result?.Outcome is TargetOpenOutcome.Opened or TargetOpenOutcome.External)
+            await MarkReadAsync(thread);
+    }
+
+    private static string Label(NotificationThread thread, string noun) =>
+        ReviewWindow.TargetSubjectLabel("github.com", $"github.com/{thread.RepositoryFullName}", null, noun);
+
+    private Control Row(NotificationItem item, IDiscoveryOpener? opener)
     {
         var row = new StackPanel { Spacing = 2, Margin = new(0, 0, 0, 12) };
         row.Children.Add(new SelectableTextBlock
@@ -237,6 +270,33 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 text.Classes.Add("muted");
             row.Children.Add(text);
         }
+        if (opener is null)
+            return row;
+
+        var thread = item.Row.Thread;
+        var idle = item.Row.Mark != NotificationMarkState.Marking;
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new(0, 4, 0, 0) };
+        if (thread.Target is not NotificationTarget.None { RepositoryPage: null })
+        {
+            var open = new Button
+            {
+                Content = thread.Target is NotificationTarget.None ? "Open repository" : "Open",
+                IsEnabled = idle,
+            };
+            AutomationProperties.SetName(open, $"Open {thread.Title}");
+            open.Click += async (_, _) => await OpenAsync(thread, opener);
+            actions.Children.Add(open);
+        }
+        if (item.Row.Mark == NotificationMarkState.Failed)
+        {
+            // Retrying only marks it read again; what was opened stays as it is.
+            var retry = new Button { Content = "Retry", IsEnabled = idle };
+            AutomationProperties.SetName(retry, $"Retry marking {thread.Title} as read");
+            retry.Click += async (_, _) => await MarkReadAsync(thread);
+            actions.Children.Add(retry);
+        }
+        if (actions.Children.Count > 0)
+            row.Children.Add(actions);
         return row;
     }
 }

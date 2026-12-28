@@ -6,13 +6,22 @@ namespace AgentReview.Desktop;
 
 internal enum DiscoveryState { Idle, Loading, Populated, Empty, Failed, Refreshing, Stale, Closed }
 
+/// <summary>Opens what a page lists, in the window showing the page. Neither adds anything to a workspace.</summary>
+internal interface IDiscoveryOpener
+{
+    Task<TargetOpenResult> OpenAsync(GitHubItemTarget target);
+
+    /// <summary>Opens a link in the browser, only when it's on <paramref name="host"/>.</summary>
+    Task<TargetOpenResult> OpenInBrowserAsync(string host, Uri? webUrl, string label);
+}
+
 /// <summary>
 /// The app-owned lifetime of one built-in discovery page. Only the UI thread may use it. A load publishes only while it
 /// is the page's latest, the page is open, and the account it started under is still current.
 /// </summary>
 internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<long> accountEpoch, CancellationToken windowLifetime,
-    TimeProvider time)
-    : IDiscoveryDestination, IDiscoveryHost
+    TimeProvider time, Action<string> accountSeen, IDiscoveryOpener opener)
+    : IDiscoveryDestination, IDiscoveryHost, IDiscoveryOpener
 {
     // Timers can't wait longer than about 49 days, so a later poll waits again.
     private static readonly TimeSpan s_longestWait = TimeSpan.FromDays(1);
@@ -119,9 +128,21 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
             if (State == DiscoveryState.Closed || context.AccountEpoch != accountEpoch())
                 return;
-            lease.TryApply(() => Publish(result, context.Visit));
+            lease.TryApply(() =>
+            {
+                // A load that verified another account resets every page, this one included, rather than showing it.
+                if (result?.AccountKey is { } account)
+                    accountSeen(account);
+                if (context.AccountEpoch == accountEpoch())
+                    Publish(result, context.Visit);
+            });
         }
     }
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenAsync(GitHubItemTarget target) => opener.OpenAsync(target);
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
+        opener.OpenInBrowserAsync(host, webUrl, label);
 
     private void Publish(DiscoveryResult? result, long visit)
     {
