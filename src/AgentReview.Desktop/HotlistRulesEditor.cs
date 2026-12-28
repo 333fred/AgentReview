@@ -1,4 +1,6 @@
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Layout;
 using Avalonia.Media;
 using AgentReview.Core;
@@ -43,6 +45,7 @@ internal sealed class HotlistRulesEditor : UserControl
     private readonly HotlistRulesStore _store;
     private readonly List<RuleSetDraft> _drafts = [];
     private readonly Dictionary<(RuleSetDraft, string), SelectableTextBlock> _errorBlocks = [];
+    private readonly Dictionary<RuleSetDraft, SelectableTextBlock> _orphanNotes = [];
     private readonly StackPanel _ruleSets = new() { Spacing = 12 };
     private readonly ComboBox _addChoices = new() { MinWidth = 240, PlaceholderText = "Repository" };
     private readonly Button _add = new() { Content = "Add rule set" };
@@ -108,12 +111,13 @@ internal sealed class HotlistRulesEditor : UserControl
 
     internal SelectableTextBlock Status => _status;
 
-    /// <summary>Updates the repositories rule sets can be added for, keeping every edit.</summary>
+    /// <summary>Updates the repositories rule sets can be added for and which rule sets are outside the catalog.</summary>
+    /// <remarks>The rule set fields are left alone, so an edit in progress keeps its text, caret and focus.</remarks>
     public void SetCatalog(IReadOnlyList<RepositoryRecord> catalog)
     {
         _catalog = catalog;
         if (LoadError is null)
-            Rebuild();
+            RefreshCatalog();
     }
 
     /// <summary>Saves the edits, keeping them for another try when they're invalid or the save fails.</summary>
@@ -141,16 +145,19 @@ internal sealed class HotlistRulesEditor : UserControl
     {
         var key = new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value);
         var name = $"{repository.Owner}/{repository.Name}";
-        _drafts.Add(key == HotlistRuleSet.Roslyn.Key
+        var draft = key == HotlistRuleSet.Roslyn.Key
             ? RuleSetDraft.From(HotlistRuleSet.Roslyn, name)
-            : new(key, name, "", [], []));
-        Changed(rebuild: true);
+            : new(key, name, "", [], []);
+        _drafts.Add(draft);
+        Restructured(() => Named(draft, "Eligibility team"));
     }
 
     internal void Remove(RuleSetDraft draft)
     {
+        var index = _drafts.IndexOf(draft);
         _drafts.Remove(draft);
-        Changed(rebuild: true);
+        Restructured(() => _drafts.Count == 0 ? _addChoices
+            : Named(_drafts[Math.Min(index, _drafts.Count - 1)], "Eligibility team"));
     }
 
     /// <summary>The visible error for a field of a rule set, such as <c>AutomatedTitles[1]</c>.</summary>
@@ -159,20 +166,31 @@ internal sealed class HotlistRulesEditor : UserControl
 
     internal Control CardFor(RuleSetDraft draft) => _ruleSets.Children.OfType<Control>().Single(card => card.Tag == draft);
 
+    /// <summary>A rule set's field by its accessible name, or a button by its label.</summary>
+    internal Control Named(RuleSetDraft draft, string name) =>
+        CardFor(draft).GetLogicalDescendants().OfType<Control>().First(control =>
+            (control is Button { Content: string label } ? label : Avalonia.Automation.AutomationProperties.GetName(control)) == name);
+
     private void AddSelected()
     {
         if (_addChoices.SelectedIndex is var index and >= 0 && index < _eligible.Count)
             Add(_eligible[index]);
     }
 
-    private void Changed(bool rebuild = false)
+    private void Changed()
     {
         _dirty = true;
         _status.IsVisible = false;
-        if (rebuild)
-            Rebuild();
-        else
-            Validate(out _);
+        Validate(out _);
+    }
+
+    /// <summary>Rebuilds the rule sets after a row or rule set is added or removed, then focuses the nearest field.</summary>
+    private void Restructured(Func<Control> focus)
+    {
+        _dirty = true;
+        _status.IsVisible = false;
+        Rebuild();
+        focus().Focus(NavigationMethod.Tab);
     }
 
     private bool Validate(out HotlistRules? rules)
@@ -217,8 +235,9 @@ internal sealed class HotlistRulesEditor : UserControl
         Bind(_status, brush);
     }
 
-    private void Rebuild()
+    private void RefreshCatalog()
     {
+        var selected = _addChoices.SelectedIndex is var index and >= 0 && index < _eligible.Count ? _eligible[index].GitHubId : null;
         var configured = _drafts.Select(draft => draft.Key).ToHashSet();
         _eligible = [.. _catalog
             .Where(repository => string.Equals(repository.Host, HotlistRuleSet.GitHubHost, StringComparison.OrdinalIgnoreCase) &&
@@ -227,45 +246,71 @@ internal sealed class HotlistRulesEditor : UserControl
             .DistinctBy(repository => repository.GitHubId)
             .OrderBy(repository => $"{repository.Owner}/{repository.Name}", StringComparer.OrdinalIgnoreCase)];
         _addChoices.ItemsSource = _eligible.Select(repository => $"{repository.Owner}/{repository.Name}").ToArray();
-        _addChoices.SelectedIndex = _eligible.Count > 0 ? 0 : -1;
+        _addChoices.SelectedIndex = _eligible.FindIndex(repository => repository.GitHubId == selected) is var kept and >= 0
+            ? kept
+            : _eligible.Count > 0 ? 0 : -1;
 
         var inCatalog = _catalog
             .Where(repository => repository.Host is not null && repository.GitHubId is not null)
             .Select(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value))
             .ToHashSet();
+        foreach (var (draft, note) in _orphanNotes)
+            note.IsVisible = !inCatalog.Contains(draft.Key);
+        UpdateCommands();
+    }
+
+    private void Rebuild()
+    {
         _errorBlocks.Clear();
+        _orphanNotes.Clear();
         _ruleSets.Children.Clear();
         if (_drafts.Count == 0)
             _ruleSets.Children.Add(Text("No repositories have hotlist rules.", "Base04"));
         foreach (var draft in _drafts)
-            _ruleSets.Children.Add(Card(draft, inCatalog.Contains(draft.Key)));
+            _ruleSets.Children.Add(Card(draft));
+        RefreshCatalog();
         Validate(out _);
     }
 
-    private Control Card(RuleSetDraft draft, bool inCatalog)
+    private Control Card(RuleSetDraft draft)
     {
         var remove = new Button { Content = "Remove rule set", VerticalAlignment = VerticalAlignment.Top };
         remove.Click += (_, _) => Remove(draft);
         var header = new DockPanel { Children = { remove, Heading(draft.Repository) } };
         DockPanel.SetDock(remove, Dock.Right);
-        var panel = new StackPanel { Spacing = 6, Children = { header } };
-        if (!inCatalog)
-            panel.Children.Add(Text("This repository isn't in the catalog. Its rules still apply.", "Base04"));
+        var orphan = Text("This repository isn't in the catalog. Its rules still apply.", "Base04");
+        _orphanNotes[draft] = orphan;
+        var panel = new StackPanel { Spacing = 6, Children = { header, orphan } };
         panel.Children.Add(Error(draft, "Repository"));
 
         panel.Children.Add(Text("Eligibility team", "Base05"));
         panel.Children.Add(Field(draft.EligibilityTeam, "Eligibility team", text => draft.EligibilityTeam = text));
         panel.Children.Add(Error(draft, "EligibilityTeam"));
 
+        // After a row is removed, focus goes to the row that took its place, else the one before, else the add button.
+        Control Nearby(int count, int index, Func<int, string> field, string add) =>
+            count == 0 ? Named(draft, add) : Named(draft, field(Math.Min(index, count - 1) + 1));
+
+        static string Team(int number) => $"Mention-author team {number}";
+        static string Title(int number) => $"Title {number}";
+
         panel.Children.Add(Text("Mention-author teams", "Base05"));
         for (var i = 0; i < draft.MentionAuthorTeams.Count; i++)
         {
             var index = i;
-            panel.Children.Add(Row(Field(draft.MentionAuthorTeams[i], $"Mention-author team {i + 1}",
-                text => draft.MentionAuthorTeams[index] = text), () => draft.MentionAuthorTeams.RemoveAt(index)));
+            panel.Children.Add(Row(Field(draft.MentionAuthorTeams[i], Team(i + 1),
+                text => draft.MentionAuthorTeams[index] = text), () =>
+                {
+                    draft.MentionAuthorTeams.RemoveAt(index);
+                    return () => Nearby(draft.MentionAuthorTeams.Count, index, Team, "Add team");
+                }));
             panel.Children.Add(Error(draft, $"MentionAuthorTeams[{i}]"));
         }
-        panel.Children.Add(AddRow("Add team", () => draft.MentionAuthorTeams.Add("")));
+        panel.Children.Add(AddRow("Add team", () =>
+        {
+            draft.MentionAuthorTeams.Add("");
+            return () => Named(draft, Team(draft.MentionAuthorTeams.Count));
+        }));
 
         panel.Children.Add(Text("Automated update titles", "Base05"));
         for (var i = 0; i < draft.Titles.Count; i++)
@@ -279,15 +324,22 @@ internal sealed class HotlistRulesEditor : UserControl
                 title.Match = match.SelectedIndex == 1 ? HotlistTitleMatch.Whole : HotlistTitleMatch.Prefix;
                 Changed();
             };
-            var text = Field(title.Text, $"Title {i + 1}", value => title.Text = value);
+            var text = Field(title.Text, Title(i + 1), value => title.Text = value);
             var row = new DockPanel { Children = { match, text } };
             DockPanel.SetDock(match, Dock.Left);
             match.Margin = new(0, 0, 8, 0);
-            panel.Children.Add(Row(row, () => draft.Titles.RemoveAt(index)));
+            panel.Children.Add(Row(row, () =>
+            {
+                draft.Titles.RemoveAt(index);
+                return () => Nearby(draft.Titles.Count, index, Title, "Add title");
+            }));
             panel.Children.Add(Error(draft, $"AutomatedTitles[{i}]"));
         }
-        panel.Children.Add(AddRow("Add title", () => draft.Titles.Add(new("", HotlistTitleMatch.Prefix))));
-
+        panel.Children.Add(AddRow("Add title", () =>
+        {
+            draft.Titles.Add(new("", HotlistTitleMatch.Prefix));
+            return () => Named(draft, Title(draft.Titles.Count));
+        }));
         var card = new Border { Tag = draft, Padding = new(12), CornerRadius = new(6), BorderThickness = new(1), Child = panel };
         card.Bind(Border.BackgroundProperty, this.GetResourceObservable("Base01"));
         card.Bind(Border.BorderBrushProperty, this.GetResourceObservable("Base02"));
@@ -309,27 +361,21 @@ internal sealed class HotlistRulesEditor : UserControl
         return box;
     }
 
-    private Control Row(Control content, Action remove)
+    /// <param name="remove">Removes the row and returns where focus goes once the rule sets are rebuilt.</param>
+    private Control Row(Control content, Func<Func<Control>> remove)
     {
         var button = new Button { Content = "Remove", Margin = new(8, 0, 0, 0) };
-        button.Click += (_, _) =>
-        {
-            remove();
-            Changed(rebuild: true);
-        };
+        button.Click += (_, _) => Restructured(remove());
         var row = new DockPanel { Children = { button, content } };
         DockPanel.SetDock(button, Dock.Right);
         return row;
     }
 
-    private Button AddRow(string label, Action add)
+    /// <param name="add">Adds a row and returns where focus goes once the rule sets are rebuilt.</param>
+    private Button AddRow(string label, Func<Func<Control>> add)
     {
         var button = new Button { Content = label };
-        button.Click += (_, _) =>
-        {
-            add();
-            Changed(rebuild: true);
-        };
+        button.Click += (_, _) => Restructured(add());
         return button;
     }
 

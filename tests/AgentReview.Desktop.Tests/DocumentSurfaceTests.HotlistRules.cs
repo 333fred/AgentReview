@@ -84,12 +84,21 @@ public sealed partial class DocumentSurfaceTests
 
         editor.AddChoicesBox.SelectedIndex = editor.AddChoices.ToList().IndexOf(roslyn);
         HotlistClick(editor.AddButton);
+        var roslynDraft = editor.Drafts.Single(draft => draft.Key == HotlistRuleSet.Roslyn.Key);
+        Assert.AreSame(HotlistBox(editor, roslynDraft, "Eligibility team"), HotlistFocused(editor), "An added rule set's first field is focused.");
         HotlistClick(HotlistNamed<Button>(editor, editor.Drafts.Single(draft => draft.Key == s_mainKey), "Remove rule set"));
+        Assert.AreSame(HotlistBox(editor, docsDraft, "Eligibility team"), HotlistFocused(editor), "The next rule set takes focus.");
 
-        // The unsaved rule set's repository leaves the catalog; the edits stay.
+        // The unsaved rule set's repository leaves the catalog while it's being edited; the field and caret are kept.
+        var editing = HotlistBox(editor, docsDraft, "Eligibility team");
+        editing.CaretIndex = 4;
         editor.SetCatalog([roslyn]);
-        docsDraft = editor.Drafts.Single(draft => draft.Key.Id == 102);
-        Assert.AreEqual("org/docs-team", HotlistBox(editor, docsDraft, "Eligibility team").Text);
+        Assert.AreSame(editing, HotlistBox(editor, docsDraft, "Eligibility team"));
+        Assert.AreSame(editing, HotlistFocused(editor));
+        Assert.AreEqual(4, editing.CaretIndex);
+        Assert.AreEqual("org/docs-team", editing.Text);
+        Assert.IsTrue(HotlistOrphanNote(editor, docsDraft).IsVisible);
+        Assert.IsFalse(HotlistOrphanNote(editor, roslynDraft).IsVisible);
         HotlistClick(editor.SaveButton);
         window.Close();
 
@@ -103,13 +112,13 @@ public sealed partial class DocumentSurfaceTests
         // A rule set whose repository left the catalog is still listed, applies, and can be removed.
         (window, editor) = ShowHotlistEditor(store, [roslyn]);
         docsDraft = editor.Drafts.Single(draft => draft.Key.Id == 102);
-        Assert.IsTrue(editor.CardFor(docsDraft).GetLogicalDescendants().OfType<SelectableTextBlock>()
-            .Any(block => block.Text?.Contains("isn't in the catalog", StringComparison.Ordinal) == true));
+        Assert.IsTrue(HotlistOrphanNote(editor, docsDraft).IsVisible);
         HotlistClick(HotlistNamed<Button>(editor, editor.Drafts.Single(draft => draft.Key == HotlistRuleSet.Roslyn.Key), "Remove rule set"));
         HotlistClick(editor.SaveButton);
         Assert.IsNull(store.Load().Rules!.Find(HotlistRuleSet.Roslyn.Key), "A removed Roslyn rule set stays removed.");
         Assert.IsNotNull(store.Load().Rules!.Find(new("github.com", 102)), "Saving keeps the rule set outside the catalog.");
         HotlistClick(HotlistNamed<Button>(editor, docsDraft, "Remove rule set"));
+        Assert.AreSame(editor.AddChoicesBox, HotlistFocused(editor), "With no rule sets left, the repository picker takes focus.");
         HotlistClick(editor.SaveButton);
         window.Close();
 
@@ -130,6 +139,7 @@ public sealed partial class DocumentSurfaceTests
         HotlistBox(editor, draft, "Mention-author team 2").Text = "not a team";
         HotlistBox(editor, draft, "Title 2").Text = " Second";
         HotlistClick(HotlistNamed<Button>(editor, draft, "Add title"));
+        Assert.AreSame(HotlistBox(editor, draft, "Title 3"), HotlistFocused(editor), "The added row is focused.");
         HotlistBox(editor, draft, "Title 3").Text = "FIRST";
 
         Assert.IsNull(editor.ErrorFor(draft, "MentionAuthorTeams[0]"));
@@ -143,6 +153,7 @@ public sealed partial class DocumentSurfaceTests
         // Removing an earlier row moves the error with the bad entry rather than leaving it on the row's old index.
         HotlistClick(HotlistNamed<Button>(editor, draft, "Remove", HotlistBox(editor, draft, "Mention-author team 1")));
         Assert.AreEqual("not a team", HotlistBox(editor, draft, "Mention-author team 1").Text);
+        Assert.AreSame(HotlistBox(editor, draft, "Mention-author team 1"), HotlistFocused(editor), "The row that took the removed one's place is focused.");
         Assert.IsNotNull(editor.ErrorFor(draft, "MentionAuthorTeams[0]"));
         Assert.AreEqual(" Second", HotlistBox(editor, draft, "Title 2").Text);
 
@@ -246,6 +257,12 @@ public sealed partial class DocumentSurfaceTests
         where T : Control =>
         (sibling?.GetLogicalParent() ?? editor.CardFor(draft)).GetLogicalDescendants().OfType<T>()
             .Single(control => (control is Button { Content: string content } ? content : AutomationProperties.GetName(control)) == name);
+
+    private static object? HotlistFocused(Control control) => TopLevel.GetTopLevel(control)!.FocusManager!.GetFocusedElement();
+
+    private static SelectableTextBlock HotlistOrphanNote(HotlistRulesEditor editor, HotlistRulesEditor.RuleSetDraft draft) =>
+        editor.CardFor(draft).GetLogicalDescendants().OfType<SelectableTextBlock>()
+            .Single(block => block.Text?.Contains("isn't in the catalog", StringComparison.Ordinal) == true);
 
     private static void HotlistClick(Button button)
     {
