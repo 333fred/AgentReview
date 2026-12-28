@@ -242,6 +242,26 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task CredentialVerifiedAsAnotherAccountSendsNothingForTheFirst()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        github.User(2, "second");
+        Assert.AreEqual(2, (await client.GetAccountAsync(Credential(2), TestContext.CancellationToken)).Id);
+        // Had it been sent, this limit belongs to the second account's token and would hold that credential back.
+        github.On("https://api.github.com/notifications/threads/5", () => Status(HttpStatusCode.TooManyRequests, "", ("Retry-After", "7200")));
+
+        var refused = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            client.MarkReadAsync(Credential(2), new(1, "first"), "5", TestContext.CancellationToken));
+
+        Assert.AreEqual(NotificationFailureKind.Auth, refused.Kind);
+        Assert.IsEmpty(github.To("https://api.github.com/notifications/threads/5"));
+        github.User(2, "second");
+        github.On(Page(1), () => Json(Threads(Thread("9"))));
+        Assert.AreEqual("9", (await new NotificationFeed(client).LoadAsync(Credential(2), TestContext.CancellationToken)).Threads.Single().Id);
+    }
+
+    [TestMethod]
     public async Task IdentityCheckLimitOnlyBlocksItsOwnGeneration()
     {
         var github = new FakeGitHub();
