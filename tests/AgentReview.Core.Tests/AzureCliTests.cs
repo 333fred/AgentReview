@@ -181,6 +181,26 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
+    public void AFileThatCantBeExecutedDoesntHideALaterAzureCli()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Windows decides executability by extension.");
+            return;
+        }
+
+        var first = Path.Combine(_directory, "first");
+        var second = Path.Combine(_directory, "second");
+        var installed = Path.Combine(_directory, "installed");
+        File.SetUnixFileMode(Fake(first, "az", ""), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        Fake(second, "az", "");
+        File.SetUnixFileMode(Fake(installed, "az", ""), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        Assert.AreEqual(Path.Combine(second, "az"), AzureCliCommand.Resolve($"{first}:{second}", null, windows: false, installFolders: [])!.Path);
+        Assert.IsNull(AzureCliCommand.Resolve(first, null, windows: false, installFolders: [installed]));
+    }
+
+    [TestMethod]
     public void WindowsInstallFoldersOnlyUseTheInstalledCommandScript()
     {
         var installed = Path.Combine(_directory, "wbin");

@@ -91,6 +91,9 @@ internal sealed class AzureCliCommand
                 // cmd.exe would expand or misparse these, even inside quotes.
                 if (!File.Exists(candidate) || candidate.AsSpan().IndexOfAny("\"%!^") >= 0)
                     continue;
+                // Like a shell, a file the user can't execute doesn't hide a later Azure CLI.
+                if (!windows && !OperatingSystem.IsWindows() && !LinuxProcessCalls.IsExecutable(candidate))
+                    continue;
                 return new(candidate, windows && !name.EndsWith(".exe", StringComparison.Ordinal));
             }
         }
