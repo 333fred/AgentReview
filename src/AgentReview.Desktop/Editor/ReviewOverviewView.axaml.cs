@@ -36,7 +36,7 @@ public sealed partial class ReviewOverviewView : UserControl
     internal void UpdateRepositoryName(string repository) => RepositoryText.Text = repository;
 
     internal void Display(PullRequest request, PullRequestDetails details, string repository, CommentSurface surface,
-        OverviewActions? actions, OverviewThreads? threads, Func<Task> openOnGitHub)
+        OverviewActions? actions, OverviewThreads? threads, Func<Task> openOnGitHub, string? linkedIssuesUnavailable = null)
     {
         var resolveLink = surface.ResolveLink;
         StateText.Text = request.IsDraft ? "Draft" : details.State switch
@@ -56,7 +56,7 @@ public sealed partial class ReviewOverviewView : UserControl
         OpenOnGitHub.Tag = openOnGitHub;
         OpenOnGitHub.IsVisible = request.RepositoryIdentity is not null;
 
-        ShowSidebar(details, repository, resolveLink);
+        ShowSidebar(details, repository, resolveLink, linkedIssuesUnavailable);
 
         TimelineItems.Children.Clear();
         TimelineItems.Children.Add(surface.Card(new CommentCardModel(
@@ -292,7 +292,9 @@ public sealed partial class ReviewOverviewView : UserControl
         };
     }
 
-    private void ShowSidebar(PullRequestDetails details, string repository, Func<string, Func<Task>?>? resolveLink)
+    /// <param name="linkedIssuesUnavailable">What to say instead of "No linked issues" when they weren't loaded, so it isn't claimed.</param>
+    private void ShowSidebar(PullRequestDetails details, string repository, Func<string, Func<Task>?>? resolveLink,
+        string? linkedIssuesUnavailable)
     {
         ReviewerItems.Children.Clear();
         var latestReviews = (details.LatestReviews ?? [])
@@ -353,7 +355,8 @@ public sealed partial class ReviewOverviewView : UserControl
         }
 
         if (DevelopmentItems.Children.Count == 0)
-            DevelopmentItems.Children.Add(Muted("No linked issues"));
+            DevelopmentItems.Children.Add(Muted(details.LinkedIssues is null && linkedIssuesUnavailable is { } unavailable
+                ? unavailable : "No linked issues"));
     }
 
     private Control Commits(IReadOnlyList<GitHubCommit> commits)

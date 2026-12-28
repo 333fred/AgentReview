@@ -22,6 +22,15 @@ public abstract record DiscoveryResult
     {
     }
 
+    /// <summary>When the page should load again by itself while it stays shown; null for never.</summary>
+    public DateTimeOffset? NextPoll { get; init; }
+
+    /// <summary>
+    /// The GitHub.com account the load verified its sign-in as, or null when it couldn't tell. A load that verifies a
+    /// different account than earlier loads resets every page instead of showing what it found.
+    /// </summary>
+    public string? AccountKey { get; init; }
+
     public sealed record Loaded(DiscoverySnapshot Snapshot) : DiscoveryResult;
 
     /// <param name="DiscardSnapshot">
@@ -32,7 +41,8 @@ public abstract record DiscoveryResult
 
 /// <summary>What a load runs against. A load for an earlier account epoch never publishes.</summary>
 /// <param name="Current">The snapshot the page showed when the load started, if any.</param>
-public sealed record DiscoveryContext(long AccountEpoch, DiscoverySnapshot? Current = null);
+/// <param name="Visit">Counts the times the page was shown, so a provider can renew what it holds for each visit.</param>
+public sealed record DiscoveryContext(long AccountEpoch, DiscoverySnapshot? Current = null, long Visit = 0);
 
 /// <summary>The page hosting a provider's content.</summary>
 public interface IDiscoveryHost
@@ -77,8 +87,11 @@ internal sealed class PlaceholderDiscoveryProvider(string kind, string name, str
     internal static IDiscoveryProvider[] BuiltIn =>
     [
         new PlaceholderDiscoveryProvider("notifications", "Notifications", "N", "Notifications will appear here."),
-        new PlaceholderDiscoveryProvider("insertions", "Insertions and flows", "I", "Insertions and flows will appear here."),
+        Insertions,
     ];
+
+    internal static IDiscoveryProvider Insertions =>
+        new PlaceholderDiscoveryProvider("insertions", "Insertions and flows", "I", "Insertions and flows will appear here.");
 
     public override string Kind => kind;
     public override string Name => name;

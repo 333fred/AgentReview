@@ -69,8 +69,8 @@ public sealed partial class DocumentSurfaceTests
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
             transaction = true;
             var priorTarget = removeFirst
-                ? new ReviewWindow.ItemTarget(item, repository.Id, "PR #42", "Pull request")
-                : new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7), repository.Id, "issue #7", "Issue");
+                ? new ReviewWindow.ItemTarget(item, repository.Id, "PR #42", "Pull request", ReviewWindow.LoadOrigin.Ordinary)
+                : new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7), repository.Id, "issue #7", "Issue", ReviewWindow.LoadOrigin.Ordinary);
             var prior = window.SetWorkspaceItemAsync(workspace.Id, priorTarget, include: !removeFirst);
             Assert.IsFalse(prior.IsCompleted);
             var before = window.CatalogEditsForTesting;
@@ -1765,7 +1765,7 @@ public sealed partial class DocumentSurfaceTests
             var quietSave = window.CatalogEditsForTesting;
             Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 42),
-                repository.Id, "pull request #42", "Iterate");
+                repository.Id, "pull request #42", "Iterate", ReviewWindow.LoadOrigin.Ordinary);
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
@@ -1891,7 +1891,7 @@ public sealed partial class DocumentSurfaceTests
             var quietSave = window.CatalogEditsForTesting;
             Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 42),
-                repository.Id, "pull request #42", "Iterate");
+                repository.Id, "pull request #42", "Iterate", ReviewWindow.LoadOrigin.Ordinary);
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,
@@ -2017,7 +2017,7 @@ public sealed partial class DocumentSurfaceTests
             var quietSave = window.CatalogEditsForTesting;
             Assert.IsFalse(quietSave.IsCompleted);
             var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7),
-                repository.Id, "issue #7", "Issue");
+                repository.Id, "issue #7", "Issue", ReviewWindow.LoadOrigin.Ordinary);
             Task itemChange = change == "checkout"
                 ? window.ChangeItemCheckoutAsync(workspace.Id, item.Id, shared)
                 : window.SetWorkspaceItemAsync(workspace.Id, target, include: false, pin: true,

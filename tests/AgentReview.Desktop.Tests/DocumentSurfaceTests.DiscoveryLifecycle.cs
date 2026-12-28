@@ -18,8 +18,9 @@ public sealed partial class DocumentSurfaceTests
     }
 
     /// <summary>One <see cref="IDiscoveryProvider.LoadAsync"/> call, held until the test releases it.</summary>
-    private sealed class LoadCall(CancellationToken token, bool onUiThread)
+    private sealed class LoadCall(DiscoveryContext context, CancellationToken token, bool onUiThread)
     {
+        public DiscoveryContext Context => context;
         public CancellationToken Token => token;
         public bool OnUiThread => onUiThread;
         public TaskCompletionSource<DiscoveryResult> Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -45,7 +46,7 @@ public sealed partial class DocumentSurfaceTests
 
         public override Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken)
         {
-            var call = new LoadCall(cancellationToken, Dispatcher.UIThread.CheckAccess());
+            var call = new LoadCall(context, cancellationToken, Dispatcher.UIThread.CheckAccess());
             call.Run = Cooperative ? call.Gate.Task.WaitAsync(cancellationToken) : call.Gate.Task;
             Interlocked.Increment(ref _callCount);
             lock (_all)
@@ -284,9 +285,10 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(abandoned.Token.IsCancellationRequested, "Leaving the page cancels its load.");
 
+            Time.Advance(TimeSpan.FromMinutes(5));
             var (returned, returnedHandled) = await StartLoad(provider, page, () => SelectDestination(window, "Notifications"));
             Assert.AreSame(earlier, ShownSnapshot(window), "Returning shows what the page last loaded.");
-            Assert.AreEqual("Refreshing...", DiscoveryStatus(window));
+            Assert.AreEqual("Refreshing; showing results from 5 minutes ago.", DiscoveryStatus(window));
             var abandonedSnapshot = new GatedSnapshot("Abandoned", 1);
             var returnedSnapshot = new GatedSnapshot("Returned", 1);
             if (abandonedFinishesLast)
@@ -301,7 +303,7 @@ public sealed partial class DocumentSurfaceTests
                 abandoned.Release(abandonedSnapshot);
                 await abandonedHandled;
                 Assert.AreSame(earlier, ShownSnapshot(window));
-                Assert.AreEqual("Refreshing...", DiscoveryStatus(window));
+                Assert.AreEqual("Refreshing; showing results from 5 minutes ago.", DiscoveryStatus(window));
                 returned.Release(returnedSnapshot);
                 await returnedHandled;
             }
@@ -527,13 +529,13 @@ public sealed partial class DocumentSurfaceTests
             {
                 Assert.IsNull(ShownSnapshot(window));
                 Assert.AreEqual("Nothing to show yet.", DiscoveryStatus(window));
-                Assert.IsFalse(failure!.Contains("showing earlier results", StringComparison.Ordinal),
+                Assert.IsFalse(failure!.Contains("showing results", StringComparison.Ordinal),
                     "Nothing earlier is on screen to point at.");
             }
             else
             {
                 Assert.AreSame(earlier, ShownSnapshot(window));
-                StringAssert.Contains(failure, "showing earlier results");
+                StringAssert.Contains(failure, "showing results from less than a minute ago");
                 Assert.IsNull(DiscoveryStatus(window));
             }
 

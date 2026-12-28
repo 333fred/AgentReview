@@ -93,12 +93,16 @@ public sealed partial class ReviewWindow
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false,
         StatusAuthority? reloadStatusAuthority = null, Func<bool>? switchMayPublish = null)
     {
+        // A create or add that took the selection from the shown target replaces it.
+        if (_discovery is null)
+            LeaveTarget(restore: false);
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         _catalog = catalog;
         var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
-        _activeWorkspaceId = nextActive;
+        // A target view has no active workspace; leaving it picks the workspace to return to.
+        _activeWorkspaceId = _target is null ? nextActive : null;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
@@ -194,11 +198,14 @@ public sealed partial class ReviewWindow
         if (_updatingLists || DiscoveryRail.SelectedItem is not DiscoveryDestination destination)
             return;
         // Choosing a destination is a selection, so a workspace being created or added doesn't take it over.
-        if (_discovery != destination)
+        var changed = _discovery != destination;
+        if (changed)
             _workspaceSelectionVersion++;
         SetDiscovery(destination);
         SetRailSelection(WorkspaceRail, null);
         ShowSettings(false);
+        if (changed)
+            LeaveTarget(restore: true);
         UpdateDestinationVisibility();
     }
 
@@ -221,6 +228,7 @@ public sealed partial class ReviewWindow
         if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
             var leavingDiscovery = _discovery is not null;
+            LeaveTarget(restore: false);
             SetDiscovery(null);
             SetRailSelection(DiscoveryRail, null);
             ShowSettings(false);
@@ -261,12 +269,11 @@ public sealed partial class ReviewWindow
     {
         CancelRemovalConfirmation();
         var leavingSettings = SettingsPage.IsVisible && !visible;
-        // Settings covers the destination, so its load stops until the destination is shown again.
-        if (visible && !SettingsPage.IsVisible)
-            _discovery?.Leave();
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
+        // Settings covers the destination, so its load stops until the destination is shown again.
+        RunDiscovery();
         UpdateSidebarVisibility();
         if (visible && SavedWorkspaces.SelectedItem is null)
         {
@@ -274,15 +281,12 @@ public sealed partial class ReviewWindow
                 ?? _savedWorkspaces.FirstOrDefault();
         }
         if (leavingSettings)
-        {
-            _discovery?.Show();
             QueueCurrentVisit();
-        }
     }
 
     private void UpdateSidebarVisibility()
     {
-        Sidebar.IsVisible = _activeWorkspace is not null;
+        Sidebar.IsVisible = _activeWorkspace is not null || _target is not null;
         SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
     }
 
@@ -290,10 +294,12 @@ public sealed partial class ReviewWindow
     private void UpdateDestinationVisibility()
     {
         var workspaceWasShown = WorkspacePage.IsVisible;
-        DiscoveryPage.IsVisible = _discovery is not null;
+        var targetShown = _target is not null;
+        DiscoveryPage.IsVisible = _discovery is not null && !targetShown;
         RenderDiscovery();
-        WorkspacePage.IsVisible = _discovery is null && _workspaceSwitchedTo;
-        Welcome.IsVisible = _discovery is null && !_workspaceSwitchedTo;
+        WorkspacePage.IsVisible = targetShown || _discovery is null && _workspaceSwitchedTo;
+        Welcome.IsVisible = !targetShown && _discovery is null && !_workspaceSwitchedTo;
+        AddWorkspaceItemsButton.IsVisible = HideFinishedItems.IsVisible = !targetShown;
         UpdateSidebarVisibility();
         if (!workspaceWasShown && WorkspacePage.IsVisible)
             QueueCurrentVisit();
@@ -449,10 +455,11 @@ public sealed partial class ReviewWindow
     {
         // Adding a checkout can show a workspace, so asking for it is a rail choice that older requests yield to.
         var selectionVersion = ++_workspaceSelectionVersion;
+        YieldPendingTargetOpen();
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();
-        await EditCatalogAsync(catalog =>
+        await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
         {
             var known = catalog.FindRepositoryByPath(repository.LocalPath!);
             var (updated, added) = known is not null ? (catalog, known) : catalog.AddRepository(repository);
@@ -496,7 +503,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var existing = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == selected.Id)
                     ?? throw new InvalidOperationException("The workspace was removed.");
@@ -519,7 +526,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 if (catalog.Workspaces.All(workspace => workspace.Id != selected.Id))
                     throw new InvalidOperationException("The workspace was removed.");
@@ -554,7 +561,7 @@ public sealed partial class ReviewWindow
             await beforeSave();
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.FindRepository(id);
                 if (current is null || current.GitHubIdentity != review.RepositoryIdentity)

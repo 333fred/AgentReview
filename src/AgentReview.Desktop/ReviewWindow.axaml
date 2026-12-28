@@ -343,7 +343,7 @@
           <!-- Built-in destinations sit outside the workspace list so they stay on screen while workspaces scroll. -->
           <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,0,0,6" Margin="0,0,0,6">
             <ListBox x:Name="DiscoveryRail" Classes="rail" SelectionChanged="DiscoverySelectionChanged"
-                     Tapped="WorkspaceTapped" IsEnabled="False"
+                     Tapped="DiscoveryTapped" IsEnabled="False"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
                      AutomationProperties.Name="Discovery">
               <ListBox.ItemTemplate>
@@ -393,24 +393,28 @@
 
       <!-- Main content -->
       <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="ReviewPage">
-        <Border x:Name="DiscoveryPage" Classes="card" Padding="30" HorizontalAlignment="Center"
-                VerticalAlignment="Center" MaxWidth="440" IsVisible="False">
-          <StackPanel Spacing="12">
-            <Grid ColumnDefinitions="*,Auto">
+        <!-- Pages can list many rows, so the content gets the height the header leaves. -->
+        <Border x:Name="DiscoveryPage" Classes="card" Padding="30" Margin="24" MaxWidth="900" IsVisible="False">
+          <DockPanel>
+            <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto">
               <SelectableTextBlock x:Name="DiscoveryTitle" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
               <Button x:Name="DiscoveryRefresh" Grid.Column="1" Classes="ghost" Content="Refresh" VerticalAlignment="Center"
                       Click="RefreshDiscovery" />
             </Grid>
-            <SelectableTextBlock x:Name="DiscoveryMessage" Classes="muted" TextWrapping="Wrap" />
-            <Border x:Name="DiscoveryError" IsVisible="False" BorderBrush="{StaticResource Red}" BorderThickness="1"
-                    CornerRadius="6" Padding="10">
+            <SelectableTextBlock x:Name="DiscoveryMessage" DockPanel.Dock="Top" Margin="0,12,0,0" Classes="muted"
+                                 TextWrapping="Wrap" />
+            <SelectableTextBlock x:Name="DiscoveryStatus" DockPanel.Dock="Top" Margin="0,12,0,0" TextWrapping="Wrap"
+                                 Foreground="{StaticResource Base05}" AutomationProperties.LiveSetting="Polite"
+                                 IsVisible="{Binding Text, RelativeSource={RelativeSource Self}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+            <Border x:Name="DiscoveryError" DockPanel.Dock="Top" Margin="0,12,0,0" IsVisible="False"
+                    BorderBrush="{StaticResource Red}" BorderThickness="1" CornerRadius="6" Padding="10">
               <StackPanel Spacing="8">
                 <SelectableTextBlock x:Name="DiscoveryErrorText" Foreground="{StaticResource Red}" TextWrapping="Wrap" />
                 <Button x:Name="DiscoveryRetry" Content="Retry" HorizontalAlignment="Left" Click="RefreshDiscovery" />
               </StackPanel>
             </Border>
-            <ContentControl x:Name="DiscoveryContent" />
-          </StackPanel>
+            <ContentControl x:Name="DiscoveryContent" Margin="0,12,0,0" />
+          </DockPanel>
         </Border>
         <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
           <StackPanel Spacing="12">

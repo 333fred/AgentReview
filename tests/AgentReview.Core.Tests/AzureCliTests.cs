@@ -288,6 +288,23 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
+    public async Task ACanceledSearchIsReportedAsCanceledNotMissing()
+    {
+        var broken = Path.Combine(_directory, "broken");
+        var path = Fake(broken, OperatingSystem.IsWindows() ? "az.exe" : "az", "#!/nonexistent/interpreter\n");
+        var candidates = Candidates(broken).ToList();
+        if (OperatingSystem.IsWindows())
+            File.Delete(path);
+        using var cancellation = new CancellationTokenSource();
+        await cancellation.CancelAsync();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            AzureCliCommand.RunFirstStartableAsync([], TimeSpan.FromSeconds(30), cancellation.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            AzureCliCommand.RunFirstStartableAsync(candidates, TimeSpan.FromSeconds(30), cancellation.Token));
+    }
+
+    [TestMethod]
     public async Task CancelingAfterARefusedAzureCliStopsBeforeTheNext()
     {
         var first = Path.Combine(_directory, "first");

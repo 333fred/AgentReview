@@ -57,7 +57,7 @@ public sealed partial class DocumentSurfaceTests
             && workspaceField.GetValue(window) is null)
             workspaceField.SetValue(window, workspace);
         return window.OpenPullRequestAsync(workspace,
-            request with { RepositoryIdentity = identity });
+            request with { RepositoryIdentity = identity }, ReviewWindow.LoadOrigin.Ordinary);
     }
 
     private static ReviewService FixtureService(RunCommand run, Func<string, CancellationToken, Task<string>?>? resolve = null) => new((directory, program, args, token) =>
@@ -5090,7 +5090,7 @@ public sealed partial class DocumentSurfaceTests
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
             transaction = true;
-            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat");
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat", ReviewWindow.LoadOrigin.Ordinary);
             var first = window.SetWorkspaceItemAsync(seed.Workspaces.Single().Id, target, include: true);
             Assert.IsFalse(first.IsCompleted);
             var firstTail = window.CatalogEditsForTesting;

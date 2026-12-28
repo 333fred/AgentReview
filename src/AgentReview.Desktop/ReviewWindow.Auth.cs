@@ -148,6 +148,8 @@ public sealed partial class ReviewWindow
 
     internal void ReloadAfterSignIn()
     {
+        // The new sign-in may be another account, which the pages' next loads find out.
+        _discoveryAccount = null;
         AdvanceAccountEpoch();
         if (_activeWorkspace is not { } shown)
         {

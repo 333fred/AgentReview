@@ -182,6 +182,8 @@ public sealed partial class ReviewWindow
     {
         if (repository is null)
             return null;
+        if (_target?.Source is { } target && string.Equals(target.RepositoryIdentity, repository, StringComparison.Ordinal))
+            return target;
         if (_workspace is { } primary
             && string.Equals(primary.RepositoryIdentity, repository, StringComparison.Ordinal))
         {

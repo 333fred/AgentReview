@@ -97,7 +97,9 @@ public sealed partial class ReviewWindow
             Status.Text = error;
     }
 
+    /// <param name="origin">Where the edit started; a failure keeps only fixed wording for a target view.</param>
     private Task<T> EditCatalogAsync<T>(
+        LoadOrigin origin,
         Func<WorkspaceCatalog, (WorkspaceCatalog Next, T Result)> edit,
         Action<T>? committed = null,
         Func<T, (Guid? Active, Guid? Selected)>? selection = null,
@@ -137,7 +139,8 @@ public sealed partial class ReviewWindow
                 catch (Exception error)
                 {
                     _catalogEditFailures++;
-                    _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
+                    _catalogEditFailure = origin.Subject is null
+                        ? $"Couldn't save workspace settings: {error.Message}" : "Couldn't save workspace settings.";
                     throw;
                 }
 
@@ -161,12 +164,14 @@ public sealed partial class ReviewWindow
                     if (changed)
                     {
                         _catalog = next;
-                        if (!_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
+                        // A target view has no active workspace, and choosing one would act on it behind the target.
+                        if (_target is null && !_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
                             _activeWorkspaceId = _catalog.Workspaces.FirstOrDefault()?.Id;
                     }
+                    var detail = origin.Subject is null ? $": {error.Message}" : ".";
                     SettingsStatus.Text = changed
-                        ? $"Workspace settings were saved, but the window couldn't be updated: {error.Message}"
-                        : $"The window couldn't be updated: {error.Message}";
+                        ? $"Workspace settings were saved, but the window couldn't be updated{detail}"
+                        : $"The window couldn't be updated{detail}";
                     if (changed)
                         updateFailed?.Invoke(error);
                 }

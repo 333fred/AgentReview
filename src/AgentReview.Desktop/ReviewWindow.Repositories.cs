@@ -58,7 +58,7 @@ public sealed partial class ReviewWindow
     internal async Task AddRepositoryAsync(string path)
     {
         var repository = await IdentifyCheckoutAsync(path);
-        await EditCatalogAsync(catalog =>
+        await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
         {
             var existing = catalog.FindRepositoryByPath(repository.LocalPath!);
             var (next, added) = catalog.AddRepository(repository);
@@ -92,7 +92,7 @@ public sealed partial class ReviewWindow
     internal async Task LocateRepositoryAsync(Guid id, string path)
     {
         var found = await IdentifyCheckoutAsync(path);
-        await EditCatalogAsync(catalog =>
+        await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
         {
             var current = catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
             if (catalog.FindRepositoryByPath(found.LocalPath!) is { } owner && owner.Id != id)
@@ -141,7 +141,7 @@ public sealed partial class ReviewWindow
         CancelRemovalConfirmation();
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.FindRepository(selected.Id)
                     ?? throw new InvalidOperationException("The repository was removed.");
@@ -208,7 +208,7 @@ public sealed partial class ReviewWindow
     {
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.FindRepository(id) ?? throw new InvalidOperationException("The repository was removed.");
                 var next = primary ? catalog.SetPrimaryCheckout(id, checkout) : catalog.RemoveCheckout(id, checkout);
