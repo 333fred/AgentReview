@@ -343,6 +343,40 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    [DataRow(null, 120)]
+    [DataRow("180", 180)]
+    public async Task LongestPollIntervalOfTheChainApplies(string? recheckPoll, int expected)
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a\"", Page(2), "60"));
+        github.On(Page(2), () => Json(Threads(Thread("2")), null, null, "120"));
+        github.On(Page(1), () => recheckPoll is null ? NotModified() : Json(Threads(Thread("1")), "\"a\"", Page(2), recheckPoll));
+
+        var snapshot = await new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "1", "2" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        Assert.AreEqual(TimeSpan.FromSeconds(expected), snapshot.PollInterval);
+    }
+
+    [TestMethod]
+    public async Task FirstPageLosingItsNextPageAfterTheChainRestartsTheLoad()
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a\"", Page(2)));
+        github.On(Page(2), () => Json(Threads(Thread("2"))));
+        // The same first page, but the second was read elsewhere meanwhile.
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"b\""));
+        github.On(Page(1), NotModified);
+
+        var snapshot = await new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "1" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        Assert.HasCount(1, github.To(Page(2)));
+    }
+
+    [TestMethod]
     public async Task TooManyPagesFailsInsteadOfTruncating()
     {
         var github = new FakeGitHub();

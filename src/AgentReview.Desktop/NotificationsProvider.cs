@@ -15,8 +15,14 @@ namespace AgentReview.Desktop;
 /// <summary>One notification row, with its text prepared off the UI thread.</summary>
 internal sealed record NotificationItem(NotificationRow Row, string Details, string? Status);
 
-internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items) : DiscoverySnapshot
+/// <param name="AccountEpoch">The session's account change the rows belong to.</param>
+internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items, long AccountEpoch) : DiscoverySnapshot
 {
+    /// <summary>Whether a list showing this snapshot may be updated in place to <paramref name="rows"/>.</summary>
+    public bool Accepts(NotificationsSnapshot rows) => rows.AccountEpoch == AccountEpoch;
+
+    public bool SameRows(NotificationsSnapshot other) => Accepts(other) && Items.SequenceEqual(other.Items);
+
     // The page says itself that nothing is unread, which is clearer than the generic empty text.
     public override bool IsEmpty => false;
 }
@@ -72,12 +78,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             var snapshot = await session.LoadAsync(await credential.WaitAsync(cancellationToken).ConfigureAwait(false),
                 cancellationToken).ConfigureAwait(false);
-            var prepared = Prepare(session.Rows);
+            var prepared = Prepare(session.Current);
             lock (_lock)
                 _failures = 0;
             // A list already updated to these rows stays, rather than being built again with a new scroll and focus.
             if (context.Current is NotificationsSnapshot shown && _synced.TryGetValue(shown, out var synced)
-                && ReferenceEquals(synced.Rows, prepared)
+                && synced.Rows.SameRows(prepared)
                 && (synced.Epoch, synced.Visit) == (context.AccountEpoch, context.Visit))
                 prepared = shown;
             return new DiscoveryResult.Loaded(prepared)
@@ -112,9 +118,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     };
 
     /// <summary>Builds the rows' text, returning the last snapshot when nothing changed.</summary>
-    private NotificationsSnapshot Prepare(ImmutableArray<NotificationRow> rows)
+    private NotificationsSnapshot Prepare(NotificationRows rows)
     {
-        var items = rows.Select(row => new NotificationItem(row,
+        var items = rows.Rows.Select(row => new NotificationItem(row,
             string.Join(" · ", new[]
             {
                 row.Thread.RepositoryFullName, row.Thread.SubjectType, row.Thread.Reason,
@@ -128,9 +134,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             })).ToImmutableArray();
         lock (_lock)
         {
-            if (_last is { } last && last.Items.SequenceEqual(items))
+            var prepared = new NotificationsSnapshot(items, rows.AccountEpoch);
+            if (_last is { } last && last.SameRows(prepared))
                 return last;
-            return _last = new(items);
+            return _last = prepared;
         }
     }
 
@@ -157,11 +164,13 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         void Follow()
         {
             var mine = Interlocked.Increment(ref version);
-            var rows = session.Rows;
+            var rows = session.Current;
             _ = Task.Factory.StartNew(() => Prepare(rows), CancellationToken.None, TaskCreationOptions.None,
                 preparation ?? TaskScheduler.Default).ContinueWith(prepared => Dispatcher.UIThread.Post(() =>
             {
-                if (Interlocked.Read(ref version) != mine || ReferenceEquals(prepared.Result, snapshot))
+                // Rows of another account wait for that account's own load, rather than appearing in this list.
+                if (Interlocked.Read(ref version) != mine || ReferenceEquals(prepared.Result, snapshot)
+                    || !createdFrom.Accepts(prepared.Result))
                     return;
                 snapshot = prepared.Result;
                 Sync(items, snapshot.Items);

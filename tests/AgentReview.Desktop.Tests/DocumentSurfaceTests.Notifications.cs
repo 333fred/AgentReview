@@ -43,6 +43,9 @@ public sealed partial class DocumentSurfaceTests
                 On(Page(1), () => new HttpResponseMessage(HttpStatusCode.NotModified));
         }
 
+        /// <summary>The session of the last provider made.</summary>
+        public NotificationSession Session { get; private set; } = null!;
+
         public NotificationsProvider Provider(TimeProvider time, TaskScheduler? preparation = null)
         {
             var client = new GitHubNotificationsClient(new HttpClient(this), time);
@@ -50,7 +53,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 return Task.FromResult($"token{Interlocked.Increment(ref _tokenRuns)}");
             });
-            return new(credentials, new NotificationSession(new NotificationFeed(client), client), time, preparation);
+            Session = new NotificationSession(new NotificationFeed(client), client);
+            return new(credentials, Session, time, preparation);
         }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

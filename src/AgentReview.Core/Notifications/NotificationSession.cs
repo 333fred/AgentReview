@@ -7,6 +7,9 @@ public enum NotificationMarkState { None, Marking, Failed }
 /// <summary>A thread to show, with the state of marking it read.</summary>
 public sealed record NotificationRow(NotificationThread Thread, NotificationMarkState Mark, string? Error);
 
+/// <summary>The rows to show, with the account change they belong to, so rows are never paired with another account.</summary>
+public sealed record NotificationRows(ImmutableArray<NotificationRow> Rows, long AccountEpoch);
+
 /// <summary>
 /// The notifications of the verified account, with the marks made from them. Load starts and mark settlements share one
 /// sequence, so a load that started before a mark settled can't undo it: a read thread stays hidden, and a failure stays
@@ -35,7 +38,10 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private long _latestStart = -1;
     private long _loadStart;
 
-    public ImmutableArray<NotificationRow> Rows { get; private set; } = [];
+    public ImmutableArray<NotificationRow> Rows => Current.Rows;
+
+    /// <summary>Changes only together with <see cref="Rows"/>, in one value.</summary>
+    public NotificationRows Current { get; private set; } = new([], 0);
 
     /// <summary>Raised after <see cref="Rows"/> changes, on whatever thread made the change.</summary>
     public event Action? Changed;
@@ -74,7 +80,8 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         }
         Update(() =>
         {
-            if (start < _latestStart)
+            // Only the latest load with the current sign-in may replace what's shown.
+            if (start < _latestStart || credential.Generation != _generation)
                 return;
             if (_account?.Id != snapshot.Account.Id)
             {
@@ -199,9 +206,9 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
                 })
                 .OfType<NotificationRow>()
                 .ToImmutableArray();
-            changed = !rows.SequenceEqual(Rows);
+            changed = !rows.SequenceEqual(Current.Rows) || Current.AccountEpoch != _accountEpoch;
             if (changed)
-                Rows = rows;
+                Current = new(rows, _accountEpoch);
         }
         if (changed)
             Changed?.Invoke();

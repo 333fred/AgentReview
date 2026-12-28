@@ -64,8 +64,8 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
                     $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
             var result = await FetchAsync(credential, account, page, cancellationToken).ConfigureAwait(false);
-            if (page == 1)
-                poll = result.PollInterval;
+            // GitHub may ask any response for a longer wait, which applies to the whole feed.
+            poll = page == 1 ? result.PollInterval : Max(poll, result.PollInterval);
             foreach (var thread in result.Page.Threads)
             {
                 if (!seen.Add(thread.Id))
@@ -84,8 +84,10 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         {
             var first = _pages[1];
             var recheck = await FetchAsync(credential, account, 1, cancellationToken).ConfigureAwait(false);
-            if (!recheck.NotModified && !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version)))
+            if (!recheck.NotModified && (recheck.Page.HasNext != first.HasNext
+                || !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version))))
                 throw GitHubNotificationsClient.Inconsistent();
+            poll = Max(poll, recheck.PollInterval);
         }
 
         return new(account, threads.ToImmutable(), client.Time.GetUtcNow(), poll);
@@ -111,6 +113,8 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
     }
 
     private static (string, DateTimeOffset) Version(NotificationThread thread) => (thread.Id, thread.UpdatedAt);
+
+    private static TimeSpan Max(TimeSpan first, TimeSpan second) => first > second ? first : second;
 }
 
 /// <summary>When to poll next. Auth and permission failures suspend polling until the user acts.</summary>

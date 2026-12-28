@@ -351,6 +351,39 @@ public sealed class NotificationSessionTests
         await newer;
         Assert.AreEqual(superseded == "newer load" ? "1:None,2:None" : "1:None", Shown(session));
     }
+
+    [TestMethod]
+    public async Task LoadAsAnotherAccountChangesNothingOnceANewerSignInMarked()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        github.User(2, "other");
+        var page = Hold(github, Page(1));
+        var stale = session.LoadAsync(Credential(2), token);
+        await WaitForRequest(github, Page(1), 2);
+
+        // A newer sign-in, still the first account, fails to mark while the older load is held.
+        github.User(1, "octo");
+        github.On(Mark1, () => Status(HttpStatusCode.BadGateway));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(3), token);
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        // The newer sign-in's load waits for the older one to finish with the feed.
+        github.User(1, "octo");
+        var newerPage = Hold(github, Page(1));
+        var newer = session.LoadAsync(Credential(3), token);
+
+        page.SetResult(Json(Threads(Thread("9")), "\"o\""));
+        await stale;
+        await WaitForRequest(github, Page(1), 3);
+        Assert.AreEqual("1:Failed,2:None", Shown(session), "The older sign-in's account doesn't replace the rows.");
+        Assert.AreEqual("Couldn't mark as read. GitHub returned HTTP 502.", session.Rows[0].Error);
+
+        newerPage.SetResult(Json(Threads(Thread("1"), Thread("2")), "\"e\""));
+        await newer;
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+    }
     [TestMethod]
     [DataRow("connection")]
     [DataRow("timeout")]
