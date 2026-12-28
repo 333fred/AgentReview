@@ -5,6 +5,7 @@ using AgentReview.Core.Notifications;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -102,6 +103,21 @@ public sealed partial class DocumentSurfaceTests
             await AdvanceAsync(window, TimeSpan.FromMinutes(10));
             Assert.AreEqual(sent, api.Sent.Count);
 
+            // Closing Settings over the target goes back to the target, which still covers the page.
+            var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+            var covered = page.CurrentLoad;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            settings.IsChecked = false;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreSame(covered, page.CurrentLoad, "Closing Settings over a target doesn't start a load.");
+            Assert.AreEqual(sent, api.Sent.Count);
+            await AdvanceAsync(window, TimeSpan.FromMinutes(10));
+            Assert.AreEqual(sent, api.Sent.Count, "Nor does the page poll under the target.");
+
             api.Load("60", [FakeNotificationsApi.Thread("3", title: "Other"), IssueThread("5", "Nine")]);
             var loads = api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
             ClickShownDestination(window);
@@ -112,6 +128,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsNotNull(RowButton(window, "Retry marking Nine as read"));
             Assert.IsNull(RowButton(window, "Retry marking Other as read"));
             Assert.AreEqual(1, Marks(api));
+
+            api.Load("60", [FakeNotificationsApi.Thread("3", title: "Other"), IssueThread("5", "Nine")]);
+            await AdvanceAsync(window, TimeSpan.FromSeconds(60));
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.Page(1)) == loads + 2, window);
+            await page.CurrentLoad;
+            Assert.AreEqual(loads + 2, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "Polling resumes once returned.");
             return true;
         }
         finally
