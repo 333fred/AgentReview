@@ -24,11 +24,12 @@ public sealed partial class ReviewWindow
 
     private sealed record IssueView(GitHubIssue Details, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
-    internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, refresh: false);
+    internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, OriginHere(issue.Repository, issue.Number), refresh: false);
 
-    private async Task ShowIssueAsync(Issue issue, bool refresh, bool activate = true, bool foreground = true,
+    private async Task ShowIssueAsync(Issue issue, LoadOrigin origin, bool refresh, bool activate = true, bool foreground = true,
         StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
     {
+        var loadSubject = origin.Subject;
         if (issue.RepositoryIdentity is not { } identity)
         {
             if (statusAuthority?.IsCurrent != false && (activate || _showingIssue))
@@ -44,9 +45,11 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent && sourceStatus.IsCurrent && (activate || _showingIssue))
+            if (navigation.IsCurrent && sourceStatus.IsCurrent && (activate || _showingIssue)
+                && (loadSubject is null ? $"Couldn't open issue: {OneLine(error.Message)}" : DescribeTargetFailure(loadSubject, error, "open"))
+                    is { } failure)
             {
-                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }
@@ -107,6 +110,13 @@ public sealed partial class ReviewWindow
 
                 var details = view.Details;
                 _shownIssue = issue with { Title = details.Title };
+                // A target's tab starts as the page listed it, so it takes the issue's state from its details.
+                if (loadSubject?.View is { Item: Issue listed } target && _target == target
+                    && listed.Number == issue.Number && listed.RepositoryIdentity == identity)
+                {
+                    target.Item = listed with { Title = details.Title, State = details.State };
+                    DisplayItemTabs();
+                }
                 IssueTitle.Text = $"#{issue.Number} {details.Title}";
                 IssueContent.Children.Clear();
                 var heading = IssueText($"{details.Title} #{issue.Number}", 24);
@@ -121,7 +131,7 @@ public sealed partial class ReviewWindow
                 };
                 open[!Avalonia.Controls.Primitives.TemplatedControl.ForegroundProperty] = new DynamicResourceExtension("Base03");
                 ToolTip.SetTip(open, "Open this issue in your browser");
-                open.Click += async (_, _) => await OpenIssueOnGitHubAsync(identity, issue.Number, referenceSource);
+                open.Click += async (_, _) => await OpenIssueOnGitHubAsync(identity, issue.Number, referenceSource, origin);
                 var top = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 16 };
                 top.Children.Add(heading);
                 Grid.SetColumn(open, 1);
@@ -156,7 +166,10 @@ public sealed partial class ReviewWindow
                     // A write can finish after the user moved on; reloading then would cancel the item they opened.
                     if (_shownIssue?.Number == issue.Number && _shownIssue.RepositoryIdentity == identity
                         && UsesSameCheckout(issue, checkout, checkoutDirectory))
-                        return ShowIssueAsync(issue, refresh: true, referenceSource: referenceSource);
+                    {
+                        ClaimTargetNavigation();
+                        return ShowIssueAsync(issue, origin, refresh: true, referenceSource: referenceSource);
+                    }
                     _issueNotice = null;
                     return Task.CompletedTask;
                 };
@@ -190,7 +203,7 @@ public sealed partial class ReviewWindow
                 }
             };
 
-        await RunLoadAsync(loading, async (load, authority) =>
+        await RunLoadAsync(loading, origin, async (load, authority) =>
         {
             var (applied, _) = await FetchAsync(load, Fetch, display);
             if (!applied || !authority.IsCurrent)
@@ -208,7 +221,7 @@ public sealed partial class ReviewWindow
             {
                 _shownIssueFailed = true;
                 SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
-            }, statusAuthority: statusAuthority);
+            }, statusAuthority: statusAuthority, itemLoad: true);
     }
 
     private void SetIssueStatus(string? message, bool publish = true)
@@ -281,7 +294,8 @@ public sealed partial class ReviewWindow
         };
 
     private bool IsActiveIssueRepository(string identity) =>
-        _workspace?.RepositoryIdentity == identity || _activeWorkspace?.Repository?.GitHubIdentity == identity
+        _target?.Source.RepositoryIdentity == identity
+            || _workspace?.RepositoryIdentity == identity || _activeWorkspace?.Repository?.GitHubIdentity == identity
             || OtherRepositories().Any(repository => repository.GitHubIdentity == identity);
 
     private async Task<ReviewWorkspace?> ResolveIssueSourceAsync(string identity, ReviewWorkspace? referenceSource)
@@ -338,7 +352,8 @@ public sealed partial class ReviewWindow
 
     private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
 
-    private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource)
+    /// <param name="origin">Where the issue view was built; a target view's failure keeps only fixed wording.</param>
+    private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource, LoadOrigin origin)
     {
         using var busy = _work.Begin();
         var navigation = _navigation.Capture();
@@ -351,9 +366,10 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent && status.IsCurrent && _showingIssue)
+            if (navigation.IsCurrent && status.IsCurrent && _showingIssue
+                && (origin.Subject is { } subject ? DescribeTargetFailure(subject, error, "open") : OneLine(error.Message)) is { } failure)
             {
-                Status.Text = OneLine(error.Message);
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }
@@ -371,16 +387,25 @@ public sealed partial class ReviewWindow
         if (identity is not null && !href.StartsWith("//", StringComparison.Ordinal)
             && (href.StartsWith('/') || Uri.TryCreate(href, UriKind.Relative, out _))
             && string.Equals(target, repository, StringComparison.OrdinalIgnoreCase))
-            return () => Tracked(ShowIssueAsync(new Issue(number, "Issue", "", [])
+            return () =>
             {
-                Repository = target,
-                RepositoryIdentity = identity,
-            }, refresh: false, referenceSource: referenceSource));
-        return () => Tracked(OpenIssueReferenceAsync(target, number));
+                ClaimTargetNavigation();
+                return Tracked(ShowIssueAsync(new Issue(number, "Issue", "", [])
+                {
+                    Repository = target,
+                    RepositoryIdentity = identity,
+                }, OriginHere(target, number), refresh: false, referenceSource: referenceSource));
+            };
+        return () =>
+        {
+            ClaimTargetNavigation();
+            return Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
+        };
     }
 
-    private async Task OpenIssueReferenceAsync(string slug, int number)
+    private async Task OpenIssueReferenceAsync(string slug, int number, LoadOrigin origin)
     {
+        var subject = origin.Subject;
         var navigation = ReserveNavigation();
         var status = CaptureStatus();
         try
@@ -397,13 +422,15 @@ public sealed partial class ReviewWindow
             {
                 Repository = repository.Slug,
                 RepositoryIdentity = repository.GitHubIdentity,
-            }, refresh: false, referenceSource: source);
+            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
-            if (navigation.IsCurrent && status.IsCurrent)
+            if (navigation.IsCurrent && status.IsCurrent
+                && (subject is null ? $"Couldn't open issue: {OneLine(error.Message)}" : DescribeTargetFailure(subject, error, "open"))
+                    is { } failure)
             {
-                Status.Text = $"Couldn't open issue: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }

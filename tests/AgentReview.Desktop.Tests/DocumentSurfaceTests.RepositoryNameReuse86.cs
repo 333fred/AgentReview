@@ -715,7 +715,7 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.Contains(window.FindControl<TextBlock>("Status")!.Text!, "Refresh this repository");
             var reference = (Task)typeof(ReviewWindow)
                 .GetMethod("OpenIssueReferenceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(window, ["github.com/org/docs", 7])!;
+                .Invoke(window, ["github.com/org/docs", 7, ReviewWindow.LoadOrigin.Ordinary])!;
             await reference;
             Assert.AreEqual(0, Volatile.Read(ref issueViews), "A fresh name lookup cannot bypass an active failed checkout.");
         }
@@ -957,7 +957,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             var open = (Task)typeof(ReviewWindow)
                 .GetMethod("OpenIssueReferenceAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(window, ["github.com/org/docs", 7])!;
+                .Invoke(window, ["github.com/org/docs", 7, ReviewWindow.LoadOrigin.Ordinary])!;
             await WaitForSignal(waiting.Task);
             var file = window.OpenCheckoutFileAsync(root, "newer.txt");
             await WaitForSignal(fileWaiting.Task);

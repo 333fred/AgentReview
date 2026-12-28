@@ -130,6 +130,7 @@ public sealed partial class ReviewWindow
         }
 
         document.AllFilesFailed = false;
+        var subject = document.Origin.For(workspace.Repository, null, "the files of").Subject;
         using var load = new CancellationTokenSource();
         document.AllFilesLoad = load;
         try
@@ -147,10 +148,11 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             document.AllFilesFailed = true;
-            if (_shownReview == document)
+            if (_shownReview == document && (subject is not null ? DescribeTargetFailure(subject, error)
+                    : error is GitHubAuthException ? "GitHub sign-in expired." : $"Couldn't list repository files: {OneLine(error.Message)}")
+                    is { } failure)
             {
-                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
-                    : $"Couldn't list repository files: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);
@@ -168,7 +170,9 @@ public sealed partial class ReviewWindow
         if (_shownReview == document)
         {
             UpdateReviewFiles();
-            UpdateDiffStatus(document);
+            // The diff's own status would replace the failure before anyone could read it.
+            if (!document.AllFilesFailed)
+                UpdateDiffStatus(document);
         }
     }
 
@@ -197,6 +201,7 @@ public sealed partial class ReviewWindow
 
         using var load = new CancellationTokenSource();
         _fileLoad = load;
+        var subject = document.Origin.For(workspace.Repository, null, "a file of").Subject;
         Status.Text = $"Loading {page.Path}...";
         try
         {
@@ -219,10 +224,11 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException)
         {
-            if (_shownReview == document && document.ActivePage == page)
+            if (_shownReview == document && document.ActivePage == page && (subject is not null ? DescribeTargetFailure(subject, error)
+                    : error is GitHubAuthException ? "GitHub sign-in expired." : $"Couldn't load {page.Path}: {OneLine(error.Message)}")
+                    is { } failure)
             {
-                Status.Text = error is GitHubAuthException ? "GitHub sign-in expired."
-                    : $"Couldn't load {page.Path}: {OneLine(error.Message)}";
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                 {
                     ShowAuthExpired(auth.Host);

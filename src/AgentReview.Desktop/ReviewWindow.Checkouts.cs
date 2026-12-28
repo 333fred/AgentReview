@@ -64,7 +64,7 @@ public sealed partial class ReviewWindow
         var waiting = document.SelectedIterations.Count > 0 ? new ReviewFileSet("", []) : null;
         document.Current = waiting ?? document.FileSets[""];
         UpdateIterationBar();
-        await RunLoadAsync("Reloading changed files...",
+        await RunLoadAsync("Reloading changed files...", document.Origin,
             async (load, authority) =>
             {
                 await LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true));

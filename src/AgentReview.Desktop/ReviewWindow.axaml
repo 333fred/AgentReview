@@ -343,7 +343,7 @@
           <!-- Built-in destinations sit outside the workspace list so they stay on screen while workspaces scroll. -->
           <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,0,0,6" Margin="0,0,0,6">
             <ListBox x:Name="DiscoveryRail" Classes="rail" SelectionChanged="DiscoverySelectionChanged"
-                     Tapped="WorkspaceTapped" IsEnabled="False"
+                     Tapped="DiscoveryTapped" IsEnabled="False"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
                      AutomationProperties.Name="Discovery">
               <ListBox.ItemTemplate>
@@ -402,6 +402,9 @@
                       Click="RefreshDiscovery" />
             </Grid>
             <SelectableTextBlock x:Name="DiscoveryMessage" Classes="muted" TextWrapping="Wrap" />
+            <SelectableTextBlock x:Name="DiscoveryStatus" TextWrapping="Wrap" Foreground="{StaticResource Base05}"
+                                 AutomationProperties.LiveSetting="Polite"
+                                 IsVisible="{Binding Text, RelativeSource={RelativeSource Self}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
             <Border x:Name="DiscoveryError" IsVisible="False" BorderBrush="{StaticResource Red}" BorderThickness="1"
                     CornerRadius="6" Padding="10">
               <StackPanel Spacing="8">

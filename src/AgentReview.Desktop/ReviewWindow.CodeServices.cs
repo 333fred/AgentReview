@@ -30,6 +30,8 @@ public sealed partial class ReviewWindow
     private readonly List<Jump> _jumps = [];
     private int _jumpIndex;
     private CancellationTokenSource? _codeRequest;
+    // A target view's request ends with the view, so its late result can't reach the view that replaced it.
+    private TargetView? _codeRequestTarget;
     private CancellationTokenSource? _passive;
     private Debounce? _highlightTimer;
     private Debounce? _outlineTimer;
@@ -401,6 +403,7 @@ public sealed partial class ReviewWindow
         {
             // Only changed lines are shown; the head has the rest if it's the revision on screen.
             var head = await LoadGoToTextAsync(new GoToFile(null, target.Path, review.RepositoryIdentity), token);
+            token.ThrowIfCancellationRequested();
             var headLines = head.Split('\n');
             if (diff.Lines.All(row => row.RightNumber is not { } number || number < 1
                 || number <= headLines.Length && headLines[number - 1].TrimEnd('\r') == row.Right))
@@ -409,7 +412,9 @@ public sealed partial class ReviewWindow
 
         var path = LoosePath(target.Path);
         _languages.Trust(_looseRoot!);
-        if (await _languages.WorkspaceAsync(_looseRoot!, path, token) is not { } workspace)
+        var workspace = await _languages.WorkspaceAsync(_looseRoot!, path, token);
+        token.ThrowIfCancellationRequested();
+        if (workspace is null)
             return null;
         if (_looseDocument is { } open && (!ReferenceEquals(open.Workspace, workspace) || !s_codePaths.Equals(open.Path, path)))
             open.Workspace.Close(open.Path);
@@ -429,6 +434,7 @@ public sealed partial class ReviewWindow
     {
         _codeRequest?.Cancel();
         var request = _codeRequest = CancellationTokenSource.CreateLinkedTokenSource(_goToLifetime.Token);
+        _codeRequestTarget = _target;
         try
         {
             await run(request.Token);
