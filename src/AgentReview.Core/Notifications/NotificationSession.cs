@@ -140,6 +140,15 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         });
     }
 
+    /// <summary>Shows that the thread couldn't be marked without asking GitHub, as a failure that can be retried.</summary>
+    public void RecordMarkFailure(NotificationThread thread, string message) => Update(() =>
+    {
+        if (_account is null || _latest?.Threads.Any(shown => shown.Id == thread.Id) != true
+            || _marks.TryGetValue(thread.Id, out var existing) && existing.Status is MarkStatus.InFlight or MarkStatus.Succeeded)
+            return;
+        _marks[thread.Id] = new(MarkStatus.Failed, existing?.Clicked ?? thread.UpdatedAt, ++_sequence, _generation, message);
+    });
+
     private void Update(Action change)
     {
         bool changed;

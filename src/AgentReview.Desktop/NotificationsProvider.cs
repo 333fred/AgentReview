@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Collections.ObjectModel;
 using System.Globalization;
 using AgentReview.Core.Notifications;
 using Avalonia.Controls;
@@ -22,9 +23,12 @@ internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> It
 /// The GitHub.com unread notifications of the account gh signs in as. One credential is used for each visit to the
 /// page, so a renewed sign-in takes effect the next time the page is shown, or on retry after a sign-in failure.
 /// </summary>
-internal sealed class NotificationsProvider(GitHubCredentialSource credentials, NotificationSession session, TimeProvider time)
+internal sealed class NotificationsProvider(GitHubCredentialSource credentials, NotificationSession session, TimeProvider time,
+    TaskScheduler? preparation = null)
     : DiscoveryProvider<NotificationsSnapshot>
 {
+    internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
+
     private readonly Lock _lock = new();
     private (long Epoch, long Visit) _bound = (-1, -1);
     private Task<GitHubCredential>? _credential;
@@ -110,18 +114,35 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     protected override Control CreateContent(NotificationsSnapshot snapshot, IDiscoveryHost host)
     {
-        var shown = new ContentControl { Content = List(snapshot) };
-        // Marks change rows between loads, so the content follows the session while it's on screen.
+        var items = new ObservableCollection<NotificationItem>(snapshot.Items);
+        var list = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Content = new ItemsControl
+            {
+                ItemsSource = items,
+                ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+                // Recycled containers can briefly have no item.
+                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel() : Row(item)),
+            },
+        };
+        var empty = new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } };
+        var shown = new ContentControl { Content = items.Count == 0 ? empty : list };
+        // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
+        // in place so the list keeps its scroll position and focus.
         long version = 0;
         void Follow()
         {
             var mine = Interlocked.Increment(ref version);
-            _ = Task.Run(() => Prepare(session.Rows)).ContinueWith(prepared => Dispatcher.UIThread.Post(() =>
+            var rows = session.Rows;
+            _ = Task.Factory.StartNew(() => Prepare(rows), CancellationToken.None, TaskCreationOptions.None,
+                preparation ?? TaskScheduler.Default).ContinueWith(prepared => Dispatcher.UIThread.Post(() =>
             {
                 if (Interlocked.Read(ref version) != mine || ReferenceEquals(prepared.Result, snapshot))
                     return;
                 snapshot = prepared.Result;
-                shown.Content = List(snapshot);
+                Sync(items, snapshot.Items);
+                shown.Content = items.Count == 0 ? empty : list;
             }), TaskScheduler.Default);
         }
         shown.AttachedToVisualTree += (_, _) =>
@@ -133,6 +154,33 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         return shown;
     }
 
+    private static void Sync(ObservableCollection<NotificationItem> items, ImmutableArray<NotificationItem> target)
+    {
+        var wanted = target.Select(item => item.Row.Thread.Id).ToHashSet(StringComparer.Ordinal);
+        for (var i = items.Count - 1; i >= 0; i--)
+        {
+            if (!wanted.Contains(items[i].Row.Thread.Id))
+                items.RemoveAt(i);
+        }
+        for (var i = 0; i < target.Length; i++)
+        {
+            var at = -1;
+            for (var j = i; j < items.Count && at < 0; j++)
+            {
+                if (items[j].Row.Thread.Id == target[i].Row.Thread.Id)
+                    at = j;
+            }
+            if (at < 0)
+                items.Insert(i, target[i]);
+            else
+            {
+                if (at != i)
+                    items.Move(at, i);
+                if (items[i] != target[i])
+                    items[i] = target[i];
+            }
+        }
+    }
     /// <summary>
     /// Marks the thread read with the sign-in of the current visit. Leaving the page doesn't cancel it, so a mark GitHub
     /// may already have received still settles, and its result shows when the page is next shown.
@@ -142,33 +190,21 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         Task<GitHubCredential>? credential;
         lock (_lock)
             credential = _credential;
-        if (credential is null)
-            return;
-        GitHubCredential acquired;
+        GitHubCredential? acquired = null;
         try
         {
-            acquired = await credential.ConfigureAwait(false);
+            if (credential is not null)
+                acquired = await credential.ConfigureAwait(false);
         }
-        // The page shows why it has no sign-in; reloading gets one.
         catch (Exception error) when (error is GitHubNotificationsException or OperationCanceledException)
         {
-            return;
         }
-        await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false);
+        // Reloading gets a new sign-in.
+        if (acquired is null)
+            session.RecordMarkFailure(thread, NoSignInMessage);
+        else
+            await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false);
     }
-
-    private static Control List(NotificationsSnapshot snapshot) => snapshot.Items.IsEmpty
-        ? new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } }
-        : new ScrollViewer
-        {
-            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
-            Content = new ItemsControl
-            {
-                ItemsSource = snapshot.Items,
-                ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
-                ItemTemplate = new FuncDataTemplate<NotificationItem>((item, _) => Row(item)),
-            },
-        };
 
     private static Control Row(NotificationItem item)
     {
