@@ -91,7 +91,7 @@ public sealed partial class DocumentSurfaceTests
             var held = lookups.Hold("repositories/113");
             CollectionAssert.AreEqual(new[] { "Main_work", "Dest" }, await AddFromRowAsync(window, "Fix", "Dest"));
             await WaitForSignal(held.Waiting.Task);
-            await IdleAsync(window);
+            await WaitFor(() => ShownPending(window, "1"), window);
             Assert.AreEqual(new NotificationHandoff("Adding to Dest...", Pending: true, Failed: false), HandoffOf(window, "1"));
             Assert.IsFalse(RowButton(window, "Add Fix to a workspace")!.IsEnabled, "A pending handoff isn't started again.");
             Assert.IsFalse(RowButton(window, "Create a workspace from Fix")!.IsEnabled);
@@ -192,7 +192,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             await AddFromRowAsync(window, "Fix B", "Dest");
             await WaitForSignal(second.Waiting.Task);
-            await IdleAsync(window);
+            await WaitFor(() => ShownPending(window, "2"), window);
             Assert.IsTrue(HandoffOf(window, "1")!.Pending);
             Assert.IsTrue(HandoffOf(window, "2")!.Pending);
 
