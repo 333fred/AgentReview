@@ -326,4 +326,35 @@ public sealed class NotificationSessionTests
         await session.LoadAsync(Credential(2), token);
         Assert.AreEqual("", Shown(session));
     }
+
+    [TestMethod]
+    [DataRow(502, "Couldn't mark as read. GitHub returned HTTP 502.")]
+    [DataRow(403, NotificationSession.PermissionMessage)]
+    public async Task MarkRefusedAfterCredentialRenewalKeepsItsErrorAndRetries(int status, string message)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        await WaitForRequest(github, Mark1, 1);
+
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(2), token);
+        patch.SetResult(Status((HttpStatusCode)status));
+        await mark;
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        Assert.AreEqual(message, session.Rows[0].Error);
+
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(2), token);
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(2), token);
+        Assert.AreEqual("2:None", Shown(session));
+        Assert.AreEqual(2, github.To(Mark1).Count());
+        Assert.HasCount(2, github.Sent.Where(request => request.Method == HttpMethod.Patch));
+    }
 }

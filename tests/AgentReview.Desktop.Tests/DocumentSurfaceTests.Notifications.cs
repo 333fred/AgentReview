@@ -436,6 +436,59 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(502, "Couldn't mark as read. GitHub returned HTTP 502.")]
+    [DataRow(403, NotificationSession.PermissionMessage)]
+    [DataRow(205, null)]
+    public Task NotificationsMarkSettlingAfterReturningKeepsARefusal(int status, string? error) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1", title: "One"), FakeNotificationsApi.Thread("2", title: "Two")]);
+        var provider = api.Provider(Time);
+        var (window, page, workspace) = OpenNotificationsWindow(api, provider);
+        const string mark1 = "https://api.github.com/notifications/threads/1";
+        try
+        {
+            await ShowNotifications(window, page);
+            var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On(mark1, () => held.Task);
+            var mark = provider.MarkReadAsync(ShownThread(window, "1"));
+            await WaitFor(() => api.Sent.Contains(mark1), window);
+
+            // The return renews the sign-in and loads before the mark settles.
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+            api.Load(null, [FakeNotificationsApi.Thread("1", title: "One"), FakeNotificationsApi.Thread("2", title: "Two")]);
+            await ShowNotifications(window, page);
+            Assert.AreEqual(2, api.TokenRuns);
+            Assert.IsNull(DiscoveryFailure(window));
+            held.SetResult(new HttpResponseMessage((HttpStatusCode)status));
+            await mark;
+
+            if (error is null)
+            {
+                // Whether that success was for this sign-in is unknown, so the row shows as unread until a later load.
+                await WaitFor(() => ShownThreadIds(window, NotificationMarkState.Marking).Length == 0, window);
+                CollectionAssert.AreEqual(new[] { "1", "2" }, ShownThreadIds(window));
+                Assert.IsEmpty(ShownThreadIds(window, NotificationMarkState.Failed));
+                return true;
+            }
+            await WaitFor(() => ContentTexts(window).Contains(error), window);
+            CollectionAssert.AreEqual(new[] { "1" }, ShownThreadIds(window, NotificationMarkState.Failed));
+
+            api.On(mark1, () => new HttpResponseMessage(HttpStatusCode.ResetContent));
+            await provider.MarkReadAsync(ShownThread(window, "1"));
+            await WaitFor(() => ShownThreadIds(window).SequenceEqual(["2"]), window);
+            Assert.AreEqual(2, api.Sent.Count(url => url == mark1));
+            Assert.AreEqual(2, api.Sent.Count(url => url.StartsWith("https://api.github.com/notifications/threads/", StringComparison.Ordinal)));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public Task NotificationsMarkWithoutASignInShowsAnErrorUntilReloaded(bool sameAccount) => s_session.Dispatch(async Task<bool> () =>
@@ -523,6 +576,34 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(offset, Scroller().Offset);
             Assert.AreSame(focused, window.FocusManager!.GetFocusedElement());
             AssertRowsShowTheirItems(window);
+
+            // Reloading rows the list was already updated to keeps it, while the page records the new load.
+            var list = content.Content;
+            Time.Advance(TimeSpan.FromMinutes(2));
+            api.User();
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            page.Refresh();
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual("Couldn't refresh Notifications; showing results from 2 minutes ago. GitHub returned HTTP 500.",
+                DiscoveryFailure(window));
+            api.Load("60", [.. Enumerable.Range(1, 40).Select(id => FakeNotificationsApi.Thread($"{id}", title: $"Row {id}"))]);
+            page.Refresh();
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.IsNull(DiscoveryFailure(window));
+            Assert.AreEqual(Time.GetUtcNow(), page.LoadedAt);
+            Assert.AreSame(list, content.Content);
+            Assert.AreEqual(offset, Scroller().Offset);
+            Assert.AreSame(focused, window.FocusManager!.GetFocusedElement());
+            Assert.Contains("Couldn't mark as read. GitHub returned HTTP 502.", ContentTexts(window));
+            var sent = api.Sent.Count;
+            api.Load(null, [.. Enumerable.Range(1, 40).Select(id => FakeNotificationsApi.Thread($"{id}", title: $"Row {id}"))]);
+            await AdvanceAsync(window, TimeSpan.FromSeconds(59));
+            Assert.AreEqual(sent, api.Sent.Count);
+            await AdvanceAsync(window, TimeSpan.FromSeconds(1));
+            await page.CurrentLoad;
+            Assert.IsGreaterThan(sent, api.Sent.Count, "The reused load's poll interval still applies.");
 
             // Rows scrolled out and back show the item they now hold.
             Scroller().Offset = new(0, Scroller().Extent.Height);

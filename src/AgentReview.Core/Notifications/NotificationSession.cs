@@ -133,8 +133,9 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         {
             if (epoch != _accountEpoch || !_marks.TryGetValue(thread.Id, out var entry) || entry.Status != MarkStatus.InFlight)
                 return;
-            // Credentials were renewed meanwhile, so this result is as unknown as an interrupted one.
-            if (entry.Generation != _generation)
+            // Credentials were renewed meanwhile, so a success is as unknown as an interrupted mark. A refusal is
+            // still the answer GitHub gave, and stays to be retried.
+            if (entry.Generation != _generation && status == MarkStatus.Succeeded)
                 status = MarkStatus.Uncertain;
             _marks[thread.Id] = entry with { Status = status, Settled = ++_sequence, Error = status == MarkStatus.Failed ? error : null };
         });

@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using AgentReview.Core.Notifications;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -35,6 +36,11 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private long _generation;
     private int _failures;
     private NotificationsSnapshot? _last;
+    // What each shown list was last updated to, by the snapshot it was created from.
+    private readonly ConditionalWeakTable<NotificationsSnapshot, Synced> _synced = new();
+
+    /// <summary>Rows a shown list was updated to, in the account epoch and visit that was current then.</summary>
+    private sealed record Synced(NotificationsSnapshot Rows, long Epoch, long Visit);
 
     public override string Kind => "notifications";
     public override string Name => "Notifications";
@@ -61,6 +67,11 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             var prepared = Prepare(session.Rows);
             lock (_lock)
                 _failures = 0;
+            // A list already updated to these rows stays, rather than being built again with a new scroll and focus.
+            if (context.Current is NotificationsSnapshot shown && _synced.TryGetValue(shown, out var synced)
+                && ReferenceEquals(synced.Rows, prepared)
+                && (synced.Epoch, synced.Visit) == (context.AccountEpoch, context.Visit))
+                prepared = shown;
             return new DiscoveryResult.Loaded(prepared)
             {
                 NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), snapshot.PollInterval),
@@ -114,6 +125,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     protected override Control CreateContent(NotificationsSnapshot snapshot, IDiscoveryHost host)
     {
+        var createdFrom = snapshot;
         var items = new ObservableCollection<NotificationItem>(snapshot.Items);
         var list = new ScrollViewer
         {
@@ -142,6 +154,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                     return;
                 snapshot = prepared.Result;
                 Sync(items, snapshot.Items);
+                lock (_lock)
+                    _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
                 shown.Content = items.Count == 0 ? empty : list;
             }), TaskScheduler.Default);
         }
