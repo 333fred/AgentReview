@@ -97,7 +97,7 @@ public sealed class AzureCliProcessTests
 
     /// <summary>A shell line that starts a background child which records itself and sleeps, holding the fake's output.</summary>
     private string SleepingChild(string record, string prefix = "") => OperatingSystem.IsWindows()
-        ? $"@start \"\" /b powershell -NoProfile -NonInteractive -Command \"$PID | Out-File -Encoding ascii '{record}.tmp'; Move-Item '{record}.tmp' '{record}'; Start-Sleep 120\"\r\n"
+        ? $"@start \"\" /b powershell -NoProfile -NonInteractive -Command \"('{{0}} {{1}}' -f $PID, (Get-Process -Id $PID).StartTime.ToFileTimeUtc()) | Out-File -Encoding ascii '{record}.tmp'; Move-Item '{record}.tmp' '{record}'; Start-Sleep 120\"\r\n"
         : $"{prefix}sh -c '\"$0\" $$ \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 120' '{Recorder}' '{record}' &\n";
 
     [TestMethod]
@@ -352,8 +352,11 @@ public sealed class AzureCliProcessTests
         var nonce = new byte[AzureCliHelperFrame.NonceLength];
         Random.Shared.NextBytes(nonce);
         using var inherited = File.OpenHandle(marker, FileMode.CreateNew, FileAccess.Write);
+        // A descriptor open on a directory too, since descriptors are easy to miss when listed by the type of their target.
+        using var inheritedDirectory = LinuxProcessCalls.Instance.OpenProcess(Environment.ProcessId, out _)!;
+        var directoryMarker = $"/proc/{Environment.ProcessId}";
         var info = AzureCliHelper.CreateStartInfo(command.Path, s_helper, nonce);
-        info.InheritedHandles = [inherited];
+        info.InheritedHandles = [inherited, inheritedDirectory];
         using var helper = Process.Start(info)!;
         _pinned.Add(Pinned.TryPin($"{helper.Id} {Pinned.StartTime(helper.Id)}")!);
         var output = await AzureCliHelperFrame.ReadAsync(helper.StandardOutput.BaseStream, nonce, TestContext.CancellationToken)
@@ -364,8 +367,12 @@ public sealed class AzureCliProcessTests
         Dictionary<string, string> Descriptors(string name) =>
             File.ReadAllLines(Path.Combine(_directory, name)).Select(line => line.Split(' ', 2)).ToDictionary(parts => parts[0], parts => parts[1]);
         var (azure, wrapper, child) = (Descriptors("az-fds"), Descriptors("wrapper-fds"), Descriptors("child-fds"));
-        var helperMarker = Descriptors("helper-fds").Where(entry => entry.Value == marker).Select(entry => int.Parse(entry.Key, CultureInfo.InvariantCulture)).ToList();
-        Assert.IsTrue(helperMarker is [> 3], $"The marker must reach the helper above descriptor 3, which the status pipe replaces, or this proves nothing: {string.Join(", ", Descriptors("helper-fds"))}");
+        foreach (var expected in new[] { marker, directoryMarker })
+        {
+            var reached = Descriptors("helper-fds").Where(entry => entry.Value == expected).Select(entry => int.Parse(entry.Key, CultureInfo.InvariantCulture)).ToList();
+            Assert.IsTrue(reached is [> 3], $"{expected} must reach the helper above descriptor 3, which the status pipe replaces, or this proves nothing: {string.Join(", ", Descriptors("helper-fds"))}");
+        }
+
         Assert.AreEqual(0, output.ExitCode, "Writing to descriptor 3 couldn't change the reported status.");
         Assert.AreEqual(token, AzureCliTokenSource.Parse(output.StandardOutput).Value);
         CollectionAssert.AreEquivalent(new[] { "0", "1", "2" }, azure.Keys, string.Join(", ", azure));
@@ -378,6 +385,7 @@ public sealed class AzureCliProcessTests
         Assert.StartsWith("pipe:", statusPipe[0].Value);
         Assert.DoesNotContain(statusPipe[0].Value, new[] { azure["0"], azure["1"], azure["2"] });
         Assert.DoesNotContain(marker, azure.Values.Concat(wrapper.Values).Concat(child.Values));
+        Assert.DoesNotContain(directoryMarker, azure.Values.Concat(wrapper.Values).Concat(child.Values));
         Assert.IsEmpty(Survivors(childRecord), "The child holding standard output is still running.");
     }
 
@@ -570,7 +578,7 @@ public sealed class AzureCliProcessTests
                 exec sleep 300
 
                 """);
-        var host = $"{Environment.ProcessId} {(OperatingSystem.IsWindows() ? "" : Pinned.StartTime(Environment.ProcessId))}";
+        var host = $"{Environment.ProcessId} {Pinned.StartTime(Environment.ProcessId)}";
         File.WriteAllText(Path.Combine(directory, "host.tmp"), host);
         File.Move(Path.Combine(directory, "host.tmp"), Path.Combine(directory, "host"));
         await RunAsync(command, TimeSpan.FromMinutes(5), TestContext.CancellationToken);
@@ -681,14 +689,30 @@ public sealed class AzureCliProcessTests
             var pid = int.Parse(parts[0], CultureInfo.InvariantCulture);
             if (OperatingSystem.IsWindows())
             {
+                Process process;
                 try
                 {
-                    return new(Process.GetProcessById(pid));
+                    process = Process.GetProcessById(pid);
                 }
                 catch (ArgumentException)
                 {
                     return null;
                 }
+
+                // Opening the handle keeps it for every later check, wait and kill; the start time is read through it, so a
+                // match proves the handle holds the recorded process rather than one that reused its ID.
+                try
+                {
+                    _ = process.SafeHandle;
+                    if (process.StartTime.ToFileTimeUtc().ToString(CultureInfo.InvariantCulture) == parts[1] && !process.HasExited)
+                        return new(process);
+                }
+                catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                }
+
+                process.Dispose();
+                return null;
             }
 
             var descriptor = (int)syscall(434, pid, 0, 0, 0);
@@ -704,6 +728,19 @@ public sealed class AzureCliProcessTests
 
         public static string? StartTime(int pid)
         {
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    return process.StartTime.ToFileTimeUtc().ToString(CultureInfo.InvariantCulture);
+                }
+                catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    return null;
+                }
+            }
+
             try
             {
                 var stat = File.ReadAllText($"/proc/{pid}/stat");

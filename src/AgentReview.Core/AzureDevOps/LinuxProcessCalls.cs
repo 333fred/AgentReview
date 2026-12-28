@@ -224,7 +224,8 @@ internal class LinuxProcessCalls
         string[] entries;
         try
         {
-            entries = Directory.GetFiles("/proc/self/fd");
+            // Every entry is a symbolic link; listing by file type would follow them and skip descriptors open on directories.
+            entries = [.. Directory.EnumerateFileSystemEntries("/proc/self/fd")];
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
