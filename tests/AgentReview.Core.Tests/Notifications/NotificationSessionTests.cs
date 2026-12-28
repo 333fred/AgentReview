@@ -252,6 +252,34 @@ public sealed class NotificationSessionTests
     }
 
     [TestMethod]
+    [DataRow("connection")]
+    [DataRow("timeout")]
+    public async Task UnansweredSignInCheckSaysNoMarkWasSentAndRetries(string failure)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        var user = Hold(github, "https://api.github.com/user");
+
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(2), token);
+        await WaitForRequest(github, "https://api.github.com/user", 2);
+        user.SetException(failure == "connection" ? new HttpRequestException("refused") : new TaskCanceledException("timed out"));
+        await mark;
+
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        Assert.AreEqual(NotificationSession.NotSentMessage, session.Rows[0].Error);
+        Assert.AreEqual(0, github.To(Mark1).Count());
+
+        github.User(1, "octo");
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(2), token);
+        Assert.AreEqual("2:None", Shown(session));
+        Assert.AreEqual(1, github.To(Mark1).Count());
+        Assert.HasCount(1, github.Sent.Where(request => request.Method == HttpMethod.Patch));
+    }
+
+    [TestMethod]
     public async Task ThreadBeingMarkedIsNotMarkedAgain()
     {
         var (github, session) = Create();

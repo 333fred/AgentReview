@@ -21,6 +21,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private sealed record Entry(MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation, string? Error);
 
     internal const string UnconfirmedMessage = "Couldn't confirm the notification was marked as read; GitHub didn't answer.";
+    internal const string NotSentMessage = "Couldn't mark as read. Couldn't reach GitHub.";
     internal const string PermissionMessage =
         "Couldn't mark as read: GitHub didn't allow it. The sign-in needs the notifications or repo scope.";
 
@@ -104,10 +105,12 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
 
         MarkStatus status;
         string? error = null;
+        var sent = false;
         try
         {
             // A renewed sign-in may not have loaded yet; marking with it needs to know it's still the same account.
             await client.VerifyAsync(credential, cancellationToken).ConfigureAwait(false);
+            sent = true;
             await client.MarkReadAsync(credential, account, thread.Id, cancellationToken).ConfigureAwait(false);
             status = MarkStatus.Succeeded;
         }
@@ -116,9 +119,14 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         {
             status = MarkStatus.Uncertain;
         }
-        catch (Exception failure) when (failure is OperationCanceledException or GitHubNotificationsException { Unanswered: true })
+        // Only a mark GitHub didn't answer might have been applied. Failing to check the sign-in means none was sent.
+        catch (Exception failure) when (sent && failure is OperationCanceledException or GitHubNotificationsException { Unanswered: true })
         {
             (status, error) = (MarkStatus.Failed, UnconfirmedMessage);
+        }
+        catch (OperationCanceledException)
+        {
+            (status, error) = (MarkStatus.Failed, NotSentMessage);
         }
         catch (GitHubNotificationsException failure) when (failure.Kind == NotificationFailureKind.Permission)
         {
