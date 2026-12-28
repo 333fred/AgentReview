@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -92,14 +93,28 @@ internal sealed class AzureCliCommand
                 // cmd.exe would expand or misparse these, even inside quotes.
                 if (!File.Exists(candidate) || (throughCmd && candidate.AsSpan().IndexOfAny("\"%!^") >= 0))
                     continue;
-                // Like a shell, a file the user can't execute doesn't hide a later Azure CLI.
-                if (!windows && !OperatingSystem.IsWindows() && !LinuxProcessCalls.IsExecutable(candidate))
+                // Like a shell, a file nobody can execute doesn't hide a later Azure CLI.
+                if (!windows && !OperatingSystem.IsWindows() && !IsExecutable(candidate))
                     continue;
                 return new(candidate, throughCmd);
             }
         }
 
         return null;
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private static bool IsExecutable(string path)
+    {
+        try
+        {
+            var target = new FileInfo(path).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path;
+            return (File.GetUnixFileMode(target) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Where Azure CLI's installers put it, for when it isn't on PATH.</summary>
@@ -140,27 +155,22 @@ internal sealed class AzureCliCommand
         return info;
     }
 
-    /// <summary>
-    /// Runs the command without logging anything it writes. Everything it starts is stopped once it exits, times out or is
-    /// canceled: on Linux by the helper that adopts its descendants, on Windows through a job.
-    /// </summary>
-    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken, AzureCliHelperLauncher? helper = null)
-    {
-        if (!OperatingSystem.IsWindows() && !LinuxProcessCalls.IsExecutable(Path))
-            throw new AdoFailureException(AdoFailure.CliMissing);
-        if (OperatingSystem.IsLinux())
-        {
-            return await AzureCliHelper.RunAsync(Path, helper ?? AzureCliHelperLauncher.Default
-                ?? throw new AdoFailureException(AdoFailure.CliFailed), timeout, cancellationToken).ConfigureAwait(false);
-        }
+    /// <summary>The most standard output kept; more than this is a failure, never a partial token.</summary>
+    internal const int MaxOutput = 1 << 20;
 
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
-        var info = CreateStartInfo();
-        // The process is contained before it can run, so nothing it starts escapes the job.
-        if (OperatingSystem.IsWindows())
-            info.StartSuspended = true;
-        using var process = new Process { StartInfo = info };
+    /// <summary>The prefix of standard error kept, only to classify a failure.</summary>
+    internal const int MaxErrors = 64 << 10;
+
+    private static readonly TimeSpan s_drainLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Runs the command without logging anything it writes. On timeout or cancellation the process tree is stopped on a
+    /// best-effort basis. Output is read only until <see cref="s_drainLimit"/> after the command exits or is stopped, since
+    /// something it started can keep it open.
+    /// </summary>
+    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        using var process = new Process { StartInfo = CreateStartInfo() };
         try
         {
             process.Start();
@@ -170,60 +180,90 @@ internal sealed class AzureCliCommand
             throw new AdoFailureException(AdoFailure.CliMissing);
         }
 
-        using var job = OperatingSystem.IsWindows() ? AzureCliJob.TryContain(process.SafeHandle) : null;
-        if (OperatingSystem.IsWindows())
-        {
-            if (job is null)
-            {
-                process.Kill();
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                throw new AdoFailureException(AdoFailure.CliFailed);
-            }
-
-            process.SafeHandle.Resume();
-        }
-
-        void StopAll()
-        {
-            if (job is not null)
-            {
-                job.Terminate();
-                return;
-            }
-
-            try
-            {
-                if (!process.HasExited)
-                    process.Kill(entireProcessTree: true);
-            }
-            catch (Exception kill) when (kill is InvalidOperationException or Win32Exception)
-            {
-                // The process can exit on its own before it's stopped.
-            }
-        }
-
+        using var abandon = new CancellationTokenSource();
+        var output = CaptureAsync(process.StandardOutput.BaseStream, MaxOutput + 1, abandon.Token);
+        var errors = CaptureAsync(process.StandardError.BaseStream, MaxErrors, abandon.Token);
+        var stopped = false;
         try
         {
             process.StandardInput.Close();
-            var output = process.StandardOutput.ReadToEndAsync(limit.Token);
-            var errors = process.StandardError.ReadToEndAsync(limit.Token);
-            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
-            // Anything Azure CLI left running could otherwise hold its output open until the timeout.
-            if (job is not null)
-                job.Terminate();
-            await Task.WhenAll(output, errors).WaitAsync(s_drainLimit, limit.Token).ConfigureAwait(false);
-            return new(process.ExitCode, await output.ConfigureAwait(false), await errors.ConfigureAwait(false));
+        }
+        catch (IOException)
+        {
+            // Azure CLI never reads its input, and may already have exited.
+        }
+
+        using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            limit.CancelAfter(timeout);
+            try
+            {
+                await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                stopped = true;
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception kill) when (kill is InvalidOperationException or Win32Exception or NotSupportedException)
+                {
+                    // The process can exit on its own before it's stopped.
+                }
+            }
+        }
+
+        // Once stopped, the drain isn't cut short by the cancellation that caused it.
+        using var drain = stopped ? new CancellationTokenSource() : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        drain.CancelAfter(s_drainLimit);
+        try
+        {
+            await process.WaitForExitAsync(drain.Token).ConfigureAwait(false);
+            await Task.WhenAll(output, errors).WaitAsync(drain.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The readers are abandoned: they stop reading and end with incomplete output, so nothing they hold is used.
+            await abandon.CancelAsync().ConfigureAwait(false);
+            process.StandardOutput.Dispose();
+            process.StandardError.Dispose();
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (stopped || !output.IsCompletedSuccessfully || !errors.IsCompletedSuccessfully)
+            throw new AdoFailureException(AdoFailure.CliFailed);
+        var (outputBytes, outputComplete) = output.Result;
+        var (errorBytes, errorsComplete) = errors.Result;
+        if (!outputComplete || !errorsComplete || outputBytes.Length > MaxOutput)
+            throw new AdoFailureException(AdoFailure.CliFailed);
+        return new(process.ExitCode, Encoding.UTF8.GetString(outputBytes), Encoding.UTF8.GetString(errorBytes));
+    }
+
+    /// <summary>
+    /// Reads <paramref name="stream"/> to its end, keeping at most <paramref name="keep"/> bytes and discarding the rest so
+    /// the writer never blocks. It never throws: output that couldn't be read to its end is marked incomplete.
+    /// </summary>
+    internal static async Task<(byte[] Kept, bool Complete)> CaptureAsync(Stream stream, int keep, CancellationToken cancellationToken)
+    {
+        using var kept = new MemoryStream();
+        var buffer = new byte[16 * 1024];
+        try
+        {
+            while (true)
+            {
+                var length = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (length == 0)
+                    return (kept.ToArray(), true);
+                kept.Write(buffer, 0, Math.Min(length, keep - (int)kept.Length));
+            }
         }
         catch (Exception)
         {
-            StopAll();
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new AdoFailureException(AdoFailure.CliFailed);
+            // Whatever ends the read early, including the stream being closed under it, only makes the output incomplete.
+            return (kept.ToArray(), false);
         }
     }
-
-    private static readonly TimeSpan s_drainLimit = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>Gets Azure DevOps tokens from the signed-in Azure CLI account. It never signs in on the user's behalf.</summary>
