@@ -1,0 +1,252 @@
+using System.Net;
+using AgentReview.Core.Notifications;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using static AgentReview.Core.Tests.Notifications.FakeGitHub;
+
+namespace AgentReview.Core.Tests.Notifications;
+
+[TestClass]
+public sealed class NotificationSessionTests
+{
+    private const string Later = "2026-01-02T00:00:00Z";
+    private static readonly string Mark1 = "https://api.github.com/notifications/threads/1";
+
+    public TestContext TestContext { get; set; } = null!;
+
+    private static (FakeGitHub GitHub, NotificationSession Session) Create()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        return (github, new NotificationSession(new NotificationFeed(client), client));
+    }
+
+    private static void Queue(FakeGitHub github, long user, params string[] threads)
+    {
+        github.User(user, user == 1 ? "octo" : $"user{user}");
+        github.On(Page(1), () => Json(Threads(threads), "\"e\""));
+    }
+
+    private static TaskCompletionSource<HttpResponseMessage> Hold(FakeGitHub github, string url)
+    {
+        var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        github.On(url, _ => held.Task);
+        return held;
+    }
+
+    private static async Task WaitForRequest(FakeGitHub github, string url, int count)
+    {
+        while (github.To(url).Count() < count)
+            await Task.Delay(5);
+    }
+
+    private static string Shown(NotificationSession session) =>
+        string.Join(",", session.Rows.Select(row => $"{row.Thread.Id}:{row.Mark}"));
+
+    [TestMethod]
+    public async Task SuccessfulMarkStaysHiddenUntilALaterLoadOmitsItOrShowsNewerActivity()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        Assert.AreEqual("1:Marking,2:None", Shown(session));
+
+        // This load starts before the mark settles, so its copy of thread 1 can't bring it back.
+        github.User();
+        var page = Hold(github, Page(1));
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        patch.SetResult(Status(HttpStatusCode.ResetContent));
+        await mark;
+        Assert.AreEqual("2:None", Shown(session));
+        page.SetResult(Json(Threads(Thread("1"), Thread("2")), "\"e\""));
+        await early;
+        Assert.AreEqual("2:None", Shown(session));
+
+        // GitHub may still list it for a while; an unchanged copy from a later load stays hidden without a rebuild.
+        var changes = 0;
+        session.Changed += () => changes++;
+        github.User();
+        github.On(Page(1), NotModified);
+        await session.LoadAsync(Credential(), token);
+        Assert.AreEqual("2:None", Shown(session));
+        Assert.AreEqual(0, changes);
+
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1", updated: Later), Thread("2")), "\"f\""));
+        await session.LoadAsync(Credential(), token);
+        Assert.AreEqual("1:None,2:None", Shown(session));
+        Assert.AreEqual(1, github.To(Mark1).Count());
+    }
+
+    [TestMethod]
+    public async Task MarkSucceededThenOmittedIsForgottenSoTheSameUpdateShowsAgain()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+
+        Queue(github, 1);
+        await session.LoadAsync(Credential(), token);
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+
+        Assert.AreEqual("1:None", Shown(session));
+    }
+
+    [TestMethod]
+    public async Task OmissionByALoadStartedBeforeTheMarkSucceededDoesNotForgetIt()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, Page(1));
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        patch.SetResult(Status(HttpStatusCode.ResetContent));
+        await mark;
+        page.SetResult(Json(Threads(), "\"e\""));
+        await early;
+
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+
+        Assert.AreEqual("", Shown(session));
+    }
+
+    [TestMethod]
+    public async Task FailedMarkKeepsItsErrorUntilRetriedOnTheSameThread()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, Page(1));
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        patch.SetResult(Status(HttpStatusCode.Forbidden));
+        await mark;
+        // Omitted by a load that started before the failure, so the failure isn't forgotten.
+        page.SetResult(Json(Threads(Thread("2")), "\"e\""));
+        await early;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        Assert.IsNotNull(session.Rows[0].Error);
+
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+
+        Assert.AreEqual("2:None", Shown(session));
+        CollectionAssert.AreEqual(new[] { Mark1, Mark1 },
+            github.Sent.Where(request => request.Method == HttpMethod.Patch).Select(request => request.Url).ToArray());
+    }
+
+    [TestMethod]
+    public async Task InterruptedMarkShowsTheThreadUnreadAndCanBeRetried()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        github.On(Mark1, () => Status(HttpStatusCode.BadGateway));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        Assert.AreEqual("1:None", Shown(session));
+
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+
+        Assert.AreEqual("", Shown(session));
+        Assert.AreEqual(2, github.To(Mark1).Count());
+    }
+
+    [TestMethod]
+    public async Task ThreadBeingMarkedIsNotMarkedAgain()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        var thread = session.Rows[0].Thread;
+        var patch = Hold(github, Mark1);
+        var first = session.MarkReadAsync(thread, Credential(), token);
+
+        // Still in flight when it disappears and reappears.
+        Queue(github, 1);
+        await session.LoadAsync(Credential(), token);
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        await session.MarkReadAsync(thread, Credential(), token);
+        Assert.AreEqual("1:Marking", Shown(session));
+
+        patch.SetResult(Status(HttpStatusCode.ResetContent));
+        await first;
+        Assert.AreEqual(1, github.To(Mark1).Count());
+        Assert.AreEqual("", Shown(session));
+    }
+
+    [TestMethod]
+    public async Task MarkCompletingAfterAnAccountSwitchChangesNothing()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        await WaitForRequest(github, Mark1, 1);
+
+        Queue(github, 2, Thread("1"));
+        await session.LoadAsync(Credential(2), token);
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(3), token);
+        var again = Hold(github, Mark1);
+        var second = session.MarkReadAsync(session.Rows[0].Thread, Credential(3), token);
+        await WaitForRequest(github, Mark1, 2);
+
+        // The first account's old request settling can't settle the new one.
+        patch.SetResult(Status(HttpStatusCode.ResetContent));
+        await mark;
+        Assert.AreEqual("1:Marking", Shown(session));
+
+        again.SetResult(Status(HttpStatusCode.Forbidden));
+        await second;
+        Assert.AreEqual("1:Failed", Shown(session));
+    }
+
+    [TestMethod]
+    public async Task MarkCompletingAfterCredentialRenewalIsUncertainUntilALaterLoad()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        await WaitForRequest(github, Mark1, 1);
+
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(2), token);
+        patch.SetResult(Status(HttpStatusCode.ResetContent));
+        await mark;
+        Assert.AreEqual("1:None", Shown(session));
+
+        Queue(github, 1);
+        await session.LoadAsync(Credential(2), token);
+        Assert.AreEqual("", Shown(session));
+    }
+}

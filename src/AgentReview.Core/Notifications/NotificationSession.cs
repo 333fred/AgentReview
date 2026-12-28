@@ -1,0 +1,145 @@
+using System.Collections.Immutable;
+
+namespace AgentReview.Core.Notifications;
+
+public enum NotificationMarkState { None, Marking, Failed }
+
+/// <summary>A thread to show, with the state of marking it read.</summary>
+public sealed record NotificationRow(NotificationThread Thread, NotificationMarkState Mark, string? Error);
+
+/// <summary>
+/// The notifications of the verified account, with the marks made from them. Load starts and mark settlements share one
+/// sequence, so a load that started before a mark settled can't undo it: a read thread stays hidden, and a failure stays
+/// shown, until a load that started later says otherwise. Entries belong to one verified account and are dropped when it
+/// changes; a completion from before that change is ignored.
+/// </summary>
+public sealed class NotificationSession(NotificationFeed feed, GitHubNotificationsClient client)
+{
+    private enum MarkStatus { InFlight, Succeeded, Failed, Uncertain }
+
+    /// <param name="Clicked">The thread's last update when it was marked, so later activity shows it again.</param>
+    private sealed record Entry(MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation, string? Error);
+
+    private readonly Lock _lock = new();
+    private readonly Dictionary<string, Entry> _marks = new(StringComparer.Ordinal);
+    private long _sequence;
+    private long _accountEpoch;
+    private long _generation;
+    private GitHubAccount? _account;
+    private NotificationSnapshot? _latest;
+    private long _latestStart = -1;
+
+    public ImmutableArray<NotificationRow> Rows { get; private set; } = [];
+
+    /// <summary>Raised after <see cref="Rows"/> changes, on whatever thread made the change.</summary>
+    public event Action? Changed;
+
+    /// <summary>Loads every unread thread. A load that started before the latest one published changes nothing.</summary>
+    public async Task<NotificationSnapshot> LoadAsync(GitHubCredential credential, CancellationToken cancellationToken)
+    {
+        long start;
+        lock (_lock)
+        {
+            start = ++_sequence;
+            _generation = Math.Max(_generation, credential.Generation);
+        }
+        var snapshot = await feed.LoadAsync(credential, cancellationToken).ConfigureAwait(false);
+        Update(() =>
+        {
+            if (start < _latestStart)
+                return;
+            if (_account?.Id != snapshot.Account.Id)
+            {
+                _marks.Clear();
+                _accountEpoch++;
+            }
+            _account = snapshot.Account;
+            _latest = snapshot;
+            _latestStart = start;
+            var present = snapshot.Threads.ToDictionary(thread => thread.Id, StringComparer.Ordinal);
+            foreach (var (id, entry) in _marks.ToArray())
+            {
+                var newer = present.TryGetValue(id, out var thread) && thread.UpdatedAt > entry.Clicked;
+                var later = start > entry.Settled;
+                if (entry.Status != MarkStatus.InFlight && (newer || later && (thread is null || entry.Status == MarkStatus.Uncertain)))
+                    _marks.Remove(id);
+            }
+        });
+        return snapshot;
+    }
+
+    /// <summary>
+    /// Marks the thread read for the account it was loaded for. A thread already being marked isn't marked again.
+    /// Retrying a failure keeps the update time from the first attempt.
+    /// </summary>
+    public async Task MarkReadAsync(NotificationThread thread, GitHubCredential credential, CancellationToken cancellationToken)
+    {
+        GitHubAccount? account = null;
+        long epoch = 0;
+        Update(() =>
+        {
+            if (_account is not { } current || _latest?.Threads.Any(shown => shown.Id == thread.Id) != true
+                || _marks.TryGetValue(thread.Id, out var existing) && existing.Status is MarkStatus.InFlight or MarkStatus.Succeeded)
+                return;
+            account = current;
+            epoch = _accountEpoch;
+            _generation = Math.Max(_generation, credential.Generation);
+            _marks[thread.Id] = new(MarkStatus.InFlight, existing?.Clicked ?? thread.UpdatedAt, long.MaxValue,
+                credential.Generation, null);
+        });
+        if (account is null)
+            return;
+
+        MarkStatus status;
+        string? error = null;
+        try
+        {
+            await client.MarkReadAsync(credential, account, thread.Id, cancellationToken).ConfigureAwait(false);
+            status = MarkStatus.Succeeded;
+        }
+        // Whether GitHub saw a request that was interrupted is unknown until a later load.
+        catch (Exception failure) when (failure is OperationCanceledException
+            || failure is GitHubNotificationsException { Kind: NotificationFailureKind.Network })
+        {
+            status = MarkStatus.Uncertain;
+        }
+        catch (GitHubNotificationsException failure)
+        {
+            (status, error) = (MarkStatus.Failed, failure.Message);
+        }
+
+        Update(() =>
+        {
+            if (epoch != _accountEpoch || !_marks.TryGetValue(thread.Id, out var entry) || entry.Status != MarkStatus.InFlight)
+                return;
+            // Credentials were renewed meanwhile, so this result is as unknown as an interrupted one.
+            if (entry.Generation != _generation)
+                status = MarkStatus.Uncertain;
+            _marks[thread.Id] = entry with { Status = status, Settled = ++_sequence, Error = status == MarkStatus.Failed ? error : null };
+        });
+    }
+
+    private void Update(Action change)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            change();
+            var rows = _latest is null ? [] : _latest.Threads
+                .Select(thread => _marks.GetValueOrDefault(thread.Id) switch
+                {
+                    { Status: MarkStatus.Succeeded } => null,
+                    { Status: MarkStatus.InFlight } => new NotificationRow(thread, NotificationMarkState.Marking, null),
+                    { Status: MarkStatus.Failed, Error: var error } => new NotificationRow(thread, NotificationMarkState.Failed, error),
+                    _ => new NotificationRow(thread, NotificationMarkState.None, null),
+                })
+                .OfType<NotificationRow>()
+                .ToImmutableArray();
+            changed = !rows.SequenceEqual(Rows);
+            if (changed)
+                Rows = rows;
+        }
+        if (changed)
+            Changed?.Invoke();
+    }
+}
