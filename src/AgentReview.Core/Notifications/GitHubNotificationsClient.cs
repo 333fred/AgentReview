@@ -151,7 +151,17 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         // Headers decide; the message is only a tie-break for a secondary limit without them.
         if (status == HttpStatusCode.Forbidden && declared is null && !exhausted)
         {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string body;
+            try
+            {
+                // The declared charset is the server's to choose, so it's ignored rather than trusted to be valid.
+                body = System.Text.Encoding.UTF8.GetString(
+                    await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+            }
+            catch (Exception error) when (error is HttpRequestException or IOException && !cancellationToken.IsCancellationRequested)
+            {
+                body = "";
+            }
             if (!body.Contains("secondary rate limit", StringComparison.OrdinalIgnoreCase))
                 return new(NotificationFailureKind.Permission,
                     "GitHub didn't allow reading notifications. The sign-in needs the notifications or repo scope.");

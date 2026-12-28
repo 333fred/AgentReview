@@ -168,6 +168,24 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task ForbiddenBodyWithAnUnknownCharsetIsStillClassified()
+    {
+        var github = new FakeGitHub();
+        github.On("https://api.github.com/user", () =>
+        {
+            var response = Status(HttpStatusCode.Forbidden, "You have exceeded a secondary rate limit");
+            response.Content.Headers.Remove("Content-Type");
+            response.Content.Headers.TryAddWithoutValidation("Content-Type", "text/plain; charset=bogus");
+            return response;
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            github.NotificationsClient().GetAccountAsync(Credential(), TestContext.CancellationToken));
+
+        Assert.AreEqual(NotificationFailureKind.RateLimited, error.Kind);
+    }
+
+    [TestMethod]
     public async Task OutOfRangeResetStillWaitsInsteadOfThrowing()
     {
         var github = new FakeGitHub();
