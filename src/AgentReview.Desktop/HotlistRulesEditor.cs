@@ -26,7 +26,8 @@ internal sealed class HotlistRulesEditor : UserControl
     {
         public HotlistRepositoryKey Key { get; } = key;
 
-        public string Repository { get; } = repository;
+        /// <summary>The catalog's current name for the repository, or the saved name once it leaves the catalog.</summary>
+        public string Repository { get; set; } = repository;
 
         public string EligibilityTeam { get; set; } = eligibilityTeam;
 
@@ -46,6 +47,7 @@ internal sealed class HotlistRulesEditor : UserControl
     private readonly List<RuleSetDraft> _drafts = [];
     private readonly Dictionary<(RuleSetDraft, string), SelectableTextBlock> _errorBlocks = [];
     private readonly Dictionary<RuleSetDraft, SelectableTextBlock> _orphanNotes = [];
+    private readonly Dictionary<RuleSetDraft, SelectableTextBlock> _headings = [];
     private readonly StackPanel _ruleSets = new() { Spacing = 12 };
     private readonly ComboBox _addChoices = new() { MinWidth = 240, PlaceholderText = "Repository" };
     private readonly Button _add = new() { Content = "Add rule set" };
@@ -250,12 +252,18 @@ internal sealed class HotlistRulesEditor : UserControl
             ? kept
             : _eligible.Count > 0 ? 0 : -1;
 
-        var inCatalog = _catalog
-            .Where(repository => repository.Host is not null && repository.GitHubId is not null)
-            .Select(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value))
-            .ToHashSet();
+        // Rules follow a repository by ID, so a renamed one is shown, and next saved, under its current name.
+        var names = _catalog
+            .Where(repository => repository is { Host: not null, GitHubId: not null, Owner: not null, Name: not null })
+            .DistinctBy(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value))
+            .ToDictionary(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value),
+                repository => $"{repository.Owner}/{repository.Name}");
         foreach (var (draft, note) in _orphanNotes)
-            note.IsVisible = !inCatalog.Contains(draft.Key);
+        {
+            note.IsVisible = !names.TryGetValue(draft.Key, out var name);
+            if (name is not null)
+                draft.Repository = _headings[draft].Text = name;
+        }
         UpdateCommands();
     }
 
@@ -263,6 +271,7 @@ internal sealed class HotlistRulesEditor : UserControl
     {
         _errorBlocks.Clear();
         _orphanNotes.Clear();
+        _headings.Clear();
         _ruleSets.Children.Clear();
         if (_drafts.Count == 0)
             _ruleSets.Children.Add(Text("No repositories have hotlist rules.", "Base04"));
@@ -276,7 +285,8 @@ internal sealed class HotlistRulesEditor : UserControl
     {
         var remove = new Button { Content = "Remove rule set", VerticalAlignment = VerticalAlignment.Top };
         remove.Click += (_, _) => Remove(draft);
-        var header = new DockPanel { Children = { remove, Heading(draft.Repository) } };
+        var heading = _headings[draft] = Heading(draft.Repository);
+        var header = new DockPanel { Children = { remove, heading } };
         DockPanel.SetDock(remove, Dock.Right);
         var orphan = Text("This repository isn't in the catalog. Its rules still apply.", "Base04");
         _orphanNotes[draft] = orphan;

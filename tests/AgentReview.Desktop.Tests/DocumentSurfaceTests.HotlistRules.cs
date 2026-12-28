@@ -70,6 +70,8 @@ public sealed partial class DocumentSurfaceTests
         ];
         var (window, editor) = ShowHotlistEditor(store, catalog);
 
+        Assert.AreEqual("org/renamed", editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey))
+            .GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text, "A renamed repository's rules show under its current name.");
         CollectionAssert.AreEqual(new long?[] { 29078997, 102, 103 }, editor.AddChoices.Select(choice => choice.GitHubId).ToArray());
 
         editor.AddChoicesBox.SelectedIndex = 1;

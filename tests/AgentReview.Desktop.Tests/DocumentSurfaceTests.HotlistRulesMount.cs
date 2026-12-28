@@ -76,8 +76,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             using (var store = new WorkspaceCatalogStore(database))
                 Assert.IsFalse(store.Load().Repositories.Any(repository => repository.GitHubId == 102));
-            Assert.IsTrue(editor.CardFor(draft).GetLogicalDescendants().OfType<SelectableTextBlock>()
-                .Any(block => block.Text?.Contains("isn't in the catalog", StringComparison.Ordinal) == true));
+            Assert.IsTrue(HotlistOrphanNote(editor, draft).IsVisible);
         }
         finally
         {
