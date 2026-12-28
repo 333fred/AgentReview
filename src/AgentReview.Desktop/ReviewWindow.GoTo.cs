@@ -644,6 +644,7 @@ public sealed partial class ReviewWindow
         if (!navigation.IsCurrent)
             return;
 
+        ClaimTargetNavigation();
         CancelLoad();
         SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         ClearPullRequest();

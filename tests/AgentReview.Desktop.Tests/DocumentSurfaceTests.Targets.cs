@@ -369,6 +369,86 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("shown")]
+    [DataRow("read fails")]
+    [DataRow("issue fails first")]
+    public Task AFileChosenInATargetOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-goto-open-").FullName;
+        if (order != "read fails")
+            File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var issue = (Waiting: Signal(), Release: Signal());
+        var read = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            github.Overrides["--json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+                HeldOnce(issue.Waiting, issue.Release, "", LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(issue.Waiting.Task);
+            if (order == "issue fails first")
+            {
+                window.BeforeGoToRead = async () =>
+                {
+                    read.Waiting.TrySetResult();
+                    await read.Release.Task;
+                };
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
+            KeyInput.Send(palette.Query, "<CR>");
+            if (order == "issue fails first")
+                await WaitForSignal(read.Waiting.Task);
+            var goTo = window.GoToOpenTask!;
+            bool ShowsFile() => window.FindControl<TextBlock>("DiffTitle")!.Text == "Checkout.cs";
+            if (order != "issue fails first")
+            {
+                await WaitForSignal(goTo);
+                Assert.AreEqual(order == "shown", ShowsFile());
+            }
+
+            issue.Release.SetResult();
+            var result = await opening;
+            read.Release.TrySetResult();
+            await WaitForSignal(goTo);
+            await IdleAsync(window);
+
+            if (order == "shown")
+            {
+                Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+                Assert.IsTrue(TargetViewShown(window), "The file chosen in the view keeps it.");
+                Assert.IsTrue(ShowsFile());
+                Assert.IsNull(DiscoveryStatusOf(window));
+            }
+            else
+            {
+                Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                Assert.AreEqual("Couldn't load else/renamed#9 from github.com.", DiscoveryStatusOf(window));
+                Assert.IsFalse(ShowsFile());
+            }
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            issue.Release.TrySetResult();
+            read.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("repository 404", "Failed", "doesn't exist, or you don't have access")]
     [DataRow("item 404", "Failed", "doesn't exist, or you don't have access")]
     [DataRow("auth", "Failed", "Sign in to github.com again")]
