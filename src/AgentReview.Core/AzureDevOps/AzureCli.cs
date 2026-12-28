@@ -108,8 +108,8 @@ internal sealed class AzureCliCommand
     {
         try
         {
-            var target = new FileInfo(path).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? path;
-            return (File.GetUnixFileMode(target) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+            // The mode is the link target's, so a link is judged by what it runs.
+            return (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -207,9 +207,9 @@ internal sealed class AzureCliCommand
                 {
                     process.Kill(entireProcessTree: true);
                 }
-                catch (Exception kill) when (kill is InvalidOperationException or Win32Exception or NotSupportedException)
+                catch (Exception kill) when (kill is AggregateException or InvalidOperationException or Win32Exception or NotSupportedException)
                 {
-                    // The process can exit on its own before it's stopped.
+                    // The process can exit on its own before it's stopped, and part of its tree may not be stoppable.
                 }
             }
         }

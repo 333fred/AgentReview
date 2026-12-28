@@ -190,6 +190,7 @@ public sealed class AzureCliTests
         Directory.CreateDirectory(linked);
         File.CreateSymbolicLink(Path.Combine(linked, "az"), plain);
         var real = Fake(Path.Combine(_directory, "targets"), "real", $"#!/bin/sh\necho '{TokenJson(token)}'\n");
+        Directory.CreateDirectory(second);
         File.CreateSymbolicLink(Path.Combine(second, "az"), real);
         File.SetUnixFileMode(Fake(installed, "az", ""), UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
