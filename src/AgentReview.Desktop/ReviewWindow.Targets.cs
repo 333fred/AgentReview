@@ -111,9 +111,11 @@ public sealed partial class ReviewWindow
                 return Superseded(open);
         }
 
+        // Whether review actions are offered depends on who opened a pull request, so the author comes from the lookup.
+        var author = item.Author ?? "[deleted]";
         object shown = item.Kind == WorkspaceItemKind.PullRequest
-            ? new PullRequest(item.Number, item.Title, "", false) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity }
-            : new Issue(item.Number, item.Title, "", []) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity };
+            ? new PullRequest(item.Number, item.Title, author, false) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity }
+            : new Issue(item.Number, item.Title, author, []) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity };
         var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
         if (verified != LinkedItem)
             label = verified;
@@ -271,6 +273,18 @@ public sealed partial class ReviewWindow
     }
 
     private static TargetOpenResult Superseded() => new(TargetOpenOutcome.Superseded, "A newer choice replaced this one.");
+
+    /// <summary>
+    /// A choice that claims the window ends an open still pending on a page, taking back its status at once rather than
+    /// when the open's lookup returns. A shown target isn't pending, so it's left alone.
+    /// </summary>
+    private void YieldPendingTargetOpen()
+    {
+        if (_target is not null || !_targetOpen.IsRunning)
+            return;
+        _targetOpen.Invalidate();
+        DiscoveryStatus.Text = null;
+    }
 
     /// <summary>A replaced open that no newer open followed takes back its pending status, which nothing else replaces.</summary>
     private TargetOpenResult Superseded(TargetOpen open)

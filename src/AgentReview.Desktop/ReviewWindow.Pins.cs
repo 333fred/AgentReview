@@ -783,6 +783,8 @@ public sealed partial class ReviewWindow
         var id = Guid.NewGuid();
         // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
         var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
+        if (selectionVersion is null)
+            YieldPendingTargetOpen();
         // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
         // callers drop the message, so the status bar is the only place a failure can show.
         bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;

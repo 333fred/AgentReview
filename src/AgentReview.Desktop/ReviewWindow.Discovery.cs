@@ -153,6 +153,7 @@ public sealed partial class ReviewWindow
     {
         // The lookup can take as long as GitHub does, and a choice or request made meanwhile is newer than this one.
         var selectionVersion = ++_workspaceSelectionVersion;
+        YieldPendingTargetOpen();
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var origin = HandoffOrigin(target);
         try

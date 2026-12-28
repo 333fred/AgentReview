@@ -323,7 +323,9 @@ public sealed partial class ReviewService(RunCommand run)
             && ItemReference.TryParse(url.GetString(), out var canonical, out _)
             && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
-        return new(repository, found, kind, title);
+        var author = root.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object
+            && user.TryGetProperty("login", out var login) && login.ValueKind == JsonValueKind.String ? login.GetString() : null;
+        return new(repository, found, kind, title, string.IsNullOrEmpty(author) ? null : author);
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(

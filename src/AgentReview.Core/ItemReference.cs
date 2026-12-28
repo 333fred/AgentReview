@@ -134,4 +134,5 @@ public sealed record ItemReference(string Repository, int Number, WorkspaceItemK
 
 /// <summary>A referenced pull request or issue as GitHub knows it.</summary>
 /// <param name="Repository">The repository's current <c>host/owner/name</c>, which may differ from the reference's.</param>
-public sealed record ResolvedItem(string Repository, int Number, WorkspaceItemKind Kind, string Title);
+/// <param name="Author">The login of whoever opened it, or null when GitHub names no one, as for a deleted account.</param>
+public sealed record ResolvedItem(string Repository, int Number, WorkspaceItemKind Kind, string Title, string? Author = null);

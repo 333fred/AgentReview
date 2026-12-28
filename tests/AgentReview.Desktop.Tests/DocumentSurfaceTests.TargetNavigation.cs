@@ -977,4 +977,314 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
+
+    /// <summary>An answer whose first request signals and waits for release, then fails if given a failure; later ones pass.</summary>
+    private static Func<Task<string>> HeldOnce(TaskCompletionSource waiting, TaskCompletionSource release, string answer,
+        Exception? failure = null)
+    {
+        var first = 1;
+        return async () =>
+        {
+            if (Interlocked.Exchange(ref first, 0) == 1)
+            {
+                waiting.TrySetResult();
+                await release.Task;
+                if (failure is not null)
+                    throw failure;
+            }
+            return answer;
+        };
+    }
+
+    [TestMethod]
+    [DataRow("create", "succeeds")]
+    [DataRow("create", "fails")]
+    [DataRow("failing create", "succeeds")]
+    [DataRow("failing create", "fails")]
+    [DataRow("new workspace", "succeeds")]
+    [DataRow("new workspace", "fails")]
+    [DataRow("add checkout", "succeeds")]
+    [DataRow("add checkout", "fails")]
+    public Task ANewerChoiceEndsAPendingOpenAtOnce(string claim, string older) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var lookup = (Waiting: Signal(), Release: Signal());
+        var root = Directory.CreateTempSubdirectory("target-claim-").FullName;
+        github.Remotes[root] = "https://github.com/else/third.git";
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["repositories/901"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":901,"full_name":"else/renamed"}""",
+                older == "fails" ? LeakyFailure("other") : null);
+            var opening = window.OpenGitHubTargetAsync(Target(9));
+            await WaitForSignal(lookup.Waiting.Task);
+            Assert.AreEqual("Opening old/hint#9...", DiscoveryStatusOf(window));
+            var held = github.Tokens["gh api --hostname github.com repositories/901"];
+
+            Task claiming = claim switch
+            {
+                "create" => window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"), TestContext.CancellationToken),
+                "failing create" => window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, host: "ghe.example.com", hint: "else/third"),
+                    TestContext.CancellationToken),
+                "add checkout" => window.AddCheckoutAsync(root),
+                _ => ClickNewWorkspace(),
+            };
+            Task ClickNewWorkspace()
+            {
+                var previous = window.CatalogEditsForTesting;
+                window.FindControl<Button>("NewWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                return WaitFor(() => !ReferenceEquals(previous, window.CatalogEditsForTesting), window);
+            }
+            // The newer choice takes the page's status back before anything it starts awaits, and gives up the open's work.
+            Assert.IsNull(DiscoveryStatusOf(window), "The open's progress goes as soon as the newer choice is made.");
+            Assert.IsTrue(held.IsCancellationRequested, "The replaced open's lookup is given up.");
+            await WaitForSignal(claiming);
+            await IdleAsync(window);
+            var shownAfterClaim = ShownWorkspace(window);
+
+            lookup.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsNull(DiscoveryStatusOf(window));
+            Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains("Item 9", StringComparison.Ordinal) == true));
+            Assert.AreEqual(shownAfterClaim, ShownWorkspace(window), "The older open's end doesn't move the window.");
+            if (claim == "failing create")
+            {
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                var failed = await (Task<DiscoveryHandoffResult>)claiming;
+                Assert.AreEqual(DiscoveryHandoffOutcome.Failed, failed.Outcome);
+                StringAssert.Contains(failed.Message, "ghe.example.com isn't a GitHub host you work with yet");
+                Assert.AreEqual(0, window.CatalogForTesting.Workspaces.Length);
+            }
+            else
+            {
+                Assert.IsNull(ShownDestination(window));
+                Assert.AreEqual(claim switch { "create" => "Item 10", "add checkout" => Path.GetFileName(root), _ => shownAfterClaim },
+                    ShownWorkspace(window));
+                Assert.IsNotNull(shownAfterClaim);
+                Assert.AreEqual(1, window.CatalogForTesting.Workspaces.Length);
+            }
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ANewerChoiceKeepsAFinishedOpensStatus() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var opened = await window.OpenGitHubTargetAsync(Target(9, host: "ghe.example.com"));
+            Assert.AreEqual(TargetOpenOutcome.External, opened.Outcome, opened.Message);
+            Assert.AreEqual(opened.Message, DiscoveryStatusOf(window));
+
+            var created = await window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, host: "ghe.example.com", hint: "else/third"),
+                TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, created.Outcome);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.AreEqual(opened.Message, DiscoveryStatusOf(window), "Only an open still pending gives up the page's status.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ACreateLeavesAShownTargetLoading() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var details = (Waiting: Signal(), Release: Signal());
+        var lookup = (Waiting: Signal(), Release: Signal());
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.ItemGate = details;
+            var opening = window.OpenGitHubTargetAsync(Target(9));
+            await WaitForSignal(details.Waiting.Task);
+            Assert.IsTrue(TargetViewShown(window));
+            github.Overrides["repositories/903"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""");
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitForSignal(lookup.Waiting.Task);
+
+            Assert.IsTrue(TargetViewShown(window), "A shown target isn't a pending open, so it stays.");
+            details.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+            Assert.AreEqual("#9 Item 9", ShownItemTitle(window, false));
+
+            lookup.Release.SetResult();
+            var created = await WaitForSignal(creating);
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome, created.Message);
+            Assert.AreEqual("Item 10", ShownWorkspace(window), "The create was still chosen after the open, so it's shown.");
+            return true;
+        }
+        finally
+        {
+            details.Release.TrySetResult();
+            lookup.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("restore finishes first")]
+    [DataRow("create finishes first")]
+    public Task ACreateChosenBeforeAnAccountChangeStillWins(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main, _) = MainWithShownItem(github, checkout: false);
+        var (window, database) = TargetWindow(github, catalog);
+        var lookup = (Waiting: Signal(), Release: Signal());
+        var reopen = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            Assert.AreEqual("#10 Item 10", ShownItemTitle(window, false));
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+
+            // The create's lookup is held; restoring Main behind the page asks for the same repository and isn't, though it
+            // can be held listing Main's repository.
+            github.Overrides["repositories/903"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""");
+            var creating = window.CreateWorkspaceFromDiscoveryAsync(Target(11, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitForSignal(lookup.Waiting.Task);
+            if (order == "create finishes first")
+                github.Overrides["issue list --repo github.com/else/third --state open --limit 100 --json number,title,author,labels"] =
+                    HeldOnce(reopen.Waiting, reopen.Release, "[]");
+
+            window.ReloadAfterSignIn();
+            if (order == "create finishes first")
+                await WaitForSignal(reopen.Waiting.Task);
+            else
+                await IdleAsync(window);
+            Assert.IsFalse(TargetViewShown(window), "What was opened for the previous account is left.");
+            Assert.AreEqual("Notifications", ShownDestination(window));
+
+            lookup.Release.SetResult();
+            var created = await WaitForSignal(creating);
+            // While the restore is held the window isn't idle, so wait for the create to show before letting the restore finish.
+            if (order == "create finishes first")
+                await WaitFor(() => ShownWorkspace(window) == "Item 11", window);
+            else
+                await IdleAsync(window);
+            reopen.Release.TrySetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome, created.Message);
+            Assert.AreEqual("Item 11", ShownWorkspace(window), "The create was the latest choice, so it's shown.");
+            Assert.IsNull(ShownDestination(window));
+            var active = typeof(ReviewWindow).GetField("_activeWorkspaceId",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window);
+            Assert.AreEqual(created.Workspace, active);
+            using (var store = new WorkspaceCatalogStore(database))
+                foreach (var saved in new[] { store.Load(), window.CatalogForTesting })
+                {
+                    Assert.AreEqual(2, saved.Workspaces.Length);
+                    Assert.AreEqual(1, saved.Workspaces.SelectMany(workspace => workspace.Items)
+                        .Count(item => item is { Kind: WorkspaceItemKind.Issue, Number: 11 }));
+                }
+            Assert.AreEqual(1, window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().Count(entry => entry.Id == created.Workspace));
+            var stale = EverythingShown(window, visibleOnly: true).Where(text => text?.Contains("Item 10", StringComparison.Ordinal) == true
+                || text?.Contains("Item 9", StringComparison.Ordinal) == true).ToArray();
+            Assert.AreEqual(0, stale.Length, "Nothing from before is shown: " + string.Join("; ", stale));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
+            reopen.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(9, "viewer")]
+    [DataRow(9, "someone")]
+    [DataRow(9, null)]
+    [DataRow(42, "viewer")]
+    [DataRow(42, "someone")]
+    [DataRow(42, null)]
+    public Task ATargetsAuthorComesFromItsLookup(int number, string? author) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub { ItemAuthor = author };
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(number))).Outcome);
+            await IdleAsync(window);
+
+            CollectionAssert.AreEqual(new[]
+                {
+                    "gh api --hostname github.com repositories/901",
+                    $"gh api --hostname github.com repos/else/renamed/issues/{number}",
+                    "gh api --hostname github.com repos/else/renamed",
+                },
+                github.Commands.Select(command => command[(command.IndexOf('|') + 1)..])
+                    .Where(command => command.StartsWith("gh api --hostname github.com repo", StringComparison.Ordinal)).ToArray(),
+                "The author comes from the lookup already made, with no other request.");
+            var expected = author ?? "[deleted]";
+            var tab = window.FindControl<ListBox>("ItemTabs")!.Items.Cast<object>().Single();
+            Assert.AreEqual(expected, tab switch { Issue issue => issue.Author, PullRequest request => request.Author, _ => null });
+            if (number != 42)
+                return true;
+
+            var branch = window.GetVisualDescendants().OfType<TextBlock>().Single(text => text.Name == "BranchText");
+            StringAssert.StartsWith(branch.Text, $"{expected} wants to merge");
+            if (author != "viewer")
+                return true;
+            // The viewer's own pull request isn't theirs to approve, so the key writes nothing.
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() =>
+            {
+                KeyInput.Send(window.FindControl<DocumentSurface>("Diff")!, "\\ra");
+                return status.Text == "You can't approve your own pull request.";
+            }, window);
+            await IdleAsync(window);
+            Assert.IsFalse(github.Commands.Any(command => command.Contains("pr review", StringComparison.Ordinal)
+                || command.Contains("addPullRequestReview", StringComparison.Ordinal)
+                || command.Contains("submitPullRequestReview", StringComparison.Ordinal)), "No review was written.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
 }

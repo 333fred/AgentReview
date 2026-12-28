@@ -19,6 +19,8 @@ public sealed partial class DocumentSurfaceTests
     private sealed class TargetGitHub
     {
         public ConcurrentQueue<string> Commands { get; } = new();
+        /// <summary>The cancellation each command was given, by command line, so a test can see whether its work was given up.</summary>
+        public ConcurrentDictionary<string, CancellationToken> Tokens { get; } = new();
         public ConcurrentDictionary<string, Func<Task<string>>> Overrides { get; } = new();
         public ConcurrentDictionary<string, string> Remotes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -42,6 +44,9 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>The issues the details of pull request 42 link, or null to leave them out as when GitHub can't list them.</summary>
         public string? LinkedIssues { get; set; } = """[{"url":"https://github.com/else/renamed/issues/7"}]""";
 
+        /// <summary>Who opened every item the lookup describes, or null for an account GitHub no longer names.</summary>
+        public string? ItemAuthor { get; set; } = "author";
+
         /// <summary>The pull request fixture behind everything this fake doesn't answer itself, such as its diff.</summary>
         public MovingPullRequest Moving { get; private set; } = null!;
 
@@ -53,6 +58,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 var line = $"{program} {string.Join(' ', args)}";
                 Commands.Enqueue($"{directory}|{line}");
+                Tokens[line] = token;
                 foreach (var (key, response) in Overrides)
                     if (line.EndsWith(key, StringComparison.Ordinal))
                         return await response();
@@ -97,7 +103,7 @@ public sealed partial class DocumentSurfaceTests
                     ("gh", ["api", "--hostname", "github.com", "repos/else/renamed"]) => """{"id":901,"full_name":"else/renamed"}""",
                     ("gh", ["api", "--hostname", "github.com", "repos/else/third"]) => """{"id":903,"full_name":"else/third"}""",
                     ("gh", ["api", "--hostname", var host, var endpoint]) when endpoint.Split('/') is ["repos", var owner, var name, "issues", var number] =>
-                        $$"""{"number":{{number}},"title":"Item {{number}}","html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
+                        $$"""{"number":{{number}},"title":"Item {{number}}","user":{{(ItemAuthor is { } login ? $$"""{"login":"{{login}}"}""" : "null")}},"html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
                     ("gh", ["pr", "view", "42", "--repo", "github.com/else/renamed" or "else/renamed", "--json", "closingIssuesReferences"]) =>
                         """{"closingIssuesReferences":[{"url":"https://github.com/else/renamed/issues/9"}]}""",
                     ("gh", ["pr", "view", _, "--repo", var other, "--json", "closingIssuesReferences"]) =>
