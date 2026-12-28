@@ -578,8 +578,10 @@ public sealed partial class ReviewWindow
             if (saved is { } savedAdd && updateError is not null)
             {
                 message = $"{Outcome(savedAdd)}, but the window couldn't be updated"
-                    + (TargetHandoffFailure(target, updateError) is null ? $": {updateError.Message}" : ".")
+                    + (target.Origin.Subject is null ? $": {updateError.Message}" : ".")
                     + (savedAdd ? prepared?.Warning : null);
+                if (target.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
                 if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
                     Status.Text = message;
             }
@@ -817,7 +819,9 @@ public sealed partial class ReviewWindow
             if (message is null)
             {
                 message = $"Created {created}, but the window couldn't be updated"
-                    + (TargetHandoffFailure(target, updateError) is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
+                    + (target?.Origin.Subject is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
+                if (target?.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
                 if (MayShowOutcome())
                     Status.Text = message;
             }

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentReview.Core;
 using AgentReview.Desktop.Input;
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -230,9 +231,12 @@ public sealed partial class ReviewWindow
     private LoadOrigin OriginHere(string? repository, int? number, string? noun = null) => _target is { } view
         ? LoadOrigin.InTarget(new(view, TargetSubjectLabel(view.Host, repository, number, noun))) : LoadOrigin.Ordinary;
 
-    /// <summary>How to word gh failing during a handoff a target view started, or null to keep the ordinary wording.</summary>
+    /// <summary>
+    /// How to word any failure of a handoff a target view started, or null to keep the ordinary wording. Local errors can
+    /// carry text from gh or its configuration too, so no kind of exception keeps its own message here.
+    /// </summary>
     private static string? TargetHandoffFailure(ItemTarget? target, Exception? error) =>
-        target?.Origin.Subject is { } subject && error is CommandException or JsonException
+        target?.Origin.Subject is { } subject && error is not null
             ? TargetFailureMessage(error, subject.View.Host, subject.Label, "add") : null;
 
     /// <summary>Claims the target view for a choice that loads an item in it, before that load awaits anything.</summary>
@@ -285,7 +289,8 @@ public sealed partial class ReviewWindow
 
     /// <summary>Ends a target open or view, returning the window to the workspace that was active before the view.</summary>
     /// <param name="restore">Whether to switch back to that workspace; false when the caller switches somewhere itself.</param>
-    private void LeaveTarget(bool restore)
+    /// <param name="refocus">Whether the return put focus on the destination, where it stays once the workspace is back.</param>
+    private void LeaveTarget(bool restore, bool refocus = false)
     {
         _targetOpen.Invalidate();
         DiscoveryStatus.Text = null;
@@ -296,11 +301,12 @@ public sealed partial class ReviewWindow
         if (!restore)
             return;
         _activeWorkspaceId = _catalog.Workspaces.Any(workspace => workspace.Id == view.ReturnTo) ? view.ReturnTo : null;
-        Track(RestoreAsync(view));
+        Track(RestoreAsync(view, refocus));
     }
 
     /// <summary>Lists the workspace the view replaced again and reopens its item, if it still has both.</summary>
-    private async Task RestoreAsync(TargetView view)
+    /// <param name="refocus">Whether focus belongs on the destination row, which reopening the item mustn't take.</param>
+    private async Task RestoreAsync(TargetView view, bool refocus)
     {
         var selection = _workspaceSelectionVersion;
         await SwitchWorkspaceAsync(null, _activeWorkspace);
@@ -311,6 +317,10 @@ public sealed partial class ReviewWindow
         if (ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, item)) is { } row
             && !MatchesTab(ShownItem, item))
             await OpenItemTabAsync(row);
+        // Focus the reopen moved into the workspace behind the page goes back, but not focus the user moved elsewhere.
+        if (refocus && _workspaceSelectionVersion == selection && _target is null
+            && (FocusManager?.GetFocusedElement() is not Visual focused || Dock.IsVisualAncestorOf(focused)))
+            RestoreFocus(DiscoveryRail);
     }
 
     /// <summary>Returns from the shown target to the list of the destination that owns it, with focus on that destination.</summary>
@@ -320,7 +330,7 @@ public sealed partial class ReviewWindow
             return false;
         // Returning is a choice, so a workspace whose creation began earlier doesn't take the window from it.
         _workspaceSelectionVersion++;
-        LeaveTarget(restore: true);
+        LeaveTarget(restore: true, refocus: true);
         RestoreFocus(DiscoveryRail);
         return true;
     }

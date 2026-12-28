@@ -376,6 +376,14 @@ public sealed partial class DocumentSurfaceTests
 
     private static object? SelectedTab(ReviewWindow window) => window.FindControl<ListBox>("ItemTabs")!.SelectedItem;
 
+    private static void AssertFocusOnDestination(ReviewWindow window, string name)
+    {
+        var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+        var row = rail.ContainerFromItem(rail.Items.OfType<IDiscoveryDestination>().Single(page => page.Name == name));
+        var focused = window.FocusManager!.GetFocusedElement();
+        Assert.AreSame(row, focused, $"Focus is on {name}'s row, not {focused}.");
+    }
+
     private static string? ShownItemTitle(ReviewWindow window, bool pullRequest) =>
         window.FindControl<TextBlock>(pullRequest ? "DiffTitle" : "IssueTitle")!.Text;
 
@@ -423,6 +431,8 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.AreEqual(how == "failed open" ? TargetOpenOutcome.Failed : TargetOpenOutcome.Opened, result.Outcome, result.Message);
             Assert.AreEqual("Notifications", ShownDestination(window));
+            if (how != "failed open")
+                AssertFocusOnDestination(window, "Notifications");
             AssertMainRestored(window, main, mainTabs, layout, "behind the page");
             Assert.AreEqual(title, ShownItemTitle(window, checkout), "Main's item is shown again behind the page.");
             Assert.IsNotNull(SelectedTab(window));
@@ -614,6 +624,140 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             gate.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("focus moved to Refresh")]
+    [DataRow("another destination chosen")]
+    public Task ReturningKeepsWhatTheUserChoseWhileTheItemReopens(string meanwhile) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main, _) = MainWithShownItem(github, checkout: false);
+        var (window, _) = TargetWindow(github, catalog);
+        var reopen = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            Assert.AreEqual("#10 Item 10", ShownItemTitle(window, false));
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+
+            github.ItemGate = reopen;
+            KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            await WaitForSignal(reopen.Waiting.Task);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            AssertFocusOnDestination(window, "Notifications");
+            var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+            var other = rail.Items.OfType<IDiscoveryDestination>().Single(page => page.Name == "Insertions and flows");
+            Control chosen;
+            if (meanwhile == "focus moved to Refresh")
+            {
+                chosen = window.FindControl<Button>("DiscoveryRefresh")!;
+                chosen.Focus(NavigationMethod.Tab);
+            }
+            else
+            {
+                chosen = (ListBoxItem)rail.ContainerFromItem(other)!;
+                chosen.Focus(NavigationMethod.Directional);
+                KeyInput.Send(chosen, "<CR>");
+            }
+            // The held reopen keeps the window busy, so this waits for the choice itself rather than for idle.
+            await WaitFor(() => ReferenceEquals(chosen, window.FocusManager!.GetFocusedElement())
+                && (meanwhile == "focus moved to Refresh" || ShownDestination(window) == "Insertions and flows"), window);
+            reopen.Release.SetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(meanwhile == "focus moved to Refresh" ? "Notifications" : "Insertions and flows", ShownDestination(window));
+            Assert.AreSame(chosen, window.FocusManager!.GetFocusedElement(), "What the user chose meanwhile keeps focus.");
+            if (meanwhile == "another destination chosen")
+                Assert.IsNull(DiscoveryStatusOf(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            reopen.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("add", "target", "save")]
+    [DataRow("add", "target", "update")]
+    [DataRow("create", "target", "save")]
+    [DataRow("create", "target", "update")]
+    [DataRow("add", "page", "save")]
+    [DataRow("create", "page", "update")]
+    public Task HandoffFailuresOfAnyKindAreWordedForWhereTheyStarted(string handoff, string origin, string failure) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main) = MainWithItems();
+        var database = SeedCatalog(catalog);
+        // Neither failure is gh's: a save the store rejects, and the window failing to show a saved change.
+        if (failure == "save")
+        {
+            using var seed = new WorkspaceCatalogStore(database);
+            seed.Load();
+            seed.ExecuteForTesting($"""
+                CREATE TRIGGER reject_{handoff} BEFORE INSERT ON {(handoff == "add" ? "workspace_items" : "workspaces")}
+                BEGIN SELECT RAISE(FAIL, 'rejected token {TargetSecret}'); END;
+                """);
+        }
+        var window = new ReviewWindow(null, github.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { LaunchTargetUri = _ => Task.FromResult(true) };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            if (origin == "target")
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            if (failure == "update")
+                window.WorkspaceListsUpdatingForTesting = () =>
+                {
+                    window.WorkspaceListsUpdatingForTesting = null;
+                    throw new InvalidOperationException($"render failed with token {TargetSecret}");
+                };
+
+            var target = Target(11, 903, hint: "else/third");
+            var result = handoff == "add"
+                ? await window.AddDiscoveryItemAsync(main.Id, target, TestContext.CancellationToken)
+                : await window.CreateWorkspaceFromDiscoveryAsync(target, TestContext.CancellationToken);
+            await IdleAsync(window);
+
+            var settings = window.FindControl<TextBlock>("SettingsStatus")!.Text;
+            if (origin == "page")
+            {
+                StringAssert.Contains(result.Message, TargetSecret, "A page's own handoff keeps its existing wording.");
+                return true;
+            }
+            Assert.AreEqual((handoff, failure) switch
+            {
+                (_, "save") => "Couldn't add else/third#11 from github.com.",
+                ("add", _) => "Added issue else/third#11 to Main, but the window couldn't be updated.",
+                _ => "Created Item 11, but the window couldn't be updated.",
+            }, result.Message);
+            Assert.AreEqual(failure == "save" ? DiscoveryHandoffOutcome.Failed
+                : handoff == "add" ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Created, result.Outcome);
+            Assert.AreEqual(result.Message, settings);
+            AssertNoSecretShown(window, result.Message, settings);
+            return true;
+        }
+        finally
+        {
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
