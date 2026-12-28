@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 
 namespace AgentReview.Desktop;
 
@@ -109,9 +110,56 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     protected override Control CreateContent(NotificationsSnapshot snapshot, IDiscoveryHost host)
     {
-        if (snapshot.Items.IsEmpty)
-            return new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } };
-        return new ScrollViewer
+        var shown = new ContentControl { Content = List(snapshot) };
+        // Marks change rows between loads, so the content follows the session while it's on screen.
+        long version = 0;
+        void Follow()
+        {
+            var mine = Interlocked.Increment(ref version);
+            _ = Task.Run(() => Prepare(session.Rows)).ContinueWith(prepared => Dispatcher.UIThread.Post(() =>
+            {
+                if (Interlocked.Read(ref version) != mine || ReferenceEquals(prepared.Result, snapshot))
+                    return;
+                snapshot = prepared.Result;
+                shown.Content = List(snapshot);
+            }), TaskScheduler.Default);
+        }
+        shown.AttachedToVisualTree += (_, _) =>
+        {
+            session.Changed += Follow;
+            Follow();
+        };
+        shown.DetachedFromVisualTree += (_, _) => session.Changed -= Follow;
+        return shown;
+    }
+
+    /// <summary>
+    /// Marks the thread read with the sign-in of the current visit. Leaving the page doesn't cancel it, so a mark GitHub
+    /// may already have received still settles, and its result shows when the page is next shown.
+    /// </summary>
+    internal async Task MarkReadAsync(NotificationThread thread)
+    {
+        Task<GitHubCredential>? credential;
+        lock (_lock)
+            credential = _credential;
+        if (credential is null)
+            return;
+        GitHubCredential acquired;
+        try
+        {
+            acquired = await credential.ConfigureAwait(false);
+        }
+        // The page shows why it has no sign-in; reloading gets one.
+        catch (Exception error) when (error is GitHubNotificationsException or OperationCanceledException)
+        {
+            return;
+        }
+        await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static Control List(NotificationsSnapshot snapshot) => snapshot.Items.IsEmpty
+        ? new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } }
+        : new ScrollViewer
         {
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
             Content = new ItemsControl
@@ -121,7 +169,6 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 ItemTemplate = new FuncDataTemplate<NotificationItem>((item, _) => Row(item)),
             },
         };
-    }
 
     private static Control Row(NotificationItem item)
     {

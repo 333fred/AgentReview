@@ -80,12 +80,16 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
-    private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) OpenNotificationsWindow(FakeNotificationsApi api)
+    private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) OpenNotificationsWindow(FakeNotificationsApi api) =>
+        OpenNotificationsWindow(api, api.Provider(Time));
+
+    private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) OpenNotificationsWindow(FakeNotificationsApi api,
+        NotificationsProvider provider)
     {
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database), sessions: Sessions,
-            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time)]) { Width = 1000, Height = 700 };
+            watchers: Watches.Service, time: Time, discovery: [provider]) { Width = 1000, Height = 700 };
         window.Show();
         return (window, Page(window, "Notifications"), workspace);
     }
@@ -307,6 +311,81 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.AreEqual(10_000, list.ItemCount);
             Assert.IsLessThan(100, list.GetRealizedContainers().Count());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    private static NotificationThread ShownThread(ReviewWindow window, string id) =>
+        window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ItemsControl>().Single()
+            .Items.OfType<NotificationItem>().Single(item => item.Row.Thread.Id == id).Row.Thread;
+
+    [TestMethod]
+    public Task NotificationsRowShowsItsMarkAsItHappensWithoutALoad() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1", title: "One"), FakeNotificationsApi.Thread("2", title: "Two")]);
+        var provider = api.Provider(Time);
+        var (window, page, _) = OpenNotificationsWindow(api, provider);
+        try
+        {
+            await ShowNotifications(window, page);
+            var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On("https://api.github.com/notifications/threads/1", () => held.Task);
+            var loads = api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
+
+            var mark = provider.MarkReadAsync(ShownThread(window, "1"));
+            await WaitFor(() => ContentTexts(window).Contains("Marking as read..."), window);
+            held.SetResult(new HttpResponseMessage(HttpStatusCode.ResetContent));
+            await mark;
+            await WaitFor(() => ContentTexts(window) is var texts && !texts.Contains("One") && texts.Contains("Two"), window);
+            Assert.AreEqual(loads, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "No load was needed.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NotificationsMarkSettlesAfterLeavingThePage(bool succeeds) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1", title: "One"), FakeNotificationsApi.Thread("2", title: "Two")]);
+        var provider = api.Provider(Time);
+        var (window, page, workspace) = OpenNotificationsWindow(api, provider);
+        try
+        {
+            await ShowNotifications(window, page);
+            var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On("https://api.github.com/notifications/threads/1", () => held.Task);
+            var mark = provider.MarkReadAsync(ShownThread(window, "1"));
+            await WaitFor(() => api.Sent.Contains("https://api.github.com/notifications/threads/1"), window);
+
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+            held.SetResult(new HttpResponseMessage(succeeds ? HttpStatusCode.ResetContent : HttpStatusCode.BadGateway));
+            await mark;
+
+            // The return's load is held, so what's shown is what the mark settled to.
+            api.User();
+            var page1 = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On(FakeNotificationsApi.Page(1), () => page1.Task);
+            SelectDestination(window, "Notifications");
+            await WaitFor(() => ContentTexts(window) is var texts && texts.Contains("Two") && (succeeds
+                ? !texts.Contains("One")
+                : texts.Contains("One") && texts.Contains("Couldn't mark as read. GitHub returned HTTP 502.")), window);
+            page1.SetResult(new HttpResponseMessage(HttpStatusCode.NotModified));
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual(succeeds, !ContentTexts(window).Contains("One"));
+            Assert.AreEqual(1, api.Sent.Count(url => url == "https://api.github.com/notifications/threads/1"));
             return true;
         }
         finally

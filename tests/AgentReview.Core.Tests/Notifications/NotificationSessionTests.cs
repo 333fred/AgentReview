@@ -157,9 +157,10 @@ public sealed class NotificationSessionTests
     }
 
     [TestMethod]
-    [DataRow(404)]
-    [DataRow(502)]
-    public async Task RefusedMarkShowsItsErrorAndRetriesTheSameThread(int status)
+    [DataRow(404, "Couldn't mark as read. GitHub returned HTTP 404.")]
+    [DataRow(502, "Couldn't mark as read. GitHub returned HTTP 502.")]
+    [DataRow(403, NotificationSession.PermissionMessage)]
+    public async Task RefusedMarkShowsItsErrorAndRetriesTheSameThread(int status, string message)
     {
         var (github, session) = Create();
         var token = TestContext.CancellationToken;
@@ -168,7 +169,7 @@ public sealed class NotificationSessionTests
         github.On(Mark1, () => Status((HttpStatusCode)status));
         await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
         Assert.AreEqual("1:Failed,2:None", Shown(session));
-        Assert.AreEqual($"Couldn't mark as read. GitHub returned HTTP {status}.", session.Rows[0].Error);
+        Assert.AreEqual(message, session.Rows[0].Error);
 
         github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
         await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);

@@ -21,6 +21,8 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private sealed record Entry(MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation, string? Error);
 
     internal const string UnconfirmedMessage = "Couldn't confirm the notification was marked as read; GitHub didn't answer.";
+    internal const string PermissionMessage =
+        "Couldn't mark as read: GitHub didn't allow it. The sign-in needs the notifications or repo scope.";
 
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Entry> _marks = new(StringComparer.Ordinal);
@@ -115,6 +117,10 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         catch (Exception failure) when (failure is OperationCanceledException or GitHubNotificationsException { Unanswered: true })
         {
             (status, error) = (MarkStatus.Failed, UnconfirmedMessage);
+        }
+        catch (GitHubNotificationsException failure) when (failure.Kind == NotificationFailureKind.Permission)
+        {
+            (status, error) = (MarkStatus.Failed, PermissionMessage);
         }
         catch (GitHubNotificationsException failure)
         {
