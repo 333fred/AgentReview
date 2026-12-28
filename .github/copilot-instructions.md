@@ -18,6 +18,7 @@
 - A test earns its place by catching a regression someone could plausibly introduce: new behavior, or a bug fixed. It should fail without the change.
 - Don't write tests that only restate the implementation, check constants or defaults, or prove something is absent. Removing a feature removes its tests; it doesn't add one showing the feature is gone, since there would have been no such test had it never existed.
 - Don't suggest such tests in issues or plans either.
+- Mock or fake behavior is not evidence of real product behavior. A test fixture or fake may exercise a specified edge case, but its behavior does not add a requirement or become a blocker unless the corresponding behavior is verified in the real product.
 - Don't wait for status text that a later event replaces. Assert the final state, or hold the operation that would replace it.
 
 ## Screenshots

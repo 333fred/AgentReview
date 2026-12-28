@@ -23,6 +23,7 @@ For each new or changed guard, branch, ordering rule, and key in the product cha
 
 These kinds of problems recur in this codebase. Check each against the change.
 
+- **Mock behavior treated as product behavior.** A fixture, fake, stub, or mock makes an outcome look like a requirement or gives false confidence. Preserve tests of genuinely specified edge cases, but do not report mock-only behavior as a missing product requirement or blocker unless real product behavior verifies it.
 - **Seams that bypass the change.** A test injects results directly, calls the helper directly instead of going through startup, or keeps the item in the state where the changed path never runs. Removing the product change still passes.
 - **Data that can't tell right from wrong.** History that only appends can't distinguish selection kept by number from selection kept by identity; a fixture that never renders the asserted item can't show it's absent; a single repository can't show cross-repository attribution.
 - **Timing instead of gates.** A fixed delay, or waiting for an unrelated UI state, stands in for ordering. Race tests must force each completion order with gates the test controls, such as a `TaskCompletionSource` in the fake runner, and cover both orders.
