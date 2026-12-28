@@ -157,6 +157,24 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    public async Task ContradictoryNotModifiedOnTheFirstPageRecheckRetriesUnconditionally()
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a\"", Page(2)));
+        github.On(Page(2), () => Json(Threads(Thread("2")), "\"p2\""));
+        github.On(Page(1), () => { var response = NotModified(); response.Headers.TryAddWithoutValidation("Link", $"<{Page(9)}>; rel=\"last\""); return response; });
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"b\"", Page(2)));
+        github.On(Page(2), NotModified);
+        github.On(Page(1), NotModified);
+
+        var snapshot = await new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "1", "2" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { null, "\"a\"", null, "\"b\"" }, github.To(Page(1)).Select(request => request.IfNoneMatch).ToArray());
+    }
+
+    [TestMethod]
     public async Task InvalidatedPageThatFailsAgainPublishesNothing()
     {
         var github = new FakeGitHub();
