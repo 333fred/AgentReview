@@ -177,7 +177,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 lock (_lock)
                     _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
                 shown.Content = items.Count == 0 ? empty : list;
-            }), TaskScheduler.Default);
+            }), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
         shown.AttachedToVisualTree += (_, _) =>
         {

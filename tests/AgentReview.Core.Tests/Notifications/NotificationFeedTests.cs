@@ -360,6 +360,23 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    public async Task LongerPollIntervalFromARetriedAttemptStillApplies()
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a\"", Page(2), "60"));
+        github.On(Page(2), () => Json(Threads(Thread("2")), null, null, "60"));
+        // The recheck that finds the first page changed also asks for a longer wait.
+        github.On(Page(1), () => Json(Threads(Thread("3")), "\"b\"", Page(2), "300"));
+        github.On(Page(1), () => Json(Threads(Thread("3")), "\"c\"", null, "60"));
+
+        var snapshot = await new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "3" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        Assert.AreEqual(TimeSpan.FromSeconds(300), snapshot.PollInterval);
+    }
+
+    [TestMethod]
     public async Task FirstPageLosingItsNextPageAfterTheChainRestartsTheLoad()
     {
         var github = new FakeGitHub();

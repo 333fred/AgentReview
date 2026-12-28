@@ -29,11 +29,15 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
                 _accountId = account.Id;
             }
 
+            // GitHub may ask any response for a longer wait, including one from an attempt that had to be retried.
+            var poll = GitHubNotificationsClient.MinimumWait;
+            void Wait(TimeSpan interval) => poll = Max(poll, interval);
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    return await LoadChainAsync(credential, account, cancellationToken).ConfigureAwait(false);
+                    var threads = await LoadChainAsync(credential, account, Wait, cancellationToken).ConfigureAwait(false);
+                    return new(account, threads, client.Time.GetUtcNow(), poll);
                 }
                 catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent && attempt == 0)
                 {
@@ -51,12 +55,11 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         }
     }
 
-    private async Task<NotificationSnapshot> LoadChainAsync(GitHubCredential credential, GitHubAccount account,
-        CancellationToken cancellationToken)
+    private async Task<ImmutableArray<NotificationThread>> LoadChainAsync(GitHubCredential credential, GitHubAccount account,
+        Action<TimeSpan> wait, CancellationToken cancellationToken)
     {
         var threads = ImmutableArray.CreateBuilder<NotificationThread>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var poll = GitHubNotificationsClient.MinimumWait;
         var page = 1;
         for (; ; page++)
         {
@@ -64,8 +67,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
                     $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
             var result = await FetchAsync(credential, account, page, cancellationToken).ConfigureAwait(false);
-            // GitHub may ask any response for a longer wait, which applies to the whole feed.
-            poll = page == 1 ? result.PollInterval : Max(poll, result.PollInterval);
+            wait(result.PollInterval);
             foreach (var thread in result.Page.Threads)
             {
                 if (!seen.Add(thread.Id))
@@ -84,13 +86,13 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         {
             var first = _pages[1];
             var recheck = await FetchAsync(credential, account, 1, cancellationToken).ConfigureAwait(false);
+            wait(recheck.PollInterval);
             if (!recheck.NotModified && (recheck.Page.HasNext != first.HasNext
                 || !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version))))
                 throw GitHubNotificationsClient.Inconsistent();
-            poll = Max(poll, recheck.PollInterval);
         }
 
-        return new(account, threads.ToImmutable(), client.Time.GetUtcNow(), poll);
+        return threads.ToImmutable();
     }
 
     /// <summary>Fetches one page and caches it with its validators.</summary>

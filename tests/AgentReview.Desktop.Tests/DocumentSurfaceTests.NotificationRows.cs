@@ -3,6 +3,7 @@ using System.Collections.Specialized;
 using System.Net;
 using AgentReview.Core.Notifications;
 using Avalonia.Controls;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -14,18 +15,31 @@ public sealed partial class DocumentSurfaceTests
         (ObservableCollection<NotificationItem>)window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants()
             .OfType<ItemsControl>().Single().ItemsSource!;
 
+    // Preparation runs inline and posts its result at normal priority, so a background flush runs after that post.
+    private static async Task PrepareQueued(HeldScheduler preparation)
+    {
+        foreach (var task in preparation.Queued)
+        {
+            preparation.Run(task);
+            await task;
+        }
+        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+    }
+
     [TestMethod]
     public Task NotificationsRowsOfAnotherAccountNeverJoinTheShownList() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         api.Load(null, [FakeNotificationsApi.Thread("1", title: "One")]);
-        var (window, page, _) = OpenNotificationsWindow(api);
+        var preparation = new HeldScheduler();
+        var (window, page, _) = OpenNotificationsWindow(api, api.Provider(Time, preparation));
         using var hold = new ManualResetEventSlim();
         using var blocked = new ManualResetEventSlim();
         var armed = 0;
         try
         {
             await ShowNotifications(window, page);
+            await PrepareQueued(preparation);
             await IdleAsync(window);
             var shown = ShownItems(window);
             var added = new List<string>();
@@ -57,16 +71,18 @@ public sealed partial class DocumentSurfaceTests
             armed = 1;
             other.SetResult(FakeNotificationsApi.Json($"[{FakeNotificationsApi.Thread("9", title: "Nine")}]"));
             await WaitFor(() => blocked.IsSet, window);
-            for (var i = 0; i < 5; i++)
-            {
-                await Task.Delay(20);
-                await IdleAsync(window);
-            }
+            Assert.IsNotEmpty(preparation.Queued, "The list was offered the other account's rows.");
+            await PrepareQueued(preparation);
             Assert.AreSame(shown, ShownItems(window), "The page hasn't reset yet.");
             CollectionAssert.AreEqual(new[] { "1" }, shown.Select(item => item.Row.Thread.Id).ToArray());
 
             hold.Set();
-            await WaitFor(() => page.State == DiscoveryState.Populated && ShownThreadIds(window).SequenceEqual(["9"]), window);
+            await WaitFor(() =>
+            {
+                foreach (var task in preparation.Queued)
+                    preparation.Run(task);
+                return page.State == DiscoveryState.Populated && ShownThreadIds(window).SequenceEqual(["9"]);
+            }, window);
             await IdleAsync(window);
             Assert.IsEmpty(added, "Another account's rows never joined the earlier account's list.");
             Assert.AreEqual(pages + 2, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "The page reloads once as the other account.");
@@ -92,11 +108,7 @@ public sealed partial class DocumentSurfaceTests
         {
             preparation.Run(task);
             await task;
-            for (var i = 0; i < 5; i++)
-            {
-                await Task.Delay(20);
-                await IdleAsync(window);
-            }
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
         }
         try
         {
