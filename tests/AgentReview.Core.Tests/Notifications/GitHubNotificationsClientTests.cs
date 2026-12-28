@@ -285,6 +285,63 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    [DataRow("PullRequest", "https://api.github.com/repos/octo/repo/pulls/5", WorkspaceItemKind.PullRequest, 5, "https://github.com/octo/repo/pull/5")]
+    [DataRow("Issue", "https://api.github.com/repos/octo/repo/issues/6", WorkspaceItemKind.Issue, 6, "https://github.com/octo/repo/issues/6")]
+    public void PullRequestsAndIssuesTargetExactlyTheirItem(string type, string url, WorkspaceItemKind kind, int number, string web)
+    {
+        var target = ((NotificationTarget.Item)NotificationTargets.Map(type, url, "Title", 7, "octo/repo")).Target;
+
+        Assert.AreEqual((kind, number, new Uri(web)), (target.Kind, target.Number, target.WebUrl));
+    }
+
+    [TestMethod]
+    public async Task ProductionHandlerDoesNotFollowARedirect()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var redirect = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        var stolen = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        redirect.Start();
+        stolen.Start();
+        try
+        {
+            var stolenPort = ((IPEndPoint)stolen.LocalEndpoint).Port;
+            var serving = Task.Run(async () =>
+            {
+                using var connection = await redirect.AcceptTcpClientAsync(timeout.Token);
+                var stream = connection.GetStream();
+                var received = "";
+                var buffer = new byte[4096];
+                while (!received.Contains("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    var read = await stream.ReadAsync(buffer, timeout.Token);
+                    if (read == 0)
+                        break;
+                    received += System.Text.Encoding.ASCII.GetString(buffer, 0, read);
+                }
+                await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(
+                    $"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{stolenPort}/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    timeout.Token);
+            }, timeout.Token);
+
+            using var http = new HttpClient(GitHubNotificationsClient.CreateHandler());
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{((IPEndPoint)redirect.LocalEndpoint).Port}/user");
+            request.Headers.Authorization = new("Bearer", Token);
+            using var response = await http.SendAsync(request, timeout.Token);
+            await serving;
+
+            Assert.AreEqual(HttpStatusCode.Found, response.StatusCode);
+            await Task.Delay(200, timeout.Token);
+            Assert.IsFalse(stolen.Pending());
+        }
+        finally
+        {
+            redirect.Stop();
+            stolen.Stop();
+        }
+    }
+
+    [TestMethod]
     [DataRow("PullRequest", "https://api.github.com/repos/octo/repo/pulls/5", "Item")]
     [DataRow("Issue", "https://api.github.com/repos/OCTO/Repo/issues/6", "Item")]
     [DataRow("Commit", "https://api.github.com/repos/octo/repo/commits/0123456789abcdef0123456789abcdef01234567", "Commit")]

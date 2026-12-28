@@ -30,9 +30,12 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     private DateTimeOffset _notBefore = DateTimeOffset.MinValue;
 
     public GitHubNotificationsClient()
-        : this(new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }), TimeProvider.System)
+        : this(new HttpClient(CreateHandler()), TimeProvider.System)
     {
     }
+
+    /// <summary>The production handler. Redirects aren't followed, so a credential never leaves the host it was sent to.</summary>
+    internal static HttpMessageHandler CreateHandler() => new SocketsHttpHandler { AllowAutoRedirect = false };
 
     internal TimeProvider Time => time;
 
@@ -183,15 +186,102 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     {
         if (!response.Headers.TryGetValues("Link", out var links))
             return null;
-        var next = LinkPattern().Matches(string.Join(',', links))
-            .Where(link => link.Groups[2].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("next"))
+        // Anything that can't be parsed might hide a next page, so it fails rather than ending the chain early.
+        var next = (ParseLinks(string.Join(',', links)) ?? throw Inconsistent())
+            .Where(link => link.Relations.Any(relation => relation.Equals("next", StringComparison.OrdinalIgnoreCase)))
             .ToArray();
         return next switch
         {
             [] => false,
-            [var link] when IsNextPage(link.Groups[1].Value, page + 1) => true,
+            [var link] when IsNextPage(link.Target, page + 1) => true,
             _ => throw Inconsistent(),
         };
+    }
+
+    /// <summary>Each target of an RFC 8288 Link header with its relations, or null when the header is malformed.</summary>
+    internal static List<(string Target, string[] Relations)>? ParseLinks(string header)
+    {
+        var links = new List<(string, string[])>();
+        var i = 0;
+        void SkipSpace()
+        {
+            while (i < header.Length && header[i] is ' ' or '\t')
+                i++;
+        }
+        string? Token()
+        {
+            var start = i;
+            while (i < header.Length && header[i] is > ' ' and < '\x7f' && !"()<>@,;:\\\"/[]?={}".Contains(header[i]))
+                i++;
+            return i > start ? header[start..i] : null;
+        }
+
+        while (true)
+        {
+            SkipSpace();
+            if (i == header.Length)
+                return links;
+            if (header[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            var close = header[i] == '<' ? header.IndexOf('>', i) : -1;
+            if (close < 0)
+                return null;
+            var target = header[(i + 1)..close];
+            i = close + 1;
+            string[]? relations = null;
+            while (true)
+            {
+                SkipSpace();
+                if (i == header.Length || header[i] == ',')
+                    break;
+                if (header[i] != ';')
+                    return null;
+                i++;
+                SkipSpace();
+                if (Token() is not { } name)
+                    return null;
+                SkipSpace();
+                string? value = null;
+                if (i < header.Length && header[i] == '=')
+                {
+                    i++;
+                    SkipSpace();
+                    if (i < header.Length && header[i] == '"')
+                    {
+                        var quoted = new System.Text.StringBuilder();
+                        for (i++; ; )
+                        {
+                            if (i == header.Length)
+                                return null;
+                            var character = header[i++];
+                            if (character == '"')
+                                break;
+                            if (character == '\\')
+                            {
+                                if (i == header.Length)
+                                    return null;
+                                character = header[i++];
+                            }
+                            quoted.Append(character);
+                        }
+                        value = quoted.ToString();
+                    }
+                    else if ((value = Token()) is null)
+                        return null;
+                }
+                if (name.Equals("rel", StringComparison.OrdinalIgnoreCase))
+                {
+                    // A second rel is ignored by the RFC, but it's ambiguous enough to treat as malformed.
+                    if (relations is not null || value is null)
+                        return null;
+                    relations = value.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+                }
+            }
+            links.Add((target, relations ?? []));
+        }
     }
 
     private static bool IsNextPage(string link, int page)
@@ -229,7 +319,4 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
 
     [GeneratedRegex(@"^[0-9]{1,20}\z")]
     private static partial Regex ThreadIdPattern();
-
-    [GeneratedRegex(@"<([^>]*)>\s*;\s*rel=""([^""]*)""")]
-    private static partial Regex LinkPattern();
 }

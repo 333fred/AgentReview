@@ -205,6 +205,54 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    [DataRow("<P2>; rel=next", true)]
+    [DataRow("<P2>; type=\"application/json\"; rel=\"next\"", true)]
+    [DataRow("<P2>; REL=\"next\"", true)]
+    [DataRow("<P2>; rel = \"next\"", true)]
+    [DataRow("<P2>;rel=\"NEXT\"", true)]
+    [DataRow("<P2>; rel=\"prev next\"", true)]
+    [DataRow("<x>; title=\"a, b; rel=\\\"next\\\"\", <P2>; rel=\"next\"", true)]
+    [DataRow("<x>; title=\"t\", <P0>; rel=\"prev\", <P1>; rel=first, <P9>; rel=\"last\", <P2>; rel=\"next\"", true)]
+    [DataRow("<P0>; rel=\"prev\", <P1>; rel=\"first\"", false)]
+    [DataRow("<x>; title=\"rel=\\\"next\\\", <y>\"", false)]
+    [DataRow("<P2>; rel=\"next", null)]
+    [DataRow("<P2> rel=\"next\"", null)]
+    [DataRow("P2; rel=\"next\"", null)]
+    [DataRow("<P2; rel=\"next\"", null)]
+    [DataRow("<P2>; rel=", null)]
+    [DataRow("<P2>; rel=\"next\"; rel=\"prev\"", null)]
+    [DataRow("<P2>; rel=\"next\", <P2>; rel=\"next\"", null)]
+    [DataRow("<P3>; rel=\"next\"", null)]
+    public async Task NextRelationIsRecognizedHoweverItIsWrittenAndMalformedLinksFail(string link, bool? hasNext)
+    {
+        string Expand() => link.Replace("P0", Page(0)).Replace("P1", Page(1)).Replace("P2", Page(2))
+            .Replace("P3", Page(3)).Replace("P9", Page(9));
+        HttpResponseMessage First()
+        {
+            var response = Json(Threads(Thread("1")));
+            response.Headers.TryAddWithoutValidation("Link", Expand());
+            return response;
+        }
+
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), First);
+        github.On(Page(1), First);
+        github.On(Page(2), () => Json(Threads(Thread("2"))));
+        github.On(Page(1), First);
+        var loading = new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        if (hasNext is null)
+        {
+            Assert.AreEqual(NotificationFailureKind.Inconsistent, (await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => loading)).Kind);
+            Assert.IsEmpty(github.To(Page(2)));
+            return;
+        }
+        var snapshot = await loading;
+        CollectionAssert.AreEqual(hasNext.Value ? new[] { "1", "2" } : ["1"], snapshot.Threads.Select(thread => thread.Id).ToArray());
+    }
+
+    [TestMethod]
     [DataRow("http://api.github.com/notifications?per_page=50&page=2")]
     [DataRow("https://API.github.com/notifications?per_page=50&page=2")]
     [DataRow("https://api.github.com.evil.example/notifications?per_page=50&page=2")]
