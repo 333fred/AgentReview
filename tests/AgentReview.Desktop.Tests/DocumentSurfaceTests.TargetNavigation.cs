@@ -734,6 +734,13 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await IdleAsync(window);
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+            KeyInput.Send(tabs, "<CR>");
+            await IdleAsync(window);
+            Assert.AreEqual("#10 Item 10", ShownItemTitle(window, false));
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
             if (origin == "target")
@@ -775,6 +782,49 @@ public sealed partial class DocumentSurfaceTests
                 : handoff == "add" ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Created, result.Outcome);
             Assert.AreEqual(result.Message, settings);
             AssertNoSecretShown(window, [result.Message, settings, .. settingsShown]);
+            if (failure == "save")
+                return true;
+
+            // The saved change stands while the target stays shown, with no workspace made active behind it.
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreEqual("Notifications", (window.FindControl<ListBox>("DiscoveryRail")!.SelectedItem as IDiscoveryDestination)?.Name);
+            Assert.AreEqual("#9 Item 9", ShownItemTitle(window, false));
+            var third = catalog.Repositories.Single();
+            bool Added(WorkspaceItem item) => item is { Kind: WorkspaceItemKind.Issue, Number: 11 } && item.RepositoryId == third.Id;
+            using (var store = new WorkspaceCatalogStore(database))
+                foreach (var saved in new[] { store.Load(), window.CatalogForTesting })
+                {
+                    Assert.AreEqual(handoff == "add" ? 1 : 2, saved.Workspaces.Length);
+                    Assert.AreEqual(1, saved.Workspaces.SelectMany(workspace => workspace.Items).Count(Added),
+                        "The handed-off issue is saved once.");
+                    if (handoff == "add")
+                        Assert.IsTrue(saved.Workspaces.Single().Items.Any(Added));
+                }
+            var refresh = window.GetVisualDescendants().OfType<Button>()
+                .Single(button => Avalonia.Automation.AutomationProperties.GetName(button) == "Refresh workspace items");
+            Assert.IsTrue(refresh.IsEffectivelyVisible && refresh.IsEffectivelyEnabled, "Refresh is there to click in the target view.");
+            var commandsBeforeRefresh = github.Commands.Count;
+            refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual(commandsBeforeRefresh, github.Commands.Count, "Refresh doesn't list Main behind the target: "
+                + string.Join("; ", github.Commands.Skip(commandsBeforeRefresh)));
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreEqual("#9 Item 9", ShownItemTitle(window, false));
+            AssertNoSecretShown(window);
+
+            KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            await IdleAsync(window);
+            Assert.AreEqual("Notifications", ShownDestination(window));
+            Assert.IsFalse(TargetViewShown(window));
+            var active = typeof(ReviewWindow).GetField("_activeWorkspaceId",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window);
+            Assert.AreEqual(main.Id, active, "Main is restored behind the page, not the created workspace.");
+            Assert.AreEqual("#10 Item 10", ShownItemTitle(window, false), "Main's item is reopened behind the page.");
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!.Items.OfType<WorkspaceEntry>().ToArray();
+            // The window wasn't updated, so its lists are as they were; nothing in them is doubled.
+            Assert.AreEqual(rail.Length, rail.Select(entry => entry.Id).Distinct().Count());
+            Assert.AreEqual(1, rail.Count(entry => entry.Id == main.Id));
+            AssertNoSecretShown(window);
             return true;
         }
         finally
