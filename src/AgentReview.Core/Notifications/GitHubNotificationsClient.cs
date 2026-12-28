@@ -1,0 +1,223 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AgentReview.Core.Notifications;
+
+/// <param name="Threads">The page's threads, parsed from the same response as its validators.</param>
+internal sealed record NotificationPage(string? ETag, DateTimeOffset? LastModified, ImmutableArray<NotificationThread> Threads,
+    bool HasNext)
+{
+    public bool HasValidators => ETag is not null || LastModified is not null;
+}
+
+internal sealed record NotificationPageResult(NotificationPage Page, bool NotModified, TimeSpan PollInterval);
+
+/// <summary>
+/// GitHub.com's notification endpoints. Redirects aren't followed, so a credential is only ever sent to api.github.com.
+/// Once GitHub asks to wait, nothing is sent before that time.
+/// </summary>
+public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvider time)
+{
+    internal const int PageSize = 50;
+    internal static readonly TimeSpan MinimumWait = TimeSpan.FromSeconds(60);
+    private const string Api = "https://api.github.com";
+
+    private readonly Lock _lock = new();
+    private DateTimeOffset _notBefore = DateTimeOffset.MinValue;
+
+    public GitHubNotificationsClient()
+        : this(new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }), TimeProvider.System)
+    {
+    }
+
+    internal TimeProvider Time => time;
+
+    internal static string PageUrl(int page) =>
+        $"{Api}/notifications?per_page={PageSize}&page={page.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>The account the credential belongs to, verified with that same credential.</summary>
+    public async Task<GitHubAccount> GetAccountAsync(GitHubCredential credential, CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(HttpMethod.Get, $"{Api}/user", credential, null,
+            status => status == HttpStatusCode.OK, cancellationToken).ConfigureAwait(false);
+        var user = await ReadAsync(response, NotificationJsonContext.Default.GitHubUserJson, cancellationToken)
+            .ConfigureAwait(false);
+        return user is { Id: > 0, Login: { Length: > 0 } login } ? new(user.Id, login) : throw Unexpected();
+    }
+
+    internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, int page, NotificationPage? cached,
+        CancellationToken cancellationToken)
+    {
+        var validators = cached is { HasValidators: true } ? cached : null;
+        using var response = await SendAsync(HttpMethod.Get, PageUrl(page), credential, validators,
+            status => status == HttpStatusCode.OK || status == HttpStatusCode.NotModified && validators is not null,
+            cancellationToken).ConfigureAwait(false);
+        var hasNext = HasNext(response, page);
+        var poll = response.Headers.TryGetValues("X-Poll-Interval", out var values)
+            && int.TryParse(values.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
+            && seconds > 0 ? TimeSpan.FromSeconds(Math.Max(seconds, MinimumWait.TotalSeconds)) : MinimumWait;
+        if (response.StatusCode == HttpStatusCode.NotModified)
+        {
+            // A 304 that names a different next page than the cached one contradicts it.
+            return hasNext is { } next && next != validators!.HasNext ? throw Inconsistent() : new(validators!, true, poll);
+        }
+
+        var json = await ReadAsync(response, NotificationJsonContext.Default.NotificationJsonArray, cancellationToken)
+            .ConfigureAwait(false) ?? throw Unexpected();
+        var threads = ImmutableArray.CreateBuilder<NotificationThread>(json.Length);
+        foreach (var thread in json)
+        {
+            if (thread is not { Id: { } id, Subject: { } subject, Repository: { } repository } || !ThreadIdPattern().IsMatch(id))
+                throw Unexpected();
+            threads.Add(new(id, repository.Id, repository.FullName ?? "", subject.Type ?? "", subject.Title ?? "",
+                thread.Reason, thread.UpdatedAt,
+                NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName)));
+        }
+        return new(new(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, threads.MoveToImmutable(),
+            hasNext ?? false), false, poll);
+    }
+
+    /// <summary>Marks exactly the given thread read. 304 means it already was.</summary>
+    public async Task MarkReadAsync(GitHubCredential credential, string threadId, CancellationToken cancellationToken)
+    {
+        if (!ThreadIdPattern().IsMatch(threadId))
+            throw new ArgumentException("A notification thread ID is digits only.", nameof(threadId));
+        using var response = await SendAsync(HttpMethod.Patch, $"{Api}/notifications/threads/{threadId}", credential, null,
+            status => status is HttpStatusCode.ResetContent or HttpStatusCode.NotModified, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
+        NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken)
+    {
+        lock (_lock)
+        {
+            if (time.GetUtcNow() < _notBefore)
+                throw RateLimited(_notBefore);
+        }
+
+        using var request = new HttpRequestMessage(method, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential.Token);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        request.Headers.UserAgent.Add(new ProductInfoHeaderValue("AgentReview", null));
+        if (validators?.ETag is { } etag)
+            request.Headers.TryAddWithoutValidation("If-None-Match", etag);
+        if (validators?.LastModified is { } modified)
+            request.Headers.IfModifiedSince = modified;
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new GitHubNotificationsException(NotificationFailureKind.Network, "Couldn't reach GitHub.");
+        }
+
+        if (succeeded(response.StatusCode))
+            return response;
+        using (response)
+            throw await ClassifyAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<GitHubNotificationsException> ClassifyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var status = response.StatusCode;
+        if (status == HttpStatusCode.Unauthorized)
+            return new(NotificationFailureKind.Auth, "GitHub rejected the sign-in for github.com.");
+        if (status == HttpStatusCode.NotModified)
+            return Inconsistent();
+        if (status is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
+            return new(NotificationFailureKind.Network, $"GitHub returned HTTP {(int)status}.");
+
+        var headers = response.Headers;
+        var serverNow = headers.Date ?? time.GetUtcNow();
+        var exhausted = headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0";
+        DateTimeOffset? declared = headers.RetryAfter switch
+        {
+            { Delta: { } delta } => serverNow + delta,
+            { Date: { } date } => date,
+            _ => exhausted && headers.TryGetValues("X-RateLimit-Reset", out var reset)
+                && long.TryParse(reset.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
+                ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null,
+        };
+        // Headers decide; the message is only a tie-break for a secondary limit without them.
+        if (status == HttpStatusCode.Forbidden && declared is null && !exhausted)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (!body.Contains("secondary rate limit", StringComparison.OrdinalIgnoreCase))
+                return new(NotificationFailureKind.Permission,
+                    "GitHub didn't allow reading notifications. The sign-in needs the notifications or repo scope.");
+        }
+
+        var wait = declared is { } until && until - serverNow > MinimumWait ? until - serverNow : MinimumWait;
+        var notBefore = time.GetUtcNow() + wait;
+        lock (_lock)
+        {
+            if (notBefore > _notBefore)
+                _notBefore = notBefore;
+        }
+        return RateLimited(notBefore);
+    }
+
+    /// <summary>Whether the response names a next page: null without a Link header.</summary>
+    private static bool? HasNext(HttpResponseMessage response, int page)
+    {
+        if (!response.Headers.TryGetValues("Link", out var links))
+            return null;
+        var next = LinkPattern().Matches(string.Join(',', links))
+            .Where(link => link.Groups[2].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("next"))
+            .ToArray();
+        return next switch
+        {
+            [] => false,
+            [var link] when IsNextPage(link.Groups[1].Value, page + 1) => true,
+            _ => throw Inconsistent(),
+        };
+    }
+
+    private static bool IsNextPage(string link, int page)
+    {
+        const string prefix = Api + "/notifications?";
+        if (!link.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+        var query = link[prefix.Length..].Split('&');
+        return query.Length == 2 && query.Order(StringComparer.Ordinal).SequenceEqual(
+            [$"page={page.ToString(CultureInfo.InvariantCulture)}", $"per_page={PageSize}"], StringComparer.Ordinal);
+    }
+
+    private static async Task<T?> ReadAsync<T>(HttpResponseMessage response,
+        System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            return await JsonSerializer.DeserializeAsync(stream, type, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            throw Unexpected();
+        }
+    }
+
+    private static GitHubNotificationsException RateLimited(DateTimeOffset notBefore) =>
+        new(NotificationFailureKind.RateLimited, "GitHub asked to wait before more requests.", notBefore);
+
+    internal static GitHubNotificationsException Inconsistent() =>
+        new(NotificationFailureKind.Inconsistent, "GitHub's notification pages changed while loading.");
+
+    private static GitHubNotificationsException Unexpected() =>
+        new(NotificationFailureKind.Inconsistent, "GitHub returned an unexpected notifications response.");
+
+    [GeneratedRegex(@"^[0-9]{1,20}\z")]
+    private static partial Regex ThreadIdPattern();
+
+    [GeneratedRegex(@"<([^>]*)>\s*;\s*rel=""([^""]*)""")]
+    private static partial Regex LinkPattern();
+}

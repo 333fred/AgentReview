@@ -1,0 +1,113 @@
+using System.Collections.Immutable;
+using System.Globalization;
+
+namespace AgentReview.Core.Notifications;
+
+/// <summary>
+/// Assembles every unread thread from a complete chain of pages. Each page is cached for the verified account with the
+/// validators from the response it was parsed from, so a 304 reuses exactly that page. GitHub's numbered pages aren't a
+/// point-in-time snapshot: rows that shift between requests may be missed until the next load, though duplicates and a
+/// changed first page are detected and retried once. Loads never overlap.
+/// </summary>
+public sealed class NotificationFeed(GitHubNotificationsClient client)
+{
+    internal const int MaxPages = 200;
+
+    private readonly SemaphoreSlim _running = new(1, 1);
+    private long _accountId;
+    private Dictionary<int, NotificationPage> _pages = [];
+
+    public async Task<NotificationSnapshot> LoadAsync(GitHubCredential credential, CancellationToken cancellationToken)
+    {
+        await _running.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var account = await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false);
+            if (account.Id != _accountId)
+            {
+                _pages = [];
+                _accountId = account.Id;
+            }
+
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return await LoadChainAsync(credential, account, cancellationToken).ConfigureAwait(false);
+                }
+                catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent && attempt == 0)
+                {
+                }
+            }
+        }
+        finally
+        {
+            _running.Release();
+        }
+    }
+
+    private async Task<NotificationSnapshot> LoadChainAsync(GitHubCredential credential, GitHubAccount account,
+        CancellationToken cancellationToken)
+    {
+        var threads = ImmutableArray.CreateBuilder<NotificationThread>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var poll = GitHubNotificationsClient.MinimumWait;
+        var page = 1;
+        for (; ; page++)
+        {
+            if (page > MaxPages)
+                throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
+                    $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
+            var result = await client.GetPageAsync(credential, page, _pages.GetValueOrDefault(page), cancellationToken)
+                .ConfigureAwait(false);
+            _pages[page] = result.Page;
+            if (page == 1)
+                poll = result.PollInterval;
+            foreach (var thread in result.Page.Threads)
+            {
+                if (!seen.Add(thread.Id))
+                    throw GitHubNotificationsClient.Inconsistent();
+                threads.Add(thread);
+            }
+            if (!result.Page.HasNext)
+                break;
+        }
+
+        foreach (var stale in _pages.Keys.Where(number => number > page).ToArray())
+            _pages.Remove(stale);
+
+        // Best effort: activity during a longer chain usually changes the first page.
+        if (page > 1)
+        {
+            var first = _pages[1];
+            var recheck = await client.GetPageAsync(credential, 1, first, cancellationToken).ConfigureAwait(false);
+            _pages[1] = recheck.Page;
+            if (!recheck.NotModified && !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version)))
+                throw GitHubNotificationsClient.Inconsistent();
+        }
+
+        return new(account, threads.ToImmutable(), client.Time.GetUtcNow(), poll);
+    }
+
+    private static (string, DateTimeOffset) Version(NotificationThread thread) => (thread.Id, thread.UpdatedAt);
+}
+
+/// <summary>When to poll next. Auth and permission failures suspend polling until the user acts.</summary>
+public static class NotificationPollPolicy
+{
+    public static readonly TimeSpan MaximumBackoff = TimeSpan.FromMinutes(15);
+
+    public static DateTimeOffset AfterSuccess(DateTimeOffset now, TimeSpan pollInterval) =>
+        now + (pollInterval > GitHubNotificationsClient.MinimumWait ? pollInterval : GitHubNotificationsClient.MinimumWait);
+
+    /// <param name="consecutiveFailures">Failures in a row, including this one.</param>
+    /// <returns>Null when polling is suspended.</returns>
+    public static DateTimeOffset? AfterFailure(DateTimeOffset now, GitHubNotificationsException failure, int consecutiveFailures)
+    {
+        if (failure.Kind is NotificationFailureKind.Auth or NotificationFailureKind.Permission)
+            return null;
+        var backoff = GitHubNotificationsClient.MinimumWait * Math.Pow(2, Math.Clamp(consecutiveFailures - 1, 0, 10));
+        var next = now + (backoff < MaximumBackoff ? backoff : MaximumBackoff);
+        return failure.NotBefore is { } notBefore && notBefore > next ? notBefore : next;
+    }
+}
