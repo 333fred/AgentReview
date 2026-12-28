@@ -57,7 +57,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         StopPolling();
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
-        CurrentLoad = RunAsync(lease, accountEpoch(), _visit);
+        CurrentLoad = RunAsync(lease, new DiscoveryContext(accountEpoch(), Snapshot, _visit));
         Changed?.Invoke(this);
     }
 
@@ -97,7 +97,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         StopPolling();
     }
 
-    private async Task RunAsync(LatestOnly.Lease lease, long epoch, long visit)
+    private async Task RunAsync(LatestOnly.Lease lease, DiscoveryContext context)
     {
         using (lease)
         {
@@ -105,7 +105,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             DiscoveryResult? result;
             try
             {
-                result = await Task.Run(() => provider.LoadAsync(new DiscoveryContext(epoch, visit), token), token);
+                result = await Task.Run(() => provider.LoadAsync(context, token), token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -117,9 +117,9 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 result = new DiscoveryResult.Failed(error.Message);
             }
 
-            if (State == DiscoveryState.Closed || epoch != accountEpoch())
+            if (State == DiscoveryState.Closed || context.AccountEpoch != accountEpoch())
                 return;
-            lease.TryApply(() => Publish(result, visit));
+            lease.TryApply(() => Publish(result, context.Visit));
         }
     }
 
@@ -159,6 +159,11 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 Error = null;
                 break;
             case DiscoveryResult.Failed failed:
+                if (failed.DiscardSnapshot)
+                {
+                    Snapshot = _contentSnapshot = null;
+                    _content = null;
+                }
                 Error = failed.Message;
                 break;
             default:
