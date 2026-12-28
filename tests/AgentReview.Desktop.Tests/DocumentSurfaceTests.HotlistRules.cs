@@ -70,11 +70,12 @@ public sealed partial class DocumentSurfaceTests
         ];
         var (window, editor) = ShowHotlistEditor(store, catalog);
 
-        Assert.AreEqual("org/renamed", editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey))
-            .GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text, "A renamed repository's rules show under its current name.");
+        var heading = editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey)).GetLogicalDescendants().OfType<SelectableTextBlock>().First();
+        Assert.AreEqual("org/renamed", heading.Text, "A renamed repository's rules show under its current name.");
         editor.SetCatalog([catalog[0] with { Name = "current" }, .. catalog[1..]]);
-        Assert.AreEqual("org/current", editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey))
-            .GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text, "A rename while the editor is open updates the heading.");
+        Assert.AreSame(heading, editor.CardFor(editor.Drafts.Single(draft => draft.Key == s_mainKey)).GetLogicalDescendants().OfType<SelectableTextBlock>().First());
+        Assert.AreEqual("org/current", heading.Text, "A rename while the editor is open updates the heading.");
+        Assert.IsFalse(editor.SaveButton.IsEnabled, "A rename alone isn't an edit to save.");
         HotlistBox(editor, editor.Drafts.Single(draft => draft.Key == s_mainKey), "Eligibility team").Text = "org/core-team";
         HotlistClick(editor.SaveButton);
         Assert.AreEqual("org/current", store.Load().Rules!.Find(s_mainKey)!.Repository, "The next save records the current name.");
