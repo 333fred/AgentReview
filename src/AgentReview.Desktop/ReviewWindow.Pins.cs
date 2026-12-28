@@ -239,7 +239,7 @@ public sealed partial class ReviewWindow
                 AddRemoteItems(repository.Id, source);
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
         var workspace = ShownWorkspaceRecord;
-        var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
+        var tabs = _target is { } view ? new List<object> { view.Item } : (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
         var hideFinished = workspace?.HideFinishedItems == true;
         var hidden = hideFinished ? tabs.RemoveAll(IsFinished) : 0;
         UpdateFinishedItemFilter(hideFinished, hidden);
@@ -247,7 +247,7 @@ public sealed partial class ReviewWindow
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
             ItemTabs.ItemsSource = tabs;
-            ItemTabs.SelectedItem = tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
+            ItemTabs.SelectedItem = _target?.Item ?? tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
             if (focused)
                 RestoreFocus(ItemTabs);
         }
@@ -303,7 +303,7 @@ public sealed partial class ReviewWindow
         var hide = HideFinishedItems.IsChecked == true;
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id)
                     ?? throw new InvalidOperationException($"{shown.Name} was removed.");
@@ -339,7 +339,7 @@ public sealed partial class ReviewWindow
     private void SelectItemTab(object item)
     {
         _activeItemTab = DescribeItem(item)?.Item;
-        ItemTabs.SelectedItem = ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
+        ItemTabs.SelectedItem = _target?.Item ?? ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
         foreach (var row in ItemTabs.GetVisualDescendants().OfType<ListBoxItem>())
             MarkActiveTab(row, row.DataContext);
     }
@@ -352,15 +352,21 @@ public sealed partial class ReviewWindow
             await OpenItemTabAsync(row.DataContext);
     }
 
-    private Task OpenItemTabAsync(object? item) => item switch
+    private Task OpenItemTabAsync(object? item)
     {
-        PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace => OpenPullRequestAsync(workspace, request),
-        Issue issue => OpenIssueAsync(issue),
-        CopilotSession session => OpenSessionAsync(session),
-        _ => Task.CompletedTask,
-    };
+        ClaimTargetNavigation();
+        return item switch
+        {
+            PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace =>
+                OpenPullRequestAsync(workspace, request, OriginHere(workspace.Repository, request.Number)),
+            Issue issue => OpenIssueAsync(issue),
+            CopilotSession session => OpenSessionAsync(session),
+            _ => Task.CompletedTask,
+        };
+    }
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
+    /// <param name="Origin">Where the entry was chosen, which a failure to add or open it is worded for.</param>
     /// <param name="NewRepository">
     /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
     /// </param>
@@ -369,19 +375,21 @@ public sealed partial class ReviewWindow
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null, string? CurrentName = null);
+        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
         return item switch
         {
             PullRequest request when RepositoryIdFor(request.RepositoryIdentity) is { } id => new(
-                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
+                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title,
+                OriginHere(request.Repository, request.Number)),
             Issue issue when RepositoryIdFor(issue.RepositoryIdentity) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
-                $"issue #{issue.Number}", issue.Title),
+                $"issue #{issue.Number}", issue.Title, OriginHere(issue.Repository, issue.Number)),
             CopilotSession session when SessionRepository(session) is var repository => new(
-                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),
-            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title),
+                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title, OriginHere(null, null)),
+            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title,
+                OriginHere(null, null)),
             _ => null,
         };
     }
@@ -527,7 +535,7 @@ public sealed partial class ReviewWindow
                 reserved = true;
             }
             Exception? updateError = null;
-            var saved = await EditCatalogAsync(catalog =>
+            var saved = await EditCatalogAsync(target.Origin, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
                     ?? throw new WorkspaceRemovedException($"{name} was removed.");
@@ -569,8 +577,11 @@ public sealed partial class ReviewWindow
             // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
             if (saved is { } savedAdd && updateError is not null)
             {
-                message = $"{Outcome(savedAdd)}, but the window couldn't be updated: {updateError.Message}"
+                message = $"{Outcome(savedAdd)}, but the window couldn't be updated"
+                    + (target.Origin.Subject is null ? $": {updateError.Message}" : ".")
                     + (savedAdd ? prepared?.Warning : null);
+                if (target.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
                 if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
                     Status.Text = message;
             }
@@ -586,11 +597,12 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            var failure = !nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
+            var safe = TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? (!nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
                 // Removal is reported the same whether it landed before or after the caller's own check.
                 : error is WorkspaceRemovedException ? $"Couldn't add {target.Label}: {error.Message}"
-                : $"Couldn't add {target.Label} to {name}: {error.Message}";
+                : $"Couldn't add {target.Label} to {name}: {error.Message}");
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {
@@ -771,6 +783,8 @@ public sealed partial class ReviewWindow
         var id = Guid.NewGuid();
         // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
         var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
+        if (selectionVersion is null)
+            YieldPendingTargetOpen();
         // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
         // callers drop the message, so the status bar is the only place a failure can show.
         bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;
@@ -781,7 +795,7 @@ public sealed partial class ReviewWindow
             var creationOwnsSelection = false;
             string? message = null;
             Exception? updateError = null;
-            var created = await EditCatalogAsync(catalog =>
+            var created = await EditCatalogAsync(target?.Origin ?? LoadOrigin.Ordinary, catalog =>
             {
                 var name = UniqueWorkspaceName(catalog, WorkspaceNameFor(target?.WorkspaceName));
                 var workspace = new WorkspaceRecord(id, name, []);
@@ -806,7 +820,10 @@ public sealed partial class ReviewWindow
             updateFailed: error => updateError = error, cancellationToken: cancellationToken);
             if (message is null)
             {
-                message = $"Created {created}, but the window couldn't be updated: {updateError?.Message}" + prepared?.Warning;
+                message = $"Created {created}, but the window couldn't be updated"
+                    + (target?.Origin.Subject is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
+                if (target?.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
                 if (MayShowOutcome())
                     Status.Text = message;
             }
@@ -815,8 +832,9 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            var failure = $"Couldn't create a workspace: {error.Message}";
+            var safe = TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? $"Couldn't create a workspace: {error.Message}";
             if (MayShowOutcome())
                 Status.Text = failure;
             return (null, failure);

@@ -179,7 +179,9 @@ public partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
             if (!token.IsCancellationRequested && _shownReview == document)
-                document.ReviewIterationHint = $"Couldn't find your last review: {OneLine(error.Message)}";
+                document.ReviewIterationHint = document.Origin.Subject is { View: var view }
+                    ? $"Couldn't find your last review: {TargetFailureMessage(error, view.Host, view.Label, "load")}"
+                    : $"Couldn't find your last review: {OneLine(error.Message)}";
         }
         finally
         {
@@ -212,7 +214,7 @@ public partial class ReviewWindow
             ShowFileSet(document, path, statusAuthority?.IsCurrent != false);
             if (!set.Expanded || !set.Highlighted)
             {
-                await RunLoadAsync("Highlighting diff...", (load, authority) =>
+                await RunLoadAsync("Highlighting diff...", document.Origin, (load, authority) =>
                     FinishFileSetAsync(document, set, load.Token, authority), statusAuthority: statusAuthority);
             }
 
@@ -233,7 +235,7 @@ public partial class ReviewWindow
 
         if (ranges.Count == 0)
         {
-            await RunLoadAsync("Loading changed files...", (load, authority) =>
+            await RunLoadAsync("Loading changed files...", document.Origin, (load, authority) =>
                 LoadReviewFilesAsync(workspace, document.Request.Number, document, load.Token, authority, (path, true)),
                 onFailure: () => FailFileSet(document, set), statusAuthority: statusAuthority);
             return;
@@ -244,7 +246,7 @@ public partial class ReviewWindow
         var baseCommit = document.Details.Base;
         var clean = document.Diff is { IsWorkingTree: true, HasLocalChanges: false };
         var localCheckout = document.Diff?.Checkout;
-        await RunLoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", async (load, authority) =>
+        await RunLoadAsync($"Loading {IterationsLabel(set).ToLowerInvariant()}...", document.Origin, async (load, authority) =>
         {
             workspace = CurrentLive(workspace);
             var (applied, _) = await FetchAsync(load, async token =>

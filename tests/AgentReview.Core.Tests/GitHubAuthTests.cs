@@ -32,6 +32,32 @@ public sealed class GitHubAuthTests
     }
 
     [TestMethod]
+    public async Task CheckoutOnAnotherHostIsRejectedBeforeAskingGitHub()
+    {
+        var commands = new List<string>();
+        var service = new ReviewService((_, program, args, _) =>
+        {
+            commands.Add($"{program} {string.Join(' ', args)}");
+            return (program, args) switch
+            {
+                ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout"),
+                ("git", ["remote"]) => Task.FromResult("origin\n"),
+                ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://other.example.com/org/main.git\n"),
+                ("gh", ["api", "--hostname", "other.example.com", "repos/org/main"]) =>
+                    Task.FromResult("""{"id":901,"full_name":"org/main"}"""),
+                _ => Task.FromException<string>(new CommandException("Unexpected command")),
+            };
+        });
+        var workspace = new ReviewWorkspace("checkout", "", "github.com/org/main", [], [], true)
+            { RepositoryIdentity = "github.com/901" };
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            service.UseCheckoutAsync(workspace, "checkout", TestContext.CancellationToken));
+        StringAssert.Contains(error.Message, "other.example.com, not github.com");
+        Assert.IsFalse(commands.Any(command => command.StartsWith("gh ", StringComparison.Ordinal)), string.Join("; ", commands));
+    }
+
+    [TestMethod]
     public async Task ExpiredTokenBecomesAnAuthErrorForTheRepositoryHost()
     {
         var service = new ReviewService((_, _, _, _) => throw new CommandException(
