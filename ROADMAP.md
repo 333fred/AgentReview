@@ -60,6 +60,14 @@ Use CodeFlow as a workflow reference, not a visual template. Center the review o
 
 The app knows a set of repositories. A workspace is a named, composable collection of zero or more items: repositories, pull requests, issues, and Copilot sessions. One item can belong to multiple workspaces. Review each phase before starting the next.
 
+### Discovery providers
+
+Discovery destinations are compiled-in, typed providers rather than ordinary persisted workspaces. The app owns navigation, selection, the page frame, lifecycle and refresh ordering, repository identity, handoff, and auth state. Providers own their typed data and provider-specific page behavior.
+
+Notifications and Insertions are pinned built-in destinations, not catalog workspaces. They cannot be renamed, removed, hidden, duplicated, or reordered. Existing workspace and catalog behavior remains unchanged.
+
+GitHub PR and issue targets resolve by host and numeric repository ID and map to existing persisted item kinds only when handed to an ordinary workspace. Discovery-only rows use external links or provider-specific targets and do not add persisted item kinds. Service-specific adapters own credentials and report typed failures without changing permissions automatically.
+
 ### Phase 1: catalog persistence
 
 - [x] Model repositories, workspaces, and items in Core, with validation. Import legacy `workspaces.json` workspaces as one repository item each.
