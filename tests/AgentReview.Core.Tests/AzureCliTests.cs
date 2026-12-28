@@ -66,6 +66,26 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
+    [DataRow("9999-12-31 23:59:59")]
+    [DataRow("0001-01-01 00:00:00")]
+    public void ALocalExpiryThatCantBeHeldInUtcIsAnInvalidResponse(string expiresOn)
+    {
+        var local = DateTime.Parse(expiresOn, System.Globalization.CultureInfo.InvariantCulture);
+        var utc = local.Ticks - TimeZoneInfo.Local.GetUtcOffset(local).Ticks;
+        var json = $$"""{"accessToken":"a.b.{{Sentinel}}","expiresOn":"{{expiresOn}}.000000"}""";
+
+        if (utc >= 0 && utc <= DateTime.MaxValue.Ticks)
+        {
+            Assert.AreEqual(local, AzureCliTokenSource.Parse(json).ExpiresOn.LocalDateTime);
+            return;
+        }
+
+        var failure = Assert.ThrowsExactly<AdoFailureException>(() => AzureCliTokenSource.Parse(json));
+        Assert.AreEqual(AdoFailure.InvalidResponse, failure.Failure);
+        Assert.DoesNotContain(Sentinel, failure.ToString());
+    }
+
+    [TestMethod]
     public void TheAccountIsIdentifiedByItsTenantAndObjectClaims()
     {
         string? Identity(string? tenant, string? objectId, string secret) =>

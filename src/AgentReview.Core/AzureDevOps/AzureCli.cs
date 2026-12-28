@@ -341,22 +341,22 @@ internal sealed class AzureCliTokenSource(RunAzureCli run) : IAdoTokenSource
         if (token is not { AccessToken: { Length: > 0 } value })
             throw new AdoFailureException(AdoFailure.InvalidResponse);
         DateTimeOffset expiresOn;
-        if (token.ExpiresOnSeconds is { } seconds)
+        try
         {
-            try
-            {
+            if (token.ExpiresOnSeconds is { } seconds)
                 expiresOn = DateTimeOffset.FromUnixTimeSeconds(seconds);
-            }
-            catch (ArgumentOutOfRangeException)
-            {
+            // Older Azure CLI versions only give the expiry as local time.
+            else if (DateTime.TryParse(token.ExpiresOnLocal, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var local))
+                expiresOn = new DateTimeOffset(local);
+            else
                 throw new AdoFailureException(AdoFailure.InvalidResponse);
-            }
         }
-        // Older Azure CLI versions only give the expiry as local time.
-        else if (DateTime.TryParse(token.ExpiresOnLocal, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var local))
-            expiresOn = new DateTimeOffset(local);
-        else
+        // An expiry beyond what a date can hold, including a local time near a limit once it's converted to UTC.
+        catch (ArgumentOutOfRangeException)
+        {
             throw new AdoFailureException(AdoFailure.InvalidResponse);
+        }
+
         return new(value, expiresOn, IdentityOf(value));
     }
 
