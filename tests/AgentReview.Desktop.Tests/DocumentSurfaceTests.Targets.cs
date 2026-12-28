@@ -375,8 +375,7 @@ public sealed partial class DocumentSurfaceTests
     public Task AFileChosenInATargetOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-goto-open-").FullName;
-        if (order != "read fails")
-            File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
@@ -405,6 +404,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
             var palette = window.FindControl<GoToPalette>("GoTo")!;
             await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
+            // The listed file is removed after it's offered, so choosing it reads nothing.
+            if (order == "read fails")
+                File.Delete(Path.Combine(root, "Checkout.cs"));
             KeyInput.Send(palette.Query, "<CR>");
             if (order == "issue fails first")
                 await WaitForSignal(read.Waiting.Task);
@@ -414,6 +416,8 @@ public sealed partial class DocumentSurfaceTests
             {
                 await WaitForSignal(goTo);
                 Assert.AreEqual(order == "shown", ShowsFile());
+                if (order == "read fails")
+                    StringAssert.StartsWith(window.FindControl<TextBlock>("Status")!.Text, "Couldn't open Checkout.cs");
             }
 
             issue.Release.SetResult();
