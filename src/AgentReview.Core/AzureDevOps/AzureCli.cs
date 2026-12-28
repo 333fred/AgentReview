@@ -115,11 +115,13 @@ internal sealed class AzureCliCommand
     {
         foreach (var command in candidates)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (await command.TryRunAsync(timeout, cancellationToken).ConfigureAwait(false) is { } output)
                 return output;
             cancellationToken.ThrowIfCancellationRequested();
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         throw new AdoFailureException(AdoFailure.CliMissing);
     }
 
