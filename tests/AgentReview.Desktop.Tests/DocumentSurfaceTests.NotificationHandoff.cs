@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using AgentReview.Core;
 using Avalonia;
 using Avalonia.Automation;
@@ -155,6 +156,67 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { created.Name }, await AddFromRowAsync(window, "Crash", null),
                 "Opening the menu again lists the workspaces there are now.");
             Assert.AreEqual(0, Marks(api), "Creating isn't reading it.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Clicks through the headless window's own input entry, as a platform window delivers it. The public helpers run the
+    /// dispatcher around each event, so two of their clicks can't arrive before the first one's row update.
+    /// </summary>
+    private static void RawClick(ReviewWindow window, Control control)
+    {
+        var center = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
+        var headless = typeof(HeadlessWindowExtensions).Assembly.GetType("Avalonia.Headless.IHeadlessWindow")
+            ?? throw new MissingMemberException("Avalonia.Headless.IHeadlessWindow wasn't found.");
+        var impl = typeof(TopLevel).GetProperty("PlatformImpl", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            ?.GetValue(window) ?? throw new MissingMemberException("The window has no platform implementation.");
+        Assert.IsInstanceOfType(impl, headless);
+        MethodInfo RawInput(string name) => headless.GetMethod(name, [typeof(Point), typeof(MouseButton), typeof(RawInputModifiers)])
+            ?? throw new MissingMethodException(headless.FullName, name);
+        RawInput("MouseDown").Invoke(impl, [center, MouseButton.Left, RawInputModifiers.None]);
+        RawInput("MouseUp").Invoke(impl, [center, MouseButton.Left, RawInputModifiers.None]);
+    }
+
+    [TestMethod]
+    public Task NotificationCreateClickedTwiceBeforeItsRowUpdatesCreatesOneWorkspace() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var database = SeedCatalog(WorkspaceCatalog.Empty);
+        var lookups = new TargetLookups();
+        lookups.Answer("repos/org/dest/issues/3", ItemJson("org/dest", 3, "Crash"));
+        var api = new FakeNotificationsApi();
+        string[] threads = [FakeNotificationsApi.Thread("2", "Issue", "org/dest", "Crash", 113,
+            "https://api.github.com/repos/org/dest/issues/3")];
+        api.Load(null, threads);
+        var (window, page) = NotificationHandoffWindow(database, api, lookups);
+        try
+        {
+            await ShowNotifications(window, page);
+            var first = lookups.Hold("repos/org/dest/issues/3");
+            var second = lookups.Hold("repos/org/dest/issues/3");
+            var create = RowButton(window, "Create a workspace from Crash")!;
+            // Nothing runs between the two clicks, so the second lands before the row is rebuilt.
+            RawClick(window, create);
+            RawClick(window, create);
+            await WaitForSignal(first.Waiting.Task);
+            await IdleAsync(window);
+            Assert.IsFalse(second.Waiting.Task.IsCompleted, "The second click doesn't start another create.");
+
+            first.Release.SetResult();
+            second.Release.SetResult();
+            await WaitFor(() => Saved(database).Workspaces.Any(), window);
+            await WaitForSignal(window.CatalogEditsForTesting);
+            await IdleAsync(window);
+            Assert.IsFalse(second.Waiting.Task.IsCompleted);
+            var saved = Saved(database);
+            var created = saved.Workspaces.Single();
+            Assert.AreEqual(113L, saved.Repositories.Single().GitHubId);
+            Assert.AreEqual(created.Name, ShownWorkspace(window));
+            Assert.AreEqual(0, Marks(api));
             return true;
         }
         finally
@@ -381,10 +443,27 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => page.State == DiscoveryState.Populated && ShownThreadIds(window) is ["9"], window);
             Assert.IsNull(HandoffOf(window, "9"));
 
+            // The old account's add is saved, then a later poll rebuilds the new account's rows. This shows the saved add
+            // doesn't reach them; it can't show when the old handoff's own continuation ran.
             held.Release.SetResult();
+            await WaitFor(() => Saved(database) is var saved
+                && saved.Repositories.SingleOrDefault(known => known.GitHubId == 113) is { } repository
+                && Items(saved, dest.Id).Contains(((WorkspaceItemKind, Guid?, int?))(WorkspaceItemKind.PullRequest, repository.Id, 7)),
+                window);
             await WaitForSignal(window.CatalogEditsForTesting);
             await IdleAsync(window);
+            for (var load = 0; load < 2; load++)
+            {
+                api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+                api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{PullThread("9", 113, "org/dest", 7, "Fix")}]"));
+            }
+            var pages = api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
+            await AdvanceAsync(window, TimeSpan.FromSeconds(60));
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.Page(1)) > pages, window);
+            await page.CurrentLoad;
             await IdleAsync(window);
+            await WaitFor(() => page.State == DiscoveryState.Populated && ShownThreadIds(window) is ["9"] && Rendered(window, "9"),
+                window);
             Assert.IsNull(HandoffOf(window, "9"), "The other account's row didn't ask for it.");
             Assert.AreEqual(0, Marks(api));
             return true;

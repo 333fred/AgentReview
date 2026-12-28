@@ -173,7 +173,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         var key = new HandoffKey(accountEpoch, thread.Id, target);
         var started = new NotificationHandoff(pending, Pending: true, Failed: false);
         lock (_lock)
+        {
+            // A second click can arrive before the row is rebuilt with its buttons disabled.
+            if (_handoffs.TryGetValue(key, out var existing) && existing.Pending)
+                return;
             _handoffs[key] = started;
+        }
         HandoffsChanged?.Invoke();
         var result = await handoff();
         lock (_lock)
