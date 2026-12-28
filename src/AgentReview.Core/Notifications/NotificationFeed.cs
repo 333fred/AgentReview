@@ -66,8 +66,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
             if (page > MaxPages)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
                     $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
-            var result = await FetchAsync(credential, account, page, cancellationToken).ConfigureAwait(false);
-            wait(result.PollInterval);
+            var result = await FetchAsync(credential, account, page, wait, cancellationToken).ConfigureAwait(false);
             foreach (var thread in result.Page.Threads)
             {
                 if (!seen.Add(thread.Id))
@@ -85,8 +84,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         if (page > 1)
         {
             var first = _pages[1];
-            var recheck = await FetchAsync(credential, account, 1, cancellationToken).ConfigureAwait(false);
-            wait(recheck.PollInterval);
+            var recheck = await FetchAsync(credential, account, 1, wait, cancellationToken).ConfigureAwait(false);
             if (!recheck.NotModified && (recheck.Page.HasNext != first.HasNext
                 || !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version))))
                 throw GitHubNotificationsClient.Inconsistent();
@@ -96,18 +94,22 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
     }
 
     /// <summary>Fetches one page and caches it with its validators.</summary>
+    /// <remarks>Folds the wait of every response GitHub sent, including one rejected as inconsistent.</remarks>
     private async Task<NotificationPageResult> FetchAsync(GitHubCredential credential, GitHubAccount account, int page,
-        CancellationToken cancellationToken)
+        Action<TimeSpan> wait, CancellationToken cancellationToken)
     {
         try
         {
             var result = await client.GetPageAsync(credential, account, page, _pages.GetValueOrDefault(page), cancellationToken)
                 .ConfigureAwait(false);
+            wait(result.PollInterval);
             _pages[page] = result.Page;
             return result;
         }
         catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent)
         {
+            if (error.PollInterval is { } interval)
+                wait(interval);
             // Resending the same validators would get the same contradictory reply, so the next request is unconditional.
             _pages.Remove(page);
             throw;

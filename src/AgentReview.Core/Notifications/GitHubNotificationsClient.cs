@@ -75,33 +75,42 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     {
         var validators = cached is { HasValidators: true } ? cached : null;
         using var response = await SendAsync(HttpMethod.Get, PageUrl(page), credential, account, validators,
-            status => status == HttpStatusCode.OK || status == HttpStatusCode.NotModified && validators is not null,
-            cancellationToken).ConfigureAwait(false);
-        var hasNext = HasNext(response, page);
+            status => status is HttpStatusCode.OK or HttpStatusCode.NotModified, cancellationToken).ConfigureAwait(false);
         var poll = response.Headers.TryGetValues("X-Poll-Interval", out var values)
             && int.TryParse(values.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
             && seconds > 0 ? TimeSpan.FromSeconds(Math.Max(seconds, MinimumWait.TotalSeconds)) : MinimumWait;
-        if (response.StatusCode == HttpStatusCode.NotModified)
+        try
         {
-            // A 304 that names a different next page than the cached one contradicts it.
-            return hasNext is { } next && next != validators!.HasNext ? throw Inconsistent() : new(validators!, true, poll);
-        }
+            var hasNext = HasNext(response, page);
+            if (response.StatusCode == HttpStatusCode.NotModified)
+            {
+                // A 304 without validators sent, or naming a different next page than the cached one, contradicts it.
+                return validators is null || hasNext is { } next && next != validators.HasNext
+                    ? throw Inconsistent()
+                    : new(validators, true, poll);
+            }
 
-        var json = await ReadAsync(response, NotificationJsonContext.Default.NotificationJsonArray, cancellationToken)
-            .ConfigureAwait(false) ?? throw Unexpected();
-        var threads = ImmutableArray.CreateBuilder<NotificationThread>(json.Length);
-        foreach (var thread in json)
-        {
-            if (thread is not { Id: { } id, Subject: { } subject, Repository: { } repository } || !ThreadIdPattern().IsMatch(id))
-                throw Unexpected();
-            threads.Add(new(id, repository.Id, repository.FullName ?? "", subject.Type ?? "", subject.Title ?? "",
-                thread.Reason, thread.UpdatedAt,
-                NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName)));
+            var json = await ReadAsync(response, NotificationJsonContext.Default.NotificationJsonArray, cancellationToken)
+                .ConfigureAwait(false) ?? throw Unexpected();
+            var threads = ImmutableArray.CreateBuilder<NotificationThread>(json.Length);
+            foreach (var thread in json)
+            {
+                if (thread is not { Id: { } id, Subject: { } subject, Repository: { } repository } || !ThreadIdPattern().IsMatch(id))
+                    throw Unexpected();
+                threads.Add(new(id, repository.Id, repository.FullName ?? "", subject.Type ?? "", subject.Title ?? "",
+                    thread.Reason, thread.UpdatedAt,
+                    NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName)));
+            }
+            return new(new(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, threads.MoveToImmutable(),
+                hasNext ?? false), false, poll);
         }
-        return new(new(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, threads.MoveToImmutable(),
-            hasNext ?? false), false, poll);
+        catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent)
+        {
+            // GitHub answered, so the wait it asked for still applies to the retry.
+            error.PollInterval = poll;
+            throw;
+        }
     }
-
     /// <summary>Marks exactly the given thread read. 304 means it already was.</summary>
     public async Task MarkReadAsync(GitHubCredential credential, GitHubAccount account, string threadId, CancellationToken cancellationToken)
     {

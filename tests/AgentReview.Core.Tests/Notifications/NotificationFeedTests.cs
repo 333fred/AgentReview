@@ -377,6 +377,27 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    [DataRow("contradictory 304")]
+    [DataRow("two next pages")]
+    public async Task RetriedLoadKeepsTheWaitOfARecheckTheClientRejected(string recheck)
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1")), "\"a\"", Page(2), "60"));
+        github.On(Page(2), () => Json(Threads(Thread("2")), null, null, "60"));
+        github.On(Page(1), () => recheck == "contradictory 304"
+            ? Status(HttpStatusCode.NotModified, "", ("Link", $"<{Page(1)}>; rel=\"first\""), ("X-Poll-Interval", "300"))
+            : Status(HttpStatusCode.OK, Threads(Thread("1")), ("Link", $"<{Page(2)}>; rel=\"next\", <{Page(3)}>; rel=\"next\""),
+                ("X-Poll-Interval", "300")));
+        github.On(Page(1), () => Json(Threads(Thread("3")), "\"c\"", null, "60"));
+
+        var snapshot = await new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { "3" }, snapshot.Threads.Select(thread => thread.Id).ToArray());
+        Assert.AreEqual(TimeSpan.FromSeconds(300), snapshot.PollInterval);
+    }
+
+    [TestMethod]
     public async Task FirstPageLosingItsNextPageAfterTheChainRestartsTheLoad()
     {
         var github = new FakeGitHub();
