@@ -18,6 +18,7 @@ description: Coordinator only. Releasing judge-approved Agent Review issue PRs, 
 - Open the PR as ready for review, or mark the existing draft ready, only once all work in the approved scope has landed and the combined milestone is coherent and meets the repository's validation requirements. Opening a draft does not change the scope or count unfinished issues as complete; scope changes still require explicit maintainer approval.
 - Use the repository PR template. Summarize the milestone by outcome, link the integrated PRs, add `Closes #<number>` for each completed issue, and show GitHub-hosted screenshots of the new features and changed visible states. Reuse issue PR screenshots when they still represent the integrated result; replace them where integration changed the UI. Do not close the issues manually.
 - Hand the PR to the maintainer for review and merge. Do not merge it, enable auto-merge, push directly to `main`, or use the branch for another milestone. Start recurring checks of the milestone PR only once the last in-scope issue PR is ready to merge, and clear the checks when the milestone PR merges or closes. Route implementation fixes through the same issue PR gates into the recorded milestone branch and refresh the summary and screenshots when they change.
+- Until the milestone PR is ready for human review, maintain the 2-hour coordinator progress automation. Its wakes reconcile the ledger and live PR, issue, check, and session state and make authorized forward progress. Clear the automation once the milestone PR is ready for human review and CCR has otherwise approved it.
 
 ## Review metrics
 
@@ -27,7 +28,7 @@ When the milestone PR is ready, report to the maintainer from the ledger:
 - each Copilot finding the judge missed, with the reviewer category that should have caught it;
 - the decisions list, marking entries that look durable enough for `.github/copilot-instructions.md`.
 
-For each missed category that recurs, propose a concrete addition to that reviewer's known patterns, and for durable decisions a concrete instruction. These are instruction changes: propose them as their own PR to `main`, separate from milestone work, with the maintainer's approval.
+For each missed category that recurs, propose a concrete addition to that reviewer's known patterns, and for durable decisions a concrete instruction. These are instruction changes, so follow the maintainer-approved packaging and PR workflow.
 
 ## Rule removal experiments
 
@@ -36,4 +37,4 @@ Rules in these instructions guard against failures that newer models may no long
 - The removal PR's description quotes the removed rule and the failure to watch for, so the experiment outlives the ledger. If the milestone ran with a rule removed, report whether the failure that rule guarded against occurred: name the issues, rounds, and findings where it did, or state that the ledger shows none. Recommend keeping the removal or restoring the rule.
 - Then propose at most one rule to remove next, from the coordinator, its skills, the judge, or a reviewer. Prefer a rule whose failure the ledger shows never occurred or was always caught by another gate. Quote the rule, name the failure it guards against, and say what in the next milestone's metrics would show the failure returning.
 - Never propose removing a trust, publication, merge-gate, or credential rule this way.
-- The removal and any restoration are instruction changes under the same rule as above: their own PR to `main` with the maintainer's approval. Don't start a new experiment until the previous one is reported.
+- The removal and any restoration are instruction changes requiring maintainer approval. Don't start a new experiment until the previous one is reported.
