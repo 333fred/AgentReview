@@ -249,7 +249,7 @@ public sealed partial class ReviewWindow
         var statusMayFollowSwitch = false;
         if (!await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var updated = catalog.SetItemCheckout(workspaceId, itemId, directory);
                 var previous = catalog.Workspaces.First(workspace => workspace.Id == workspaceId).Items.First(item => item.Id == itemId);

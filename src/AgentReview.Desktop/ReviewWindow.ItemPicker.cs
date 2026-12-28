@@ -171,7 +171,7 @@ public sealed partial class ReviewWindow
         {
             var prepared = unassignedItem is null && !alreadyAdded ? await PrepareItemAsync(target, token) : null;
             token.ThrowIfCancellationRequested();
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var workspace = catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
                     ?? throw new InvalidOperationException("The workspace was removed.");

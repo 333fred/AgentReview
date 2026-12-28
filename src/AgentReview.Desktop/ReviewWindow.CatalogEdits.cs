@@ -97,7 +97,9 @@ public sealed partial class ReviewWindow
             Status.Text = error;
     }
 
+    /// <param name="origin">Where the edit started; a save failure keeps only fixed wording for a target view.</param>
     private Task<T> EditCatalogAsync<T>(
+        LoadOrigin origin,
         Func<WorkspaceCatalog, (WorkspaceCatalog Next, T Result)> edit,
         Action<T>? committed = null,
         Func<T, (Guid? Active, Guid? Selected)>? selection = null,
@@ -137,7 +139,8 @@ public sealed partial class ReviewWindow
                 catch (Exception error)
                 {
                     _catalogEditFailures++;
-                    _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
+                    _catalogEditFailure = origin.Subject is null
+                        ? $"Couldn't save workspace settings: {error.Message}" : "Couldn't save workspace settings.";
                     throw;
                 }
 

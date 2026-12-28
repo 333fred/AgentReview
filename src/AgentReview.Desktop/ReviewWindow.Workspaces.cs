@@ -462,7 +462,7 @@ public sealed partial class ReviewWindow
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();
-        await EditCatalogAsync(catalog =>
+        await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
         {
             var known = catalog.FindRepositoryByPath(repository.LocalPath!);
             var (updated, added) = known is not null ? (catalog, known) : catalog.AddRepository(repository);
@@ -506,7 +506,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var existing = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == selected.Id)
                     ?? throw new InvalidOperationException("The workspace was removed.");
@@ -529,7 +529,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 if (catalog.Workspaces.All(workspace => workspace.Id != selected.Id))
                     throw new InvalidOperationException("The workspace was removed.");
@@ -564,7 +564,7 @@ public sealed partial class ReviewWindow
             await beforeSave();
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.FindRepository(id);
                 if (current is null || current.GitHubIdentity != review.RepositoryIdentity)

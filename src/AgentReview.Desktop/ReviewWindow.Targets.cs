@@ -1,7 +1,6 @@
 using System.Text.Json;
 using AgentReview.Core;
 using AgentReview.Desktop.Input;
-using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -289,8 +288,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>Ends a target open or view, returning the window to the workspace that was active before the view.</summary>
     /// <param name="restore">Whether to switch back to that workspace; false when the caller switches somewhere itself.</param>
-    /// <param name="refocus">Whether the return put focus on the destination, where it stays once the workspace is back.</param>
-    private void LeaveTarget(bool restore, bool refocus = false)
+    private void LeaveTarget(bool restore)
     {
         _targetOpen.Invalidate();
         DiscoveryStatus.Text = null;
@@ -301,12 +299,11 @@ public sealed partial class ReviewWindow
         if (!restore)
             return;
         _activeWorkspaceId = _catalog.Workspaces.Any(workspace => workspace.Id == view.ReturnTo) ? view.ReturnTo : null;
-        Track(RestoreAsync(view, refocus));
+        Track(RestoreAsync(view));
     }
 
     /// <summary>Lists the workspace the view replaced again and reopens its item, if it still has both.</summary>
-    /// <param name="refocus">Whether focus belongs on the destination row, which reopening the item mustn't take.</param>
-    private async Task RestoreAsync(TargetView view, bool refocus)
+    private async Task RestoreAsync(TargetView view)
     {
         var selection = _workspaceSelectionVersion;
         await SwitchWorkspaceAsync(null, _activeWorkspace);
@@ -317,10 +314,6 @@ public sealed partial class ReviewWindow
         if (ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, item)) is { } row
             && !MatchesTab(ShownItem, item))
             await OpenItemTabAsync(row);
-        // Focus the reopen moved into the workspace behind the page goes back, but not focus the user moved elsewhere.
-        if (refocus && _workspaceSelectionVersion == selection && _target is null
-            && (FocusManager?.GetFocusedElement() is not Visual focused || Dock.IsVisualAncestorOf(focused)))
-            RestoreFocus(DiscoveryRail);
     }
 
     /// <summary>Returns from the shown target to the list of the destination that owns it, with focus on that destination.</summary>
@@ -330,7 +323,7 @@ public sealed partial class ReviewWindow
             return false;
         // Returning is a choice, so a workspace whose creation began earlier doesn't take the window from it.
         _workspaceSelectionVersion++;
-        LeaveTarget(restore: true, refocus: true);
+        LeaveTarget(restore: true);
         RestoreFocus(DiscoveryRail);
         return true;
     }

@@ -303,7 +303,7 @@ public sealed partial class ReviewWindow
         var hide = HideFinishedItems.IsChecked == true;
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id)
                     ?? throw new InvalidOperationException($"{shown.Name} was removed.");
@@ -535,7 +535,7 @@ public sealed partial class ReviewWindow
                 reserved = true;
             }
             Exception? updateError = null;
-            var saved = await EditCatalogAsync(catalog =>
+            var saved = await EditCatalogAsync(target.Origin, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
                     ?? throw new WorkspaceRemovedException($"{name} was removed.");
@@ -793,7 +793,7 @@ public sealed partial class ReviewWindow
             var creationOwnsSelection = false;
             string? message = null;
             Exception? updateError = null;
-            var created = await EditCatalogAsync(catalog =>
+            var created = await EditCatalogAsync(target?.Origin ?? LoadOrigin.Ordinary, catalog =>
             {
                 var name = UniqueWorkspaceName(catalog, WorkspaceNameFor(target?.WorkspaceName));
                 var workspace = new WorkspaceRecord(id, name, []);

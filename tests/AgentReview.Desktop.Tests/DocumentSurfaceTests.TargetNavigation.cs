@@ -631,6 +631,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("focus moved to Refresh")]
     [DataRow("another destination chosen")]
+    [DataRow("another destination chosen while listing")]
     public Task ReturningKeepsWhatTheUserChoseWhileTheItemReopens(string meanwhile) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
@@ -652,7 +653,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
             await IdleAsync(window);
 
-            github.ItemGate = reopen;
+            // Holding the workspace's listing catches the reopen before it checks for a newer choice; holding the item, after.
+            if (meanwhile.EndsWith("while listing", StringComparison.Ordinal))
+                github.Overrides["repositories/903"] = async () =>
+                {
+                    reopen.Waiting.TrySetResult();
+                    await reopen.Release.Task;
+                    return """{"id":903,"full_name":"else/third"}""";
+                };
+            else
+                github.ItemGate = reopen;
             KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
             await WaitForSignal(reopen.Waiting.Task);
             Assert.AreEqual("Notifications", ShownDestination(window));
@@ -674,13 +684,17 @@ public sealed partial class DocumentSurfaceTests
             // The held reopen keeps the window busy, so this waits for the choice itself rather than for idle.
             await WaitFor(() => ReferenceEquals(chosen, window.FocusManager!.GetFocusedElement())
                 && (meanwhile == "focus moved to Refresh" || ShownDestination(window) == "Insertions and flows"), window);
+            var commandsAtChoice = github.Commands.Count;
             reopen.Release.SetResult();
             await IdleAsync(window);
 
             Assert.AreEqual(meanwhile == "focus moved to Refresh" ? "Notifications" : "Insertions and flows", ShownDestination(window));
             Assert.AreSame(chosen, window.FocusManager!.GetFocusedElement(), "What the user chose meanwhile keeps focus.");
-            if (meanwhile == "another destination chosen")
+            if (meanwhile != "focus moved to Refresh")
                 Assert.IsNull(DiscoveryStatusOf(window));
+            if (meanwhile.EndsWith("while listing", StringComparison.Ordinal))
+                Assert.IsFalse(github.Commands.Skip(commandsAtChoice).Any(command => command.Contains("issue view 10", StringComparison.Ordinal)),
+                    "A reopen the newer choice replaced doesn't go on to load the item.");
             AssertNoSecretShown(window);
             return true;
         }
@@ -758,6 +772,86 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("target")]
+    [DataRow("page")]
+    public Task HandoffSaveFailingWhileClosingIsWordedForWhereItStarted(string origin) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main) = MainWithItems();
+        var database = SeedCatalog(catalog);
+        using (var seed = new WorkspaceCatalogStore(database))
+        {
+            seed.Load();
+            seed.ExecuteForTesting($"""
+                CREATE TRIGGER reject_add BEFORE INSERT ON workspace_items
+                BEGIN SELECT RAISE(FAIL, 'rejected token {TargetSecret}'); END;
+                """);
+        }
+        var window = new ReviewWindow(null, github.Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { LaunchTargetUri = _ => Task.FromResult(true) };
+        window.Show();
+        using var blocker = new WorkspaceCatalogStore(database);
+        var transaction = false;
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            if (origin == "target")
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            string CatalogBytes() => string.Join(",", new[] { database, database + "-wal" }.Select(path =>
+            {
+                if (!File.Exists(path))
+                    return "-";
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var copy = new MemoryStream();
+                stream.CopyTo(copy);
+                return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(copy.ToArray()));
+            }));
+            var before = CatalogBytes();
+            var edits = typeof(ReviewWindow).GetField("_catalogEdits",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var idle = edits.GetValue(window);
+
+            // The save waits behind another connection until the window has begun closing, then the store rejects it.
+            blocker.ExecuteForTesting("BEGIN IMMEDIATE");
+            transaction = true;
+            var adding = window.AddDiscoveryItemAsync(main.Id, Target(11, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitFor(() => !ReferenceEquals(edits.GetValue(window), idle), window);
+            var closed = false;
+            window.Closed += (_, _) => closed = true;
+            window.Close();
+            blocker.ExecuteForTesting("COMMIT");
+            transaction = false;
+            var result = await WaitForSignal(adding);
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text?.StartsWith("Couldn't save workspace settings", StringComparison.Ordinal) == true, window);
+            await IdleAsync(window);
+
+            Assert.IsFalse(closed, "A failed save keeps the window open.");
+            Assert.IsTrue(window.IsVisible);
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome, result.Message);
+            Assert.AreEqual(before, CatalogBytes(), "The rejected add saved nothing.");
+            if (origin == "page")
+            {
+                StringAssert.Contains(status.Text, TargetSecret, "A page's own handoff keeps its existing wording.");
+                return true;
+            }
+            Assert.AreEqual("Couldn't save workspace settings.", status.Text);
+            Assert.AreEqual("Couldn't add else/third#11 from github.com.", result.Message);
+            AssertNoSecretShown(window, result.Message, status.Text, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            return true;
+        }
+        finally
+        {
+            if (transaction)
+                blocker.ExecuteForTesting("ROLLBACK");
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
