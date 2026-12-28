@@ -114,7 +114,7 @@ public sealed partial class DocumentSurfaceTests
             var page = Page(window, "Notifications");
             await ShowNotifications(window, page);
             Assert.AreEqual(DiscoveryState.Failed, page.State);
-            var section = window.FindControl<DockPanel>("HotlistRulesSection")!;
+            var section = window.FindControl<Expander>("HotlistRulesSection")!;
             Assert.IsTrue(section.IsEffectivelyVisible);
             Assert.IsNotNull(window.HotlistEditorForTesting);
 
