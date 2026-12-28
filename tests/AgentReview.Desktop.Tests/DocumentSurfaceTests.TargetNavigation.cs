@@ -745,6 +745,13 @@ public sealed partial class DocumentSurfaceTests
                     window.WorkspaceListsUpdatingForTesting = null;
                     throw new InvalidOperationException($"render failed with token {TargetSecret}");
                 };
+            // The settings line is hidden and rewritten as the handoff settles, so every value it took counts.
+            var settingsShown = new List<string?>();
+            window.FindControl<TextBlock>("SettingsStatus")!.PropertyChanged += (_, change) =>
+            {
+                if (change.Property == TextBlock.TextProperty)
+                    settingsShown.Add(change.NewValue as string);
+            };
 
             var target = Target(11, 903, hint: "else/third");
             var result = handoff == "add"
@@ -767,7 +774,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(failure == "save" ? DiscoveryHandoffOutcome.Failed
                 : handoff == "add" ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Created, result.Outcome);
             Assert.AreEqual(result.Message, settings);
-            AssertNoSecretShown(window, result.Message, settings);
+            AssertNoSecretShown(window, [result.Message, settings, .. settingsShown]);
             return true;
         }
         finally
