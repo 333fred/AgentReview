@@ -36,8 +36,10 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, Page(window, "Notifications"));
+            await ExpandHotlistRules(window);
             var editor = window.HotlistEditorForTesting!;
             Assert.IsTrue(editor.IsEffectivelyVisible);
+            Assert.IsTrue(editor.Bounds.Height > 0, "The expanded rules are laid out on the page.");
             CollectionAssert.Contains(ContentTexts(window), "First", "The notifications and the rules are both on the page.");
 
             // A repository added to the catalog after the window opened can be given rules.
@@ -88,6 +90,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, Page(window, "Notifications"));
+            await ExpandHotlistRules(window);
             var saved = window.HotlistEditorForTesting!.Drafts.Single(ruleSet => ruleSet.Key.Id == 102);
             Assert.AreEqual("org/docs-team", HotlistBox(window.HotlistEditorForTesting!, saved, "Eligibility team").Text);
         }
@@ -134,4 +137,10 @@ public sealed partial class DocumentSurfaceTests
 
         return true;
     }, TestContext.CancellationToken);
+
+    private static async Task ExpandHotlistRules(ReviewWindow window)
+    {
+        window.FindControl<Expander>("HotlistRulesSection")!.IsExpanded = true;
+        await IdleAsync(window);
+    }
 }
