@@ -137,13 +137,26 @@ internal sealed class AzureCliCommand
     }
 
     /// <summary>
-    /// Runs the command without logging anything it writes. On timeout or cancellation the whole process tree is stopped.
+    /// Runs the command without logging anything it writes. Everything it starts is stopped once it exits, times out or is
+    /// canceled: on Linux by the helper that adopts its descendants, on Windows through a job.
     /// </summary>
-    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken, AzureCliHelperLauncher? helper = null)
     {
+        if (!OperatingSystem.IsWindows() && !LinuxProcessCalls.IsExecutable(Path))
+            throw new AdoFailureException(AdoFailure.CliMissing);
+        if (OperatingSystem.IsLinux())
+        {
+            return await AzureCliHelper.RunAsync(Path, helper ?? AzureCliHelperLauncher.Default
+                ?? throw new AdoFailureException(AdoFailure.CliFailed), timeout, cancellationToken).ConfigureAwait(false);
+        }
+
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(timeout);
-        using var process = new Process { StartInfo = CreateStartInfo() };
+        var info = CreateStartInfo();
+        // The process is contained before it can run, so nothing it starts escapes the job.
+        if (OperatingSystem.IsWindows())
+            info.StartSuspended = true;
+        using var process = new Process { StartInfo = info };
         try
         {
             process.Start();
@@ -153,30 +166,60 @@ internal sealed class AzureCliCommand
             throw new AdoFailureException(AdoFailure.CliMissing);
         }
 
-        try
+        using var job = OperatingSystem.IsWindows() ? AzureCliJob.TryContain(process.SafeHandle) : null;
+        if (OperatingSystem.IsWindows())
         {
-            process.StandardInput.Close();
-            var output = process.StandardOutput.ReadToEndAsync(limit.Token);
-            var errors = process.StandardError.ReadToEndAsync(limit.Token);
-            await Task.WhenAll(process.WaitForExitAsync(limit.Token), output, errors).ConfigureAwait(false);
-            return new(process.ExitCode, await output.ConfigureAwait(false), await errors.ConfigureAwait(false));
+            if (job is null)
+            {
+                process.Kill();
+                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+                throw new AdoFailureException(AdoFailure.CliFailed);
+            }
+
+            process.SafeHandle.Resume();
         }
-        catch (Exception)
+
+        void StopAll()
         {
+            if (job is not null)
+            {
+                job.Terminate();
+                return;
+            }
+
             try
             {
-                process.Kill(entireProcessTree: true);
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
             }
             catch (Exception kill) when (kill is InvalidOperationException or Win32Exception)
             {
                 // The process can exit on its own before it's stopped.
             }
+        }
 
+        try
+        {
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEndAsync(limit.Token);
+            var errors = process.StandardError.ReadToEndAsync(limit.Token);
+            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            // Anything Azure CLI left running could otherwise hold its output open until the timeout.
+            if (job is not null)
+                job.Terminate();
+            await Task.WhenAll(output, errors).WaitAsync(s_drainLimit, limit.Token).ConfigureAwait(false);
+            return new(process.ExitCode, await output.ConfigureAwait(false), await errors.ConfigureAwait(false));
+        }
+        catch (Exception)
+        {
+            StopAll();
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             throw new AdoFailureException(AdoFailure.CliFailed);
         }
     }
+
+    private static readonly TimeSpan s_drainLimit = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>Gets Azure DevOps tokens from the signed-in Azure CLI account. It never signs in on the user's behalf.</summary>

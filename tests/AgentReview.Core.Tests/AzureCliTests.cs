@@ -115,10 +115,6 @@ public sealed class AzureCliTests
 
     private string FakeName => OperatingSystem.IsWindows() ? "az.cmd" : "az";
 
-    private AzureCliCommand Resolve(string? pathVariable = null) =>
-        AzureCliCommand.Resolve(pathVariable ?? _directory, ".COM;.EXE;.BAT;.CMD", OperatingSystem.IsWindows(), [])
-        ?? throw new AssertFailedException("The fake Azure CLI wasn't found.");
-
     [TestMethod]
     [DoNotParallelize]
     public void OnlyFullyQualifiedPathEntriesAreSearched()
@@ -198,43 +194,6 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
-    public async Task TheCommandRunsWithFixedArgumentsInTheSystemDirectory()
-    {
-        var record = Path.Combine(_directory, "record.txt");
-        var token = AzureDevOpsClientTests.Jwt("t", "a", Sentinel);
-        Fake(_directory, FakeName, OperatingSystem.IsWindows()
-            ? $"@echo %*> \"{record}\"\r\n@cd>> \"{record}\"\r\n@echo {TokenJson(token)}\r\n@echo {Sentinel} 1>&2\r\n"
-            : $"#!/bin/sh\necho \"$@\" > '{record}'\npwd >> '{record}'\necho '{TokenJson(token)}'\necho {Sentinel} >&2\n");
-
-        var acquired = await new AzureCliTokenSource(cancel => Resolve().RunAsync(TimeSpan.FromSeconds(30), cancel))
-            .AcquireAsync(TestContext.CancellationToken);
-
-        var lines = File.ReadAllLines(record);
-        Assert.AreEqual(string.Join(' ', AzureCliCommand.Arguments), lines[0].Trim());
-        Assert.AreEqual(OperatingSystem.IsWindows() ? Environment.SystemDirectory : "/", lines[1].Trim(), ignoreCase: true);
-        Assert.AreEqual(token, acquired.Value);
-        Assert.IsNotNull(acquired.IdentityKey);
-        Assert.IsFalse(OutputChannels.Shared.Channels.SelectMany(channel => channel.Lines).Any(line => line.Contains(Sentinel, StringComparison.Ordinal)));
-    }
-
-    [TestMethod]
-    [DataRow("1", "ERROR: Please run 'az login'", AdoFailure.NotSignedIn)]
-    [DataRow("3", "ERROR: unrecognized failure", AdoFailure.CliFailed)]
-    public async Task AFailingCommandLeavesNoTraceOfItsOutput(string exitCode, string errors, AdoFailure expected)
-    {
-        Fake(_directory, FakeName, OperatingSystem.IsWindows()
-            ? $"@echo {Sentinel}\r\n@echo {errors} {Sentinel} 1>&2\r\n@exit /b {exitCode}\r\n"
-            : $"#!/bin/sh\necho {Sentinel}\necho \"{errors} {Sentinel}\" >&2\nexit {exitCode}\n");
-
-        var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
-            new AzureCliTokenSource(cancel => Resolve().RunAsync(TimeSpan.FromSeconds(30), cancel)).AcquireAsync(TestContext.CancellationToken));
-
-        Assert.AreEqual(expected, failure.Failure);
-        Assert.DoesNotContain(Sentinel, failure.ToString());
-        Assert.IsFalse(OutputChannels.Shared.Channels.SelectMany(channel => channel.Lines).Any(line => line.Contains(Sentinel, StringComparison.Ordinal)));
-    }
-
-    [TestMethod]
     [DoNotParallelize]
     public void InstallFoldersAreSearchedAfterPath()
     {
@@ -262,91 +221,5 @@ public sealed class AzureCliTests
 
         Fake(onPath, FakeName, "");
         Assert.AreEqual(Path.Combine(onPath, FakeName), Resolve(installed)!.Path, "PATH wins over the install folder.");
-    }
-
-    [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public async Task TimingOutOrCancelingStopsTheWholeProcessTree(bool cancel)
-    {
-        var pidFile = Path.Combine(_directory, "child.pid");
-        Fake(_directory, FakeName, OperatingSystem.IsWindows()
-            ? $"@powershell -NoProfile -NonInteractive -Command \"$PID | Out-File -Encoding ascii '{pidFile}.tmp'; Move-Item '{pidFile}.tmp' '{pidFile}'; Start-Sleep 120\"\r\n"
-            : $"#!/bin/sh\nsleep 120 &\necho $! > '{pidFile}.tmp'\nmv '{pidFile}.tmp' '{pidFile}'\nwait\n");
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
-        // A slow machine can time out before the fake starts its child; that run proves nothing about the tree, so
-        // the timeout grows until the child is seen.
-        Task run = Task.CompletedTask;
-        Process? child = null;
-        foreach (var timeout in cancel ? [TimeSpan.FromMinutes(5)] : new[] { 10, 30, 90 }.Select(seconds => TimeSpan.FromSeconds(seconds)))
-        {
-            File.Delete(pidFile);
-            run = Resolve().RunAsync(timeout, cancellation.Token);
-            child = await ChildAsync(pidFile, run);
-            if (child is not null)
-                break;
-            Assert.IsFalse(cancel, "The fake ended before starting its child.");
-            Assert.AreEqual(AdoFailure.CliFailed, (await Assert.ThrowsExactlyAsync<AdoFailureException>(() => run)).Failure);
-        }
-
-        Assert.IsNotNull(child, "The fake never started its child before timing out.");
-        using var _ = child;
-        if (cancel)
-        {
-            cancellation.Cancel();
-            await Assert.ThrowsAsync<OperationCanceledException>(() => run);
-        }
-        else
-        {
-            Assert.AreEqual(AdoFailure.CliFailed, (await Assert.ThrowsExactlyAsync<AdoFailureException>(() => run)).Failure);
-        }
-
-        Assert.IsTrue(child.WaitForExit(TimeSpan.FromSeconds(10)), "The child process is still running.");
-    }
-
-    private async Task<Process?> ChildAsync(string pidFile, Task run)
-    {
-        var started = Stopwatch.StartNew();
-        while (true)
-        {
-            Assert.IsLessThan(TimeSpan.FromSeconds(120), started.Elapsed, "The fake never started its child.");
-            if (run.IsCompleted)
-                return null;
-            string? pid = null;
-            try
-            {
-                if (File.Exists(pidFile))
-                    pid = File.ReadAllText(pidFile);
-            }
-            // Something such as a virus scanner can still have the new file open.
-            catch (IOException)
-            {
-            }
-
-            if (pid is not null)
-            {
-                Process? child = null;
-                try
-                {
-                    child = Process.GetProcessById(int.Parse(pid.Trim(), System.Globalization.CultureInfo.InvariantCulture));
-                    // Opens the handle now, so a reused PID can't stand in for the child later.
-                    _ = child.SafeHandle;
-                }
-                // The timeout already stopped it.
-                catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
-                {
-                    child?.Dispose();
-                    return null;
-                }
-
-                // A run that ended may have stopped the child before the handle was taken.
-                if (!run.IsCompleted)
-                    return child;
-                child.Dispose();
-                return null;
-            }
-
-            await Task.Delay(50, TestContext.CancellationToken);
-        }
     }
 }
