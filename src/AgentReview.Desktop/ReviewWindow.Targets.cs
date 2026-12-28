@@ -309,6 +309,11 @@ public sealed partial class ReviewWindow
         if (_target is not { } view)
             return;
         _target = null;
+        if (_codeRequestTarget == view)
+            _codeRequest?.Cancel();
+        // The palette lists and previews the view's files; closing it ends those loads with it.
+        if (_goTo?.Target == view)
+            GoTo.Close(restoreFocus: false);
         NameDiscoveryRows();
         if (!restore)
             return;

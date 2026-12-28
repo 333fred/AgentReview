@@ -1179,6 +1179,211 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    private const string ParserContents = $"repos/else/renamed/contents/Parser.cs?ref={TargetHead}";
+
+    /// <summary>
+    /// gh whose pull request 42 changes one line of Parser.cs, so code commands read the rest from GitHub, and a Main
+    /// holding both that pull request and another repository's issue.
+    /// </summary>
+    private static (TargetGitHub GitHub, WorkspaceCatalog Catalog, WorkspaceRecord Main) ParserFixture()
+    {
+        var github = new TargetGitHub();
+        github.Overrides["--color never"] = () => Task.FromResult("""
+            diff --git a/Parser.cs b/Parser.cs
+            --- a/Parser.cs
+            +++ b/Parser.cs
+            @@ -10 +10 @@
+            -class OldName {}
+            +class NewName {}
+            """);
+        // Until a test says how, the rest of Parser.cs can't be read, so opening the pull request doesn't cache it.
+        github.Overrides[ParserContents] = () => Task.FromException<string>(LeakyFailure("other"));
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", GitHubId: 903));
+        (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForIssue(third.Id, 10),
+            WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
+        return (github, catalog.AddWorkspace(main), main);
+    }
+
+    private static string ParserHead => string.Concat(Enumerable.Repeat("\n", 9)) + "class NewName {}\n";
+
+    /// <summary>
+    /// Opens Parser.cs of the shown pull request, then asks for hover information at its changed line, reading the rest
+    /// of the file with <paramref name="read"/>.
+    /// </summary>
+    private static async Task HoverInParserAsync(ReviewWindow window, TargetGitHub github, Func<Task<string>> read)
+    {
+        github.Overrides[ParserContents] = () => Task.FromException<string>(LeakyFailure("other"));
+        var files = window.FindControl<ListBox>("ReviewFiles")!;
+        await WaitFor(() => files.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "Parser.cs"), window);
+        files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "Parser.cs");
+        files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+        await IdleAsync(window);
+        github.Overrides[ParserContents] = read;
+        var diff = window.FindControl<DocumentSurface>("Diff")!;
+        diff.MoveCaretTo(diff.Blocks.OfType<DiffBlock>().Single(), 0, 0);
+        diff.Focus();
+        KeyInput.Send(diff, "K");
+    }
+
+    private static async Task OpenMainPullRequestAsync(ReviewWindow window)
+    {
+        var tabs = window.FindControl<ListBox>("ItemTabs")!;
+        tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+        KeyInput.Send(tabs, "<CR>");
+        await WaitFor(() => window.FindControl<TextBlock>("DiffTitle")!.Text?.StartsWith("#42 ", StringComparison.Ordinal) == true, window);
+        await IdleAsync(window);
+    }
+
+    [TestMethod]
+    [DataRow("back", "fails")]
+    [DataRow("back", "succeeds")]
+    [DataRow("rail", "fails")]
+    [DataRow("rail", "succeeds")]
+    public Task ACodeCommandOfALeftTargetEndsWithIt(string leave, string read) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (github, catalog, main) = ParserFixture();
+        var (waiting, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var mainStatus = status.Text;
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            await HoverInParserAsync(window, github, HeldOnce(waiting, release, ParserHead, read == "fails" ? LeakyFailure("other") : null));
+            await WaitFor(() => waiting.Task.IsCompleted, window);
+
+            if (leave == "back")
+                KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            else
+                SelectWorkspace(window, main.Id);
+            // The window tracks the held command, so it isn't idle until the read is released.
+            // Back shows the page with Main behind it; the rail shows Main itself.
+            var title = window.FindControl<TextBlock>("WorkspaceTitle")!;
+            await WaitFor(() => (leave == "back" ? !TargetViewShown(window) : title.Text == "Main") && status.Text == mainStatus, window);
+            AssertMainRestored(window, main, mainTabs, mainLayout, "once the target is left");
+
+            // The held read ignores cancellation, so it really does finish after the view is left.
+            release.SetResult();
+            await IdleAsync(window);
+
+            Assert.AreEqual(mainStatus, status.Text, "The left target's command doesn't report in Main.");
+            AssertMainRestored(window, main, mainTabs, mainLayout, "once the read finishes");
+            AssertNoSecretShown(window, status.Text, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+
+            // Main's own commands still run and report. The file can't be read, so opening Main's pull request doesn't cache it.
+            github.Overrides[ParserContents] = () => Task.FromException<string>(LeakyFailure("other"));
+            await OpenMainPullRequestAsync(window);
+            await HoverInParserAsync(window, github, () => Task.FromException<string>(LeakyFailure("other")));
+            await WaitFor(() => status.Text?.StartsWith("Couldn't show hover information: dial tcp: no such host", StringComparison.Ordinal) == true, window);
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AnOrdinaryCodeCommandOutlivesATargetVisit() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (github, catalog, main) = ParserFixture();
+        var (waiting, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            await ArrangeMainAsync(window, main);
+            await OpenMainPullRequestAsync(window);
+            await HoverInParserAsync(window, github, HeldOnce(waiting, release, ParserHead, LeakyFailure("other")));
+            await WaitFor(() => waiting.Task.IsCompleted, window);
+            var read = github.Tokens.Single(entry => entry.Key.EndsWith(ParserContents, StringComparison.Ordinal)).Value;
+
+            // Main's command was asked for before the target was shown, so leaving the target doesn't end it. The window
+            // tracks that command, so it isn't idle until the read is released.
+            SelectDestination(window, "Notifications");
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await WaitFor(() => TargetViewShown(window), window);
+            KeyInput.Send(window.FindControl<ListBox>("ItemTabs")!, "<M-Left>");
+            var loading = window.FindControl<ProgressBar>("Loading")!;
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            // Main's pull request reopens behind the page; it finishes before the read does, so only the command reports last.
+            await WaitFor(() => !TargetViewShown(window) && !loading.IsIndeterminate
+                && window.FindControl<TextBlock>("DiffTitle")!.Text?.StartsWith("#42 ", StringComparison.Ordinal) == true
+                && files.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "Parser.cs"), window);
+            Assert.IsFalse(read.IsCancellationRequested, "Leaving the target doesn't end Main's command.");
+
+            release.SetResult();
+            await IdleAsync(window);
+            StringAssert.StartsWith(window.FindControl<TextBlock>("Status")!.Text, "Couldn't show hover information: dial tcp: no such host");
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("preview", "fails")]
+    [DataRow("preview", "succeeds")]
+    [DataRow("symbols", "fails")]
+    [DataRow("symbols", "succeeds")]
+    public Task ATargetsPaletteClosesWhenAnAccountChangeLeavesIt(string surface, string read) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (github, catalog, main) = ParserFixture();
+        var (waiting, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
+            var status = window.FindControl<TextBlock>("Status")!;
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            await WaitFor(() => files.Items.OfType<ReviewBrowserItem>().Any(item => item.Path == "Parser.cs"), window);
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "Parser.cs");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+
+            github.Overrides[ParserContents] = HeldOnce(waiting, release, ParserHead, read == "fails" ? LeakyFailure("other") : null);
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(surface == "preview" ? GoToSources.Files : GoToSources.DocumentSymbols));
+            await WaitFor(() => waiting.Task.IsCompleted, window);
+
+            window.ReloadAfterSignIn();
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.IsFalse(palette.IsOpen, "The palette listing the left target's files closes with it.");
+
+            // The held read ignores cancellation, so it really does finish after the view is left.
+            release.SetResult();
+            await IdleAsync(window);
+
+            Assert.IsFalse(palette.IsOpen);
+            AssertMainRestored(window, main, mainTabs, mainLayout, "once the read finishes");
+            Assert.IsFalse(status.Text?.Contains("symbols", StringComparison.Ordinal) == true);
+            Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains("Couldn't", StringComparison.Ordinal) == true
+                || text?.Contains("NewName", StringComparison.Ordinal) == true), "Nothing of the left target's read is shown.");
+            AssertNoSecretShown(window, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            return true;
+        }
+        finally
+        {
+            release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
     [TestMethod]
     [DataRow("target")]
     [DataRow("page")]

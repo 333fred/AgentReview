@@ -752,6 +752,9 @@ public sealed partial class ReviewWindow
 
         public event Action<GoToSources>? Changed;
 
+        /// <summary>The target view the palette was opened in, whose leaving closes it.</summary>
+        public TargetView? Target { get; } = window._target;
+
         public string? DocumentStatus { get; private set; }
 
         /// <summary>The list the palette was opened to choose from, such as references.</summary>
