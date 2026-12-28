@@ -420,30 +420,85 @@ public sealed class AzureCliProcessTests
     public async Task ADescendantForkingWhileItsStoppedIsStoppedWithItsChildren()
     {
         if (!OperatingSystem.IsLinux())
+        {
             Assert.Inconclusive("Descendants are adopted by the helper only on Linux.");
-        var token = Jwt(Sentinel);
+            return;
+        }
+
+        // The helper's cleanup runs inside a separate, disposable test host, which becomes the subreaper.
+        var (exitCode, _) = await RunNestedAsync(s_dotnet, [], nameof(ForkDuringCleanupFixture), ForkDirectory, TimeSpan.FromMinutes(3));
         var record = Path.Combine(_directory, "descendants");
-        var gate = Path.Combine(_directory, "exiting");
-        // At most three processes: a forker that waits until Azure CLI is exiting, when cleanup begins, then starts two
-        // children a moment apart. Exactly when each fork lands relative to cleanup isn't controlled.
+
+        Assert.AreEqual("ok", File.Exists(Path.Combine(_directory, "result")) ? File.ReadAllText(Path.Combine(_directory, "result")) : $"exit {exitCode}");
+        Assert.HasCount(2, File.ReadAllLines(record), "The forker didn't start its child during cleanup.");
+        Assert.IsEmpty(Survivors(record), "The forker or its child is still running.");
+    }
+
+    private const string ForkDirectory = "AGENTREVIEW_TEST_FORK_DIR";
+
+    [TestMethod]
+    public void ForkDuringCleanupFixture()
+    {
+        if (Environment.GetEnvironmentVariable(ForkDirectory) is not { } directory)
+        {
+            Assert.Inconclusive("Runs only inside ADescendantForkingWhileItsStoppedIsStoppedWithItsChildren.");
+            return;
+        }
+
+        var token = Jwt(Sentinel);
+        var record = Path.Combine(directory, "descendants");
+        var gate = Path.Combine(directory, "stopping");
+        // Two processes: a forker left behind by Azure CLI, which starts one child only once cleanup is about to stop it.
         var command = Fake($$"""
             #!/bin/sh
             R='{{Recorder}}'; F='{{record}}'; G='{{gate}}'
-            sh -c '"$0" $$ "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 400 ]; do sleep 0.01; i=$((i+1)); done
-                for n in 1 2; do sh -c "\"\$0\" \$\$ \"\$1\"; exec sleep 120" "$0" "$1" & sleep 0.01; done; exec sleep 120' "$R" "$F" "$G" &
+            sh -c '"$0" $$ "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done
+                sh -c "\"\$0\" \$\$ \"\$1\"; exec sleep 120" "$0" "$1" & exec sleep 120' "$R" "$F" "$G" &
             while [ ! -s "$F" ]; do sleep 0.05; done
             echo '{{TokenJson(token)}}'
-            : > "$G"
 
             """);
+        var nonce = new byte[AzureCliHelperFrame.NonceLength];
+        var lifeline = LinuxProcessCalls.Pipe();
+        byte[] frame;
+        try
+        {
+            frame = AzureCliHelper.Execute(nonce, command.Path, new ForkOnStopCalls(record, gate), lifeline.Read);
+        }
+        finally
+        {
+            LinuxProcessCalls.Close(lifeline.Read);
+            LinuxProcessCalls.Close(lifeline.Write);
+        }
 
-        var output = await RunAsync(command, TimeSpan.FromSeconds(60), TestContext.CancellationToken);
-
-        Assert.AreEqual(token, AzureCliTokenSource.Parse(output.StandardOutput).Value);
-        Assert.IsNotEmpty(File.ReadAllLines(record), "The forker never started.");
-        Assert.IsEmpty(Survivors(record), "The forker or one of its children is still running.");
+        var output = AzureCliHelperFrame.ReadAsync(new MemoryStream(frame), nonce, TestContext.CancellationToken).GetAwaiter().GetResult();
+        File.WriteAllText(Path.Combine(directory, "result"),
+            File.Exists(gate) && AzureCliTokenSource.Parse(output.StandardOutput).Value == token ? "ok" : "cleanup never reached the forker");
     }
 
+    /// <summary>
+    /// The real calls, except that when cleanup is about to stop the recorded forker, it first lets the forker start a
+    /// child and waits until that child has recorded itself, so the fork certainly happens during cleanup.
+    /// </summary>
+    private sealed class ForkOnStopCalls(string record, string gate) : LinuxProcessCalls
+    {
+        private bool _released;
+
+        internal override int Signal(SafeFileHandle process, int signal)
+        {
+            if (!_released && signal == Kill && File.ReadAllLines(record) is [var forker, ..]
+                && new FileInfo($"/proc/self/fd/{process.DangerousGetHandle()}").LinkTarget == $"/proc/{forker.Split(' ')[0]}")
+            {
+                _released = true;
+                File.WriteAllText(gate, "");
+                var waited = Stopwatch.StartNew();
+                while (File.ReadAllLines(record).Length < 2 && waited.Elapsed < TimeSpan.FromSeconds(3))
+                    Thread.Sleep(10);
+            }
+
+            return base.Signal(process, signal);
+        }
+    }
     [TestMethod]
     public void AProcessDirectoryNeverSignalsAfterItsProcessIsReaped()
     {
