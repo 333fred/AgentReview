@@ -43,7 +43,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             return;
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
-        CurrentLoad = RunAsync(lease, accountEpoch());
+        CurrentLoad = RunAsync(lease, new DiscoveryContext(accountEpoch(), Snapshot));
         Changed?.Invoke(this);
     }
 
@@ -78,7 +78,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         _load.Invalidate();
     }
 
-    private async Task RunAsync(LatestOnly.Lease lease, long epoch)
+    private async Task RunAsync(LatestOnly.Lease lease, DiscoveryContext context)
     {
         using (lease)
         {
@@ -86,7 +86,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             DiscoveryResult? result;
             try
             {
-                result = await Task.Run(() => provider.LoadAsync(new DiscoveryContext(epoch), token), token);
+                result = await Task.Run(() => provider.LoadAsync(context, token), token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -98,7 +98,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 result = new DiscoveryResult.Failed(error.Message);
             }
 
-            if (State == DiscoveryState.Closed || epoch != accountEpoch())
+            if (State == DiscoveryState.Closed || context.AccountEpoch != accountEpoch())
                 return;
             lease.TryApply(() => Publish(result));
         }
@@ -136,6 +136,11 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 Error = null;
                 break;
             case DiscoveryResult.Failed failed:
+                if (failed.DiscardSnapshot)
+                {
+                    Snapshot = _contentSnapshot = null;
+                    _content = null;
+                }
                 Error = failed.Message;
                 break;
             default:

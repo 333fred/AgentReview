@@ -24,11 +24,15 @@ public abstract record DiscoveryResult
 
     public sealed record Loaded(DiscoverySnapshot Snapshot) : DiscoveryResult;
 
-    public sealed record Failed(string Message) : DiscoveryResult;
+    /// <param name="DiscardSnapshot">
+    /// Drops what the page showed instead of keeping it as stale, for data that's no longer the current account's.
+    /// </param>
+    public sealed record Failed(string Message, bool DiscardSnapshot = false) : DiscoveryResult;
 }
 
 /// <summary>What a load runs against. A load for an earlier account epoch never publishes.</summary>
-public sealed record DiscoveryContext(long AccountEpoch);
+/// <param name="Current">The snapshot the page showed when the load started, if any.</param>
+public sealed record DiscoveryContext(long AccountEpoch, DiscoverySnapshot? Current = null);
 
 /// <summary>The page hosting a provider's content.</summary>
 public interface IDiscoveryHost
