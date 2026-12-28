@@ -162,7 +162,7 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { new Uri($"https://github.com/octo/repo/commit/{Sha}") }, launched.ToArray());
             Assert.AreEqual($"Opened commit in octo/repo in your browser because it can't be shown in the app.", DiscoveryStatusOf(window));
             Assert.AreEqual("Couldn't mark as read. GitHub returned HTTP 502.",
-                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[^1]);
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[3]);
             CollectionAssert.AreEquivalent(new[] { ("3", "Pull request/PullRequestIcon", true), ("4", "Commit/RepositoryIcon", false) }, RowMarkers(window),
                 "A row whose mark failed shows its error instead of the unread dot.");
             Assert.IsNull(RowButton(window, "Retry marking Other as read"));
@@ -233,7 +233,7 @@ public sealed partial class DocumentSurfaceTests
             ClickRow(window, "Open Change");
             await WaitFor(() => RowButton(window, "Retry marking Change as read") is not null, window);
             Assert.AreEqual(NotificationSession.PermissionMessage,
-                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[^1]);
+                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[3]);
 
             // The refused sign-in is dropped, so retrying before a reload asks for one instead of sending it again.
             ClickRow(window, "Retry marking Change as read");
@@ -265,7 +265,8 @@ public sealed partial class DocumentSurfaceTests
     {
         var api = new FakeNotificationsApi();
         api.Load(null, [FakeNotificationsApi.Thread("6", "Discussion", title: "Talk"),
-            FakeNotificationsApi.Thread("7", "Issue", "not a name", "Broken")]);
+            FakeNotificationsApi.Thread("7", "Issue", "not a name", "Broken"),
+            FakeNotificationsApi.Thread("4", "Commit", title: "Change", subject: $"https://api.github.com/repos/octo/repo/commits/{Sha}")]);
         var launched = new ConcurrentQueue<Uri>();
         var (window, page) = NotificationTargetsWindow(api, new TargetGitHub(), launched);
         try
@@ -275,15 +276,27 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.AreEqual("Open repository", RowButton(window, "Open Talk")!.Content);
             Assert.IsNull(RowButton(window, "Open Broken"), "Nothing safe to open, so it says why instead.");
+            var rows = RealizedRows(window);
             Assert.AreEqual("GitHub didn't give a safe link for this notification.",
-                RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "7").Texts[^1]);
+                rows.Single(row => row.Item.Row.Thread.Id == "7").Texts[3]);
+            // Only pull requests and issues found by ID can be added, and each row says why it can't.
+            Assert.AreEqual("Without a safe link, it can't be added to a workspace.",
+                rows.Single(row => row.Item.Row.Thread.Id == "7").Texts[^1]);
+            foreach (var id in new[] { "6", "4" })
+                Assert.AreEqual("Only pull requests and issues can be added to a workspace.",
+                    rows.Single(row => row.Item.Row.Thread.Id == id).Texts[^1]);
+            foreach (var title in new[] { "Talk", "Broken", "Change" })
+            {
+                Assert.IsNull(RowButton(window, $"Add {title} to a workspace"));
+                Assert.IsNull(RowButton(window, $"Create a workspace from {title}"));
+            }
 
             ClickRow(window, "Open Talk");
             await WaitFor(() => !launched.IsEmpty, window);
             await IdleAsync(window);
             CollectionAssert.AreEqual(new[] { new Uri("https://github.com/octo/repo") }, launched.ToArray());
             Assert.AreEqual(0, Marks(api), "The repository isn't what the notification is about.");
-            CollectionAssert.AreEqual(new[] { "6", "7" }, ShownThreadIds(window));
+            CollectionAssert.AreEqual(new[] { "6", "7", "4" }, ShownThreadIds(window));
             return true;
         }
         finally

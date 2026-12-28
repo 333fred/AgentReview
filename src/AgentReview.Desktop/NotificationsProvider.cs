@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using AgentReview.Core;
 using AgentReview.Core.Notifications;
 using Avalonia.Automation;
 using Avalonia.Controls;
@@ -17,7 +18,10 @@ namespace AgentReview.Desktop;
 /// One notification row, with its text prepared off the UI thread. How long ago it was updated is shown when the row is
 /// built, so unchanged rows stay equal and the list isn't rebuilt as time passes.
 /// </summary>
-internal sealed record NotificationItem(NotificationRow Row, string Reason, string? Status);
+/// <param name="Handoff">Adding the thread's subject to a workspace: under way, or how it ended.</param>
+internal sealed record NotificationItem(NotificationRow Row, string Reason, string? Status, NotificationHandoff? Handoff = null);
+
+internal sealed record NotificationHandoff(string Text, bool Pending, bool Failed);
 
 /// <param name="AccountEpoch">The session's account change the rows belong to.</param>
 internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items, long AccountEpoch) : DiscoverySnapshot
@@ -56,6 +60,20 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private NotificationsSnapshot? _last;
     // What each shown list was last updated to, by the snapshot it was created from.
     private readonly ConditionalWeakTable<NotificationsSnapshot, Synced> _synced = new();
+    // Handoffs belong to the thread and the item it was about, within one account, never to a row's place in the list.
+    private readonly Dictionary<HandoffKey, NotificationHandoff> _handoffs = [];
+
+    /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
+    private event Action? HandoffsChanged;
+
+    private readonly record struct HandoffKey(long AccountEpoch, string Thread, string Host, long RepositoryId,
+        WorkspaceItemKind Kind, int Number)
+    {
+        public HandoffKey(long epoch, string thread, GitHubItemTarget target)
+            : this(epoch, thread, target.Host, target.RepositoryId, target.Kind, target.Number)
+        {
+        }
+    }
 
     /// <summary>Rows a shown list was updated to, in the account epoch and visit that was current then.</summary>
     private sealed record Synced(NotificationsSnapshot Rows, long Epoch, long Visit);
@@ -124,21 +142,50 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// <summary>Builds the rows' text, returning the last snapshot when nothing changed.</summary>
     private NotificationsSnapshot Prepare(NotificationRows rows)
     {
-        var items = rows.Rows.Select(row => new NotificationItem(row,
-            row.Thread.Reason?.Replace('_', ' ') ?? "",
-            row.Mark switch
-            {
-                NotificationMarkState.Marking => "Marking as read...",
-                NotificationMarkState.Failed => row.Error,
-                _ => (row.Thread.Target as NotificationTarget.None)?.Message,
-            })).ToImmutableArray();
         lock (_lock)
         {
+            foreach (var key in _handoffs.Keys.Where(key => key.AccountEpoch < rows.AccountEpoch).ToArray())
+                _handoffs.Remove(key);
+            var items = rows.Rows.Select(row => new NotificationItem(row,
+                row.Thread.Reason?.Replace('_', ' ') ?? "",
+                row.Mark switch
+                {
+                    NotificationMarkState.Marking => "Marking as read...",
+                    NotificationMarkState.Failed => row.Error,
+                    _ => (row.Thread.Target as NotificationTarget.None)?.Message,
+                },
+                row.Thread.Target is NotificationTarget.Item { Target: var target }
+                    ? _handoffs.GetValueOrDefault(new(rows.AccountEpoch, row.Thread.Id, target)) : null)).ToImmutableArray();
             var prepared = new NotificationsSnapshot(items, rows.AccountEpoch);
             if (_last is { } last && last.SameRows(prepared))
                 return last;
             return _last = prepared;
         }
+    }
+
+    /// <summary>
+    /// Runs one handoff of the thread's item, shown on its row until another replaces it. It never marks the thread read.
+    /// A result from before the account changed is dropped with the rows it was about.
+    /// </summary>
+    private async Task HandOffAsync(long accountEpoch, NotificationThread thread, GitHubItemTarget target, string pending,
+        Func<Task<DiscoveryHandoffResult>> handoff)
+    {
+        var key = new HandoffKey(accountEpoch, thread.Id, target);
+        var started = new NotificationHandoff(pending, Pending: true, Failed: false);
+        lock (_lock)
+            _handoffs[key] = started;
+        HandoffsChanged?.Invoke();
+        var result = await handoff();
+        lock (_lock)
+        {
+            if (!_handoffs.TryGetValue(key, out var current) || !ReferenceEquals(current, started))
+                return;
+            if (result.Message is { } message)
+                _handoffs[key] = new(message, Pending: false, result.Outcome == DiscoveryHandoffOutcome.Failed);
+            else
+                _handoffs.Remove(key);
+        }
+        HandoffsChanged?.Invoke();
     }
 
     protected override Control CreateContent(NotificationsSnapshot snapshot, IDiscoveryHost host)
@@ -153,7 +200,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 ItemsSource = items,
                 ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
                 // Recycled containers can briefly have no item.
-                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel() : Row(item, host as IDiscoveryOpener)),
+                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel()
+                    : Row(item, host as IDiscoveryOpener, host as IDiscoveryWorkspaces, createdFrom.AccountEpoch)),
             },
         };
         var empty = new Border
@@ -209,9 +257,14 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         shown.AttachedToVisualTree += (_, _) =>
         {
             session.Changed += Follow;
+            HandoffsChanged += Follow;
             Follow();
         };
-        shown.DetachedFromVisualTree += (_, _) => session.Changed -= Follow;
+        shown.DetachedFromVisualTree += (_, _) =>
+        {
+            session.Changed -= Follow;
+            HandoffsChanged -= Follow;
+        };
         return shown;
     }
 
@@ -295,7 +348,15 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private static string Label(NotificationThread thread, string noun) =>
         ReviewWindow.TargetSubjectLabel("github.com", $"github.com/{thread.RepositoryFullName}", null, noun);
 
-    private Control Row(NotificationItem item, IDiscoveryOpener? opener)
+    /// <summary>Why the thread's subject can't be added to a workspace, or null when it can.</summary>
+    internal static string? WorkspaceUnavailableReason(NotificationThread thread) => thread.Target switch
+    {
+        NotificationTarget.Item => null,
+        _ when thread.SubjectType is "PullRequest" or "Issue" => "Without a safe link, it can't be added to a workspace.",
+        _ => "Only pull requests and issues can be added to a workspace.",
+    };
+
+    private Control Row(NotificationItem item, IDiscoveryOpener? opener, IDiscoveryWorkspaces? workspaces, long accountEpoch)
     {
         var thread = item.Row.Thread;
         var grid = new Grid { ColumnDefinitions = new("Auto,Auto,*,Auto"), ColumnSpacing = 10 };
@@ -345,6 +406,17 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 Muted(line);
             text.Children.Add(line);
         }
+        if (workspaces is not null && WorkspaceUnavailableReason(thread) is { } reason)
+            text.Children.Add(Muted(new SelectableTextBlock { Text = reason, FontSize = 12, TextWrapping = TextWrapping.Wrap }));
+        if (item.Handoff is { } handoff)
+        {
+            var line = new SelectableTextBlock { Text = handoff.Text, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+            if (handoff.Failed)
+                line.Bind(TextBlock.ForegroundProperty, line.GetResourceObservable("Red"));
+            else
+                Muted(line);
+            text.Children.Add(line);
+        }
         grid.Children.Add(text);
 
         var row = new Border { Padding = new(12, 10), BorderThickness = new(0, 0, 0, 1), Child = grid };
@@ -364,6 +436,35 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             AutomationProperties.SetName(open, $"Open {thread.Title}");
             open.Click += async (_, _) => await OpenAsync(thread, opener);
             actions.Children.Add(open);
+        }
+        if (workspaces is not null && thread.Target is NotificationTarget.Item { Target: var target })
+        {
+            var free = item.Handoff is not { Pending: true };
+            var menu = new MenuFlyout();
+            // Listed when opened, so the choice is among the workspaces there are then.
+            menu.Opening += (_, _) =>
+            {
+                menu.Items.Clear();
+                foreach (var (id, name) in workspaces.Workspaces)
+                {
+                    // A text header, so underscores in the name aren't taken as access keys.
+                    var choice = new MenuItem { Header = new TextBlock { Text = name } };
+                    AutomationProperties.SetName(choice, $"Add to {name}");
+                    choice.Click += async (_, _) => await HandOffAsync(accountEpoch, thread, target, $"Adding to {name}...",
+                        () => workspaces.AddAsync(id, target));
+                    menu.Items.Add(choice);
+                }
+                if (menu.Items.Count == 0)
+                    menu.Items.Add(new MenuItem { Header = "No workspaces yet", IsEnabled = false });
+            };
+            var add = new Button { Content = "Add to workspace", Flyout = menu, IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
+            AutomationProperties.SetName(add, $"Add {thread.Title} to a workspace");
+            actions.Children.Add(add);
+            var create = new Button { Content = "New workspace", IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
+            AutomationProperties.SetName(create, $"Create a workspace from {thread.Title}");
+            create.Click += async (_, _) => await HandOffAsync(accountEpoch, thread, target, "Creating a workspace...",
+                () => workspaces.CreateWorkspaceAsync(target));
+            actions.Children.Add(create);
         }
         if (item.Row.Mark == NotificationMarkState.Failed)
         {
