@@ -157,7 +157,7 @@ public sealed class GitHubNotificationsClientTests
         Assert.AreEqual((NotificationFailureKind.RateLimited, github.Time.Now.AddHours(2)), (limited.Kind, limited.NotBefore));
 
         github.Time.Now = github.Time.Now.AddHours(1);
-        var blocked = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.MarkReadAsync(Credential(), "1", TestContext.CancellationToken));
+        var blocked = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.MarkReadAsync(Credential(), Octo, "1", TestContext.CancellationToken));
         Assert.AreEqual(limited.NotBefore, blocked.NotBefore);
         Assert.HasCount(1, github.Sent);
 
@@ -186,6 +186,50 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task AccountRateLimitSurvivesNewCredentialsButNeverBlocksAnotherAccount()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        var feed = new NotificationFeed(client);
+        var reset = github.Time.Now.AddHours(2);
+        github.User(1, "first");
+        github.On(Page(1), () => Status(HttpStatusCode.Forbidden, "", ("X-RateLimit-Remaining", "0"),
+            ("X-RateLimit-Reset", reset.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture))));
+        Assert.AreEqual(reset, (await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            feed.LoadAsync(Credential(1), TestContext.CancellationToken))).NotBefore);
+
+        // A new generation may verify its identity once, but the verified, limited account sends nothing else.
+        github.Time.Now = github.Time.Now.AddHours(1);
+        github.User(1, "first");
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(2), TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            client.MarkReadAsync(Credential(2), new(1, "first"), "5", TestContext.CancellationToken));
+        Assert.AreEqual(1, github.To(Page(1)).Count());
+        Assert.IsEmpty(github.To("https://api.github.com/notifications/threads/5"));
+
+        github.User(2, "second");
+        github.On(Page(1), () => Json(Threads(Thread("9"))));
+        var snapshot = await feed.LoadAsync(Credential(3, "second-token"), TestContext.CancellationToken);
+        Assert.AreEqual("9", snapshot.Threads.Single().Id);
+    }
+
+    [TestMethod]
+    public async Task IdentityCheckLimitOnlyBlocksItsOwnGeneration()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        github.On("https://api.github.com/user", () => Status(HttpStatusCode.TooManyRequests, "", ("Retry-After", "3600")));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.GetAccountAsync(Credential(1), TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.GetAccountAsync(Credential(1), TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            client.MarkReadAsync(Credential(1), Octo, "5", TestContext.CancellationToken));
+        Assert.HasCount(1, github.Sent);
+
+        github.User();
+        Assert.AreEqual(Octo, await client.GetAccountAsync(Credential(2), TestContext.CancellationToken));
+    }
+
+    [TestMethod]
     public async Task OutOfRangeResetStillWaitsInsteadOfThrowing()
     {
         var github = new FakeGitHub();
@@ -197,7 +241,7 @@ public sealed class GitHubNotificationsClientTests
 
         Assert.AreEqual(NotificationFailureKind.RateLimited, error.Kind);
         Assert.IsGreaterThan(github.Time.Now.AddYears(1000), error.NotBefore!.Value);
-        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.MarkReadAsync(Credential(), "1", TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.MarkReadAsync(Credential(), Octo, "1", TestContext.CancellationToken));
         Assert.HasCount(1, github.Sent);
     }
 
@@ -227,7 +271,7 @@ public sealed class GitHubNotificationsClientTests
         var github = new FakeGitHub();
         github.On("https://api.github.com/notifications/threads/42", () => Status((HttpStatusCode)status));
 
-        var marking = github.NotificationsClient().MarkReadAsync(Credential(), "42", TestContext.CancellationToken);
+        var marking = github.NotificationsClient().MarkReadAsync(Credential(), Octo, "42", TestContext.CancellationToken);
         if (failure is { } kind)
             Assert.AreEqual(kind, (await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => marking)).Kind);
         else
@@ -247,7 +291,7 @@ public sealed class GitHubNotificationsClientTests
     {
         var github = new FakeGitHub();
 
-        await Assert.ThrowsExactlyAsync<ArgumentException>(() => github.NotificationsClient().MarkReadAsync(Credential(), id, TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => github.NotificationsClient().MarkReadAsync(Credential(), Octo, id, TestContext.CancellationToken));
 
         Assert.IsEmpty(github.Sent);
     }

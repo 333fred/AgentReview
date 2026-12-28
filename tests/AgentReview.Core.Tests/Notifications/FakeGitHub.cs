@@ -18,6 +18,7 @@ internal sealed record SentRequest(HttpMethod Method, string Url, string? Author
 internal sealed class FakeGitHub : HttpMessageHandler
 {
     public const string Token = "canary-token-123";
+    public static readonly GitHubAccount Octo = new(1, "octo");
     private readonly ConcurrentDictionary<string, ConcurrentQueue<Func<HttpRequestMessage, Task<HttpResponseMessage>>>> _routes = new();
     public ConcurrentQueue<SentRequest> Sent { get; } = new();
     public HttpClient Client { get; }

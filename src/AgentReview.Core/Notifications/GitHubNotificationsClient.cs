@@ -18,7 +18,7 @@ internal sealed record NotificationPageResult(NotificationPage Page, bool NotMod
 
 /// <summary>
 /// GitHub.com's notification endpoints. Redirects aren't followed, so a credential is only ever sent to api.github.com.
-/// Once GitHub asks to wait, nothing is sent before that time.
+/// Once GitHub asks to wait, nothing is sent for that credential generation or, once verified, that account before that time.
 /// </summary>
 public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvider time)
 {
@@ -27,7 +27,9 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     private const string Api = "https://api.github.com";
 
     private readonly Lock _lock = new();
-    private DateTimeOffset _notBefore = DateTimeOffset.MinValue;
+    // Before an account is verified, a wait applies to the credential generation; after, to the account, whatever generation.
+    private readonly Dictionary<long, DateTimeOffset> _generationNotBefore = [];
+    private readonly Dictionary<long, DateTimeOffset> _accountNotBefore = [];
 
     public GitHubNotificationsClient()
         : this(new HttpClient(CreateHandler()), TimeProvider.System)
@@ -45,18 +47,18 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     /// <summary>The account the credential belongs to, verified with that same credential.</summary>
     public async Task<GitHubAccount> GetAccountAsync(GitHubCredential credential, CancellationToken cancellationToken)
     {
-        using var response = await SendAsync(HttpMethod.Get, $"{Api}/user", credential, null,
+        using var response = await SendAsync(HttpMethod.Get, $"{Api}/user", credential, null, null,
             status => status == HttpStatusCode.OK, cancellationToken).ConfigureAwait(false);
         var user = await ReadAsync(response, NotificationJsonContext.Default.GitHubUserJson, cancellationToken)
             .ConfigureAwait(false);
         return user is { Id: > 0, Login: { Length: > 0 } login } ? new(user.Id, login) : throw Unexpected();
     }
 
-    internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, int page, NotificationPage? cached,
+    internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, GitHubAccount account, int page, NotificationPage? cached,
         CancellationToken cancellationToken)
     {
         var validators = cached is { HasValidators: true } ? cached : null;
-        using var response = await SendAsync(HttpMethod.Get, PageUrl(page), credential, validators,
+        using var response = await SendAsync(HttpMethod.Get, PageUrl(page), credential, account, validators,
             status => status == HttpStatusCode.OK || status == HttpStatusCode.NotModified && validators is not null,
             cancellationToken).ConfigureAwait(false);
         var hasNext = HasNext(response, page);
@@ -85,22 +87,26 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     }
 
     /// <summary>Marks exactly the given thread read. 304 means it already was.</summary>
-    public async Task MarkReadAsync(GitHubCredential credential, string threadId, CancellationToken cancellationToken)
+    public async Task MarkReadAsync(GitHubCredential credential, GitHubAccount account, string threadId, CancellationToken cancellationToken)
     {
         if (!ThreadIdPattern().IsMatch(threadId))
             throw new ArgumentException("A notification thread ID is digits only.", nameof(threadId));
-        using var response = await SendAsync(HttpMethod.Patch, $"{Api}/notifications/threads/{threadId}", credential, null,
+        using var response = await SendAsync(HttpMethod.Patch, $"{Api}/notifications/threads/{threadId}", credential, account, null,
             status => status is HttpStatusCode.ResetContent or HttpStatusCode.NotModified, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
-        NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken)
+        GitHubAccount? account, NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken)
     {
         lock (_lock)
         {
-            if (time.GetUtcNow() < _notBefore)
-                throw RateLimited(_notBefore);
+            var notBefore = _generationNotBefore.GetValueOrDefault(credential.Generation);
+            if (account is not null && _accountNotBefore.GetValueOrDefault(account.Id) is var accountNotBefore
+                && accountNotBefore > notBefore)
+                notBefore = accountNotBefore;
+            if (time.GetUtcNow() < notBefore)
+                throw RateLimited(notBefore);
         }
 
         using var request = new HttpRequestMessage(method, url);
@@ -126,10 +132,12 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         if (succeeded(response.StatusCode))
             return response;
         using (response)
-            throw await ClassifyAsync(response, cancellationToken).ConfigureAwait(false);
+            throw await ClassifyAsync(response, account is null ? _generationNotBefore : _accountNotBefore,
+                account?.Id ?? credential.Generation, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<GitHubNotificationsException> ClassifyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private async Task<GitHubNotificationsException> ClassifyAsync(HttpResponseMessage response,
+        Dictionary<long, DateTimeOffset> gates, long key, CancellationToken cancellationToken)
     {
         var status = response.StatusCode;
         if (status == HttpStatusCode.Unauthorized)
@@ -175,8 +183,8 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         var notBefore = wait < DateTimeOffset.MaxValue - now ? now + wait : DateTimeOffset.MaxValue;
         lock (_lock)
         {
-            if (notBefore > _notBefore)
-                _notBefore = notBefore;
+            if (notBefore > gates.GetValueOrDefault(key))
+                gates[key] = notBefore;
         }
         return RateLimited(notBefore);
     }

@@ -58,7 +58,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
             if (page > MaxPages)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
                     $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
-            var result = await FetchAsync(credential, page, cancellationToken).ConfigureAwait(false);
+            var result = await FetchAsync(credential, account, page, cancellationToken).ConfigureAwait(false);
             if (page == 1)
                 poll = result.PollInterval;
             foreach (var thread in result.Page.Threads)
@@ -78,7 +78,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         if (page > 1)
         {
             var first = _pages[1];
-            var recheck = await FetchAsync(credential, 1, cancellationToken).ConfigureAwait(false);
+            var recheck = await FetchAsync(credential, account, 1, cancellationToken).ConfigureAwait(false);
             if (!recheck.NotModified && !recheck.Page.Threads.Select(Version).SequenceEqual(first.Threads.Select(Version)))
                 throw GitHubNotificationsClient.Inconsistent();
         }
@@ -87,11 +87,12 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
     }
 
     /// <summary>Fetches one page and caches it with its validators.</summary>
-    private async Task<NotificationPageResult> FetchAsync(GitHubCredential credential, int page, CancellationToken cancellationToken)
+    private async Task<NotificationPageResult> FetchAsync(GitHubCredential credential, GitHubAccount account, int page,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var result = await client.GetPageAsync(credential, page, _pages.GetValueOrDefault(page), cancellationToken)
+            var result = await client.GetPageAsync(credential, account, page, _pages.GetValueOrDefault(page), cancellationToken)
                 .ConfigureAwait(false);
             _pages[page] = result.Page;
             return result;
