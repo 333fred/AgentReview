@@ -80,7 +80,8 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             return;
         _load.Invalidate();
         StopPolling();
-        Snapshot = null;
+        Snapshot = _contentSnapshot = null;
+        _content = null;
         LoadedAt = null;
         Error = null;
         State = DiscoveryState.Idle;
@@ -130,11 +131,13 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 // Content is built before the snapshot is committed, so a provider that can't render it keeps what
                 // the page showed before.
                 var current = _load.Capture();
-                Control? content = null;
+                // A provider returns the same snapshot when nothing changed, and the page keeps the content it has.
+                var reused = ReferenceEquals(snapshot, _contentSnapshot);
+                Control? content = reused ? _content : null;
                 string? renderError = null;
                 try
                 {
-                    if (!snapshot.IsEmpty)
+                    if (!snapshot.IsEmpty && !reused)
                         content = provider.CreateContent(snapshot, this);
                 }
                 catch (Exception error)
