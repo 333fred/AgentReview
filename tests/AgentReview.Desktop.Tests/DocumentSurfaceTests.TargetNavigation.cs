@@ -543,6 +543,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("auth", "Sign in to github.com again to load else/renamed#9.")]
     [DataRow("other", "Couldn't load else/renamed#9 from github.com.")]
+    [DataRow("not an object", "GitHub gave an unexpected answer for else/renamed#9.")]
     public Task GoToPreviewInATargetIsWordedForIt(string kind, string expected) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
@@ -552,15 +553,25 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
             await IdleAsync(window);
-            github.Overrides["--json body"] = () => Task.FromException<string>(LeakyFailure(kind));
+            github.Overrides["--json body"] = kind == "not an object" ? () => Task.FromResult($"""["token {TargetSecret}"]""")
+                : () => Task.FromException<string>(LeakyFailure(kind));
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.Tabs));
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => palette.RichPreview.IsVisible && palette.RichPreview.GetVisualDescendants().OfType<TextBlock>()
-                .Any(text => text.Text == expected), window);
+            bool Shows(string text) => palette.RichPreview.IsVisible && palette.RichPreview.GetVisualDescendants().OfType<TextBlock>()
+                .Any(shown => (shown.Text ?? shown.Inlines?.Text) == text);
+            await WaitFor(() => Shows(expected), window);
             await IdleAsync(window);
 
             AssertNoSecretShown(window);
+            Assert.IsFalse(Shows("Loading description…"), "The description doesn't stay loading.");
+            if (kind == "not an object")
+            {
+                github.Overrides.TryRemove("--json body", out _);
+                palette.Close(restoreFocus: false);
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Tabs));
+                await WaitFor(() => Shows("Body"), window);
+            }
             return true;
         }
         finally
@@ -1029,6 +1040,137 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(TargetOpenOutcome.Opened, again.Outcome, again.Message);
             Assert.IsTrue(TargetViewShown(window));
             Assert.IsNull(DiscoveryStatusOf(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("preview", "auth", "target")]
+    [DataRow("preview", "other", "target")]
+    [DataRow("preview", "other", "ordinary")]
+    [DataRow("symbols", "other", "target")]
+    [DataRow("symbols", "other", "ordinary")]
+    [DataRow("code", "other", "target")]
+    [DataRow("code", "other", "ordinary")]
+    public Task AFileReadFromGitHubIsWordedForWhereItWasShown(string surface, string kind, string where) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        // Only changed lines are in the patch, so code commands read the rest of the file from GitHub too.
+        github.Overrides["--color never"] = () => Task.FromResult("""
+            diff --git a/Parser.cs b/Parser.cs
+            --- a/Parser.cs
+            +++ b/Parser.cs
+            @@ -10 +10 @@
+            -class OldName {}
+            +class NewName {}
+            """);
+        github.Overrides[$"repos/else/renamed/contents/Parser.cs?ref={TargetHead}"] = () => Task.FromException<string>(LeakyFailure(kind));
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
+        try
+        {
+            await IdleAsync(window);
+            if (where == "target")
+            {
+                SelectDestination(window, "Notifications");
+                await IdleAsync(window);
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            }
+            else
+            {
+                SelectWorkspace(window, main.Id);
+                await IdleAsync(window);
+                var tabs = window.FindControl<ListBox>("ItemTabs")!;
+                tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+                KeyInput.Send(tabs, "<CR>");
+            }
+            await IdleAsync(window);
+            StringAssert.StartsWith(window.FindControl<TextBlock>("DiffTitle")!.Text, "#42 ");
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            files.SelectedItem = files.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "Parser.cs");
+            files.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+            await IdleAsync(window);
+
+            var fixedWording = kind == "auth" ? "Sign in to github.com again to load a file of else/renamed."
+                : "Couldn't load a file of else/renamed from github.com.";
+            var (prefix, expected) = surface switch
+            {
+                "preview" => ("", fixedWording),
+                "symbols" => ("Couldn't find symbols: ", fixedWording),
+                _ => ("Couldn't show hover information: ", fixedWording),
+            };
+            var status = window.FindControl<TextBlock>("Status")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            IEnumerable<string?> PaletteText() => palette.GetVisualDescendants().OfType<TextBlock>().Where(text => text.IsEffectivelyVisible)
+                .Select(text => text.Text ?? text.Inlines?.Text);
+            Func<string?, bool> shows = where == "target"
+                ? text => text == prefix + expected
+                : text => text?.StartsWith(prefix + "dial tcp: no such host", StringComparison.Ordinal) == true;
+            if (surface == "code")
+            {
+                var diff = window.FindControl<DocumentSurface>("Diff")!;
+                diff.MoveCaretTo(diff.Blocks.OfType<DiffBlock>().Single(), 0, 0);
+                diff.Focus();
+                KeyInput.Send(diff, "K");
+                await WaitFor(() => shows(status.Text), window);
+            }
+            else
+            {
+                Assert.IsTrue(window.OpenGoTo(surface == "preview" ? GoToSources.Files : GoToSources.DocumentSymbols));
+                await WaitFor(() => PaletteText().Any(shows), window);
+            }
+            await IdleAsync(window);
+
+            if (where == "target")
+            {
+                Assert.IsTrue(TargetViewShown(window));
+                AssertNoSecretShown(window, status.Text, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("""{}""")]
+    [DataRow("""{"tree":null}""")]
+    [DataRow("""{"tree":[null]}""")]
+    [DataRow("""{"tree":[{"type":"blob"}]}""")]
+    public Task AFileListThatIsntAListFailsItsLoad(string answer) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var key = $"repos/else/renamed/git/trees/{TargetHead}?recursive=1";
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            var leaky = answer == "{}" ? $$"""{"note":"token {{TargetSecret}}"}""" : answer.Insert(1, $"\"note\":\"token {TargetSecret}\",");
+            github.Overrides[key] = () => Task.FromResult(leaky);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var files = window.FindControl<ListBox>("ReviewFiles")!;
+            var allFiles = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("AllFilesToggle")!;
+
+            const string expected = "GitHub gave an unexpected answer for the files of else/renamed.";
+            await Click(allFiles, () => status.Text == expected);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.IsFalse(window.FindControl<ProgressBar>("Loading")!.IsIndeterminate, "The failed load stops loading.");
+            Assert.IsFalse(EverythingShown(window).Any(text => text?.Contains("Loading repository files", StringComparison.Ordinal) == true),
+                "The list doesn't stay loading.");
+            AssertNoSecretShown(window, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+
+            github.Overrides[key] = () => Task.FromResult("""{"tree":[{"path":"app.txt","type":"blob"},{"path":"readme.md","type":"blob"}],"truncated":false}""");
+            await Click(allFiles, () => allFiles.IsChecked == false);
+            await Click(allFiles, () => files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "readme.md"));
             return true;
         }
         finally

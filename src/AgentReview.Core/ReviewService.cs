@@ -267,7 +267,10 @@ public sealed partial class ReviewService(RunCommand run)
                 "--json", "body"],
             cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
-        return document.RootElement.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new JsonException("GitHub CLI returned no pull request or issue.");
+        return root.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
             ? body.GetString() ?? ""
             : "";
     }
@@ -642,9 +645,10 @@ public sealed partial class ReviewService(RunCommand run)
             ["api", "--hostname", workspace.Repository[..slash],
                 $"repos/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
             cancellationToken).ConfigureAwait(false);
-        var tree = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree)
-            ?? throw new JsonException("GitHub returned no file tree.");
-        return (tree.Entries.Where(entry => entry.Type == "blob").Select(entry => entry.Path).ToArray(), tree.Truncated);
+        if (JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree) is not { Entries: { } entries } tree
+            || entries.Any(entry => entry?.Path is null))
+            throw new JsonException("GitHub returned no file tree.");
+        return (entries.Where(entry => entry.Type == "blob").Select(entry => entry.Path).ToArray(), tree.Truncated);
     }
 
     private static bool IsObjectId(string? value) =>

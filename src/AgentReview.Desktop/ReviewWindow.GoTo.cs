@@ -407,8 +407,18 @@ public sealed partial class ReviewWindow
             return code.Document.Text;
 
         review = CurrentLive(review);
-        var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(review, diff, file.Path, cancellationToken),
-            cancellationToken);
+        var subject = document.Origin.For(review.Repository, null, "a file of").Subject;
+        string text;
+        try
+        {
+            text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(review, diff, file.Path, cancellationToken),
+                cancellationToken);
+        }
+        catch (CommandException error) when (subject is not null)
+        {
+            // Previews, symbols and code commands show this message, and in a target view gh's own output mustn't show.
+            throw new IOException(TargetFailureMessage(error, subject.View.Host, subject.Label, "load"), error);
+        }
         return text.Length > WorkspaceFiles.MaximumFileBytes ? throw new IOException("This file is too large to show.") : text;
     }
 
