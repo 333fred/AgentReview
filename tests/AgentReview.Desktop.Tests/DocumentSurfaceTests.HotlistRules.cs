@@ -92,7 +92,10 @@ public sealed partial class DocumentSurfaceTests
         // The unsaved rule set's repository leaves the catalog while it's being edited; the field and caret are kept.
         var editing = HotlistBox(editor, docsDraft, "Eligibility team");
         editing.CaretIndex = 4;
+        Assert.IsNotEmpty(editor.AddChoices);
+        Assert.IsFalse(HotlistOrphanNote(editor, docsDraft).IsVisible);
         editor.SetCatalog([roslyn]);
+        Assert.IsEmpty(editor.AddChoices);
         Assert.AreSame(editing, HotlistBox(editor, docsDraft, "Eligibility team"));
         Assert.AreSame(editing, HotlistFocused(editor));
         Assert.AreEqual(4, editing.CaretIndex);
