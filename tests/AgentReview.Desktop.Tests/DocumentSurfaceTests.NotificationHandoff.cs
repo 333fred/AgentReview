@@ -62,9 +62,16 @@ public sealed partial class DocumentSurfaceTests
 
     // The list can be between renders while a handoff settles, so a row that isn't realized yet isn't settled yet.
     private static bool Settled(ReviewWindow window, string thread) =>
+        Rendered(window, thread) && HandoffOf(window, thread) is { Pending: false };
+
+    // Rows change in a background preparation the dispatcher doesn't wait for, so a row's state is only on screen once
+    // its realized row shows it.
+    private static bool ShownPending(ReviewWindow window, string thread) =>
+        Rendered(window, thread) && HandoffOf(window, thread) is { Pending: true };
+
+    private static bool Rendered(ReviewWindow window, string thread) =>
         window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ItemsControl>().Count() == 1
-        && RealizedRows(window).Count(row => row.Item.Row.Thread.Id == thread) == 1
-        && HandoffOf(window, thread) is { Pending: false };
+        && RealizedRows(window).Count(row => row.Item.Row.Thread.Id == thread) == 1;
 
     [TestMethod]
     public Task NotificationsAddTheirPullRequestToTheChosenWorkspaceWithoutMarkingIt() => s_session.Dispatch(async Task<bool> () =>
@@ -180,6 +187,9 @@ public sealed partial class DocumentSurfaceTests
             var second = lookups.Hold("repositories/111");
             await AddFromRowAsync(window, "Fix A", "Dest");
             await WaitForSignal(first.Waiting.Task);
+            // The first row grows to show it's pending, so the second click waits until that's laid out.
+            await WaitFor(() => ShownPending(window, "1"), window);
+            await IdleAsync(window);
             await AddFromRowAsync(window, "Fix B", "Dest");
             await WaitForSignal(second.Waiting.Task);
             await IdleAsync(window);
