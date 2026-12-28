@@ -219,6 +219,29 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task AccountRateLimitNeverHoldsBackACredentialVerifiedAsAnotherAccount()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        var feed = new NotificationFeed(client);
+        github.User(1, "first");
+        github.On(Page(1), () => Status(HttpStatusCode.TooManyRequests, "", ("Retry-After", "7200")));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(1), TestContext.CancellationToken));
+
+        // A mark-read made from the first account's list with the second account's credential is held back, but only it.
+        github.User(2, "second");
+        Assert.AreEqual(2, (await client.GetAccountAsync(Credential(2), TestContext.CancellationToken)).Id);
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            client.MarkReadAsync(Credential(2), new(1, "first"), "5", TestContext.CancellationToken));
+
+        github.User(2, "second");
+        github.On(Page(1), () => Json(Threads(Thread("9"))));
+        var snapshot = await feed.LoadAsync(Credential(2), TestContext.CancellationToken);
+        Assert.AreEqual("9", snapshot.Threads.Single().Id);
+        Assert.IsEmpty(github.To("https://api.github.com/notifications/threads/5"));
+    }
+
+    [TestMethod]
     public async Task IdentityCheckLimitOnlyBlocksItsOwnGeneration()
     {
         var github = new FakeGitHub();

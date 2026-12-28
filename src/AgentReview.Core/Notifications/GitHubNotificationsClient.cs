@@ -30,6 +30,8 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     // Before an account is verified, a wait applies to the credential generation; after, to the account, whatever generation.
     private readonly Dictionary<long, DateTimeOffset> _generationNotBefore = [];
     private readonly Dictionary<long, DateTimeOffset> _accountNotBefore = [];
+    // The account each credential generation was verified as, so only that account's limit holds the generation back.
+    private readonly Dictionary<long, long> _verified = [];
 
     public GitHubNotificationsClient()
         : this(new HttpClient(CreateHandler()), TimeProvider.System)
@@ -51,7 +53,11 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             status => status == HttpStatusCode.OK, cancellationToken).ConfigureAwait(false);
         var user = await ReadAsync(response, NotificationJsonContext.Default.GitHubUserJson, cancellationToken)
             .ConfigureAwait(false);
-        return user is { Id: > 0, Login: { Length: > 0 } login } ? new(user.Id, login) : throw Unexpected();
+        if (user is not { Id: > 0, Login: { Length: > 0 } login })
+            throw Unexpected();
+        lock (_lock)
+            _verified[credential.Generation] = user.Id;
+        return new(user.Id, login);
     }
 
     internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, GitHubAccount account, int page, NotificationPage? cached,
@@ -105,8 +111,9 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             if (account is not null && _accountNotBefore.GetValueOrDefault(account.Id) is var accountNotBefore
                 && accountNotBefore > notBefore)
             {
-                // The credential has been verified as that account, so its identity checks wait too.
-                _generationNotBefore[credential.Generation] = notBefore = accountNotBefore;
+                notBefore = accountNotBefore;
+                if (_verified.GetValueOrDefault(credential.Generation) == account.Id)
+                    _generationNotBefore[credential.Generation] = notBefore;
             }
             if (time.GetUtcNow() < notBefore)
                 throw RateLimited(notBefore);
@@ -142,7 +149,8 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             {
                 lock (_lock)
                 {
-                    if (limited > _generationNotBefore.GetValueOrDefault(credential.Generation))
+                    if (_verified.GetValueOrDefault(credential.Generation) == account.Id
+                        && limited > _generationNotBefore.GetValueOrDefault(credential.Generation))
                         _generationNotBefore[credential.Generation] = limited;
                 }
             }
