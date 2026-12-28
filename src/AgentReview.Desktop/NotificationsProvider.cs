@@ -440,11 +440,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         if (workspaces is not null && thread.Target is NotificationTarget.Item { Target: var target })
         {
             var free = item.Handoff is not { Pending: true };
-            var menu = new MenuFlyout();
-            // Listed when opened, so the choice is among the workspaces there are then.
-            menu.Opening += (_, _) =>
+            var add = new Button { Content = "Add to workspace", IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
+            // Listed when clicked, so the choice is among the workspaces there are then. The menu is filled before it's
+            // shown, since one filled while opening shows no items.
+            add.Click += (_, _) =>
             {
-                menu.Items.Clear();
+                var menu = new MenuFlyout();
                 foreach (var (id, name) in workspaces.Workspaces)
                 {
                     // A text header, so underscores in the name aren't taken as access keys.
@@ -456,8 +457,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 }
                 if (menu.Items.Count == 0)
                     menu.Items.Add(new MenuItem { Header = "No workspaces yet", IsEnabled = false });
+                menu.ShowAt(add);
             };
-            var add = new Button { Content = "Add to workspace", Flyout = menu, IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
             AutomationProperties.SetName(add, $"Add {thread.Title} to a workspace");
             actions.Children.Add(add);
             var create = new Button { Content = "New workspace", IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };

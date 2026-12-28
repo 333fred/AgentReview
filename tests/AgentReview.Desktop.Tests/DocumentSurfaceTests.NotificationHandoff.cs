@@ -1,7 +1,10 @@
 using System.Net;
 using AgentReview.Core;
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -24,19 +27,29 @@ public sealed partial class DocumentSurfaceTests
         return (window, Page(window, "Notifications"));
     }
 
-    /// <summary>Chooses <paramref name="workspace"/> from the row's menu, listed as it is when opened.</summary>
-    private static string[] AddFromRow(ReviewWindow window, string title, string? workspace)
+    /// <summary>
+    /// Opens the row's menu with its button and chooses <paramref name="workspace"/> from what the open menu shows.
+    /// </summary>
+    private static async Task<string[]> AddFromRowAsync(ReviewWindow window, string title, string? workspace)
     {
         var add = RowButton(window, $"Add {title} to a workspace")!;
         Assert.IsTrue(add.IsEnabled);
-        var menu = (MenuFlyout)add.Flyout!;
-        menu.ShowAt(add);
-        var choices = menu.Items.OfType<MenuItem>().ToArray();
+        // A real click, so the menu opens as it does for someone using the app.
+        var center = add.TranslatePoint(new Point(add.Bounds.Width / 2, add.Bounds.Height / 2), window)!.Value;
+        window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+        window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+        await IdleAsync(window);
+        var presenter = window.GetVisualDescendants().OfType<MenuFlyoutPresenter>().Single();
+        var choices = presenter.GetRealizedContainers().OfType<MenuItem>().Where(choice => choice.IsEffectivelyVisible).ToArray();
+        var shown = choices.Select(choice => $"{(choice.Header as TextBlock)?.Text ?? choice.Header}{(choice.IsEnabled ? "" : " (disabled)")}")
+            .ToArray();
         if (workspace is not null)
             choices.Single(choice => AutomationProperties.GetName(choice) == $"Add to {workspace}")
                 .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-        menu.Hide();
-        return [.. choices.Select(choice => $"{(choice.Header as TextBlock)?.Text ?? choice.Header}{(choice.IsEnabled ? "" : " (disabled)")}")];
+        presenter.Close();
+        await IdleAsync(window);
+        Assert.IsEmpty(window.GetVisualDescendants().OfType<MenuFlyoutPresenter>(), "The menu closes.");
+        return shown;
     }
 
     private static NotificationHandoff? HandoffOf(ReviewWindow window, string thread)
@@ -69,7 +82,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var held = lookups.Hold("repositories/113");
-            CollectionAssert.AreEqual(new[] { "Main_work", "Dest" }, AddFromRow(window, "Fix", "Dest"));
+            CollectionAssert.AreEqual(new[] { "Main_work", "Dest" }, await AddFromRowAsync(window, "Fix", "Dest"));
             await WaitForSignal(held.Waiting.Task);
             await IdleAsync(window);
             Assert.AreEqual(new NotificationHandoff("Adding to Dest...", Pending: true, Failed: false), HandoffOf(window, "1"));
@@ -114,7 +127,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
-            CollectionAssert.AreEqual(new[] { "No workspaces yet (disabled)" }, AddFromRow(window, "Crash", null));
+            CollectionAssert.AreEqual(new[] { "No workspaces yet (disabled)" }, await AddFromRowAsync(window, "Crash", null));
 
             ClickRow(window, "Create a workspace from Crash");
             await WaitFor(() => Saved(database).Workspaces.Any(), window);
@@ -132,6 +145,8 @@ public sealed partial class DocumentSurfaceTests
             api.Load(null, threads);
             await ShowNotifications(window, page);
             Assert.AreEqual(new NotificationHandoff("Created Crash.", Pending: false, Failed: false), HandoffOf(window, "2"));
+            CollectionAssert.AreEqual(new[] { created.Name }, await AddFromRowAsync(window, "Crash", null),
+                "Opening the menu again lists the workspaces there are now.");
             Assert.AreEqual(0, Marks(api), "Creating isn't reading it.");
             return true;
         }
@@ -163,9 +178,9 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             var first = lookups.Hold("repositories/113");
             var second = lookups.Hold("repositories/111");
-            AddFromRow(window, "Fix A", "Dest");
+            await AddFromRowAsync(window, "Fix A", "Dest");
             await WaitForSignal(first.Waiting.Task);
-            AddFromRow(window, "Fix B", "Dest");
+            await AddFromRowAsync(window, "Fix B", "Dest");
             await WaitForSignal(second.Waiting.Task);
             await IdleAsync(window);
             Assert.IsTrue(HandoffOf(window, "1")!.Pending);
@@ -217,7 +232,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
-            AddFromRow(window, "Fix", "Dest");
+            await AddFromRowAsync(window, "Fix", "Dest");
             await WaitFor(() => Settled(window, "2"), window);
             await WaitForSignal(window.CatalogEditsForTesting);
             await IdleAsync(window);
@@ -272,7 +287,7 @@ public sealed partial class DocumentSurfaceTests
             if (failure == "create save")
                 ClickRow(window, "Create a workspace from Fix");
             else
-                AddFromRow(window, "Fix", "Dest");
+                await AddFromRowAsync(window, "Fix", "Dest");
             await WaitForSignal(held.Waiting.Task);
             if (failure == "removed")
             {
@@ -343,7 +358,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var held = lookups.Hold("repositories/113");
-            AddFromRow(window, "Fix", "Dest");
+            await AddFromRowAsync(window, "Fix", "Dest");
             await WaitForSignal(held.Waiting.Task);
 
             // A poll finds another account, whose own thread is about the same pull request.
@@ -387,7 +402,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var held = lookups.Hold("repositories/113");
-            AddFromRow(window, "Fix", "Dest");
+            await AddFromRowAsync(window, "Fix", "Dest");
             await WaitForSignal(held.Waiting.Task);
 
             // The reload moves the thread to where another one was, beside a new thread about another pull request.
