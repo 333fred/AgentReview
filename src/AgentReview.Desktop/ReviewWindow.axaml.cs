@@ -41,7 +41,8 @@ public sealed partial class ReviewWindow : Window
 
     public ReviewWindow(string? checkout)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
-            MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault())
+            MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault(),
+            discovery: [NotificationsProvider.Create(TimeProvider.System), PlaceholderDiscoveryProvider.Insertions])
     {
     }
 

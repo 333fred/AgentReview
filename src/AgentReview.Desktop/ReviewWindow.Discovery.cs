@@ -19,20 +19,24 @@ internal enum DiscoveryHandoffOutcome
 internal sealed record DiscoveryHandoffResult(DiscoveryHandoffOutcome Outcome, string? Message, Guid? Workspace = null);
 
 /// <summary>Discovery pages, and adding the pull requests and issues they find to workspaces.</summary>
-public sealed partial class ReviewWindow
+public sealed partial class ReviewWindow : IDiscoveryOpener
 {
     private readonly CancellationTokenSource _discoveryLifetime = new();
     private DiscoveryDestination[] _discoveryPages = [];
     private DiscoveryDestination? _discovery;
+    // The page that's loading and polling: the chosen one, only while no target or Settings covers it.
+    private DiscoveryDestination? _runningDiscovery;
     // Bumped when the signed-in account may have changed, so nothing loaded for the previous one is shown.
     private long _accountEpoch;
+    // The GitHub.com account discovery loads last verified, so one that verifies another resets every page.
+    private string? _discoveryAccount;
 
     internal IReadOnlyList<DiscoveryDestination> DiscoveryPagesForTesting => _discoveryPages;
 
     private void InitializeDiscovery(IEnumerable<IDiscoveryProvider> providers)
     {
         _discoveryPages = [.. providers.Select(provider =>
-            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token))];
+            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time, DiscoveryAccountSeen, this))];
         foreach (var page in _discoveryPages)
         {
             page.Changed += changed =>
@@ -66,22 +70,49 @@ public sealed partial class ReviewWindow
     {
         if (_discovery == page)
             return;
-        _discovery?.Leave();
         _discovery = page;
-        if (!SettingsPage.IsVisible)
-            page?.Show();
+        RunDiscovery();
+    }
+
+    /// <summary>
+    /// Starts the chosen page when nothing covers it and stops any other, so a page loads and polls only while it can be
+    /// seen. Call after anything that changes the chosen page, the target, or whether Settings is shown.
+    /// </summary>
+    private void RunDiscovery()
+    {
+        var runnable = _target is null && !SettingsPage.IsVisible ? _discovery : null;
+        if (_runningDiscovery == runnable)
+            return;
+        _runningDiscovery?.Leave();
+        _runningDiscovery = runnable;
+        runnable?.Show();
     }
 
     private void AdvanceAccountEpoch()
     {
         _accountEpoch++;
-        // A target opened, or opening, for the previous account is stale, like the pages' loads.
-        LeaveTarget(restore: true);
+        // The next showing is a new visit, so it gets the sign-in gh uses now.
+        _runningDiscovery?.Leave();
+        _runningDiscovery = null;
         foreach (var page in _discoveryPages)
             page.ResetForAccount();
-        if (!SettingsPage.IsVisible)
-            _discovery?.Show();
+        // A target opened, or opening, for the previous account is stale, like the pages' loads.
+        LeaveTarget(restore: true);
+        RunDiscovery();
     }
+
+    private void DiscoveryAccountSeen(string account)
+    {
+        var known = _discoveryAccount;
+        _discoveryAccount = account;
+        if (known is not null && known != account)
+            AdvanceAccountEpoch();
+    }
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenAsync(GitHubItemTarget target) => OpenGitHubTargetAsync(target);
+
+    Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
+        OpenTargetInBrowserAsync(host, webUrl, label);
 
     private void RefreshDiscovery(object? sender, RoutedEventArgs args) => _discovery?.Refresh();
 
@@ -91,9 +122,11 @@ public sealed partial class ReviewWindow
             return;
         DiscoveryTitle.Text = page.Name;
         var earlierShown = page.Content is not null;
+        var age = page.LoadedAt is { } loadedAt ? $"showing results from {Ago(_time.GetUtcNow() - loadedAt)}" : "";
         DiscoveryMessage.Text = page.State switch
         {
             DiscoveryState.Loading => "Loading...",
+            DiscoveryState.Refreshing when page.IsFromEarlierVisit && earlierShown => $"Refreshing; {age}.",
             DiscoveryState.Refreshing => "Refreshing...",
             DiscoveryState.Empty => "Nothing to show yet.",
             DiscoveryState.Stale when !earlierShown => "Nothing to show yet.",
@@ -103,12 +136,23 @@ public sealed partial class ReviewWindow
         DiscoveryError.IsVisible = page.State is DiscoveryState.Failed or DiscoveryState.Stale;
         DiscoveryErrorText.Text = page.State switch
         {
-            DiscoveryState.Stale when earlierShown => $"Couldn't refresh {page.Name}; showing earlier results. {page.Error}",
+            DiscoveryState.Stale when earlierShown => $"Couldn't refresh {page.Name}; {age}. {page.Error}",
             DiscoveryState.Stale => $"Couldn't refresh {page.Name}. {page.Error}",
             _ => $"Couldn't load {page.Name}. {page.Error}",
         };
         DiscoveryContent.Content = page.Content;
     }
+
+    internal static string Ago(TimeSpan age) => age switch
+    {
+        { TotalMinutes: < 1 } => "less than a minute ago",
+        { TotalMinutes: < 2 } => "1 minute ago",
+        { TotalHours: < 1 } => $"{(int)age.TotalMinutes} minutes ago",
+        { TotalHours: < 2 } => "1 hour ago",
+        { TotalDays: < 1 } => $"{(int)age.TotalHours} hours ago",
+        { TotalDays: < 2 } => "1 day ago",
+        _ => $"{(int)age.TotalDays} days ago",
+    };
 
     private sealed class WorkspaceRemovedException(string message) : InvalidOperationException(message);
 

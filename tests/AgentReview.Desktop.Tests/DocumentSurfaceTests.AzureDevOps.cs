@@ -153,7 +153,7 @@ public sealed partial class DocumentSurfaceTests
 
     private static string Couldnt(string text) => $"Couldn't load {AdoPageName}. {text}";
 
-    private static string Stale(string text) => $"Couldn't refresh {AdoPageName}; showing earlier results. {text}";
+    private static string Stale(string text) => $"Couldn't refresh {AdoPageName}; showing results from less than a minute ago. {text}";
 
     [TestMethod]
     public Task AnAzureCliAccountChangeAfterAFailedSignInDropsTheEarlierAccount() => s_session.Dispatch(async Task<bool> () =>
