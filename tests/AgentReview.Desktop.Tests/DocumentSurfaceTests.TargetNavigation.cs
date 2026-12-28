@@ -899,6 +899,145 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("string", "open")]
+    [DataRow("null", "open")]
+    [DataRow("string", "add from page")]
+    [DataRow("null", "add from page")]
+    [DataRow("string", "create from page")]
+    [DataRow("null", "create from page")]
+    [DataRow("string", "add from target")]
+    [DataRow("null", "add from target")]
+    [DataRow("string", "create from target")]
+    [DataRow("null", "create from target")]
+    public Task AnItemWhoseNumberIsntANumberFailsWhereItWasAsked(string shape, string path) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var (catalog, main) = MainWithItems();
+        var (window, database) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            if (path.EndsWith("from target", StringComparison.Ordinal))
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            var number = path == "open" ? 9 : 11;
+            var repository = path == "open" ? "else/renamed" : "else/third";
+            var malformed = $$"""{"number":{{(shape == "string" ? $"\"{number}\"" : "null")}},"title":"token {{TargetSecret}}"}""";
+            var key = $"repos/{repository}/issues/{number}";
+            github.Overrides[key] = () => Task.FromResult(malformed);
+            var before = StoreContents(database);
+
+            if (path == "open")
+            {
+                var opened = await WaitForSignal(window.OpenGitHubTargetAsync(Target(9)));
+                await IdleAsync(window);
+                Assert.AreEqual(TargetOpenOutcome.Failed, opened.Outcome, opened.Message);
+                Assert.AreEqual("GitHub gave an unexpected answer for old/hint#9.", opened.Message);
+                Assert.AreEqual(opened.Message, DiscoveryStatusOf(window), "The open's progress is replaced by its failure.");
+                Assert.IsFalse(TargetViewShown(window));
+                AssertNoSecretShown(window);
+
+                // The failure leaves nothing behind that stops a later, valid open.
+                github.Overrides.TryRemove(key, out _);
+                var again = await window.OpenGitHubTargetAsync(Target(9));
+                await IdleAsync(window);
+                Assert.AreEqual(TargetOpenOutcome.Opened, again.Outcome, again.Message);
+                Assert.AreEqual("#9 Item 9", ShownItemTitle(window, false));
+                Assert.IsNull(DiscoveryStatusOf(window));
+                Assert.AreEqual(before, StoreContents(database));
+                return true;
+            }
+
+            var target = Target(11, 903, hint: "else/third");
+            var result = path.StartsWith("add", StringComparison.Ordinal)
+                ? await WaitForSignal(window.AddDiscoveryItemAsync(main.Id, target, TestContext.CancellationToken))
+                : await WaitForSignal(window.CreateWorkspaceFromDiscoveryAsync(target, TestContext.CancellationToken));
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome, result.Message);
+            Assert.AreEqual(path.EndsWith("from target", StringComparison.Ordinal)
+                ? "GitHub gave an unexpected answer for else/third#11."
+                : "Couldn't add else/third#11: GitHub CLI returned no pull request or issue.", result.Message);
+            Assert.AreEqual(before, StoreContents(database), "Nothing is saved for an item that couldn't be read.");
+            Assert.AreEqual(1, window.CatalogForTesting.Workspaces.Length);
+            AssertNoSecretShown(window, result.Message, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("target")]
+    [DataRow("ordinary")]
+    public Task APullRequestHeadThatIsntTextFailsItsLoad(string where) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        // Only the reread of the head after the patch loads is malformed; the details it's compared with are valid.
+        github.Overrides["--json headRefOid"] = () => Task.FromResult($$"""{"headRefOid":12345,"note":"token {{TargetSecret}}"}""");
+        WorkspaceCatalog catalog;
+        WorkspaceRecord main;
+        if (where == "target")
+            (catalog, main) = MainWithItems();
+        else
+        {
+            (catalog, var renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+            main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
+            catalog = catalog.AddWorkspace(main);
+        }
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            var loading = window.FindControl<ProgressBar>("Loading")!;
+            if (where == "ordinary")
+            {
+                SelectWorkspace(window, main.Id);
+                await IdleAsync(window);
+                var tabs = window.FindControl<ListBox>("ItemTabs")!;
+                tabs.SelectedItem = tabs.Items.OfType<PullRequest>().Single();
+                KeyInput.Send(tabs, "<CR>");
+                await WaitFor(() => window.FindControl<TextBlock>("Status")!.Text == "GitHub did not return a valid pull request head.", window);
+                await IdleAsync(window);
+                Assert.IsFalse(loading.IsIndeterminate, "The failed load stops loading.");
+                return true;
+            }
+
+            var (mainTabs, mainLayout) = await ArrangeMainAsync(window, main);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            var result = await WaitForSignal(window.OpenGitHubTargetAsync(Target(42)));
+            await IdleAsync(window);
+
+            const string expected = "GitHub gave an unexpected answer for else/renamed#42.";
+            Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+            Assert.AreEqual(expected, result.Message);
+            Assert.AreEqual(expected, DiscoveryStatusOf(window));
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.IsFalse(loading.IsIndeterminate, "The failed load stops loading.");
+            Assert.IsFalse(EverythingShown(window, visibleOnly: true).Any(text => text?.Contains("Item 42", StringComparison.Ordinal) == true));
+            AssertMainRestored(window, main, mainTabs, mainLayout, "behind the page");
+            AssertNoSecretShown(window);
+
+            github.Overrides.TryRemove("--json headRefOid", out _);
+            var again = await WaitForSignal(window.OpenGitHubTargetAsync(Target(42)));
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Opened, again.Outcome, again.Message);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.IsNull(DiscoveryStatusOf(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("target")]
     [DataRow("page")]
     public Task HandoffSaveFailingWhileClosingIsWordedForWhereItStarted(string origin) => s_session.Dispatch(async Task<bool> () =>

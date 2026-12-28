@@ -313,7 +313,7 @@ public sealed partial class ReviewService(RunCommand run)
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("number", out var number)
-            || !number.TryGetInt32(out var found))
+            || number.ValueKind != JsonValueKind.Number || !number.TryGetInt32(out var found))
             throw new JsonException("GitHub CLI returned no pull request or issue.");
 
         var kind = root.TryGetProperty("pull_request", out var pull) && pull.ValueKind == JsonValueKind.Object
@@ -482,7 +482,9 @@ public sealed partial class ReviewService(RunCommand run)
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--json", "headRefOid"],
             cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
-        return document.RootElement.TryGetProperty("headRefOid", out var head) && head.GetString() is { } oid && IsObjectId(oid)
+        var root = document.RootElement;
+        return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("headRefOid", out var head)
+            && head.ValueKind == JsonValueKind.String && head.GetString() is { } oid && IsObjectId(oid)
             ? oid
             : throw new JsonException("GitHub did not return a valid pull request head.");
     }
