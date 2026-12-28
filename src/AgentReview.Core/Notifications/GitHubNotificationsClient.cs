@@ -104,7 +104,10 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             var notBefore = _generationNotBefore.GetValueOrDefault(credential.Generation);
             if (account is not null && _accountNotBefore.GetValueOrDefault(account.Id) is var accountNotBefore
                 && accountNotBefore > notBefore)
-                notBefore = accountNotBefore;
+            {
+                // The credential has been verified as that account, so its identity checks wait too.
+                _generationNotBefore[credential.Generation] = notBefore = accountNotBefore;
+            }
             if (time.GetUtcNow() < notBefore)
                 throw RateLimited(notBefore);
         }
@@ -132,8 +135,19 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         if (succeeded(response.StatusCode))
             return response;
         using (response)
-            throw await ClassifyAsync(response, account is null ? _generationNotBefore : _accountNotBefore,
+        {
+            var failure = await ClassifyAsync(response, account is null ? _generationNotBefore : _accountNotBefore,
                 account?.Id ?? credential.Generation, cancellationToken).ConfigureAwait(false);
+            if (account is not null && failure.NotBefore is { } limited)
+            {
+                lock (_lock)
+                {
+                    if (limited > _generationNotBefore.GetValueOrDefault(credential.Generation))
+                        _generationNotBefore[credential.Generation] = limited;
+                }
+            }
+            throw failure;
+        }
     }
 
     private async Task<GitHubNotificationsException> ClassifyAsync(HttpResponseMessage response,

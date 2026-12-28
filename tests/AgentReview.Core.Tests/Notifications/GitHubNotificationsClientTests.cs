@@ -207,6 +207,11 @@ public sealed class GitHubNotificationsClientTests
         Assert.AreEqual(1, github.To(Page(1)).Count());
         Assert.IsEmpty(github.To("https://api.github.com/notifications/threads/5"));
 
+        // Retrying with either credential doesn't even check identity again.
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(1), TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => feed.LoadAsync(Credential(2), TestContext.CancellationToken));
+        Assert.AreEqual(2, github.To("https://api.github.com/user").Count());
+
         github.User(2, "second");
         github.On(Page(1), () => Json(Threads(Thread("9"))));
         var snapshot = await feed.LoadAsync(Credential(3, "second-token"), TestContext.CancellationToken);
