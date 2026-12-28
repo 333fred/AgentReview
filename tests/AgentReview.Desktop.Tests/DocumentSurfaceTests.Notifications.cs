@@ -729,4 +729,42 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NotificationsFailingAsAnotherAccountDropsTheEarlierRowsAndRetries() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1", title: "One")]);
+        var provider = api.Provider(Time);
+        var (window, page, _) = OpenNotificationsWindow(api, provider);
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("One", ContentTexts(window));
+
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            page.Refresh();
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.IsNull(page.Snapshot);
+            Assert.DoesNotContain("One", ContentTexts(window));
+            Assert.AreEqual("Couldn't load Notifications. GitHub returned HTTP 500.", DiscoveryFailure(window));
+
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{FakeNotificationsApi.Thread("9", title: "Nine")}]"));
+            page.Refresh();
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.IsNull(DiscoveryFailure(window));
+            Assert.Contains("Nine", ContentTexts(window));
+            Assert.DoesNotContain("One", ContentTexts(window));
+            Assert.AreEqual(0, api.Sent.Count(url => url.StartsWith("https://api.github.com/notifications/threads/", StringComparison.Ordinal)));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
 }
