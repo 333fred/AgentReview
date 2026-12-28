@@ -157,23 +157,80 @@ public sealed class NotificationSessionTests
     }
 
     [TestMethod]
-    public async Task InterruptedMarkShowsTheThreadUnreadAndCanBeRetried()
+    [DataRow(404)]
+    [DataRow(502)]
+    public async Task RefusedMarkShowsItsErrorAndRetriesTheSameThread(int status)
     {
         var (github, session) = Create();
         var token = TestContext.CancellationToken;
-        Queue(github, 1, Thread("1"));
+        Queue(github, 1, Thread("1"), Thread("2"));
         await session.LoadAsync(Credential(), token);
-        github.On(Mark1, () => Status(HttpStatusCode.BadGateway));
+        github.On(Mark1, () => Status((HttpStatusCode)status));
         await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
-        Assert.AreEqual("1:None", Shown(session));
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        Assert.AreEqual($"Couldn't mark as read. GitHub returned HTTP {status}.", session.Rows[0].Error);
 
         github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
         await session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
 
-        Assert.AreEqual("", Shown(session));
+        Assert.AreEqual("2:None", Shown(session));
         Assert.AreEqual(2, github.To(Mark1).Count());
+        Assert.HasCount(2, github.Sent.Where(request => request.Method == HttpMethod.Patch));
     }
 
+    [TestMethod]
+    [DataRow("connection")]
+    [DataRow("timeout")]
+    public async Task UnansweredMarkSaysItWasntConfirmedUntilALaterLoadOmitsIt(string failure)
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, Page(1));
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        patch.SetException(failure == "connection" ? new HttpRequestException("refused") : new TaskCanceledException("timed out"));
+        await mark;
+        Assert.AreEqual("1:Failed,2:None", Shown(session));
+        Assert.AreEqual(NotificationSession.UnconfirmedMessage, session.Rows[0].Error);
+
+        // A load that started before the failure, even one omitting or updating the thread, changes nothing.
+        page.SetResult(Json(Threads(Thread("1", updated: Later), Thread("2")), "\"e\""));
+        await early;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        Assert.AreEqual("1:Failed,2:None", Shown(session), "A later load still listing it keeps the error.");
+        Assert.AreEqual(NotificationSession.UnconfirmedMessage, session.Rows[0].Error);
+
+        Queue(github, 1, Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        Assert.AreEqual("1:None,2:None", Shown(session), "A later load omitting it settles the mark.");
+    }
+
+    [TestMethod]
+    public async Task MarkCanceledByTheUserLeavesTheThreadUnread()
+    {
+        var (github, session) = Create();
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), TestContext.CancellationToken);
+        Hold(github, Mark1);
+        using var cancel = new CancellationTokenSource();
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), cancel.Token);
+        await WaitForRequest(github, Mark1, 1);
+        await cancel.CancelAsync();
+        await mark;
+        Assert.AreEqual("1:None", Shown(session));
+
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows[0].Thread, Credential(), TestContext.CancellationToken);
+        Assert.AreEqual("", Shown(session));
+    }
     [TestMethod]
     public async Task ThreadBeingMarkedIsNotMarkedAgain()
     {

@@ -96,7 +96,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             row.Mark switch
             {
                 NotificationMarkState.Marking => "Marking as read...",
-                NotificationMarkState.Failed => $"Couldn't mark as read. {row.Error}",
+                NotificationMarkState.Failed => row.Error,
                 _ => null,
             })).ToImmutableArray();
         lock (_lock)

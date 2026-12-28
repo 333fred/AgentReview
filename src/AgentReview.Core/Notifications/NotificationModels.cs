@@ -43,6 +43,9 @@ public sealed class GitHubNotificationsException(NotificationFailureKind kind, s
 {
     public NotificationFailureKind Kind { get; } = kind;
     public DateTimeOffset? NotBefore { get; } = notBefore;
+
+    /// <summary>Whether the request got no response, so GitHub may or may not have acted on it.</summary>
+    public bool Unanswered { get; init; }
 }
 
 internal sealed record NotificationJson(

@@ -136,7 +136,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            throw new GitHubNotificationsException(NotificationFailureKind.Network, "Couldn't reach GitHub.");
+            throw new GitHubNotificationsException(NotificationFailureKind.Network, "Couldn't reach GitHub.") { Unanswered = true };
         }
 
         if (succeeded(response.StatusCode))

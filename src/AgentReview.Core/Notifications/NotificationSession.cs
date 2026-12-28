@@ -20,6 +20,8 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     /// <param name="Clicked">The thread's last update when it was marked, so later activity shows it again.</param>
     private sealed record Entry(MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation, string? Error);
 
+    internal const string UnconfirmedMessage = "Couldn't confirm the notification was marked as read; GitHub didn't answer.";
+
     private readonly Lock _lock = new();
     private readonly Dictionary<string, Entry> _marks = new(StringComparer.Ordinal);
     private long _sequence;
@@ -61,7 +63,15 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
             {
                 var newer = present.TryGetValue(id, out var thread) && thread.UpdatedAt > entry.Clicked;
                 var later = start > entry.Settled;
-                if (entry.Status != MarkStatus.InFlight && (newer || later && (thread is null || entry.Status == MarkStatus.Uncertain)))
+                var settled = entry.Status switch
+                {
+                    MarkStatus.InFlight => false,
+                    MarkStatus.Succeeded => newer || later && thread is null,
+                    // An error stays until a load that started after it shows it no longer applies.
+                    MarkStatus.Failed => later && (newer || thread is null),
+                    _ => newer || later,
+                };
+                if (settled)
                     _marks.Remove(id);
             }
         });
@@ -97,15 +107,18 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
             await client.MarkReadAsync(credential, account, thread.Id, cancellationToken).ConfigureAwait(false);
             status = MarkStatus.Succeeded;
         }
-        // Whether GitHub saw a request that was interrupted is unknown until a later load.
-        catch (Exception failure) when (failure is OperationCanceledException
-            || failure is GitHubNotificationsException { Kind: NotificationFailureKind.Network })
+        // Whether GitHub saw a request the user abandoned is unknown until a later load.
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             status = MarkStatus.Uncertain;
         }
+        catch (Exception failure) when (failure is OperationCanceledException or GitHubNotificationsException { Unanswered: true })
+        {
+            (status, error) = (MarkStatus.Failed, UnconfirmedMessage);
+        }
         catch (GitHubNotificationsException failure)
         {
-            (status, error) = (MarkStatus.Failed, failure.Message);
+            (status, error) = (MarkStatus.Failed, $"Couldn't mark as read. {failure.Message}");
         }
 
         Update(() =>
