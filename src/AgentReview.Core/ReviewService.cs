@@ -270,9 +270,10 @@ public sealed partial class ReviewService(RunCommand run)
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
             throw new JsonException("GitHub CLI returned no pull request or issue.");
-        return root.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
-            ? body.GetString() ?? ""
-            : "";
+        if (!root.TryGetProperty("body", out var body) || body.ValueKind == JsonValueKind.Null)
+            return "";
+        return body.ValueKind == JsonValueKind.String ? body.GetString() ?? ""
+            : throw new JsonException("GitHub CLI returned a description that isn't text.");
     }
 
     /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>

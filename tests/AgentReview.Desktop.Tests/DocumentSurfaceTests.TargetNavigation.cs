@@ -544,6 +544,9 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("auth", "Sign in to github.com again to load else/renamed#9.")]
     [DataRow("other", "Couldn't load else/renamed#9 from github.com.")]
     [DataRow("not an object", "GitHub gave an unexpected answer for else/renamed#9.")]
+    [DataRow("number body", "GitHub gave an unexpected answer for else/renamed#9.")]
+    [DataRow("list body", "GitHub gave an unexpected answer for else/renamed#9.")]
+    [DataRow("null body", "No description provided.")]
     public Task GoToPreviewInATargetIsWordedForIt(string kind, string expected) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
@@ -553,7 +556,15 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
             await IdleAsync(window);
-            github.Overrides["--json body"] = kind == "not an object" ? () => Task.FromResult($"""["token {TargetSecret}"]""")
+            var answer = kind switch
+            {
+                "not an object" => $"""["token {TargetSecret}"]""",
+                "number body" => $$"""{"note":"token {{TargetSecret}}","body":123}""",
+                "list body" => $$"""{"note":"token {{TargetSecret}}","body":["token {{TargetSecret}}"]}""",
+                "null body" => """{"body":null}""",
+                _ => null,
+            };
+            github.Overrides["--json body"] = answer is not null ? () => Task.FromResult(answer)
                 : () => Task.FromException<string>(LeakyFailure(kind));
 
             Assert.IsTrue(window.OpenGoTo(GoToSources.Tabs));
@@ -565,7 +576,7 @@ public sealed partial class DocumentSurfaceTests
 
             AssertNoSecretShown(window);
             Assert.IsFalse(Shows("Loading description…"), "The description doesn't stay loading.");
-            if (kind == "not an object")
+            if (kind is "not an object" or "number body" or "list body")
             {
                 github.Overrides.TryRemove("--json body", out _);
                 palette.Close(restoreFocus: false);

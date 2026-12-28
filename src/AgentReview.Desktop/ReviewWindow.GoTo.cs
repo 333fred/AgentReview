@@ -113,6 +113,10 @@ public sealed partial class ReviewWindow
                 roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.GitHubIdentity));
         }
 
+        // A GitHub-only target's directory is only a temporary working directory, not a checkout.
+        if (_target?.Source is { HasCheckout: true } target && seen.Add(target.Directory))
+            roots.Add((target.Directory, ShortRepository(target.Repository), target.RepositoryIdentity));
+
         return roots;
     }
 

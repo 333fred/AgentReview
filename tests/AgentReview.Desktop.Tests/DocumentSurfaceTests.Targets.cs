@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using AgentReview.Core;
+using AgentReview.Desktop.Editor;
+using AgentReview.Desktop.Palette;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -292,6 +294,70 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Main", ShownWorkspace(window));
             Assert.IsNull(ShownDestination(window));
             Assert.IsTrue(window.FindControl<Button>("AddWorkspaceItemsButton")!.IsVisible);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task GoToFilesInATargetSearchItsCheckoutOrItsPullRequest(bool checkout) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-goto-").FullName;
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var catalog = WorkspaceCatalog.Empty;
+        if (checkout)
+            (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            // Every directory git is asked about lists this, so a file list from a directory that isn't a checkout would show it.
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            var opened = await window.OpenGitHubTargetAsync(Target(42));
+            Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+            await IdleAsync(window);
+            var pullRequestPaths = window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                .Where(item => !item.IsOverview && !item.IsDirectory && item.Change != FileChange.Deleted)
+                .Select(item => item.Path).Order(StringComparer.Ordinal).ToArray();
+            Assert.AreNotEqual(0, pullRequestPaths.Length);
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            List<GoToItem> Files() => [.. palette.Results.Items.OfType<GoToItem>()];
+            bool ShowsNoCheckout() => palette.GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.IsEffectivelyVisible && text.Text == "Files need a local checkout or an open pull request.");
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            if (checkout)
+            {
+                await WaitFor(() => Files() is [{ Text: "Checkout.cs", Detail: "" }], window);
+            }
+            else
+            {
+                await WaitFor(() => Files().Count == pullRequestPaths.Length, window);
+                await IdleAsync(window);
+                CollectionAssert.AreEqual(pullRequestPaths, Files().Select(item => item.Text).Order(StringComparer.Ordinal).ToArray());
+                Assert.IsTrue(Files().All(item => item.Detail == "else/renamed"), "Only the pull request's own files are listed.");
+            }
+            Assert.IsFalse(ShowsNoCheckout());
+            palette.Close(restoreFocus: false);
+
+            // The target's checkout isn't searched once the target is left.
+            SelectWorkspace(window, main.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("Main", ShownWorkspace(window));
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            await IdleAsync(window);
+            Assert.AreEqual(0, Files().Count);
+            Assert.IsTrue(ShowsNoCheckout());
             return true;
         }
         finally
