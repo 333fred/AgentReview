@@ -124,14 +124,17 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
         GitHubAccount? account, NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken)
     {
+        // The account a wait applies to: the one the request acts for, else the one the generation was verified as.
+        long? gated;
         lock (_lock)
         {
+            gated = account?.Id ?? (_verified.TryGetValue(credential.Generation, out var known) ? known : null);
             var notBefore = _generationNotBefore.GetValueOrDefault(credential.Generation);
-            if (account is not null && _accountNotBefore.GetValueOrDefault(account.Id) is var accountNotBefore
+            if (gated is { } gatedId && _accountNotBefore.GetValueOrDefault(gatedId) is var accountNotBefore
                 && accountNotBefore > notBefore)
             {
                 notBefore = accountNotBefore;
-                if (_verified.GetValueOrDefault(credential.Generation) == account.Id)
+                if (_verified.GetValueOrDefault(credential.Generation) == gatedId)
                     _generationNotBefore[credential.Generation] = notBefore;
             }
             if (time.GetUtcNow() < notBefore)
@@ -166,13 +169,13 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             return response;
         using (response)
         {
-            var failure = await ClassifyAsync(response, account is null ? _generationNotBefore : _accountNotBefore,
-                account?.Id ?? credential.Generation, cancellationToken).ConfigureAwait(false);
-            if (account is not null && failure.NotBefore is { } limited)
+            var failure = await ClassifyAsync(response, gated is null ? _generationNotBefore : _accountNotBefore,
+                gated ?? credential.Generation, cancellationToken).ConfigureAwait(false);
+            if (gated is { } gatedId && failure.NotBefore is { } limited)
             {
                 lock (_lock)
                 {
-                    if (_verified.GetValueOrDefault(credential.Generation) == account.Id
+                    if (_verified.GetValueOrDefault(credential.Generation) == gatedId
                         && limited > _generationNotBefore.GetValueOrDefault(credential.Generation))
                         _generationNotBefore[credential.Generation] = limited;
                 }

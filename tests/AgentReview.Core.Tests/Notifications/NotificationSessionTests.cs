@@ -143,6 +143,8 @@ public sealed class NotificationSessionTests
         // Omitted by a load that started before the failure, so the failure isn't forgotten.
         page.SetResult(Json(Threads(Thread("2")), "\"e\""));
         await early;
+        Assert.AreEqual("2:None,1:Failed", Shown(session));
+        Assert.IsNotNull(session.Rows[1].Error);
         Queue(github, 1, Thread("1"), Thread("2"));
         await session.LoadAsync(Credential(), token);
         Assert.AreEqual("1:Failed,2:None", Shown(session));
@@ -154,6 +156,59 @@ public sealed class NotificationSessionTests
         Assert.AreEqual("2:None", Shown(session));
         CollectionAssert.AreEqual(new[] { Mark1, Mark1 },
             github.Sent.Where(request => request.Method == HttpMethod.Patch).Select(request => request.Url).ToArray());
+    }
+
+    [TestMethod]
+    public async Task FailedMarkOmittedByAnEarlierLoadCanBeRetried()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"), Thread("2"));
+        await session.LoadAsync(Credential(), token);
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, Page(1));
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        patch.SetResult(Status(HttpStatusCode.BadGateway));
+        await mark;
+        page.SetResult(Json(Threads(Thread("2")), "\"e\""));
+        await early;
+
+        github.On(Mark1, () => Status(HttpStatusCode.ResetContent));
+        await session.MarkReadAsync(session.Rows.Single(row => row.Mark == NotificationMarkState.Failed).Thread, Credential(), token);
+
+        Assert.AreEqual("2:None", Shown(session));
+        CollectionAssert.AreEqual(new[] { Mark1, Mark1 },
+            github.Sent.Where(request => request.Method == HttpMethod.Patch).Select(request => request.Url).ToArray());
+    }
+
+    [TestMethod]
+    public async Task LoadStartedBeforeANewerOneChangesNothingEvenWhenTheNewerFails()
+    {
+        var (github, session) = Create();
+        var token = TestContext.CancellationToken;
+        Queue(github, 1, Thread("1"));
+        await session.LoadAsync(Credential(), token);
+        var changes = 0;
+        session.Changed += () => changes++;
+
+        github.User();
+        var page = Hold(github, Page(1));
+        var older = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, Page(1), 2);
+        // The newer load waits for the older one to leave the feed, then fails.
+        github.User();
+        github.On(Page(1), () => Status(HttpStatusCode.BadGateway));
+        var newer = session.LoadAsync(Credential(), token);
+        page.SetResult(Json(Threads(Thread("9")), "\"f\""));
+        await older;
+        Assert.AreEqual("1:None", Shown(session));
+
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => newer);
+        Assert.AreEqual("1:None", Shown(session));
+        Assert.AreEqual(0, changes);
     }
 
     [TestMethod]

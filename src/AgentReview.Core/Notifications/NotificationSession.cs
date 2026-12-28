@@ -21,7 +21,9 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private enum MarkStatus { InFlight, Succeeded, Failed, Uncertain }
 
     /// <param name="Clicked">The thread's last update when it was marked, so later activity shows it again.</param>
-    private sealed record Entry(MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation, string? Error);
+    /// <param name="Thread">The thread as it was shown, so it stays shown while marking it is unsettled.</param>
+    private sealed record Entry(NotificationThread Thread, MarkStatus Status, DateTimeOffset Clicked, long Settled, long Generation,
+        string? Error);
 
     internal const string UnconfirmedMessage = "Couldn't confirm the notification was marked as read; GitHub didn't answer.";
     internal const string NotSentMessage = "Couldn't mark as read. Couldn't reach GitHub.";
@@ -35,7 +37,6 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     private long _generation;
     private GitHubAccount? _account;
     private NotificationSnapshot? _latest;
-    private long _latestStart = -1;
     private long _loadStart;
 
     public ImmutableArray<NotificationRow> Rows => Current.Rows;
@@ -46,7 +47,10 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     /// <summary>Raised after <see cref="Rows"/> changes, on whatever thread made the change.</summary>
     public event Action? Changed;
 
-    /// <summary>Loads every unread thread. A load that started before the latest one published changes nothing.</summary>
+    /// <summary>
+    /// Loads every unread thread. Only the latest load started with the current sign-in, and not cancelled, changes what's
+    /// shown.
+    /// </summary>
     public async Task<NotificationSnapshot> LoadAsync(GitHubCredential credential, CancellationToken cancellationToken)
     {
         long start;
@@ -55,6 +59,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
             start = _loadStart = ++_sequence;
             _generation = Math.Max(_generation, credential.Generation);
         }
+        bool Latest() => !cancellationToken.IsCancellationRequested && start == _loadStart && credential.Generation == _generation;
         NotificationSnapshot snapshot;
         try
         {
@@ -66,22 +71,19 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         {
             Update(() =>
             {
-                if (start != _loadStart || credential.Generation != _generation || _account is not { } shown
-                    || shown.Id == verified.Id)
+                if (!Latest() || _account is not { } shown || shown.Id == verified.Id)
                     return;
                 _marks.Clear();
                 _accountEpoch++;
                 _account = verified;
                 _latest = null;
-                _latestStart = start;
                 failure.AccountChanged = true;
             });
             throw;
         }
         Update(() =>
         {
-            // Only the latest load with the current sign-in may replace what's shown.
-            if (start < _latestStart || credential.Generation != _generation)
+            if (!Latest())
                 return;
             if (_account?.Id != snapshot.Account.Id)
             {
@@ -90,7 +92,6 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
             }
             _account = snapshot.Account;
             _latest = snapshot;
-            _latestStart = start;
             var present = snapshot.Threads.ToDictionary(thread => thread.Id, StringComparer.Ordinal);
             foreach (var (id, entry) in _marks.ToArray())
             {
@@ -122,13 +123,13 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         long epoch = 0;
         Update(() =>
         {
-            if (_account is not { } current || _latest?.Threads.Any(shown => shown.Id == thread.Id) != true
+            if (_account is not { } current || Shown(thread.Id) is not { } shown
                 || _marks.TryGetValue(thread.Id, out var existing) && existing.Status is MarkStatus.InFlight or MarkStatus.Succeeded)
                 return;
             account = current;
             epoch = _accountEpoch;
             _generation = Math.Max(_generation, credential.Generation);
-            _marks[thread.Id] = new(MarkStatus.InFlight, existing?.Clicked ?? thread.UpdatedAt, long.MaxValue,
+            _marks[thread.Id] = new(shown, MarkStatus.InFlight, existing?.Clicked ?? shown.UpdatedAt, long.MaxValue,
                 credential.Generation, null);
         });
         if (account is null)
@@ -184,10 +185,10 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     /// <summary>Shows that the thread couldn't be marked without asking GitHub, as a failure that can be retried.</summary>
     public void RecordMarkFailure(NotificationThread thread, string message) => Update(() =>
     {
-        if (_account is null || _latest?.Threads.Any(shown => shown.Id == thread.Id) != true
+        if (_account is null || Shown(thread.Id) is not { } shown
             || _marks.TryGetValue(thread.Id, out var existing) && existing.Status is MarkStatus.InFlight or MarkStatus.Succeeded)
             return;
-        _marks[thread.Id] = new(MarkStatus.Failed, existing?.Clicked ?? thread.UpdatedAt, ++_sequence, _generation, message);
+        _marks[thread.Id] = new(shown, MarkStatus.Failed, existing?.Clicked ?? shown.UpdatedAt, ++_sequence, _generation, message);
     });
 
     private void Update(Action change)
@@ -196,7 +197,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         lock (_lock)
         {
             change();
-            var rows = _latest is null ? [] : _latest.Threads
+            var rows = ShownThreads()
                 .Select(thread => _marks.GetValueOrDefault(thread.Id) switch
                 {
                     { Status: MarkStatus.Succeeded } => null,
@@ -213,4 +214,21 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
         if (changed)
             Changed?.Invoke();
     }
+
+    /// <summary>
+    /// The latest load's threads, then threads it left out whose marking hasn't settled: a load that started earlier
+    /// can't tell whether a failure still applies.
+    /// </summary>
+    private IEnumerable<NotificationThread> ShownThreads()
+    {
+        var latest = _latest?.Threads ?? [];
+        var ids = latest.Select(thread => thread.Id).ToHashSet(StringComparer.Ordinal);
+        return latest.Concat(_marks.Values
+            .Where(entry => entry.Status is MarkStatus.InFlight or MarkStatus.Failed && !ids.Contains(entry.Thread.Id))
+            .OrderByDescending(entry => entry.Thread.UpdatedAt)
+            .ThenBy(entry => entry.Thread.Id, StringComparer.Ordinal)
+            .Select(entry => entry.Thread));
+    }
+
+    private NotificationThread? Shown(string id) => ShownThreads().FirstOrDefault(thread => thread.Id == id);
 }

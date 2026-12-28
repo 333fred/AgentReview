@@ -267,6 +267,30 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public async Task IdentityCheckLimitOfAVerifiedGenerationHoldsBackItsAccount()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        var feed = new NotificationFeed(client);
+        github.User();
+        await client.GetAccountAsync(Credential(1), TestContext.CancellationToken);
+        github.On("https://api.github.com/user", () => Status(HttpStatusCode.TooManyRequests, "", ("Retry-After", "120")));
+        await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() => client.GetAccountAsync(Credential(1), TestContext.CancellationToken));
+
+        // Returning to the page binds a new generation, which may confirm its identity but sends nothing else as the account.
+        github.User();
+        var limited = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            feed.LoadAsync(Credential(2), TestContext.CancellationToken));
+        Assert.AreEqual(NotificationFailureKind.RateLimited, limited.Kind);
+        Assert.IsEmpty(github.To(Page(1)));
+
+        github.Time.Now = github.Time.Now.AddSeconds(121);
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("9"))));
+        Assert.AreEqual("9", (await feed.LoadAsync(Credential(2), TestContext.CancellationToken)).Threads.Single().Id);
+    }
+
+    [TestMethod]
     public async Task IdentityCheckLimitOnlyBlocksItsOwnGeneration()
     {
         var github = new FakeGitHub();
