@@ -7,13 +7,17 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
+using Avalonia.Controls.Shapes;
 using Avalonia.Media;
 using Avalonia.Threading;
 
 namespace AgentReview.Desktop;
 
-/// <summary>One notification row, with its text prepared off the UI thread.</summary>
-internal sealed record NotificationItem(NotificationRow Row, string Details, string? Status);
+/// <summary>
+/// One notification row, with its text prepared off the UI thread. How long ago it was updated is shown when the row is
+/// built, so unchanged rows stay equal and the list isn't rebuilt as time passes.
+/// </summary>
+internal sealed record NotificationItem(NotificationRow Row, string Reason, string? Status);
 
 /// <param name="AccountEpoch">The session's account change the rows belong to.</param>
 internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items, long AccountEpoch) : DiscoverySnapshot
@@ -121,11 +125,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private NotificationsSnapshot Prepare(NotificationRows rows)
     {
         var items = rows.Rows.Select(row => new NotificationItem(row,
-            string.Join(" · ", new[]
-            {
-                row.Thread.RepositoryFullName, row.Thread.SubjectType, row.Thread.Reason,
-                row.Thread.UpdatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture),
-            }.Where(part => !string.IsNullOrEmpty(part))),
+            row.Thread.Reason?.Replace('_', ' ') ?? "",
             row.Mark switch
             {
                 NotificationMarkState.Marking => "Marking as read...",
@@ -156,8 +156,35 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel() : Row(item, host as IDiscoveryOpener)),
             },
         };
-        var empty = new SelectableTextBlock { Text = "No unread notifications.", Classes = { "muted" } };
-        var shown = new ContentControl { Content = items.Count == 0 ? empty : list };
+        var empty = new Border
+        {
+            Padding = new(12, 10),
+            Child = Muted(new SelectableTextBlock { Text = "No unread notifications." }),
+        };
+        var count = new SelectableTextBlock { FontWeight = FontWeight.SemiBold };
+        var header = new Border { Padding = new(12, 8), Child = count, [DockPanel.DockProperty] = Dock.Top };
+        header.Bind(Border.BackgroundProperty, header.GetResourceObservable("Base01"));
+        header.Bind(Border.BorderBrushProperty, header.GetResourceObservable("Line"));
+        header.BorderThickness = new(0, 0, 0, 1);
+        var body = new ContentControl();
+        void ShowItems()
+        {
+            body.Content = items.Count == 0 ? empty : list;
+            header.IsVisible = items.Count > 0;
+            count.Text = items.Count == 1 ? "1 notification" : $"{items.Count.ToString("N0", CultureInfo.CurrentCulture)} notifications";
+        }
+        ShowItems();
+        // Laid out like GitHub's inbox: one bordered list with a header and a line between rows.
+        var shown = new Border
+        {
+            BorderThickness = new(1),
+            CornerRadius = new(6),
+            ClipToBounds = true,
+            // Sized to its rows, as GitHub's inbox is, while the page still bounds it so long lists scroll.
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = new DockPanel { Children = { header, body } },
+        };
+        shown.Bind(Border.BorderBrushProperty, shown.GetResourceObservable("Line"));
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
         // in place so the list keeps its scroll position and focus.
         long version = 0;
@@ -176,7 +203,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 Sync(items, snapshot.Items);
                 lock (_lock)
                     _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
-                shown.Content = items.Count == 0 ? empty : list;
+                ShowItems();
             }), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
         shown.AttachedToVisualTree += (_, _) =>
@@ -270,33 +297,69 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     private Control Row(NotificationItem item, IDiscoveryOpener? opener)
     {
-        var row = new StackPanel { Spacing = 2, Margin = new(0, 0, 0, 12) };
-        row.Children.Add(new SelectableTextBlock
+        var thread = item.Row.Thread;
+        var grid = new Grid { ColumnDefinitions = new("Auto,Auto,*,Auto"), ColumnSpacing = 10 };
+
+        // Only a thread with no mark under way is shown as plainly unread; a mark's status says the rest.
+        var dot = new Ellipse { Width = 8, Height = 8, IsVisible = item.Row.Mark == NotificationMarkState.None };
+        dot.Bind(Shape.FillProperty, dot.GetResourceObservable("Blue"));
+        grid.Children.Add(new Panel { Width = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top, Children = { dot } });
+
+        var type = TypeLabel(thread.SubjectType);
+        var icon = new Avalonia.Controls.Shapes.Path { Classes = { "itemIcon" }, VerticalAlignment = VerticalAlignment.Top, [Grid.ColumnProperty] = 1 };
+        icon.Bind(Avalonia.Controls.Shapes.Path.DataProperty, icon.GetResourceObservable(thread.SubjectType switch
         {
-            Text = item.Row.Thread.Title, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap,
+            "PullRequest" => "PullRequestIcon",
+            "Issue" => "IssueIcon",
+            "Discussion" => "ChatIcon",
+            _ => "RepositoryIcon",
+        }));
+        icon.Bind(Shape.StrokeProperty, icon.GetResourceObservable("Base04"));
+        ToolTip.SetTip(icon, type);
+        AutomationProperties.SetName(icon, type);
+        grid.Children.Add(icon);
+
+        // Added before the text so a row's status stays its last text.
+        var side = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Right, [Grid.ColumnProperty] = 3 };
+        var age = ReviewWindow.Ago(time.GetUtcNow() - thread.UpdatedAt);
+        var meta = Muted(new SelectableTextBlock
+        {
+            Text = item.Reason.Length == 0 ? age : $"{item.Reason} · {age}",
+            FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right,
         });
-        row.Children.Add(new SelectableTextBlock { Text = item.Details, Classes = { "muted" }, TextWrapping = TextWrapping.Wrap });
+        ToolTip.SetTip(meta, thread.UpdatedAt.ToLocalTime().ToString("g", CultureInfo.CurrentCulture));
+        side.Children.Add(meta);
+        grid.Children.Add(side);
+
+        var text = new StackPanel { Spacing = 2, [Grid.ColumnProperty] = 2 };
+        text.Children.Add(Muted(new SelectableTextBlock { Text = thread.RepositoryFullName, FontSize = 12 }));
+        var title = new SelectableTextBlock { Text = thread.Title, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+        title.Bind(TextBlock.ForegroundProperty, title.GetResourceObservable("Base06"));
+        text.Children.Add(title);
         if (item.Status is { } status)
         {
-            var text = new SelectableTextBlock { Text = status, TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Left };
-            if (item.Row.Mark == NotificationMarkState.Failed && Avalonia.Application.Current?.TryFindResource("Red", out var red) == true)
-                text.Foreground = red as IBrush;
+            var line = new SelectableTextBlock { Text = status, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+            if (item.Row.Mark == NotificationMarkState.Failed)
+                line.Bind(TextBlock.ForegroundProperty, line.GetResourceObservable("Red"));
             else
-                text.Classes.Add("muted");
-            row.Children.Add(text);
+                Muted(line);
+            text.Children.Add(line);
         }
+        grid.Children.Add(text);
+
+        var row = new Border { Padding = new(12, 10), BorderThickness = new(0, 0, 0, 1), Child = grid };
+        row.Bind(Border.BorderBrushProperty, row.GetResourceObservable("Line"));
         if (opener is null)
             return row;
 
-        var thread = item.Row.Thread;
         var idle = item.Row.Mark != NotificationMarkState.Marking;
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new(0, 4, 0, 0) };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right };
         if (thread.Target is not NotificationTarget.None { RepositoryPage: null })
         {
             var open = new Button
             {
                 Content = thread.Target is NotificationTarget.None ? "Open repository" : "Open",
-                IsEnabled = idle,
+                IsEnabled = idle, Classes = { "ghost" }, FontSize = 12,
             };
             AutomationProperties.SetName(open, $"Open {thread.Title}");
             open.Click += async (_, _) => await OpenAsync(thread, opener);
@@ -305,13 +368,31 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         if (item.Row.Mark == NotificationMarkState.Failed)
         {
             // Retrying only marks it read again; what was opened stays as it is.
-            var retry = new Button { Content = "Retry", IsEnabled = idle };
+            var retry = new Button { Content = "Retry", IsEnabled = idle, Classes = { "ghost" }, FontSize = 12 };
             AutomationProperties.SetName(retry, $"Retry marking {thread.Title} as read");
             retry.Click += async (_, _) => await MarkReadAsync(thread);
             actions.Children.Add(retry);
         }
         if (actions.Children.Count > 0)
-            row.Children.Add(actions);
+            side.Children.Add(actions);
         return row;
+    }
+
+    // The window's muted style is keyed to TextBlock itself, so selectable text takes the color directly.
+    private static SelectableTextBlock Muted(SelectableTextBlock text)
+    {
+        text.Bind(TextBlock.ForegroundProperty, text.GetResourceObservable("Base04"));
+        return text;
+    }
+
+    /// <summary>"PullRequest" as "Pull request".</summary>
+    private static string TypeLabel(string type)
+    {
+        if (type.Length == 0)
+            return "Notification";
+        var label = new System.Text.StringBuilder().Append(type[0]);
+        foreach (var c in type.AsSpan(1))
+            label.Append(char.IsUpper(c) ? $" {char.ToLowerInvariant(c)}" : c.ToString());
+        return label.ToString();
     }
 }

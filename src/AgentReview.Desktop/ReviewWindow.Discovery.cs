@@ -143,7 +143,7 @@ public sealed partial class ReviewWindow : IDiscoveryOpener
         DiscoveryContent.Content = page.Content;
     }
 
-    private static string Ago(TimeSpan age) => age switch
+    internal static string Ago(TimeSpan age) => age switch
     {
         { TotalMinutes: < 1 } => "less than a minute ago",
         { TotalMinutes: < 2 } => "1 minute ago",

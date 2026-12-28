@@ -163,12 +163,17 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual($"Opened commit in octo/repo in your browser because it can't be shown in the app.", DiscoveryStatusOf(window));
             Assert.AreEqual("Couldn't mark as read. GitHub returned HTTP 502.",
                 RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "4").Texts[^1]);
+            CollectionAssert.AreEquivalent(new[] { ("3", "Pull request/PullRequestIcon", true), ("4", "Commit/RepositoryIcon", false) }, RowMarkers(window),
+                "A row whose mark failed shows its error instead of the unread dot.");
             Assert.IsNull(RowButton(window, "Retry marking Other as read"));
 
             api.On(MarkUrl("4"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
             ClickRow(window, "Retry marking Change as read");
+            Assert.Contains("2 notifications", ContentTexts(window));
             await WaitFor(() => ShownThreadIds(window).SequenceEqual(["3"]), window);
             Assert.HasCount(1, launched, "Retrying only marks the thread read.");
+            await IdleAsync(window);
+            Assert.Contains("1 notification", ContentTexts(window));
             Assert.AreEqual(2, Marks(api, "4"));
             Assert.AreEqual(2, Marks(api));
             return true;

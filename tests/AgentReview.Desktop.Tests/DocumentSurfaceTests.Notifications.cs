@@ -104,7 +104,25 @@ public sealed partial class DocumentSurfaceTests
 
     private static string[] ContentTexts(ReviewWindow window) =>
         [.. window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<SelectableTextBlock>()
-            .Select(text => text.Text ?? "")];
+            .Where(text => text.IsEffectivelyVisible).Select(text => text.Text ?? "")];
+
+    /// <summary>
+    /// Each realized row's thread, the subject type its icon names with the app icon it draws, and whether it shows as unread.
+    /// </summary>
+    private static (string Id, string Type, bool Unread)[] RowMarkers(ReviewWindow window)
+    {
+        var list = window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ItemsControl>().Single();
+        string[] icons = ["PullRequestIcon", "IssueIcon", "ChatIcon", "RepositoryIcon"];
+        return [.. list.GetRealizedContainers().Where(container => container.IsVisible)
+            .Select(container =>
+            {
+                var icon = container.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Path>().Single();
+                var drawn = icons.Single(key => ReferenceEquals(Avalonia.Application.Current!.FindResource(key), icon.Data));
+                return (((NotificationItem)list.ItemFromContainer(container)!).Row.Thread.Id,
+                    $"{Avalonia.Automation.AutomationProperties.GetName(icon)}/{drawn}",
+                    container.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Single().IsVisible);
+            })];
+    }
 
     private static async Task ShowNotifications(ReviewWindow window, DiscoveryDestination page)
     {
@@ -138,13 +156,16 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
 
             var rows = RealizedRows(window);
-            CollectionAssert.AreEqual(new[] { "Fix the parser", "Ideas", "Version 2" }, rows.Select(row => row.Texts[0]).ToArray());
-            StringAssert.StartsWith(rows[0].Texts[1], "octo/repo · PullRequest · mention · ");
-            StringAssert.StartsWith(rows[1].Texts[1], "octo/repo · Discussion · mention · ");
-            StringAssert.StartsWith(rows[2].Texts[1], "octo/other · Release · mention · ");
-            Assert.HasCount(2, rows[0].Texts, "A pull request opens in the app, so it needs no reason.");
-            Assert.AreEqual("GitHub has no direct link for this Discussion notification.", rows[1].Texts[2]);
-            Assert.AreEqual("GitHub has no direct link for this Release notification.", rows[2].Texts[2]);
+            CollectionAssert.AreEqual(new[] { "octo/repo", "octo/repo", "octo/other" }, rows.Select(row => row.Texts[1]).ToArray());
+            CollectionAssert.AreEqual(new[] { "Fix the parser", "Ideas", "Version 2" }, rows.Select(row => row.Texts[2]).ToArray());
+            foreach (var row in rows)
+                StringAssert.Matches(row.Texts[0], new System.Text.RegularExpressions.Regex("^mention · .* ago$"));
+            Assert.HasCount(3, rows[0].Texts, "A pull request opens in the app, so it needs no reason.");
+            Assert.AreEqual("GitHub has no direct link for this Discussion notification.", rows[1].Texts[3]);
+            Assert.AreEqual("GitHub has no direct link for this Release notification.", rows[2].Texts[3]);
+            CollectionAssert.AreEqual(new[] { ("1", "Pull request/PullRequestIcon", true), ("2", "Discussion/ChatIcon", true), ("3", "Release/RepositoryIcon", true) },
+                RowMarkers(window));
+            Assert.Contains("3 notifications", ContentTexts(window));
             Assert.IsNull(DiscoveryStatus(window));
             Assert.IsNull(DiscoveryFailure(window));
             return true;
@@ -371,7 +392,8 @@ public sealed partial class DocumentSurfaceTests
         var rows = RealizedRows(window);
         Assert.IsNotEmpty(rows);
         foreach (var (item, texts) in rows)
-            CollectionAssert.AreEqual(new[] { item.Row.Thread.Title, item.Details }.Concat(item.Status is { } status ? [status] : []).ToArray(), texts);
+            CollectionAssert.AreEqual(new[] { item.Row.Thread.RepositoryFullName, item.Row.Thread.Title }
+                .Concat(item.Status is { } status ? [status] : []).ToArray(), texts[1..]);
     }
 
     [TestMethod]
