@@ -79,7 +79,7 @@ public sealed class AzureCliHelperTests
         Assert.AreEqual(expected, (int?)AzureCliHelper.ParseStatus(Encoding.ASCII.GetBytes(line)));
     }
 
-    private sealed class Calls(string failing) : LinuxProcessCalls
+    private sealed class Calls(string failing, Func<int, int>? spawn = null) : LinuxProcessCalls
     {
         public bool Spawned { get; private set; }
 
@@ -95,11 +95,14 @@ public sealed class AzureCliHelperTests
         }
 
         internal override int Signal(SafeFileHandle process, int signal) => failing == nameof(Signal) ? NotPermitted : 0;
+        internal override int? ParentOf(SafeFileHandle process) => null;
+        internal override bool ReapExited() => true;
+        internal override int SealAboveStandardError(bool mark) => failing == (mark ? "Seal" : "Recheck") ? -1 : 0;
 
         internal override int Spawn(string path, IReadOnlyList<string> arguments, int output, int errors, int status)
         {
             Spawned = true;
-            return NotPermitted;
+            return spawn?.Invoke(status) ?? NotPermitted;
         }
     }
 
@@ -131,5 +134,92 @@ public sealed class AzureCliHelperTests
 
         Assert.IsTrue(calls.Spawned);
         CollectionAssert.AreEqual(AzureCliHelperFrame.Create(s_nonce, AzureCliHelperFrame.Kind.Failed), frame);
+    }
+
+    [TestMethod]
+    [DataRow("Seal", false)]
+    [DataRow("Recheck", true)]
+    [DataRow("", true)]
+    public void AzureCliIsOnlyVouchedForWhenNoDescriptorCanLeakIntoIt(string failing, bool spawns)
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Pipes for the helper are created only on Linux.");
+        // The fake "Azure CLI" reports a clean exit, so only the descriptor checks can turn the result into a failure.
+        var calls = new Calls(failing, status => LinuxProcessCalls.WriteAll(status, "0\n"u8.ToArray()) ? 0 : LinuxProcessCalls.NotPermitted);
+        var lifeline = LinuxProcessCalls.Pipe();
+        byte[] frame;
+        try
+        {
+            frame = AzureCliHelper.Execute(s_nonce, "/usr/bin/az", calls, lifeline.Read);
+        }
+        finally
+        {
+            LinuxProcessCalls.Close(lifeline.Read);
+            LinuxProcessCalls.Close(lifeline.Write);
+        }
+
+        Assert.AreEqual(spawns, calls.Spawned);
+        CollectionAssert.AreEqual(failing == ""
+            ? AzureCliHelperFrame.Create(s_nonce, AzureCliHelperFrame.Kind.Exited)
+            : AzureCliHelperFrame.Create(s_nonce, AzureCliHelperFrame.Kind.Failed), frame);
+    }
+
+    private static readonly string s_folder = Path.Combine(Path.GetTempPath(), "app");
+
+    [TestMethod]
+    [DataRow("AgentReview.Desktop", "", false, true, "self", DisplayName = "A native app has no assembly location")]
+    [DataRow("AgentReview.Desktop", "AgentReview.Desktop.dll", false, true, "self", DisplayName = "An apphost runs its own DLL")]
+    [DataRow("AgentReview.Desktop.exe", "AgentReview.Desktop.dll", true, true, "self", DisplayName = "A Windows apphost")]
+    [DataRow("agentreview.desktop.EXE", "AgentReview.Desktop.dll", true, true, "self", DisplayName = "Windows names ignore case")]
+    [DataRow("agentreview.desktop", "AgentReview.Desktop.dll", false, true, null, DisplayName = "Linux names don't ignore case")]
+    [DataRow("AgentReview.Desktop", "../AgentReview.Desktop.dll", false, true, null, DisplayName = "An apphost whose DLL is elsewhere")]
+    [DataRow("AgentReview.Desktop", "Other.dll", false, true, null, DisplayName = "An apphost running another DLL")]
+    [DataRow("Other", "", false, true, null, DisplayName = "Another native executable")]
+    [DataRow("dotnet", "AgentReview.Desktop.dll", false, true, "exec", DisplayName = "The dotnet host runs the app's DLL")]
+    [DataRow("dotnet.exe", "AgentReview.Desktop.dll", true, true, "exec", DisplayName = "The Windows dotnet host")]
+    [DataRow("dotnet", "AgentReview.Desktop.dll", false, false, null, DisplayName = "The DLL has no runtime configuration")]
+    [DataRow("dotnet", "", false, true, null, DisplayName = "The dotnet host without a DLL")]
+    [DataRow("dotnet", "relative", false, true, null, DisplayName = "The dotnet host with a relative DLL")]
+    [DataRow("dotnet", "Other.dll", false, true, null, DisplayName = "The dotnet host running another DLL")]
+    [DataRow("custom-host", "AgentReview.Desktop.dll", false, true, null, DisplayName = "An unknown host")]
+    public void OnlyARecognizedWayOfRunningTheAppStartsTheHelper(string executable, string location, bool windows, bool configured,
+        string? expected)
+    {
+        var folder = Directory.CreateTempSubdirectory("app-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "AgentReview.Desktop.dll"), "");
+            if (configured)
+                File.WriteAllText(Path.Combine(folder, "AgentReview.Desktop.runtimeconfig.json"), "{}");
+            var processPath = Path.Combine(folder, executable);
+            var assemblyPath = location switch
+            {
+                "" => "",
+                "relative" => "AgentReview.Desktop.dll",
+                _ => Path.GetFullPath(Path.Combine(folder, location)),
+            };
+
+            var launcher = AzureCliHelperLauncher.For(processPath, "AgentReview.Desktop", assemblyPath, windows);
+
+            Assert.AreEqual(expected, launcher switch
+            {
+                null => null,
+                { Arguments: [] } when launcher.FileName == processPath => "self",
+                { Arguments: ["exec", var dll] } when launcher.FileName == processPath && dll == assemblyPath => "exec",
+                _ => "unexpected",
+            });
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public void AnUnknownProcessPathStartsNoHelper()
+    {
+        Assert.IsNull(AzureCliHelperLauncher.For(null, "AgentReview.Desktop", "", OperatingSystem.IsWindows()));
+        Assert.IsNull(AzureCliHelperLauncher.For("AgentReview.Desktop", "AgentReview.Desktop", "", OperatingSystem.IsWindows()));
+        Assert.IsNull(AzureCliHelperLauncher.For(Path.Combine(s_folder, "AgentReview.Desktop"), null, "", OperatingSystem.IsWindows()));
     }
 }

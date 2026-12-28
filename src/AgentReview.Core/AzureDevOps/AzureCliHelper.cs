@@ -11,8 +11,40 @@ namespace AgentReview.Core.AzureDevOps;
 /// <summary>How the app starts itself as the Azure CLI helper.</summary>
 internal sealed record AzureCliHelperLauncher(string FileName, ImmutableArray<string> Arguments)
 {
-    public static AzureCliHelperLauncher? Default { get; } =
-        Environment.ProcessPath is { } path ? new(path, []) : null;
+    /// <summary>How this app starts its helper, set once at startup; null means it couldn't identify itself.</summary>
+    public static AzureCliHelperLauncher? Default { get; set; }
+
+    /// <summary>
+    /// Identifies how the app was started from its executable and entry assembly: either the app itself (an apphost or a
+    /// native executable), or the dotnet host running the app's DLL. Anything else is unrecognized and gets no launcher,
+    /// so a custom host is never asked to run the helper.
+    /// </summary>
+    public static AzureCliHelperLauncher? For(string? processPath, string? assemblyName, string? location, bool windows)
+    {
+        if (processPath is null || !Path.IsPathFullyQualified(processPath) || string.IsNullOrEmpty(assemblyName))
+            return null;
+        var comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var executable = Path.GetFileName(processPath);
+        // Only .exe is stripped: an extensionless Linux apphost such as AgentReview.Desktop has a dot in its name.
+        if (windows && executable.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            executable = executable[..^4];
+        var dll = assemblyName + ".dll";
+        bool IsAppDll(string path) => Path.IsPathFullyQualified(path) && string.Equals(Path.GetFileName(path), dll, comparison);
+
+        if (string.Equals(executable, assemblyName, comparison))
+        {
+            if (string.IsNullOrEmpty(location))
+                return new(processPath, []);
+            return IsAppDll(location) && string.Equals(Path.GetDirectoryName(location), Path.GetDirectoryName(processPath), comparison)
+                ? new(processPath, [])
+                : null;
+        }
+
+        return string.Equals(executable, "dotnet", comparison) && location is not null && IsAppDll(location) && File.Exists(location)
+            && File.Exists(Path.ChangeExtension(location, ".runtimeconfig.json"))
+            ? new(processPath, ["exec", location])
+            : null;
+    }
 }
 
 /// <summary>
@@ -146,7 +178,9 @@ internal static class AzureCliHelper
         var started = false;
         try
         {
-            LinuxProcessCalls.CloseAboveStandardErrorOnExec();
+            // Nothing this process inherited may reach Azure CLI; the helper's own pipes are created close-on-exec.
+            if (calls.SealAboveStandardError(mark: true) != 0)
+                return AzureCliHelperFrame.Create(nonce, AzureCliHelperFrame.Kind.Failed);
             var output = LinuxProcessCalls.Pipe();
             var errors = LinuxProcessCalls.Pipe();
             var status = LinuxProcessCalls.Pipe();
@@ -163,6 +197,9 @@ internal static class AzureCliHelper
             }
 
             started = true;
+            // A descriptor opened without close-on-exec while Azure CLI was starting could have leaked into it.
+            if (calls.SealAboveStandardError(mark: false) != 0)
+                throw new IOException("A descriptor may have been inherited.");
             return Supervise(nonce, calls, lifeline, output.Read, errors.Read, status.Read);
         }
         catch (Exception)
@@ -317,20 +354,8 @@ internal static class AzureCliHelper
         CancellationToken cancellationToken)
     {
         var nonce = RandomNumberGenerator.GetBytes(AzureCliHelperFrame.NonceLength);
-        var info = new ProcessStartInfo(launcher.FileName)
-        {
-            WorkingDirectory = "/",
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            StartDetached = true,
-            InheritedHandles = [],
-        };
-        foreach (var argument in launcher.Arguments)
-            info.ArgumentList.Add(argument);
-        info.ArgumentList.Add(Argument);
-        info.ArgumentList.Add(Convert.ToHexString(nonce));
-        info.ArgumentList.Add(azurePath);
+        var info = CreateStartInfo(azurePath, launcher, nonce);
+        info.InheritedHandles = [];
         using var discarded = File.OpenHandle("/dev/null", FileMode.Open, FileAccess.Write);
         info.StandardErrorHandle = discarded;
 
@@ -361,6 +386,25 @@ internal static class AzureCliHelper
             cancellationToken.ThrowIfCancellationRequested();
             throw new AdoFailureException(AdoFailure.CliFailed);
         }
+    }
+
+    /// <summary>How the helper is started: its standard input is the lifeline and its standard output carries the frame.</summary>
+    internal static ProcessStartInfo CreateStartInfo(string azurePath, AzureCliHelperLauncher launcher, byte[] nonce)
+    {
+        var info = new ProcessStartInfo(launcher.FileName)
+        {
+            WorkingDirectory = "/",
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            StartDetached = true,
+        };
+        foreach (var argument in launcher.Arguments)
+            info.ArgumentList.Add(argument);
+        info.ArgumentList.Add(Argument);
+        info.ArgumentList.Add(Convert.ToHexString(nonce));
+        info.ArgumentList.Add(azurePath);
+        return info;
     }
 
     private static void Abandon(Process process)

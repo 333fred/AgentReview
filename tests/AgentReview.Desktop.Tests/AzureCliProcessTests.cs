@@ -22,7 +22,12 @@ public sealed class AzureCliProcessTests
     private static readonly string s_dotnet = Path.GetFullPath(Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", "..",
         OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet"));
 
-    private static readonly AzureCliHelperLauncher s_helper = new(s_dotnet, ["exec", typeof(Program).Assembly.Location]);
+    private static readonly string s_app = Path.Combine(AppContext.BaseDirectory, "AgentReview.Desktop.dll");
+
+    // The production resolver, given this test output's copy of the app (test-supplied inputs, not this process's own).
+    private static readonly AzureCliHelperLauncher s_helper =
+        AzureCliHelperLauncher.For(s_dotnet, "AgentReview.Desktop", s_app, OperatingSystem.IsWindows())
+        ?? throw new InvalidOperationException("The app's DLL isn't runnable by the dotnet host.");
 
     public TestContext TestContext { get; set; } = null!;
 
@@ -135,6 +140,77 @@ public sealed class AzureCliProcessTests
     }
 
     [TestMethod]
+    public async Task TheAppRunByTheDotnetHostRunsItsHelperThroughTheDotnetHost()
+    {
+        // The app's own runtime configuration turns startup hooks off, so a copy that allows them is passed explicitly.
+        // The app still sees its own DLL, so it picks its launcher exactly as it would when run as `dotnet <dll>`.
+        var configuration = Path.Combine(_directory, "hooks.runtimeconfig.json");
+        const string HooksOff = "\"System.StartupHookProvider.IsSupported\": false";
+        var original = File.ReadAllText(Path.ChangeExtension(s_app, ".runtimeconfig.json"));
+        Assert.Contains(HooksOff, original);
+        File.WriteAllText(configuration, original.Replace(HooksOff, "\"System.StartupHookProvider.IsSupported\": true", StringComparison.Ordinal));
+        var report = Path.Combine(_directory, "launcher");
+        var info = new ProcessStartInfo(s_dotnet) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in new[] { "exec", "--runtimeconfig", configuration, s_app })
+            info.ArgumentList.Add(argument);
+        info.Environment["DOTNET_STARTUP_HOOKS"] = typeof(StartupHook).Assembly.Location;
+        info.Environment[StartupHook.ReportVariable] = report;
+
+        using (var app = Process.Start(info)!)
+        {
+            var output = app.StandardOutput.ReadToEndAsync(TestContext.CancellationToken);
+            var errors = app.StandardError.ReadToEndAsync(TestContext.CancellationToken);
+            try
+            {
+                await app.WaitForExitAsync(TestContext.CancellationToken).WaitAsync(TimeSpan.FromSeconds(60), TestContext.CancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                // The test's own child, still unreaped, so its handle can't name another process.
+                app.Kill();
+                throw;
+            }
+
+            Assert.AreEqual(0, app.ExitCode, await errors + await output);
+        }
+
+        var chosen = File.ReadAllLines(report);
+        Assert.HasCount(3, chosen, "The app didn't choose the dotnet host.");
+        Assert.AreEqual("dotnet", Path.GetFileNameWithoutExtension(chosen[0]));
+        Assert.AreEqual("exec", chosen[1]);
+        Assert.AreEqual(s_app, chosen[2], ignoreCase: OperatingSystem.IsWindows());
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        // The launcher the app chose really runs Azure CLI through its helper.
+        var token = Jwt(Sentinel);
+        var command = Fake($"#!/bin/sh\necho '{TokenJson(token)}'\n");
+        var result = await command.RunAsync(TimeSpan.FromSeconds(60), TestContext.CancellationToken, new(chosen[0], [.. chosen[1..]]));
+        Assert.AreEqual(token, AzureCliTokenSource.Parse(result.StandardOutput).Value);
+    }
+
+    [TestMethod]
+    public async Task TheAppsOwnExecutableRunsTheHelper()
+    {
+        var apphost = Path.Combine(AppContext.BaseDirectory, "AgentReview.Desktop");
+        if (!OperatingSystem.IsLinux() || !File.Exists(apphost))
+        {
+            Assert.Inconclusive("Needs a Linux build of the app's own executable.");
+            return;
+        }
+
+        var launcher = AzureCliHelperLauncher.For(apphost, "AgentReview.Desktop", s_app, windows: false);
+        Assert.IsNotNull(launcher);
+        Assert.IsEmpty(launcher.Arguments);
+        var token = Jwt(Sentinel);
+        var command = Fake($"#!/bin/sh\necho '{TokenJson(token)}'\n");
+
+        var result = await command.RunAsync(TimeSpan.FromSeconds(60), TestContext.CancellationToken, launcher);
+
+        Assert.AreEqual(token, AzureCliTokenSource.Parse(result.StandardOutput).Value);
+    }
+
+    [TestMethod]
     public async Task AMissingOrUnexecutableCommandIsReportedAsMissing()
     {
         if (OperatingSystem.IsWindows())
@@ -240,38 +316,79 @@ public sealed class AzureCliProcessTests
     public async Task AzureCliAndItsChildrenNeverGetTheStatusDescriptor()
     {
         if (!OperatingSystem.IsLinux())
+        {
             Assert.Inconclusive("The exit status wrapper runs only on Linux.");
+            return;
+        }
+
         var token = Jwt(Sentinel);
         var childRecord = Path.Combine(_directory, "child");
+        var marker = Path.Combine(_directory, "inherited-marker");
+        File.WriteAllText(Path.Combine(_directory, "token"), TokenJson(token));
+        // Lists a process's descriptors and what each refers to. It runs as its own process because a shell redirecting
+        // its own command's output briefly holds a saved copy of that output.
+        var lister = Path.Combine(_directory, "list.sh");
+        File.WriteAllText(lister, "#!/bin/sh\nfor f in /proc/$1/fd/*; do echo \"${f##*/} $(readlink \"$f\")\"; done > \"$2\"\n");
+        File.SetUnixFileMode(lister, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // The fake immediately replaces its own shell with one that has no script open, so the descriptors it lists are
+        // exactly the ones it inherited.
         var command = Fake($"""
             #!/bin/sh
-            ls /proc/$$/fd > '{_directory}/az-fds'
-            readlink /proc/$$/fd/0 > '{_directory}/az-stdin'
-            sh -c 'ls /proc/$$/fd > "$0"; "$1" $$ "$2"; exec sleep 120' '{_directory}/child-fds' '{Recorder}' '{childRecord}' &
-            while [ ! -s '{childRecord}' ]; do sleep 0.05; done
+            exec sh -c '
+            D="$0"; R="$1"; L="$D/list.sh"
+            "$L" $$ "$D/az-fds"
+            "$L" $PPID "$D/wrapper-fds"
+            H=$(cut -d" " -f4 /proc/$PPID/stat)
+            "$L" $H "$D/helper-fds"
+            sh -c "\"\$3\" \$\$ \"\$0\"; \"\$1\" \$\$ \"\$2\"; exec sleep 120" "$D/child-fds" "$R" "$D/child" "$L" &
+            while [ ! -s "$D/child" ]; do sleep 0.05; done
             echo 0 >&3 2>/dev/null
-            echo '{TokenJson(token)}'
-            exit 0
+            cat "$D/token"
+            ' '{_directory}' '{Recorder}'
 
             """);
 
-        var output = await RunAsync(command, TimeSpan.FromSeconds(60), TestContext.CancellationToken);
+        // The helper is started as the app starts it, except that it's also handed a descriptor without close-on-exec.
+        var nonce = new byte[AzureCliHelperFrame.NonceLength];
+        Random.Shared.NextBytes(nonce);
+        using var inherited = File.OpenHandle(marker, FileMode.CreateNew, FileAccess.Write);
+        var info = AzureCliHelper.CreateStartInfo(command.Path, s_helper, nonce);
+        info.InheritedHandles = [inherited];
+        using var helper = Process.Start(info)!;
+        _pinned.Add(Pinned.TryPin($"{helper.Id} {Pinned.StartTime(helper.Id)}")!);
+        var output = await AzureCliHelperFrame.ReadAsync(helper.StandardOutput.BaseStream, nonce, TestContext.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(60), TestContext.CancellationToken);
+        helper.StandardInput.Close();
+        await helper.WaitForExitAsync(TestContext.CancellationToken).WaitAsync(TimeSpan.FromSeconds(30), TestContext.CancellationToken);
 
+        Dictionary<string, string> Descriptors(string name) =>
+            File.ReadAllLines(Path.Combine(_directory, name)).Select(line => line.Split(' ', 2)).ToDictionary(parts => parts[0], parts => parts[1]);
+        var (azure, wrapper, child) = (Descriptors("az-fds"), Descriptors("wrapper-fds"), Descriptors("child-fds"));
+        var helperMarker = Descriptors("helper-fds").Where(entry => entry.Value == marker).Select(entry => int.Parse(entry.Key, CultureInfo.InvariantCulture)).ToList();
+        Assert.IsTrue(helperMarker is [> 3], $"The marker must reach the helper above descriptor 3, which the status pipe replaces, or this proves nothing: {string.Join(", ", Descriptors("helper-fds"))}");
         Assert.AreEqual(0, output.ExitCode, "Writing to descriptor 3 couldn't change the reported status.");
         Assert.AreEqual(token, AzureCliTokenSource.Parse(output.StandardOutput).Value);
-        Assert.DoesNotContain("3", File.ReadAllLines(Path.Combine(_directory, "az-fds")));
-        Assert.DoesNotContain("3", File.ReadAllLines(Path.Combine(_directory, "child-fds")));
-        Assert.AreEqual("/dev/null", File.ReadAllText(Path.Combine(_directory, "az-stdin")).Trim());
+        CollectionAssert.AreEquivalent(new[] { "0", "1", "2" }, azure.Keys, string.Join(", ", azure));
+        CollectionAssert.AreEquivalent(new[] { "0", "1", "2" }, child.Keys, string.Join(", ", child));
+        Assert.AreEqual("/dev/null", azure["0"]);
+        // While Azure CLI runs, the wrapper shell keeps the status pipe aside (dash moves it to a close-on-exec descriptor
+        // to close 3 for Azure CLI); that pipe must be its only other descriptor, and nothing else it holds is inherited.
+        var statusPipe = wrapper.Where(entry => entry.Key is not ("0" or "1" or "2")).ToList();
+        Assert.HasCount(1, statusPipe, string.Join(", ", wrapper));
+        Assert.StartsWith("pipe:", statusPipe[0].Value);
+        Assert.DoesNotContain(statusPipe[0].Value, new[] { azure["0"], azure["1"], azure["2"] });
+        Assert.DoesNotContain(marker, azure.Values.Concat(wrapper.Values).Concat(child.Values));
         Assert.IsEmpty(Survivors(childRecord), "The child holding standard output is still running.");
     }
 
     [TestMethod]
-    public async Task DetachedAndForkingDescendantsAreAllStopped()
+    public async Task DetachedDescendantsAreAllStopped()
     {
         if (!OperatingSystem.IsLinux())
             Assert.Inconclusive("Descendants are adopted by the helper only on Linux.");
         var token = Jwt(Sentinel);
         var record = Path.Combine(_directory, "descendants");
+        // Four sleepers: one in its own session, one orphaned by a double fork, and a parent that outlives its child's start.
         const string Child = "\"\\\"\\$0\\\" \\$\\$ \\\"\\$1\\\"; exec sleep 120\" \"$0\" \"$1\"";
         var command = Fake($$"""
             #!/bin/sh
@@ -279,8 +396,7 @@ public sealed class AzureCliProcessTests
             setsid sh -c '"$0" $$ "$1"; exec sleep 120' "$R" "$F" &
             (sh -c '"$0" $$ "$1"; exec sleep 120' "$R" "$F" &)
             sh -c 'sh -c {{Child}} & "$0" $$ "$1"; exec sleep 120' "$R" "$F" &
-            sh -c 'i=0; "$0" $$ "$1"; while [ $i -lt 20 ]; do sh -c {{Child}} & i=$((i+1)); sleep 0.02; done; exec sleep 120' "$R" "$F" &
-            i=0; while [ "$(cat "$F" 2>/dev/null | wc -l)" -lt 6 ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+            i=0; while [ "$(cat "$F" 2>/dev/null | wc -l)" -lt 4 ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
             echo '{{TokenJson(token)}}'
 
             """);
@@ -288,8 +404,36 @@ public sealed class AzureCliProcessTests
         var output = await RunAsync(command, TimeSpan.FromSeconds(60), TestContext.CancellationToken);
 
         Assert.AreEqual(token, AzureCliTokenSource.Parse(output.StandardOutput).Value);
-        Assert.IsGreaterThanOrEqualTo(6, File.ReadAllLines(record).Length, "Not every kind of descendant started.");
+        Assert.HasCount(4, File.ReadAllLines(record), "Not every kind of descendant started.");
         Assert.IsEmpty(Survivors(record), "Some descendants are still running.");
+    }
+
+    [TestMethod]
+    public async Task ADescendantForkingWhileItsStoppedIsStoppedWithItsChildren()
+    {
+        if (!OperatingSystem.IsLinux())
+            Assert.Inconclusive("Descendants are adopted by the helper only on Linux.");
+        var token = Jwt(Sentinel);
+        var record = Path.Combine(_directory, "descendants");
+        var gate = Path.Combine(_directory, "exiting");
+        // At most three processes: a forker that waits until Azure CLI is exiting, when cleanup begins, then starts two
+        // children a moment apart. Exactly when each fork lands relative to cleanup isn't controlled.
+        var command = Fake($$"""
+            #!/bin/sh
+            R='{{Recorder}}'; F='{{record}}'; G='{{gate}}'
+            sh -c '"$0" $$ "$1"; i=0; while [ ! -e "$2" ] && [ $i -lt 400 ]; do sleep 0.01; i=$((i+1)); done
+                for n in 1 2; do sh -c "\"\$0\" \$\$ \"\$1\"; exec sleep 120" "$0" "$1" & sleep 0.01; done; exec sleep 120' "$R" "$F" "$G" &
+            while [ ! -s "$F" ]; do sleep 0.05; done
+            echo '{{TokenJson(token)}}'
+            : > "$G"
+
+            """);
+
+        var output = await RunAsync(command, TimeSpan.FromSeconds(60), TestContext.CancellationToken);
+
+        Assert.AreEqual(token, AzureCliTokenSource.Parse(output.StandardOutput).Value);
+        Assert.IsNotEmpty(File.ReadAllLines(record), "The forker never started.");
+        Assert.IsEmpty(Survivors(record), "The forker or one of its children is still running.");
     }
 
     [TestMethod]

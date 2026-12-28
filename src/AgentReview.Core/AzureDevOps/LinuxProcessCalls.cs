@@ -13,10 +13,10 @@ internal class LinuxProcessCalls
 {
     internal static readonly LinuxProcessCalls Instance = new();
 
-    internal const int Interrupted = 4, NoChildren = 10, NoSuchProcess = 3, NotPermitted = 1, AccessDenied = 13;
+    internal const int Interrupted = 4, NoChildren = 10, NoSuchProcess = 3, NotPermitted = 1, AccessDenied = 13, BadDescriptor = 9;
     internal const int Kill = 9;
     private const int ChildSignal = 17, SetChildSubreaper = 36, GetChildSubreaper = 37, PidfdSendSignal = 424;
-    private const int ReadOnlyCloseOnExec = 0x80000, DuplicateCloseOnExec = 1030, SetDescriptorFlags = 2, CloseOnExec = 1;
+    private const int ReadOnlyCloseOnExec = 0x80000, DuplicateCloseOnExec = 1030, GetDescriptorFlags = 1, SetDescriptorFlags = 2, CloseOnExec = 1;
     private const int AllChildren = 0, Exited = 4, NoHang = 1, SpawnSetSignalMask = 8;
 
     [DllImport("libc", SetLastError = true)]
@@ -214,14 +214,46 @@ internal class LinuxProcessCalls
         return raised >= 0 ? raised : throw new IOException("A pipe couldn't be created.");
     }
 
-    /// <summary>Marks every descriptor above standard error close-on-exec, so nothing this process inherited reaches Azure CLI.</summary>
-    internal static void CloseAboveStandardErrorOnExec()
+    /// <summary>
+    /// Makes sure no descriptor above standard error can be inherited by a spawned process: with <paramref name="mark"/>
+    /// it sets close-on-exec on each, otherwise it only checks. Returns 0, or nonzero if the descriptors couldn't be
+    /// listed, one couldn't be marked, or (when checking) one isn't marked. A descriptor that closed meanwhile is skipped.
+    /// </summary>
+    internal virtual int SealAboveStandardError(bool mark)
     {
-        foreach (var entry in Directory.GetFiles("/proc/self/fd"))
+        string[] entries;
+        try
         {
-            if (int.TryParse(Path.GetFileName(entry), System.Globalization.CultureInfo.InvariantCulture, out var descriptor) && descriptor > 2)
-                fcntl(descriptor, SetDescriptorFlags, CloseOnExec);
+            entries = Directory.GetFiles("/proc/self/fd");
         }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return -1;
+        }
+
+        foreach (var entry in entries)
+        {
+            if (!int.TryParse(Path.GetFileName(entry), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var descriptor))
+                return -1;
+            if (descriptor <= 2)
+                continue;
+            var flags = fcntl(descriptor, GetDescriptorFlags, 0);
+            if (flags < 0)
+            {
+                if (Error is var error and not BadDescriptor)
+                    return error;
+                continue;
+            }
+
+            if ((flags & CloseOnExec) != 0)
+                continue;
+            if (!mark)
+                return -1;
+            if (fcntl(descriptor, SetDescriptorFlags, flags | CloseOnExec) != 0 && Error is var markError and not BadDescriptor)
+                return markError;
+        }
+
+        return 0;
     }
 
     internal static void Close(int descriptor) => close(descriptor);
