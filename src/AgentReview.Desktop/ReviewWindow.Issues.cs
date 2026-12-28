@@ -131,7 +131,7 @@ public sealed partial class ReviewWindow
                 };
                 open[!Avalonia.Controls.Primitives.TemplatedControl.ForegroundProperty] = new DynamicResourceExtension("Base03");
                 ToolTip.SetTip(open, "Open this issue in your browser");
-                open.Click += async (_, _) => await OpenIssueOnGitHubAsync(identity, issue.Number, referenceSource);
+                open.Click += async (_, _) => await OpenIssueOnGitHubAsync(identity, issue.Number, referenceSource, origin);
                 var top = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 16 };
                 top.Children.Add(heading);
                 Grid.SetColumn(open, 1);
@@ -352,7 +352,8 @@ public sealed partial class ReviewWindow
 
     private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
 
-    private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource)
+    /// <param name="origin">Where the issue view was built; a target view's failure keeps only fixed wording.</param>
+    private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource, LoadOrigin origin)
     {
         using var busy = _work.Begin();
         var navigation = _navigation.Capture();
@@ -365,9 +366,10 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
-            if (navigation.IsCurrent && status.IsCurrent && _showingIssue)
+            if (navigation.IsCurrent && status.IsCurrent && _showingIssue
+                && (origin.Subject is { } subject ? DescribeTargetFailure(subject, error, "open") : OneLine(error.Message)) is { } failure)
             {
-                Status.Text = OneLine(error.Message);
+                Status.Text = failure;
                 if (error is GitHubAuthException auth)
                     ShowAuthExpired(auth.Host);
             }

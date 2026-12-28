@@ -777,6 +777,71 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("target", "auth", "Sign in to github.com again to open else/third#10.")]
+    [DataRow("target", "other", "Couldn't open else/third#10 from github.com.")]
+    [DataRow("ordinary", "auth", null)]
+    [DataRow("ordinary", "other", null)]
+    public Task OpeningALinkedIssueOnGitHubIsWordedForWhereItsViewWasBuilt(string origin, string kind, string? expected) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        github.Overrides["issue view 9 --repo github.com/else/renamed --json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+            () => Task.FromResult("""{"number":9,"title":"Item 9","state":"OPEN","body":"[Other](https://github.com/else/third/issues/10)"}""");
+        var catalog = WorkspaceCatalog.Empty;
+        WorkspaceRecord? main = null;
+        if (origin == "ordinary")
+        {
+            (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+            main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForIssue(renamed.Id, 9)]);
+            catalog = catalog.AddWorkspace(main);
+        }
+        var (window, _) = TargetWindow(github, catalog);
+        try
+        {
+            await IdleAsync(window);
+            if (main is not null)
+            {
+                SelectWorkspace(window, main.Id);
+                await IdleAsync(window);
+                var tabs = window.FindControl<ListBox>("ItemTabs")!;
+                tabs.SelectedItem = tabs.Items.OfType<Issue>().Single();
+                KeyInput.Send(tabs, "<CR>");
+            }
+            else
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(9))).Outcome);
+            await IdleAsync(window);
+            var content = window.FindControl<StackPanel>("IssueContent")!;
+            content.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "Other"))
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual("#10 Item 10", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            if (origin == "target")
+                Assert.IsTrue(TargetViewShown(window), "The linked issue opens inside the target view.");
+
+            // The linked issue's repository isn't the one shown, so opening it on GitHub reads its current name first.
+            github.Overrides["repositories/903"] = () => Task.FromException<string>(LeakyFailure(kind));
+            content.GetVisualDescendants().OfType<Button>().Single(button => button.Content is TextBlock { Text: "Open on GitHub ↗" })
+                .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+
+            var status = window.FindControl<TextBlock>("Status")!.Text;
+            Assert.AreEqual(kind == "auth", window.FindControl<Border>("AuthBar")!.IsVisible, "Expired sign-in still offers to sign in again.");
+            if (expected is null)
+            {
+                StringAssert.Contains(status, TargetSecret, "An ordinary view keeps its existing wording.");
+                return true;
+            }
+            Assert.AreEqual(expected, status);
+            AssertNoSecretShown(window, status, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("target")]
     [DataRow("page")]
     public Task HandoffSaveFailingWhileClosingIsWordedForWhereItStarted(string origin) => s_session.Dispatch(async Task<bool> () =>
