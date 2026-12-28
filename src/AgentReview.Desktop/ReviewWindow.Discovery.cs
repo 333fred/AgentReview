@@ -32,7 +32,7 @@ public sealed partial class ReviewWindow
     private void InitializeDiscovery(IEnumerable<IDiscoveryProvider> providers)
     {
         _discoveryPages = [.. providers.Select(provider =>
-            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token))];
+            new DiscoveryDestination(provider, () => _accountEpoch, _discoveryLifetime.Token, _time))];
         foreach (var page in _discoveryPages)
         {
             page.Changed += changed =>
@@ -88,9 +88,11 @@ public sealed partial class ReviewWindow
             return;
         DiscoveryTitle.Text = page.Name;
         var earlierShown = page.Content is not null;
+        var age = page.LoadedAt is { } loadedAt ? $"showing results from {Ago(_time.GetUtcNow() - loadedAt)}" : "";
         DiscoveryMessage.Text = page.State switch
         {
             DiscoveryState.Loading => "Loading...",
+            DiscoveryState.Refreshing when page.IsFromEarlierVisit && earlierShown => $"Refreshing; {age}.",
             DiscoveryState.Refreshing => "Refreshing...",
             DiscoveryState.Empty => "Nothing to show yet.",
             DiscoveryState.Stale when !earlierShown => "Nothing to show yet.",
@@ -100,12 +102,23 @@ public sealed partial class ReviewWindow
         DiscoveryError.IsVisible = page.State is DiscoveryState.Failed or DiscoveryState.Stale;
         DiscoveryErrorText.Text = page.State switch
         {
-            DiscoveryState.Stale when earlierShown => $"Couldn't refresh {page.Name}; showing earlier results. {page.Error}",
+            DiscoveryState.Stale when earlierShown => $"Couldn't refresh {page.Name}; {age}. {page.Error}",
             DiscoveryState.Stale => $"Couldn't refresh {page.Name}. {page.Error}",
             _ => $"Couldn't load {page.Name}. {page.Error}",
         };
         DiscoveryContent.Content = page.Content;
     }
+
+    private static string Ago(TimeSpan age) => age switch
+    {
+        { TotalMinutes: < 1 } => "less than a minute ago",
+        { TotalMinutes: < 2 } => "1 minute ago",
+        { TotalHours: < 1 } => $"{(int)age.TotalMinutes} minutes ago",
+        { TotalHours: < 2 } => "1 hour ago",
+        { TotalDays: < 1 } => $"{(int)age.TotalHours} hours ago",
+        { TotalDays: < 2 } => "1 day ago",
+        _ => $"{(int)age.TotalDays} days ago",
+    };
 
     private sealed class WorkspaceRemovedException(string message) : InvalidOperationException(message);
 

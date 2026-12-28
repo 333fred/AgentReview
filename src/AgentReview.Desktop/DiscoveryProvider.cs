@@ -22,13 +22,17 @@ public abstract record DiscoveryResult
     {
     }
 
+    /// <summary>When the page should load again by itself while it stays shown; null for never.</summary>
+    public DateTimeOffset? NextPoll { get; init; }
+
     public sealed record Loaded(DiscoverySnapshot Snapshot) : DiscoveryResult;
 
     public sealed record Failed(string Message) : DiscoveryResult;
 }
 
 /// <summary>What a load runs against. A load for an earlier account epoch never publishes.</summary>
-public sealed record DiscoveryContext(long AccountEpoch);
+/// <param name="Visit">Counts the times the page was shown, so a provider can renew what it holds for each visit.</param>
+public sealed record DiscoveryContext(long AccountEpoch, long Visit = 0);
 
 /// <summary>The page hosting a provider's content.</summary>
 public interface IDiscoveryHost

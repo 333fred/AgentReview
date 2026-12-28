@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Threading;
 using AgentReview.Core;
 
 namespace AgentReview.Desktop;
@@ -9,11 +10,17 @@ internal enum DiscoveryState { Idle, Loading, Populated, Empty, Failed, Refreshi
 /// The app-owned lifetime of one built-in discovery page. Only the UI thread may use it. A load publishes only while it
 /// is the page's latest, the page is open, and the account it started under is still current.
 /// </summary>
-internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<long> accountEpoch, CancellationToken windowLifetime)
+internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<long> accountEpoch, CancellationToken windowLifetime,
+    TimeProvider time)
     : IDiscoveryDestination, IDiscoveryHost
 {
+    // Timers can't wait longer than about 49 days, so a later poll waits again.
+    private static readonly TimeSpan s_longestWait = TimeSpan.FromDays(1);
     private readonly LatestOnly _load = new();
     private bool _shown;
+    private ITimer? _poll;
+    private long _visit;
+    private long _snapshotVisit;
     private DiscoverySnapshot? _contentSnapshot;
     private Control? _content;
 
@@ -22,6 +29,10 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public DiscoveryState State { get; private set; }
     public DiscoverySnapshot? Snapshot { get; private set; }
     public string? Error { get; private set; }
+    public DateTimeOffset? LoadedAt { get; private set; }
+
+    /// <summary>Whether the snapshot was loaded before the page was last shown, and nothing has replaced it since.</summary>
+    public bool IsFromEarlierVisit => Snapshot is not null && _snapshotVisit < _visit;
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
     public event Action<DiscoveryDestination>? Changed;
 
@@ -32,6 +43,8 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     {
         if (State == DiscoveryState.Closed)
             return;
+        if (!_shown)
+            _visit++;
         _shown = true;
         if (!_load.IsRunning)
             Refresh();
@@ -41,9 +54,10 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     {
         if (!_shown)
             return;
+        StopPolling();
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
-        CurrentLoad = RunAsync(lease, accountEpoch());
+        CurrentLoad = RunAsync(lease, accountEpoch(), _visit);
         Changed?.Invoke(this);
     }
 
@@ -51,6 +65,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public void Leave()
     {
         _shown = false;
+        StopPolling();
         if (!_load.IsRunning)
             return;
         _load.Invalidate();
@@ -64,7 +79,9 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (State == DiscoveryState.Closed)
             return;
         _load.Invalidate();
+        StopPolling();
         Snapshot = null;
+        LoadedAt = null;
         Error = null;
         State = DiscoveryState.Idle;
         Changed?.Invoke(this);
@@ -76,9 +93,10 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         State = DiscoveryState.Closed;
         Snapshot = null;
         _load.Invalidate();
+        StopPolling();
     }
 
-    private async Task RunAsync(LatestOnly.Lease lease, long epoch)
+    private async Task RunAsync(LatestOnly.Lease lease, long epoch, long visit)
     {
         using (lease)
         {
@@ -86,7 +104,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
             DiscoveryResult? result;
             try
             {
-                result = await Task.Run(() => provider.LoadAsync(new DiscoveryContext(epoch), token), token);
+                result = await Task.Run(() => provider.LoadAsync(new DiscoveryContext(epoch, visit), token), token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -100,11 +118,11 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
             if (State == DiscoveryState.Closed || epoch != accountEpoch())
                 return;
-            lease.TryApply(() => Publish(result));
+            lease.TryApply(() => Publish(result, visit));
         }
     }
 
-    private void Publish(DiscoveryResult? result)
+    private void Publish(DiscoveryResult? result, long visit)
     {
         switch (result)
         {
@@ -133,6 +151,8 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 }
                 Snapshot = _contentSnapshot = snapshot;
                 _content = content;
+                LoadedAt = time.GetUtcNow();
+                _snapshotVisit = visit;
                 Error = null;
                 break;
             case DiscoveryResult.Failed failed:
@@ -143,7 +163,33 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
                 break;
         }
         State = Settled();
+        if (_shown && result?.NextPoll is { } next)
+            PollAt(next);
         Changed?.Invoke(this);
+    }
+
+    /// <summary>Loads again at <paramref name="at"/>, unless the page is refreshed, left, or reset first.</summary>
+    private void PollAt(DateTimeOffset at)
+    {
+        ITimer? timer = null;
+        var wait = at - time.GetUtcNow();
+        timer = time.CreateTimer(_ => Dispatcher.UIThread.Post(() =>
+        {
+            if (_poll != timer)
+                return;
+            _poll = null;
+            if (time.GetUtcNow() < at)
+                PollAt(at);
+            else if (!_load.IsRunning)
+                Refresh();
+        }), null, wait < TimeSpan.Zero ? TimeSpan.Zero : wait < s_longestWait ? wait : s_longestWait, Timeout.InfiniteTimeSpan);
+        _poll = timer;
+    }
+
+    private void StopPolling()
+    {
+        _poll?.Dispose();
+        _poll = null;
     }
 
     private DiscoveryState Settled() => Snapshot switch
