@@ -241,8 +241,16 @@ public sealed partial class DocumentSurfaceTests
         Assert.AreEqual(editor.LoadError, shown.Text);
         Assert.IsEmpty(editor.GetLogicalDescendants().OfType<TextBox>().ToArray(), "No rules are offered for editing.");
         editor.Save();
-        window.Close();
         Assert.AreEqual(json, File.ReadAllText(store.FilePath));
+
+        // The file becomes readable after the editor failed to load it; the editor still has nothing to save over it.
+        File.Delete(store.FilePath);
+        store.Save(HotlistRulesOf(HotlistRuleSetOf(101, "org/main", "org/core", [], [])));
+        var readable = File.ReadAllBytes(store.FilePath);
+        editor.Save();
+        window.Close();
+        CollectionAssert.AreEqual(readable, File.ReadAllBytes(store.FilePath));
+        Assert.AreEqual(editor.LoadError, shown.Text);
     }, TestContext.CancellationToken);
 
     private static HotlistRules HotlistRulesOf(params HotlistRuleSet[] ruleSets) => HotlistRules.Create(ruleSets, out _)!;
