@@ -385,7 +385,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             };
             // Half the space under the filter, from sizes the hotlist doesn't affect, so it never crowds out the inbox.
             void Budget(object? sender, SizeChangedEventArgs args) =>
-                region.MaxHeight = Math.Max(0, (page.Bounds.Height - filter.Bounds.Height) / 2);
+                region.MaxHeight = Math.Max(0, (page.Bounds.Height - filter.Bounds.Height - filter.Margin.Bottom) / 2);
             page.SizeChanged += Budget;
             filter.SizeChanged += Budget;
             void ShowHotlist() => HotlistSection(rows, part, sources.Session, host);

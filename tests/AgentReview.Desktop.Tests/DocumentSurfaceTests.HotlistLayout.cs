@@ -81,12 +81,10 @@ public sealed partial class DocumentSurfaceTests
         var inbox = InWindow(PageRow(window, 2), window);
         Assert.IsTrue(filter.Top >= 0 && filter.Bottom <= window.ClientSize.Height, $"The filter at {filter} is outside the window.");
         Assert.IsTrue(filter.Bottom <= InWindow(region, window).Top + 1, "The filter comes before the hotlist.");
-        // The approved budget: half of the page under the filter's own bounds.
-        var budget = (PageOf(window).Bounds.Height - PageRow(window, 0).Bounds.Height) / 2;
-        Assert.IsTrue(region.Bounds.Height <= budget + 1, $"The hotlist is {region.Bounds.Height} for a budget of {budget}.");
+        Assert.IsTrue(region.Bounds.Height <= remaining / 2 + 1, $"The hotlist is {region.Bounds.Height} of {remaining}.");
         Assert.IsTrue(inbox.Bottom <= content.Bottom + 1, $"The inbox at {inbox} runs past the page at {content}.");
-        // Everything under the filter's row that the hotlist, at its limit and with its 16px margin, leaves.
-        Assert.IsTrue(inbox.Height >= remaining - (budget + 16) - 1, $"The inbox is {inbox.Height} of {remaining}.");
+        // Half the space under the whole filter, less the hotlist's 16px margin.
+        Assert.IsTrue(inbox.Height >= remaining / 2 - 16 - 1, $"The inbox is {inbox.Height} of {remaining}.");
     }
 
     [TestMethod]
