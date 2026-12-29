@@ -26,10 +26,11 @@ public abstract record NotificationTarget
 }
 
 /// <param name="OwnedByOrganization">Whether the repository's owner is an organization rather than a user.</param>
+/// <param name="Unread">Whether GitHub lists the thread as unread; only a feed that includes read threads has read ones.</param>
 public sealed record NotificationThread(string Id, long RepositoryId, string RepositoryFullName, string SubjectType,
-    string Title, string? Reason, DateTimeOffset UpdatedAt, NotificationTarget Target, bool OwnedByOrganization);
+    string Title, string? Reason, DateTimeOffset UpdatedAt, NotificationTarget Target, bool OwnedByOrganization, bool Unread = true);
 
-/// <summary>Every unread thread from one complete chain of pages.</summary>
+/// <summary>Every thread from one complete chain of pages.</summary>
 public sealed record NotificationSnapshot(GitHubAccount Account, ImmutableArray<NotificationThread> Threads,
     DateTimeOffset FetchedAt, TimeSpan PollInterval);
 
@@ -63,7 +64,8 @@ internal sealed record NotificationJson(
     [property: JsonPropertyName("reason")] string? Reason,
     [property: JsonPropertyName("updated_at")] DateTimeOffset UpdatedAt,
     [property: JsonPropertyName("subject")] NotificationSubjectJson? Subject,
-    [property: JsonPropertyName("repository")] NotificationRepositoryJson? Repository);
+    [property: JsonPropertyName("repository")] NotificationRepositoryJson? Repository,
+    [property: JsonPropertyName("unread")] bool? Unread);
 
 internal sealed record NotificationSubjectJson(
     [property: JsonPropertyName("title")] string? Title,

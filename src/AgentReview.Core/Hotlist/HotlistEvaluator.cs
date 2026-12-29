@@ -66,7 +66,7 @@ public sealed record HotlistEntry(HotlistGroup Group, bool MentionedUnreviewed);
 /// <param name="MissingTeams">The teams whose membership is needed but unavailable; empty when the activity is.</param>
 public sealed record HotlistUnresolved(HotlistGroup Group, ImmutableArray<HotlistTeam> MissingTeams);
 
-/// <param name="Entries">The hotlist, with unreviewed mentions first, then the most recently notified.</param>
+/// <param name="Entries">The hotlist, with unreviewed mentions first, then the most recently notified, then by number.</param>
 public sealed record HotlistEvaluation(ImmutableArray<HotlistEntry> Entries, ImmutableArray<HotlistUnresolved> Unresolved);
 
 /// <summary>
@@ -225,10 +225,10 @@ public static partial class HotlistEvaluator
     {
         var result = right.UpdatedAt.CompareTo(left.UpdatedAt);
         if (result == 0)
-            result = string.CompareOrdinal(left.Key.Repository.Host, right.Key.Repository.Host);
+            result = left.Key.Number.CompareTo(right.Key.Number);
         if (result == 0)
-            result = left.Key.Repository.Id.CompareTo(right.Key.Repository.Id);
-        return result != 0 ? result : left.Key.Number.CompareTo(right.Key.Number);
+            result = string.CompareOrdinal(left.Key.Repository.Host, right.Key.Repository.Host);
+        return result != 0 ? result : left.Key.Repository.Id.CompareTo(right.Key.Repository.Id);
     });
 
     [GeneratedRegex(@"<a\s+([^>]+)>([^<]*)</a>", RegexOptions.CultureInvariant)]

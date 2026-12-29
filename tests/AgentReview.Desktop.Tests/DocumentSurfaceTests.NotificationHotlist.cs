@@ -1,0 +1,349 @@
+using System.Net;
+using AgentReview.Core;
+using AgentReview.Core.Hotlist;
+using AgentReview.Core.Notifications;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    private const string Pr42 = "https://api.github.com/repos/else/renamed/pulls/42";
+    private const string Pr43 = "https://api.github.com/repos/else/renamed/pulls/43";
+
+    private static string HotlistThread(string id, string title, string subject = Pr42, string updated = "2026-01-01T00:00:00Z",
+        bool unread = true, string reason = "subscribed") =>
+        FakeNotificationsApi.Thread(id, "PullRequest", "else/renamed", title, 901, subject, reason, updated: updated, unread: unread);
+
+    private static string HotlistConnection(string nodes = "") =>
+        """{"pageInfo":{"hasNextPage":false,"endCursor":null,"hasPreviousPage":false,"startCursor":null},"nodes":[""" + nodes + "]}";
+
+    private static string HotlistPr(int number, string reviews = "") =>
+        $$"""{"id":"PR_{{number}}","state":"OPEN","title":"t","bodyHTML":"","author":{"login":"author"},"reviews":{{HotlistConnection(reviews)}},"comments":{{HotlistConnection()}},"timelineItems":{{HotlistConnection()}}}""";
+
+    /// <summary>A GraphQL answer about pull requests in else/renamed, with the rule team's members a and b.</summary>
+    private static HttpResponseMessage HotlistAnswer(string prs, string errors = "") => FakeNotificationsApi.Json(
+        """{"data":{"r0":{"databaseId":901,""" + prs + """},"t0":{"team":{"id":"T","members":"""
+        + HotlistConnection("""{"login":"a"},{"login":"b"}""") + "}}}" + errors + "}");
+
+    private static readonly string SettledPr = HotlistPr(42, """{"author":{"login":"a"},"state":"APPROVED","bodyHTML":""},{"author":{"login":"b"},"state":"APPROVED","bodyHTML":""}""");
+
+    /// <summary>Queues one load of the page: both feeds list <paramref name="threads"/>, then GraphQL answers.</summary>
+    private static void QueueHotlistLoad(FakeNotificationsApi api, Func<Task<HttpResponseMessage>> answer, string[] threads,
+        string user = """{"id":1,"login":"octo"}""")
+    {
+        api.On("https://api.github.com/user", () => FakeNotificationsApi.Json(user));
+        api.On("https://api.github.com/user", () => FakeNotificationsApi.Json(user));
+        api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{string.Join(',', threads)}]"));
+        api.On(FakeNotificationsApi.AllPage(1), () => FakeNotificationsApi.Json($"[{string.Join(',', threads)}]"));
+        api.On(FakeNotificationsApi.GraphQL, answer);
+    }
+
+    private static void QueueHotlistLoad(FakeNotificationsApi api, string prs, params string[] threads) =>
+        QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer(prs)), threads);
+
+    private static TaskCompletionSource<HttpResponseMessage> HoldHotlistLoad(FakeNotificationsApi api, string[] threads,
+        string user = """{"id":1,"login":"octo"}""")
+    {
+        var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        QueueHotlistLoad(api, () => held.Task, threads, user);
+        return held;
+    }
+
+    private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) HotlistWindow(FakeNotificationsApi api,
+        string team = "org/team")
+    {
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
+        var rules = new HotlistRulesStore(Path.ChangeExtension(database, ".hotlist-rules.json"));
+        rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", team, [], [], out _)!], out _)!);
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules)], hotlistRules: rules)
+        {
+            Width = 1000,
+            Height = 900,
+            LaunchTargetUri = _ => Task.FromResult(true),
+        };
+        window.Show();
+        return (window, Page(window, "Notifications"), workspace);
+    }
+
+    /// <summary>The hotlist section, which the page puts above its filter and list.</summary>
+    private static Control? HotlistSectionOf(ReviewWindow window) =>
+        window.FindControl<ContentControl>("DiscoveryContent")!.Content is DockPanel { Children: [ContentControl section, ..] }
+            ? section : null;
+
+    private static string[] HotlistTexts(ReviewWindow window) =>
+        HotlistSectionOf(window) is { } section
+            ? [.. section.GetVisualDescendants().OfType<SelectableTextBlock>().Where(text => text.IsEffectivelyVisible).Select(text => text.Text ?? "")]
+            : [];
+
+    private static void ClickHotlist(ReviewWindow window, string name) =>
+        HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name)
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static async Task Settle(ReviewWindow window, DiscoveryDestination page)
+    {
+        await page.CurrentLoad;
+        await IdleAsync(window);
+    }
+
+    [TestMethod]
+    public Task HotlistOpensAndMarksOnlyTheNewestThreadAndRetriesAFailedMark() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads =
+        [
+            HotlistThread("10", "Oldest", updated: "2026-01-01T00:00:00Z"),
+            HotlistThread("11", "Newest", updated: "2026-01-02T00:00:00Z"),
+            HotlistThread("12", "Hidden", Pr43),
+        ];
+        QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)},\"p43\":null",
+            ""","errors":[{"type":"FORBIDDEN","message":"no","path":["r0","p43"]}]""")), threads);
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            var texts = HotlistTexts(window);
+            Assert.AreEqual("Hotlist", texts[0]);
+            CollectionAssert.IsSubsetOf(new[] { "Newest", "Hidden",
+                "Can't tell yet whether this needs you. GitHub didn't allow reading this pull request's activity." }, texts);
+            Assert.DoesNotContain("Oldest", texts, "A pull request's threads are one row, shown by its newest.");
+
+            api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            ClickHotlist(window, "Open Newest");
+            await WaitFor(() => TargetViewShown(window) && Marks(api, "11") == 1, window);
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)},\"p43\":{HotlistPr(43)}", threads);
+            ClickShownDestination(window);
+            await Settle(window, page);
+            await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
+
+            api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
+            ClickHotlist(window, "Retry marking Newest as read");
+            await WaitFor(() => Marks(api, "11") == 2 && !api.Hotlist.Current.Rows.Single(row => row.Thread.Id == "11").Thread.Unread, window);
+            await IdleAsync(window);
+            Assert.AreEqual(0, Marks(api, "10"), "Only the newest thread is marked.");
+            Assert.AreEqual(0, Marks(api, "12"));
+            Assert.Contains("Newest", HotlistTexts(window), "A read pull request stays on the hotlist.");
+            Assert.DoesNotContain("Couldn't mark as read. GitHub returned HTTP 502.", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HotlistThatCantBeRefreshedKeepsTheLastOneWithItsAge() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [HotlistThread("11", "Newest")];
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Newest", HotlistTexts(window));
+
+            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
+            page.Refresh();
+            await Settle(window, page);
+            var texts = HotlistTexts(window);
+            Assert.Contains("Couldn't refresh the hotlist; showing results from less than a minute ago. GitHub returned HTTP 502.", texts);
+            Assert.Contains("Newest", texts);
+            Assert.IsNull(DiscoveryFailure(window), "The notifications themselves loaded.");
+
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+            ClickHotlist(window, "Retry loading the hotlist");
+            await Settle(window, page);
+            texts = HotlistTexts(window);
+            Assert.IsFalse(texts.Any(text => text.StartsWith("Couldn't", StringComparison.Ordinal)));
+            Assert.Contains("Newest", texts);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "Other account finishes first")]
+    [DataRow(false, DisplayName = "Earlier account finishes first")]
+    public Task HotlistLoadedForAnEarlierAccountIsNeverShown(bool otherFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Mine"));
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            var earlier = HoldHotlistLoad(api, [HotlistThread("11", "Mine")]);
+            page.Refresh();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
+
+            // The other account's first load resets the page, which loads once more.
+            const string other = """{"id":2,"login":"other"}""";
+            var first = HoldHotlistLoad(api, [HotlistThread("21", "Theirs")], other);
+            QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), [HotlistThread("21", "Theirs")], other);
+            page.Refresh();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 3, window);
+            if (otherFirst)
+            {
+                first.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await WaitFor(() => HotlistTexts(window).Contains("Theirs"), window);
+                earlier.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+            }
+            else
+            {
+                earlier.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await IdleAsync(window);
+                first.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+            }
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
+            await Settle(window, page);
+            Assert.Contains("Theirs", HotlistTexts(window));
+            Assert.DoesNotContain("Mine", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HotlistMarkSettlingAfterTheAccountChangedIsIgnored() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [HotlistThread("11", "Shared")];
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            ClickHotlist(window, "Open Shared");
+            await WaitFor(() => TargetViewShown(window) && Marks(api, "11") == 1, window);
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+            ClickShownDestination(window);
+            await Settle(window, page);
+            await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
+
+            var patch = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On(MarkUrl("11"), () => patch.Task);
+            ClickHotlist(window, "Retry marking Shared as read");
+            await WaitFor(() => Marks(api, "11") == 2, window);
+
+            const string other = """{"id":2,"login":"other"}""";
+            QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), threads, other);
+            QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), threads, other);
+            page.Refresh();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
+            await Settle(window, page);
+
+            patch.SetResult(new HttpResponseMessage(HttpStatusCode.ResetContent));
+            await WaitFor(() => api.Hotlist.Current.Rows.Length == 1, window);
+            await IdleAsync(window);
+            var row = api.Hotlist.Current.Rows.Single();
+            Assert.IsTrue(row.Thread.Unread, "The other account's thread isn't marked by the earlier account's mark.");
+            Assert.AreEqual(NotificationMarkState.None, row.Mark);
+            Assert.DoesNotContain("Marking as read...", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "New rules finish first")]
+    [DataRow(false, DisplayName = "Old rules finish first")]
+    public Task HotlistLoadedWithRulesSavedOverIsNeverShown(bool newFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [HotlistThread("11", "Change")];
+        var old = HoldHotlistLoad(api, threads);
+        var (window, page, _) = HotlistWindow(api, team: "org/a");
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 1, window);
+
+            // Under the saved rules both approvers are on the team, so it's settled.
+            var saved = HoldHotlistLoad(api, threads);
+            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
+            window.HotlistEditorForTesting.Save();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
+            if (newFirst)
+            {
+                saved.SetResult(HotlistAnswer($"\"p42\":{SettledPr}"));
+                await WaitFor(() => HotlistTexts(window).Contains("No pull requests need you."), window);
+                old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+            }
+            else
+            {
+                old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await IdleAsync(window);
+                Assert.DoesNotContain("Change", HotlistTexts(window));
+                saved.SetResult(HotlistAnswer($"\"p42\":{SettledPr}"));
+            }
+            await Settle(window, page);
+            await IdleAsync(window);
+            Assert.Contains("No pull requests need you.", HotlistTexts(window));
+            Assert.DoesNotContain("Change", HotlistTexts(window));
+            StringAssert.Contains(api.GraphQLQueries.Last(), "team(slug:\"b\")");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "Finishes while away")]
+    [DataRow(false, DisplayName = "Finishes after returning")]
+    public Task HotlistLoadAbandonedByLeavingIsNeverShown(bool whileAway) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        var abandoned = HoldHotlistLoad(api, [HotlistThread("11", "Abandoned")]);
+        var (window, page, workspace) = HotlistWindow(api);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 1, window);
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("12", "Returned"));
+            if (whileAway)
+            {
+                abandoned.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await IdleAsync(window);
+                await ShowNotifications(window, page);
+            }
+            else
+            {
+                await ShowNotifications(window, page);
+                abandoned.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await IdleAsync(window);
+            }
+            Assert.Contains("Returned", HotlistTexts(window));
+            Assert.DoesNotContain("Abandoned", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+}

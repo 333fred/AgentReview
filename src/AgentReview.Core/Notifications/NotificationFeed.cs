@@ -4,18 +4,22 @@ using System.Globalization;
 namespace AgentReview.Core.Notifications;
 
 /// <summary>
-/// Assembles every unread thread from a complete chain of pages. Each page is cached for the verified account with the
-/// validators from the response it was parsed from, so a 304 reuses exactly that page. GitHub's numbered pages aren't a
+/// Assembles every thread from a complete chain of pages: unread ones, or with <paramref name="all"/> read ones too. Each
+/// page is cached for the verified account with the validators from the response it was parsed from, so a 304 reuses
+/// exactly that page. GitHub's numbered pages aren't a
 /// point-in-time snapshot: rows that shift between requests may be missed until the next load, though duplicates and a
 /// changed first page are detected and retried once. Loads never overlap.
 /// </summary>
-public sealed class NotificationFeed(GitHubNotificationsClient client)
+public sealed class NotificationFeed(GitHubNotificationsClient client, bool all = false)
 {
     internal const int MaxPages = 200;
 
     private readonly SemaphoreSlim _running = new(1, 1);
     private long _accountId;
     private Dictionary<int, NotificationPage> _pages = [];
+
+    /// <summary>Whether read threads are included.</summary>
+    public bool All => all;
 
     public async Task<NotificationSnapshot> LoadAsync(GitHubCredential credential, CancellationToken cancellationToken)
     {
@@ -65,7 +69,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
         {
             if (page > MaxPages)
                 throw new GitHubNotificationsException(NotificationFailureKind.TooMany,
-                    $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} unread notifications, too many to show completely.");
+                    $"There are more than {(MaxPages * GitHubNotificationsClient.PageSize).ToString("N0", CultureInfo.InvariantCulture)} {(all ? "" : "unread ")}notifications, too many to show completely.");
             var result = await FetchAsync(credential, account, page, wait, cancellationToken).ConfigureAwait(false);
             foreach (var thread in result.Page.Threads)
             {
@@ -100,7 +104,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client)
     {
         try
         {
-            var result = await client.GetPageAsync(credential, account, page, _pages.GetValueOrDefault(page), cancellationToken)
+            var result = await client.GetPageAsync(credential, account, page, _pages.GetValueOrDefault(page), cancellationToken, all)
                 .ConfigureAwait(false);
             wait(result.PollInterval);
             _pages[page] = result.Page;
