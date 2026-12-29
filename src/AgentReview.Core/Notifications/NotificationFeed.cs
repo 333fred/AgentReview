@@ -49,6 +49,7 @@ public sealed class NotificationFeed(GitHubNotificationsClient client, bool all 
                 catch (GitHubNotificationsException error)
                 {
                     error.Account = account;
+                    error.PollInterval = Max(poll, error.PollInterval ?? TimeSpan.Zero);
                     throw;
                 }
             }

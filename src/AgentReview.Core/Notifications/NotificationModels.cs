@@ -46,7 +46,7 @@ public sealed class GitHubNotificationsException(NotificationFailureKind kind, s
     public NotificationFailureKind Kind { get; } = kind;
     public DateTimeOffset? NotBefore { get; } = notBefore;
 
-    /// <summary>The wait GitHub asked for in a page response that was rejected as inconsistent.</summary>
+    /// <summary>The longest wait GitHub asked for in the responses the failed load received, when it received any.</summary>
     public TimeSpan? PollInterval { get; internal set; }
 
     /// <summary>Whether the request got no response, so GitHub may or may not have acted on it.</summary>

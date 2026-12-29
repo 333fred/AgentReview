@@ -224,6 +224,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         catch (GitHubNotificationsException failure)
         {
             error = Describe(failure);
+            if (failure.PollInterval > poll)
+                poll = failure.PollInterval.Value;
             lock (_lock)
             {
                 if (failure.Kind is NotificationFailureKind.Auth or NotificationFailureKind.Permission && _credential == credential)

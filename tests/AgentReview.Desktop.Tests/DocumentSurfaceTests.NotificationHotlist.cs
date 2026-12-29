@@ -229,6 +229,39 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task NotificationsWaitAsLongAsAFailedAllNotificationsPageAsked() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        var threads = $"[{HotlistThread("11", "Newest")}]";
+        api.User();
+        api.User();
+        api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json(threads, poll: "60"));
+        api.On(FakeNotificationsApi.AllPage(1), () => FakeNotificationsApi.Json(threads, next: FakeNotificationsApi.AllPage(2), poll: "300"));
+        api.On(FakeNotificationsApi.AllPage(2), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Couldn't load the hotlist. GitHub returned HTTP 502.", HotlistTexts(window));
+            int Polls() => api.Sent.Count(url => url == FakeNotificationsApi.Page(1));
+            Assert.AreEqual(1, Polls());
+
+            // Lets an early poll reach the unread feed, where it's counted.
+            api.User();
+            Time.Advance(TimeSpan.FromSeconds(299));
+            await IdleAsync(window);
+            Assert.AreEqual(1, Polls(), "The first all-notifications page asked to wait 300 seconds before its page 2 failed.");
+            Time.Advance(TimeSpan.FromSeconds(1));
+            await WaitFor(() => Polls() == 2, window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task HotlistThatKeepsFailingShowsItsResultsGettingOlder() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
