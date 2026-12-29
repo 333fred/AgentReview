@@ -209,7 +209,9 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
             {
                 result = await SendAsync(HttpMethod.Get, next, cancellationToken).ConfigureAwait(false);
             }
-            catch (AdoFailureException failure) when (page > 1 && LeavesPartial(failure))
+            // Sign-in and access failures need their own guidance, so they end the load rather than reading as partial.
+            catch (AdoFailureException failure) when (page > 1 && !failure.EndsLoad && failure.Failure is not
+                (AdoFailure.NotSignedIn or AdoFailure.Expired or AdoFailure.Rejected or AdoFailure.PermissionDenied))
             {
                 return new(items.ToImmutable(), failure.Failure);
             }
@@ -228,39 +230,6 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
             next = $"{url}{(url.Contains('?') ? '&' : '?')}continuationToken={Uri.EscapeDataString(result.Continuation)}";
         }
     }
-
-    /// <summary>
-    /// Reads every page of a list that pages with <c>$top</c> and <c>$skip</c> instead of continuation tokens, stopping at
-    /// the first page shorter than <paramref name="pageSize"/>.
-    /// </summary>
-    public async Task<AdoPages> GetSkipPagesAsync(string url, int pageSize, CancellationToken cancellationToken)
-    {
-        var items = ImmutableArray.CreateBuilder<JsonElement>();
-        for (var page = 1; ; page++)
-        {
-            Page result;
-            try
-            {
-                result = await SendAsync(HttpMethod.Get,
-                    $"{url}{(url.Contains('?') ? '&' : '?')}$top={pageSize}&$skip={(page - 1) * pageSize}", cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (AdoFailureException failure) when (page > 1 && LeavesPartial(failure))
-            {
-                return new(items.ToImmutable(), failure.Failure);
-            }
-
-            items.AddRange(result.Items);
-            if (result.Items.Length < pageSize)
-                return new(items.ToImmutable(), null);
-            if (page == MaximumPages)
-                return new(items.ToImmutable(), AdoFailure.Partial);
-        }
-    }
-
-    // Sign-in and access failures need their own guidance, so they end the load rather than reading as partial.
-    private static bool LeavesPartial(AdoFailureException failure) => !failure.EndsLoad && failure.Failure is not
-        (AdoFailure.NotSignedIn or AdoFailure.Expired or AdoFailure.Rejected or AdoFailure.PermissionDenied);
 
     internal async Task<Page> SendAsync(HttpMethod method, string url, CancellationToken cancellationToken)
     {

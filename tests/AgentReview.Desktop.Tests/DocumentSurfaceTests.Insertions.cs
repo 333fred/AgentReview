@@ -4,10 +4,16 @@ using System.Text;
 using System.Text.Json;
 using AgentReview.Core;
 using AgentReview.Core.AzureDevOps;
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ListRow = AgentReview.Desktop.InsertionsProvider.ListRow;
 
 namespace AgentReview.Desktop.Tests;
 
@@ -16,6 +22,15 @@ public sealed partial class DocumentSurfaceTests
     private static readonly string s_inserter = InsertionsProvider.CreatorIds[0];
     private static readonly string s_otherInserter = InsertionsProvider.CreatorIds[1];
     private const string Decoy = "00000000-0000-0000-0000-00000000dec0";
+    private const string OtherPage = "Other page";
+
+    /// <summary>A request the test answers when it chooses, with its own response or the default one.</summary>
+    private sealed class VsHold
+    {
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<HttpResponseMessage?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Answered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     /// <summary>
     /// Azure DevOps as the insertions page reads it. Pull request lists page only by <c>$top</c> and <c>$skip</c>, with no
@@ -23,13 +38,27 @@ public sealed partial class DocumentSurfaceTests
     /// </summary>
     private sealed class FakeVs : HttpMessageHandler
     {
-        public ConcurrentQueue<string> Requests { get; } = new();
-        public ConcurrentDictionary<(string Creator, string Status), string[]> Lists { get; } = new();
+        private readonly ConcurrentDictionary<string, ConcurrentQueue<VsHold>> _holds = new();
 
-        /// <summary>Answers a request by key, such as <c>builds:5</c> or <c>list:{creator}:active:100</c>, before the defaults.</summary>
+        public ConcurrentQueue<string> Requests { get; } = new();
+
+        /// <summary>Each account's pull requests, as Azure DevOps lists them for <c>searchCriteria.status=all</c>.</summary>
+        public ConcurrentDictionary<string, string[]> Lists { get; } = new();
+
+        /// <summary>Answers a request by key, such as <c>builds:5</c> or <c>list:{creator}:all:100</c>, before the defaults.</summary>
         public Func<string, HttpResponseMessage?>? Respond { get; set; }
 
         public Func<string, Task>? Before { get; set; }
+
+        /// <summary>Holds the next request with <paramref name="key"/> until the test answers it.</summary>
+        public VsHold Hold(string key)
+        {
+            var hold = new VsHold();
+            _holds.GetOrAdd(key, _ => new()).Enqueue(hold);
+            return hold;
+        }
+
+        public int Count(string key) => Requests.Count(request => request == key);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -49,11 +78,19 @@ public sealed partial class DocumentSurfaceTests
             Requests.Enqueue(key);
             if (Before is { } before)
                 await before(key);
+            if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
+            {
+                hold.Reached.SetResult();
+                var held = await hold.Answer.Task;
+                hold.Answered.SetResult();
+                if (held is not null)
+                    return held;
+            }
             if (Respond?.Invoke(key) is { } answer)
                 return answer;
             if (!key.StartsWith("list:", StringComparison.Ordinal))
                 return Json("""{"value":[]}""");
-            var items = Lists.GetValueOrDefault((query["searchCriteria.creatorId"], query["searchCriteria.status"])) ?? [];
+            var items = Lists.GetValueOrDefault(query["searchCriteria.creatorId"]) ?? [];
             var page = items.Skip(int.Parse(query["$skip"])).Take(int.Parse(query["$top"]));
             return Json($$"""{"value":[{{string.Join(",", page)}}],"count":{{page.Count()}}}""");
         }
@@ -61,6 +98,9 @@ public sealed partial class DocumentSurfaceTests
 
     private static HttpResponseMessage Json(string json) =>
         new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    /// <summary>Threads whose validation summary names <paramref name="regressions"/>, to tell one response from another.</summary>
+    private static HttpResponseMessage Regressions(int regressions) => Json($$$"""{"value":[{"comments":[{"content":"We've started VS64 Perf DDRITs","author":{"displayName":"Bot"}},{"content":"{{{regressions}}} regressions found","author":{"displayName":"VSEng Perf"}}]}]}""");
 
     private static string Pr(int id, string creator, string title, string status = "active", bool draft = false, int hoursAgo = 1) =>
         JsonSerializer.Serialize(new
@@ -75,23 +115,31 @@ public sealed partial class DocumentSurfaceTests
 
     private static string Roslyn(int id) => $"Roslyn 'main/20261201.{id}' Insertion into main";
 
+    private static string[] Roslyns(params int[] ids) => [.. ids.Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+
+    private static string ListKey(string creator, int skip) => $"list:{creator}:all:{skip}";
+
     private sealed record InsertionsWindow(ReviewWindow Window, AdoTokens Tokens, FakeVs Ado, AdoClock Clock, DiscoveryDestination Page,
         string Settings, ConcurrentQueue<Uri> Launched);
 
-    private async Task<InsertionsWindow> OpenInsertions(FakeVs ado, Action<string>? prepareSettings = null, double height = 900)
+    /// <param name="otherPage">Adds a second page to switch to, after the insertions page.</param>
+    private async Task<InsertionsWindow> OpenInsertions(FakeVs ado, Action<string>? prepareSettings = null, double height = 900,
+        Action<AdoTokens>? prepareTokens = null, bool otherPage = false)
     {
         var clock = new AdoClock();
         var tokens = new AdoTokens(clock);
         tokens.Next("x");
+        prepareTokens?.Invoke(tokens);
         var database = SeedCatalog(WorkspaceCatalog.Empty);
         // A directory of its own, so a test can deny writes to it.
         var settings = Path.Combine(Directory.CreateDirectory(Path.ChangeExtension(database, ".insertions")).FullName, "insertion-products.json");
         prepareSettings?.Invoke(settings);
         var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, new HttpClient(ado), clock);
+        IDiscoveryProvider[] providers = otherPage ? [provider, new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")] : [provider];
         var launched = new ConcurrentQueue<Uri>();
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
             reviewState: new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")),
-            sessions: Sessions, watchers: Watches.Service, time: Time, discovery: [provider])
+            sessions: Sessions, watchers: Watches.Service, time: Time, discovery: providers)
         {
             Width = 1000,
             Height = height,
@@ -118,71 +166,147 @@ public sealed partial class DocumentSurfaceTests
 
     private static InsertionsSnapshot? ShownInsertions(ReviewWindow window) => ShownSnapshot(window) as InsertionsSnapshot;
 
-    private static InsertionSection Section(ReviewWindow window, string name) => ShownInsertions(window)!.Sections.Single(section => section.Name == name);
+    /// <summary>The provider content the page holds, whether or not anything covers it.</summary>
+    private static Control? InsertionsContent(ReviewWindow window) => window.FindControl<ContentControl>("DiscoveryContent")!.Content as Control;
+
+    /// <summary>The rows <paramref name="content"/> lists, in order, including any it doesn't realize on screen.</summary>
+    private static ListRow[] ListRows(Control? content) =>
+        [.. content?.GetLogicalDescendants().OfType<ItemsControl>().First().ItemsSource?.OfType<ListRow>() ?? []];
+
+    private static ListRow[] ListRows(ReviewWindow window) => ListRows(InsertionsContent(window));
+
+    private static ListRow ListRowOf(ReviewWindow window, int id) => ListRows(window).Single(row => row.Row.Id == id);
+
+    private static InsertionsProvider.ListFooter Footer(ReviewWindow window) =>
+        InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First().ItemsSource!.OfType<InsertionsProvider.ListFooter>().Single();
+
+    private static bool Settled(ListRow row) => row is { Loading: false, Details: not null };
 
     private static CheckBox ProductBox(ReviewWindow window, string name) =>
-        window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<CheckBox>()
-            .Single(box => AutomationProperties.GetName(box) == name);
+        InsertionsContent(window)!.GetVisualDescendants().OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == name);
+
+    private static void LoadChecks(ReviewWindow window, int id) => InsertionsContent(window)!.GetVisualDescendants().OfType<Button>()
+        .Single(button => AutomationProperties.GetName(button) is { } name && name.EndsWith($"checks for insertion PR {id}", StringComparison.Ordinal))
+        .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+    private static void ToggleSettings(ReviewWindow window, bool open)
+    {
+        var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+        settings.IsChecked = open;
+        settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.AreEqual(!open, window.FindControl<Border>("DiscoveryPage")!.IsEffectivelyVisible);
+    }
+
+    private static int[] CheckRequests(FakeVs ado, int id) => [ado.Count($"threads:{id}"), ado.Count($"policies:{id}"), ado.Count($"builds:{id}")];
+
+    /// <summary>Lets the UI thread run what's queued, such as the end of a request the test just answered.</summary>
+    private static async Task DrainAsync()
+    {
+        for (var i = 0; i < 5; i++)
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+    }
+
+    /// <summary>The control the list builds for its last item, scrolled into view so it's realized.</summary>
+    private static async Task<Button> LoadMoreButton(ReviewWindow window)
+    {
+        var list = InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First();
+        list.ScrollIntoView(list.ItemCount - 1);
+        await DrainAsync();
+        return RowButton(window, "Load more insertions")!;
+    }
+
+    private static async Task ClickLoadMore(ReviewWindow window) =>
+        (await LoadMoreButton(window)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
     [TestMethod]
-    public Task InsertionsListEveryPageOfTheKnownCreatorsPullRequests() => s_session.Dispatch(async Task<bool> () =>
+    public Task InsertionsListTheKnownCreatorsPullRequestsAndLoadTheRecentOnesChecks() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        // Two full pages and a short one, with a pull request another account created mixed in.
-        ado.Lists[(s_inserter, "active")] = [.. Enumerable.Range(1, 230).Select(id => id == 7
-            ? Pr(id, Decoy, Roslyn(id)) : Pr(id, s_inserter, id == 3 ? "Razor 'main/1.3' Insertion into main" : Roslyn(id), draft: id == 2, hoursAgo: id))];
-        // The same pull request listed for both accounts is shown once, and a title in no known form is still listed. One that
-        // closed while the lists were read is shown only as closed, and its checks are read once.
-        ado.Lists[(s_otherInserter, "active")] = [Pr(5, s_otherInserter, Roslyn(5)), Pr(900, s_otherInserter, "Update dependencies", hoursAgo: 300),
-            Pr(1000, s_inserter, Roslyn(1000), hoursAgo: 50)];
-        ado.Lists[(s_inserter, "completed")] = [Pr(1000, s_inserter, Roslyn(1000), "completed", hoursAgo: 50)];
-        ado.Lists[(s_otherInserter, "abandoned")] = [Pr(1001, s_otherInserter, Roslyn(1001), "abandoned", hoursAgo: 60)];
-        var opened = await OpenInsertions(ado);
+        // A pull request another account created is mixed in, and one listed for both accounts is shown once.
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => id == 7 ? Pr(id, Decoy, Roslyn(id))
+            : Pr(id, s_inserter, id == 3 ? "Razor 'main/1.3' Insertion into main" : Roslyn(id), draft: id == 3, hoursAgo: id)),
+            Pr(900, s_inserter, "Update dependencies", "completed", hoursAgo: 300)];
+        ado.Lists[s_otherInserter] = [Pr(5, s_otherInserter, Roslyn(5), hoursAgo: 5), Pr(13, s_otherInserter, "Razor 'main/1.4' Insertion into main", "abandoned", hoursAgo: 0)];
+        var opened = await OpenInsertions(ado, height: 2000);
         try
         {
             Assert.IsNull(DiscoveryFailure(opened.Window));
-            var active = Section(opened.Window, "Active");
-            Assert.IsNull(active.Error);
-            CollectionAssert.AreEquivalent(Enumerable.Range(1, 230).Where(id => id != 7).Append(900).ToArray(),
-                active.Rows.Select(row => row.Id).ToArray());
-            CollectionAssert.AreEqual(new[] { "list:" + s_inserter + ":active:0", "list:" + s_inserter + ":active:100", "list:" + s_inserter + ":active:200" },
-                ado.Requests.Where(key => key.StartsWith("list:" + s_inserter + ":active:", StringComparison.Ordinal)).ToArray());
-            // Every listed row's checks settle, far beyond how many load at once.
-            Assert.IsTrue(active.Rows.All(row => row.Details is { Checks: not null, Error: null }));
-            Assert.AreEqual(InsertionStatus.Draft, active.Rows.Single(row => row.Id == 2).Status);
-            Assert.AreEqual("Razor", active.Rows.Single(row => row.Id == 3).Product);
-            Assert.IsNull(active.Rows.Single(row => row.Id == 900).Product);
-            CollectionAssert.AreEqual(new[] { (1000, InsertionStatus.Completed), (1001, InsertionStatus.Abandoned) },
-                Section(opened.Window, "Closed").Rows.Select(row => (row.Id, row.Status)).ToArray());
-            Assert.AreEqual(1, ado.Requests.Count(key => key == "threads:1000"));
-            CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · active · 1 hour ago");
-            CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · draft · 2 hours ago");
+            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 0), ListKey(s_otherInserter, 0) },
+                ado.Requests.Where(key => key.StartsWith("list:", StringComparison.Ordinal)).ToArray());
+            CollectionAssert.AreEqual(new[] { 13, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 900 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            var recent = new[] { 13, 1, 2, 3, 4, 5, 6, 8, 9, 10 };
+            await WaitFor(() => recent.All(id => Settled(ListRowOf(opened.Window, id))), opened.Window);
+            CollectionAssert.AreEquivalent(recent.Select(id => $"threads:{id}").ToArray(),
+                ado.Requests.Where(key => key.StartsWith("threads:", StringComparison.Ordinal)).ToArray());
+            Assert.IsNull(ListRowOf(opened.Window, 11).Details);
+            var texts = ContentTexts(opened.Window);
+            Assert.AreEqual(3, texts.Count(text => text == "Checks not loaded."));
+            CollectionAssert.Contains(texts, "Roslyn · active · 1 hour ago");
+            CollectionAssert.Contains(texts, "Razor · draft · 3 hours ago");
+            CollectionAssert.Contains(texts, $"Razor · abandoned · {ReviewWindow.Ago(TimeSpan.Zero)}");
+            CollectionAssert.Contains(texts, "Unknown product · completed · " + ReviewWindow.Ago(TimeSpan.FromHours(300)));
 
-            // Choosing products filters before any checks are asked for, and the choice is kept in its own file. Turning one
-            // off leaves shown a product this load didn't list.
-            ado.Lists[(s_inserter, "completed")] = [Pr(1000, s_inserter, Roslyn(1000), "completed", hoursAgo: 50),
-                Pr(1002, s_inserter, "Vsix 'main/1.2' Insertion into main", "completed", hoursAgo: 51)];
+            // Loading one row's checks asks for its checks alone and changes only it.
+            var others = ListRows(opened.Window).Where(row => row.Row.Id != 11).ToArray();
+            LoadChecks(opened.Window, 11);
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 11)), opened.Window);
+            CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 11));
+            CollectionAssert.AreEqual(others, ListRows(opened.Window).Where(row => row.Row.Id != 11).ToArray());
+
+            // Choosing products filters before any checks are asked for, and the choice is kept in its own file. Checks that
+            // were loaded are kept, so only a row that newly became one of the most recent is asked for.
             var requested = ado.Requests.Count;
             opened.Tokens.Next("x");
             ProductBox(opened.Window, "Razor").IsChecked = false;
             await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             StringAssert.Contains(File.ReadAllText(opened.Settings), "\"Razor\"");
-            var shown = Section(opened.Window, "Active").Rows;
-            Assert.IsFalse(shown.Any(row => row.Product is not ("Roslyn" or null)));
-            Assert.IsTrue(shown.Any(row => row.Id == 900), "Turning off one product leaves titles with no known product shown.");
-            CollectionAssert.AreEqual(new[] { 1000, 1002, 1001 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).ToArray());
-            Assert.IsFalse(ado.Requests.Skip(requested).Any(key => key is "threads:3"));
+            CollectionAssert.AreEqual(new[] { 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 900 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 12)), opened.Window);
+            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 0), ListKey(s_otherInserter, 0), "threads:12", "policies:12", "builds:12" },
+                ado.Requests.Skip(requested).ToArray());
 
             // Showing every product clears every choice.
             opened.Tokens.Next("x");
             ClickRow(opened.Window, "Show all products");
             await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
-            CollectionAssert.AreEquivalent(Enumerable.Range(1, 230).Where(id => id != 7).Append(900).ToArray(),
-                Section(opened.Window, "Active").Rows.Select(row => row.Id).ToArray());
+            Assert.AreEqual(13, ListRows(opened.Window).Length);
             Assert.AreEqual(0, new InsertionProducts(opened.Settings).Load().Excluded.Length);
             Assert.IsFalse(RowButton(opened.Window, "Show all products")!.IsEnabled);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task InsertionsShowTheListBeforeAnyChecksAndEachRowAsItsChecksLoad(bool firstFinishesFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1, 2);
+        var holds = new Dictionary<int, VsHold> { [1] = ado.Hold("threads:1"), [2] = ado.Hold("threads:2") };
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            Assert.AreEqual(DiscoveryState.Populated, opened.Page.State);
+            await holds[1].Reached.Task;
+            await holds[2].Reached.Task;
+            Assert.IsTrue(ListRows(opened.Window).All(row => row is { Loading: true, Details: null }));
+            Assert.AreEqual(2, ContentTexts(opened.Window).Count(text => text == "Loading checks..."));
+
+            var (first, second) = firstFinishesFirst ? (1, 2) : (2, 1);
+            holds[first].Answer.SetResult(Regressions(first));
+            await WaitFor(() => Settled(ListRowOf(opened.Window, first)), opened.Window);
+            Assert.AreEqual($"DDRIT: {first} regression{(first == 1 ? "" : "s")}", ListRowOf(opened.Window, first).Details!.Checks!.Validation);
+            Assert.IsTrue(ListRowOf(opened.Window, second).Loading);
+            holds[second].Answer.SetResult(Regressions(second));
+            await WaitFor(() => Settled(ListRowOf(opened.Window, second)), opened.Window);
+            Assert.IsTrue(Settled(ListRowOf(opened.Window, first)));
             return true;
         }
         finally
@@ -195,7 +319,7 @@ public sealed partial class DocumentSurfaceTests
     public Task InsertionsShowOneRowsFailedChecksAndLinkBuildsOnlyByTheirIds() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        ado.Lists[(s_inserter, "active")] = [.. Enumerable.Range(1, 6).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        ado.Lists[s_inserter] = Roslyns(1, 2, 3, 4, 5, 6);
         const string rejected = """{"value":[{"status":"rejected","configuration":{"settings":{"displayName":"CloudBuild"}}},{"status":"approved"}]}""";
         ado.Respond = key => key switch
         {
@@ -203,24 +327,25 @@ public sealed partial class DocumentSurfaceTests
             "builds:2" => Json("""{"value":[{"id":"9","buildNumber":"1","definition":{"id":1,"name":"PR"}}]}"""),
             "policies:3" or "policies:4" => Json(rejected),
             "builds:3" => Json("""{"value":[{"id":4242,"buildNumber":"20261227.4","result":"failed","definition":{"id":8,"name":"CloudBuild - PR"},"url":"https://evil.example/build","_links":{"web":{"href":"https://evil.example/web"}}},{"id":4000,"buildNumber":"20261226.1","result":"succeeded","definition":{"id":8,"name":"CloudBuild - PR"}}]}"""),
-            "threads:5" => Json("""{"value":[{"comments":[{"content":"We've started **VS64** Perf DDRITs","author":{"displayName":"Bot"}},{"content":"2 regressions found","author":{"displayName":"VSEng Perf"}}]}]}"""),
+            "threads:5" => Regressions(2),
             _ => null,
         };
         var opened = await OpenInsertions(ado, height: 2000);
         try
         {
-            var rows = Section(opened.Window, "Active").Rows.ToDictionary(row => row.Id);
-            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.NetworkFailure)), rows[1].Details);
-            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.InvalidResponse)), rows[2].Details);
-            Assert.IsTrue(rows.Values.Where(row => row.Id > 2).All(row => row.Details.Error is null));
-            Assert.AreEqual("DDRIT: 2 regressions", rows[5].Details.Checks!.Validation);
+            await WaitFor(() => ListRows(opened.Window).All(Settled), opened.Window);
+            var rows = ListRows(opened.Window).ToDictionary(row => row.Row.Id, row => row.Details!);
+            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.NetworkFailure)), rows[1]);
+            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.InvalidResponse)), rows[2]);
+            Assert.IsTrue(rows.Where(row => row.Key > 2).All(row => row.Value.Error is null));
+            Assert.AreEqual("DDRIT: 2 regressions", rows[5].Checks!.Validation);
             var texts = ContentTexts(opened.Window);
             CollectionAssert.Contains(texts, $"Couldn't load checks. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
             CollectionAssert.Contains(texts, "Failing build: CloudBuild - PR 20261227.4");
             Assert.AreEqual(2, texts.Count(text => text == "Failing policies: CloudBuild"));
             // An empty build list neither links a build nor claims the checks passed.
             Assert.IsFalse(texts.Any(text => text.StartsWith("No failing policies or builds", StringComparison.Ordinal)));
-            Assert.AreEqual(1, opened.Window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<Button>()
+            Assert.AreEqual(1, InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<Button>()
                 .Count(button => AutomationProperties.GetName(button)!.StartsWith("Open build", StringComparison.Ordinal)));
 
             ClickRow(opened.Window, "Open build CloudBuild - PR 20261227.4");
@@ -232,33 +357,41 @@ public sealed partial class DocumentSurfaceTests
                 new Uri("https://dev.azure.com/devdiv/DevDiv/_git/VS/pullrequest/3"),
             }, opened.Launched.ToArray());
 
-            // A refresh that can't read a pull request's checks keeps its earlier ones, matched by pull request even after a
-            // newer one moves every row down.
-            ado.Lists[(s_inserter, "active")] = [.. ado.Lists[(s_inserter, "active")], Pr(7, s_inserter, Roslyn(7), hoursAgo: 0)];
+            // Checks that can't be read again keep the earlier ones, shown as stale.
             var respond = ado.Respond;
             ado.Respond = key => key == "threads:3" ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : respond!(key);
-            opened.Tokens.Next("x");
-            await RefreshInsertions(opened);
-            var refreshed = Section(opened.Window, "Active").Rows.ToDictionary(row => row.Id);
-            Assert.AreSame(rows[3].Details.Checks, refreshed[3].Details.Checks);
-            Assert.IsTrue(refreshed[3].Details.IsStale);
-            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.NetworkFailure)), refreshed[1].Details);
+            LoadChecks(opened.Window, 3);
+            await WaitFor(() => ListRowOf(opened.Window, 3) is { Loading: false, Details.IsStale: true }, opened.Window);
+            Assert.AreSame(rows[3].Checks, ListRowOf(opened.Window, 3).Details!.Checks);
+            await IdleAsync(opened.Window);
             texts = ContentTexts(opened.Window);
             CollectionAssert.Contains(texts, $"Couldn't refresh checks; showing earlier ones. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
             CollectionAssert.Contains(texts, "Failing build: CloudBuild - PR 20261227.4");
 
-            // A pull request that completed keeps its earlier checks under Closed when they can't be read there.
-            ado.Lists[(s_inserter, "active")] = [.. ado.Lists[(s_inserter, "active")].Where(pr => !pr.Contains("\"pullRequestId\":4,", StringComparison.Ordinal))];
-            ado.Lists[(s_inserter, "completed")] = [Pr(4, s_inserter, Roslyn(4), "completed", hoursAgo: 4)];
-            var before = ado.Respond;
-            ado.Respond = key => key == "threads:4" ? new HttpResponseMessage(HttpStatusCode.Forbidden) : before!(key);
+            // A failure that isn't Azure DevOps's own is shown only as fixed text.
+            ado.Before = key => key == "threads:6" ? Task.FromException(new InvalidOperationException("Bearer SECRET-6")) : Task.CompletedTask;
+            LoadChecks(opened.Window, 6);
+            await WaitFor(() => ListRowOf(opened.Window, 6) is { Loading: false, Details.IsStale: true }, opened.Window);
+            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.NetworkFailure), ListRowOf(opened.Window, 6).Details!.Error);
+            await IdleAsync(opened.Window);
+            Assert.IsFalse(ContentTexts(opened.Window).Any(text => text.Contains("SECRET", StringComparison.Ordinal)));
+            ado.Before = null;
+
+            // A pull request that completed keeps its checks without asking again, and shows them as stale when they can't be
+            // read once more.
+            ado.Lists[s_inserter] = [.. Roslyns(1, 2, 3, 5, 6), Pr(4, s_inserter, Roslyn(4), "completed", hoursAgo: 4)];
             opened.Tokens.Next("x");
             await RefreshInsertions(opened);
-            Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Id == 4));
-            var completed = Section(opened.Window, "Closed").Rows.Single(row => row.Id == 4);
-            Assert.AreEqual(InsertionStatus.Completed, completed.Status);
-            Assert.AreSame(refreshed[4].Details.Checks, completed.Details.Checks);
-            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.PermissionDenied), completed.Details.Error);
+            var completed = ListRowOf(opened.Window, 4);
+            Assert.AreEqual(InsertionStatus.Completed, completed.Row.Status);
+            Assert.AreSame(rows[4], completed.Details);
+            Assert.AreEqual(1, ado.Count("threads:4"));
+            var before = ado.Respond;
+            ado.Respond = key => key == "threads:4" ? new HttpResponseMessage(HttpStatusCode.Forbidden) : before!(key);
+            LoadChecks(opened.Window, 4);
+            await WaitFor(() => ListRowOf(opened.Window, 4) is { Loading: false, Details.IsStale: true }, opened.Window);
+            Assert.AreSame(rows[4].Checks, ListRowOf(opened.Window, 4).Details!.Checks);
+            await IdleAsync(opened.Window);
             CollectionAssert.Contains(ContentTexts(opened.Window),
                 $"Couldn't refresh checks; showing earlier ones. {AzureDevOpsText.For(AdoFailure.PermissionDenied)}");
             return true;
@@ -282,9 +415,9 @@ public sealed partial class DocumentSurfaceTests
             var texts = ContentTexts(opened.Window);
             var unreadable = $"The product choices in {opened.Settings} couldn't be read, so every product is shown. The file was left unchanged.";
             Assert.AreEqual(scenario == "unreadable", texts.Contains(unreadable));
-            Assert.AreEqual(2, texts.Count(text => text == "No insertion PRs for the selected products."));
+            Assert.AreEqual(1, texts.Count(text => text == "No insertion PRs for the selected products."));
 
-            ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, "Razor 'main/1.3' Insertion into main")];
+            ado.Lists[s_inserter] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, "Razor 'main/1.3' Insertion into main")];
             opened.Tokens.Next("x");
             await RefreshInsertions(opened);
             if (scenario == "read-only")
@@ -308,7 +441,7 @@ public sealed partial class DocumentSurfaceTests
                 await opened.Page.CurrentLoad;
                 await IdleAsync(opened.Window);
                 CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
-                Assert.AreEqual(0, Section(opened.Window, "Active").Rows.Length);
+                Assert.AreEqual(0, ListRows(opened.Window).Length);
                 Assert.IsFalse(ProductBox(opened.Window, "Roslyn").IsChecked);
 
                 // Showing every product when that can't be saved leaves the boxes, and the next save, as they were.
@@ -376,45 +509,36 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
+
     [TestMethod]
-    [DataRow(true)]
-    [DataRow(false)]
-    public Task AnInsertionsSectionFailsBesideOneThatLoaded(bool activeHasRows) => s_session.Dispatch(async Task<bool> () =>
+    public Task AnInsertionsListThatFailsKeepsItsEarlierRowsAndThePicker() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        if (activeHasRows)
-            ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, Roslyn(2))];
-        // A malformed pull request fails its section rather than going missing from it.
-        ado.Lists[(s_otherInserter, "completed")] = [Pr(3, s_otherInserter, Roslyn(3), "completed"), """{"pullRequestId":"4","createdBy":{"id":"%"}}""".Replace("%", s_otherInserter, StringComparison.Ordinal)];
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 100).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        ado.Respond = key => key == ListKey(s_otherInserter, 0) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
         var opened = await OpenInsertions(ado);
         try
         {
             Assert.IsNull(DiscoveryFailure(opened.Window));
-            var closed = Section(opened.Window, "Closed");
-            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.InvalidResponse), closed.Error);
-            Assert.AreEqual(0, closed.Rows.Length);
-            var texts = ContentTexts(opened.Window);
-            CollectionAssert.Contains(texts, $"Couldn't load Closed. {AzureDevOpsText.For(AdoFailure.InvalidResponse)}");
-            CollectionAssert.AreEqual(activeHasRows ? new[] { 1, 2 } : [], Section(opened.Window, "Active").Rows.Select(row => row.Id).Order().ToArray());
-            Assert.AreEqual(!activeHasRows, texts.Contains("No insertion PRs for the selected products."));
+            Assert.AreEqual(0, ListRows(opened.Window).Length);
+            CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't load VS insertions. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
+            Assert.IsNotNull(RowButton(opened.Window, "Show all products"));
+            Assert.IsFalse(Footer(opened.Window).More);
 
-            // Within the same account, a section that fails keeps its earlier rows as stale while the other reloads, except one
-            // the other section now lists.
-            ado.Lists[(s_otherInserter, "completed")] = [Pr(3, s_otherInserter, Roslyn(3), "completed")];
-            ado.Lists[(s_inserter, "completed")] = [Pr(2, s_inserter, Roslyn(2), "completed")];
-            ado.Respond = key => key.StartsWith("list:" + s_inserter + ":active:", StringComparison.Ordinal)
-                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+            ado.Respond = null;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.AreEqual(100, ListRows(opened.Window).Length);
+            Assert.IsTrue(Footer(opened.Window).More);
+
+            ado.Respond = key => key == ListKey(s_inserter, 0) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
             opened.Tokens.Next("x");
             await RefreshInsertions(opened);
             Assert.IsNull(DiscoveryFailure(opened.Window));
-            var active = Section(opened.Window, "Active");
-            Assert.AreEqual(activeHasRows, active.Stale);
-            CollectionAssert.AreEqual(activeHasRows ? new[] { 1 } : [], active.Rows.Select(row => row.Id).Order().ToArray());
-            CollectionAssert.Contains(ContentTexts(opened.Window), activeHasRows
-                ? $"Couldn't refresh Active; showing earlier results. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}"
-                : $"Couldn't load Active. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
-            CollectionAssert.AreEqual(new[] { 2, 3 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).Order().ToArray());
-            Assert.IsNull(Section(opened.Window, "Closed").Error);
+            Assert.AreEqual(100, ListRows(opened.Window).Length);
+            CollectionAssert.Contains(ContentTexts(opened.Window),
+                $"Couldn't refresh VS insertions; showing earlier results. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
+            Assert.IsFalse(Footer(opened.Window).More, "Earlier rows can't say where the next page starts.");
             return true;
         }
         finally
@@ -424,21 +548,62 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task AnInsertionsListThatReachesThePageLimitIsPartial() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task LoadMoreReadsEachAccountsNextPageWithoutSkippingOne(bool laterAccountFails) => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        var count = AdoClient.MaximumPages * 100 + 1;
-        ado.Lists[(s_inserter, "active")] = [.. Enumerable.Range(1, count).Select(id => Pr(id, s_inserter, Roslyn(id)))];
-        var opened = await OpenInsertions(ado);
+        // Raw pages include another account's pull request, rows of an excluded product, and rows the other account also lists.
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 237).Select(id => id % 50 == 7 ? Pr(id, Decoy, Roslyn(id), hoursAgo: id)
+            : Pr(id, s_inserter, id % 10 == 3 ? "Razor 'main/1.3' Insertion into main" : Roslyn(id), hoursAgo: id))];
+        ado.Lists[s_otherInserter] = [.. Enumerable.Range(1001, 250).Select(id => id % 25 == 0 ? Pr(id - 1000, s_inserter, Roslyn(id - 1000), hoursAgo: id - 1000)
+            : Pr(id, s_otherInserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1,"excluded":["Razor"]}"""));
         try
         {
-            var active = Section(opened.Window, "Active");
-            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.Partial), active.Error);
-            Assert.IsFalse(active.Stale);
-            Assert.AreEqual(AdoClient.MaximumPages * 100, active.Rows.Length);
-            Assert.AreEqual(AdoClient.MaximumPages, ado.Requests.Count(key => key.StartsWith("list:" + s_inserter + ":active:", StringComparison.Ordinal)));
-            CollectionAssert.Contains(ContentTexts(opened.Window), AzureDevOpsText.For(AdoFailure.Partial));
+            var failing = laterAccountFails ? s_otherInserter : s_inserter;
+            var refused = 0;
+            ado.Respond = key => key == ListKey(failing, 100) && refused++ == 0 ? new HttpResponseMessage(HttpStatusCode.Forbidden) : null;
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            var footer = Footer(opened.Window);
+            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.PermissionDenied), footer.Error);
+            await LoadMoreButton(opened.Window);
+            CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't load more. {footer.Error}");
+            var succeeded = laterAccountFails ? s_inserter : s_otherInserter;
+            Assert.AreEqual(1, ado.Count(ListKey(succeeded, 100)));
+            AssertShown(laterAccountFails ? 200 : 100, laterAccountFails ? 100 : 200);
+
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            Assert.IsNull(Footer(opened.Window).Error);
+            if (laterAccountFails)
+                AssertShown(237, 200);
+            else
+                AssertShown(200, 250);
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            AssertShown(237, 250);
+            Assert.IsFalse(Footer(opened.Window).More);
+
+            string[] Skips(string creator) => [.. ado.Requests.Where(key => key.StartsWith($"list:{creator}:", StringComparison.Ordinal))];
+            CollectionAssert.AreEqual(laterAccountFails
+                ? new[] { ListKey(s_inserter, 0), ListKey(s_inserter, 100), ListKey(s_inserter, 200) }
+                : new[] { ListKey(s_inserter, 0), ListKey(s_inserter, 100), ListKey(s_inserter, 100), ListKey(s_inserter, 200) }, Skips(s_inserter));
+            CollectionAssert.AreEqual(laterAccountFails
+                ? new[] { ListKey(s_otherInserter, 0), ListKey(s_otherInserter, 100), ListKey(s_otherInserter, 100), ListKey(s_otherInserter, 200) }
+                : new[] { ListKey(s_otherInserter, 0), ListKey(s_otherInserter, 100), ListKey(s_otherInserter, 200) }, Skips(s_otherInserter));
             return true;
+
+            // Exactly the eligible rows of the pages each account has read: its own pull requests, of a shown product, once.
+            void AssertShown(int first, int other)
+            {
+                var expected = Enumerable.Range(1, first).Where(id => id % 50 != 7 && id % 10 != 3)
+                    .Concat(Enumerable.Range(1001, other).Where(id => id % 25 != 0))
+                    .Concat(Enumerable.Range(1001, other).Where(id => id % 25 == 0).Select(id => id - 1000).Where(id => id % 10 != 3))
+                    .Distinct().Order().ToArray();
+                CollectionAssert.AreEqual(expected, ListRows(opened.Window).Select(row => row.Row.Id).Order().ToArray());
+            }
         }
         finally
         {
@@ -448,52 +613,48 @@ public sealed partial class DocumentSurfaceTests
 
     [TestMethod]
     [DataRow("before")]
-    [DataRow("renewal")]
+    [DataRow("checks")]
     public Task AnAzureCliAccountChangeDropsInsertionsIncludingStaleOnes(string when) => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, Roslyn(2))];
-        var opened = await OpenInsertions(ado);
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado, height: 2000, prepareTokens: tokens => tokens.Lifetime = TimeSpan.FromMinutes(10));
         try
         {
-            // The account's rows are shown as stale after its section fails.
-            ado.Respond = key => key.StartsWith("list:", StringComparison.Ordinal) && key.Contains(":active:", StringComparison.Ordinal)
-                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
-            opened.Tokens.Next("x");
-            await RefreshInsertions(opened);
-            Assert.IsTrue(Section(opened.Window, "Active").Stale);
-
-            ado.Respond = null;
+            await WaitFor(() => ListRowOf(opened.Window, 10) is { Loading: false, Details: not null }, opened.Window);
             if (when == "before")
             {
+                // The account's rows are shown as stale after its list fails.
+                ado.Respond = key => key.StartsWith("list:", StringComparison.Ordinal) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+                opened.Tokens.Next("x");
+                await RefreshInsertions(opened);
+                Assert.IsTrue(ShownInsertions(opened.Window)!.Stale);
+                ado.Respond = null;
                 opened.Tokens.Next("y");
+                await RefreshInsertions(opened);
             }
             else
             {
-                // The token expires while checks are loading, and the renewed one is for another account.
-                opened.Tokens.Lifetime = TimeSpan.FromMinutes(10);
-                opened.Tokens.Next("x");
-                for (var i = 0; i < 20; i++)
-                    opened.Tokens.Next("y");
-                ado.Before = key =>
-                {
-                    if (key.StartsWith("threads:", StringComparison.Ordinal))
-                        opened.Clock.Now += TimeSpan.FromMinutes(6);
-                    return Task.CompletedTask;
-                };
+                // Loading one row's checks needs a new token, and it's for another account; the page drops the old one's rows.
+                opened.Clock.Now += TimeSpan.FromMinutes(6);
+                opened.Tokens.Next("y");
+                opened.Tokens.Next("y");
+                LoadChecks(opened.Window, 11);
+                await WaitFor(() => ShownInsertions(opened.Window) is null, opened.Window);
+                await opened.Page.CurrentLoad;
+                await IdleAsync(opened.Window);
+                Assert.AreEqual(0, ado.Count("threads:11"));
             }
-            await RefreshInsertions(opened);
             Assert.IsNull(ShownInsertions(opened.Window));
             Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
 
-            // A section failing for the new account doesn't bring back the earlier account's rows.
-            ado.Before = null;
-            opened.Tokens.Lifetime = TimeSpan.FromHours(1);
-            ado.Respond = key => key.Contains(":active:", StringComparison.Ordinal) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+            // A list failing for the new account doesn't bring back the earlier account's rows or checks.
+            ado.Respond = key => key == ListKey(s_otherInserter, 0) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
             opened.Tokens.Next("y");
             await RefreshInsertions(opened);
-            Assert.AreEqual(0, Section(opened.Window, "Active").Rows.Length);
-            Assert.IsFalse(Section(opened.Window, "Active").Stale);
+            Assert.AreEqual(0, ListRows(opened.Window).Length);
+            Assert.IsFalse(ShownInsertions(opened.Window)!.Stale);
+            Assert.AreEqual(0, ShownInsertions(opened.Window)!.Checks.ById.Count);
             return true;
         }
         finally
@@ -505,58 +666,349 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     [DataRow("expired")]
     [DataRow("left")]
-    public Task ASignInFailureWhileLoadingChecksKeepsTheWholeEarlierPage(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    public Task ARefreshThatFailsKeepsTheEarlierPageAndItsChecksUsable(string scenario) => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
-        ado.Lists[(s_inserter, "active")] = [.. Enumerable.Range(1, 8).Select(id => Pr(id, s_inserter, Roslyn(id)))];
-        var opened = await OpenInsertions(ado);
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado, height: 2000);
         try
         {
+            await WaitFor(() => ListRowOf(opened.Window, 10) is { Loading: false, Details: not null }, opened.Window);
             var earlier = ShownInsertions(opened.Window);
-            Assert.IsNotNull(earlier);
-            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var content = InsertionsContent(opened.Window);
             if (scenario == "expired")
             {
-                opened.Tokens.Lifetime = TimeSpan.FromMinutes(10);
-                opened.Tokens.Next("x");
-                for (var i = 0; i < 20; i++)
-                    opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
-                ado.Before = key =>
-                {
-                    if (key.StartsWith("threads:", StringComparison.Ordinal))
-                        opened.Clock.Now += TimeSpan.FromMinutes(6);
-                    return Task.CompletedTask;
-                };
+                opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
                 await RefreshInsertions(opened);
                 Assert.AreEqual(Stale(AzureDevOpsText.For(AdoFailure.Expired)), DiscoveryFailure(opened.Window));
             }
             else
             {
                 opened.Tokens.Next("x");
-                ado.Before = async key =>
-                {
-                    if (key.StartsWith("threads:", StringComparison.Ordinal))
-                    {
-                        reached.TrySetResult();
-                        await held.Task;
-                    }
-                };
+                var list = ado.Hold(ListKey(s_inserter, 0));
                 ClickNamed(opened.Window, "DiscoveryRefresh");
                 var load = opened.Page.CurrentLoad;
-                await reached.Task.WaitAsync(TimeSpan.FromSeconds(30));
+                await list.Reached.Task;
                 opened.Page.Leave();
-                held.SetResult();
+                list.Answer.SetResult(null);
                 await load;
                 await IdleAsync(opened.Window);
                 Assert.IsNull(DiscoveryFailure(opened.Window));
             }
-            Assert.AreSame(earlier, ShownInsertions(opened.Window), "No row's checks turned into an error of their own.");
+            Assert.AreSame(earlier, ShownInsertions(opened.Window));
+            Assert.AreSame(content, InsertionsContent(opened.Window));
+
+            // The page it kept still loads a row's checks through the content on screen.
+            LoadChecks(opened.Window, 11);
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 11)), opened.Window);
+            CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 11));
+            Assert.IsNull(ListRowOf(opened.Window, 12).Details);
             return true;
         }
         finally
         {
             await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ALateResultFromReplacedContentNeverChangesTheNewOne(bool oldAnswersFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1);
+        var old = ado.Hold("threads:1");
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await old.Reached.Task;
+            var fresh = ado.Hold("threads:1");
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await fresh.Reached.Task;
+            var checks = ShownInsertions(opened.Window)!.Checks;
+            if (oldAnswersFirst)
+            {
+                old.Answer.SetResult(Regressions(1));
+                await old.Answered.Task;
+                await DrainAsync();
+                Assert.IsTrue(ListRowOf(opened.Window, 1).Loading);
+                Assert.IsFalse(checks.ById.ContainsKey(1));
+            }
+            fresh.Answer.SetResult(Regressions(2));
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            if (!oldAnswersFirst)
+            {
+                old.Answer.SetResult(Regressions(1));
+                await old.Answered.Task;
+                await DrainAsync();
+            }
+            Assert.AreEqual("DDRIT: 2 regressions", ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+            Assert.AreEqual("DDRIT: 2 regressions", checks.ById[1].Checks!.Validation);
+            CollectionAssert.AreEqual(new[] { 2, 1, 1 }, CheckRequests(ado, 1));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ChecksThatFinishBeforeTheNextListAreCarriedAndLaterOnesAreNot(bool checksFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1);
+        var old = ado.Hold("threads:1");
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await old.Reached.Task;
+            var earlier = InsertionsContent(opened.Window);
+            var list = ado.Hold(ListKey(s_inserter, 0));
+            opened.Tokens.Next("x");
+            ClickNamed(opened.Window, "DiscoveryRefresh");
+            var load = opened.Page.CurrentLoad;
+            await list.Reached.Task;
+            if (checksFirst)
+            {
+                old.Answer.SetResult(Regressions(1));
+                await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            }
+            else
+            {
+                ado.Hold("threads:1").Answer.SetResult(Regressions(2));
+            }
+
+            // The page attaches new content as it publishes it, before anything else runs on the UI thread.
+            bool? attached = null;
+            opened.Page.Changed += _ => attached ??= InsertionsContent(opened.Window) is { } shown && !ReferenceEquals(shown, earlier)
+                && ReferenceEquals(shown.Tag, opened.Page.Snapshot) && shown.IsAttachedToVisualTree();
+            list.Answer.SetResult(null);
+            await load;
+            Assert.IsTrue(attached);
+            await IdleAsync(opened.Window);
+            if (checksFirst)
+            {
+                Assert.AreEqual("DDRIT: 1 regression", ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+                CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 1));
+                return true;
+            }
+
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            old.Answer.SetResult(Regressions(1));
+            await old.Answered.Task;
+            await DrainAsync();
+            Assert.AreEqual("DDRIT: 2 regressions", ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+            var shown = ListRowOf(opened.Window, 1).Details!.Checks;
+            ado.Respond = key => key == "threads:1" ? new HttpResponseMessage(HttpStatusCode.Forbidden) : null;
+            LoadChecks(opened.Window, 1);
+            await WaitFor(() => ListRowOf(opened.Window, 1) is { Loading: false, Details.IsStale: true }, opened.Window);
+            Assert.AreSame(shown, ListRowOf(opened.Window, 1).Details!.Checks);
+            CollectionAssert.AreEqual(new[] { 3, 1, 1 }, CheckRequests(ado, 1));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("answered while away")]
+    [DataRow("old answers first")]
+    [DataRow("new answers first")]
+    [DataRow("refresh fails")]
+    public Task ChecksLoadingWhenThePageIsLeftCanBeLoadedOnceItsBack(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1, 2);
+        var old = ado.Hold("threads:1");
+        var opened = await OpenInsertions(ado, otherPage: true);
+        try
+        {
+            await old.Reached.Task;
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 2)), opened.Window);
+            var earlier = InsertionsContent(opened.Window)!;
+            SelectDestination(opened.Window, OtherPage);
+            await IdleAsync(opened.Window);
+            Assert.IsFalse(earlier.IsAttachedToVisualTree());
+            if (order == "answered while away")
+            {
+                old.Answer.SetResult(Regressions(1));
+                await old.Answered.Task;
+                await DrainAsync();
+            }
+
+            if (order == "refresh fails")
+                opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            else
+                opened.Tokens.Next("x");
+            var list = ado.Hold(ListKey(s_inserter, 0));
+            SelectDestination(opened.Window, "Insertions and flows");
+            var load = opened.Page.CurrentLoad;
+            if (order != "refresh fails")
+                await list.Reached.Task;
+            await DrainAsync();
+            // What was loading when the page was left isn't stuck: it's offered again, and no late result shows up.
+            Assert.AreSame(earlier, InsertionsContent(opened.Window));
+            Assert.IsTrue(earlier.IsAttachedToVisualTree());
+            Assert.AreEqual(new ListRow(ListRowOf(opened.Window, 1).Row, null, false), ListRowOf(opened.Window, 1));
+            Assert.IsTrue(Settled(ListRowOf(opened.Window, 2)));
+            var fresh = order is "old answers first" or "new answers first" ? ado.Hold("threads:1") : null;
+            list.Answer.SetResult(null);
+            await load;
+            await IdleAsync(opened.Window);
+
+            if (order == "refresh fails")
+            {
+                Assert.AreSame(earlier, InsertionsContent(opened.Window));
+                LoadChecks(opened.Window, 1);
+            }
+            else
+            {
+                Assert.AreNotSame(earlier, InsertionsContent(opened.Window));
+            }
+            if (fresh is not null)
+            {
+                await fresh.Reached.Task;
+                Assert.IsTrue(ListRowOf(opened.Window, 1).Loading);
+            }
+            if (order == "old answers first")
+            {
+                old.Answer.SetResult(Regressions(1));
+                await old.Answered.Task;
+                await DrainAsync();
+                Assert.IsTrue(ListRowOf(opened.Window, 1).Loading);
+            }
+            fresh?.Answer.SetResult(Regressions(2));
+            if (order == "refresh fails")
+                old.Answer.SetResult(Regressions(1));
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            if (order == "new answers first")
+            {
+                old.Answer.SetResult(Regressions(1));
+                await old.Answered.Task;
+                await DrainAsync();
+            }
+            Assert.AreEqual(order is "old answers first" or "new answers first" ? "DDRIT: 2 regressions" : "No validation runs found.",
+                ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+            // The request that was left never asked for the rest of its checks; the content on screen asked for them once.
+            CollectionAssert.AreEqual(new[] { 2, 1, 1 }, CheckRequests(ado, 1));
+            CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 2));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SettingsCoveringInsertionsLetsRunningChecksFinishButStartsNothing() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        // A full page, so more can be loaded, though most of it is another account's and only twelve rows are shown.
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 100).Select(id => Pr(id, id <= 12 ? s_inserter : Decoy, Roslyn(id), hoursAgo: id))];
+        var held = ado.Hold("threads:1");
+        var opened = await OpenInsertions(ado, height: 2000);
+        try
+        {
+            await held.Reached.Task;
+            await WaitFor(() => Enumerable.Range(2, 9).All(id => Settled(ListRowOf(opened.Window, id))), opened.Window);
+            var content = InsertionsContent(opened.Window)!;
+            ToggleSettings(opened.Window, open: true);
+            await IdleAsync(opened.Window);
+            Assert.AreSame(content, InsertionsContent(opened.Window));
+            Assert.IsTrue(content.IsAttachedToVisualTree());
+
+            var requested = ado.Requests.Count;
+            LoadChecks(opened.Window, 11);
+            ClickRow(opened.Window, "Load more insertions");
+            await DrainAsync();
+            Assert.AreEqual(requested, ado.Requests.Count, "Nothing new is asked for while Settings covers the page.");
+            held.Answer.SetResult(Regressions(1));
+            await WaitFor(() => Settled(RowIn(content, 1)), opened.Window);
+            Assert.AreEqual("DDRIT: 1 regression", RowIn(content, 1).Details!.Checks!.Validation);
+
+            opened.Tokens.Next("x");
+            ToggleSettings(opened.Window, open: false);
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            Assert.AreNotSame(content, InsertionsContent(opened.Window));
+            await DrainAsync();
+            Assert.IsFalse(ListRows(opened.Window).Any(row => row.Loading));
+            Assert.AreEqual("DDRIT: 1 regression", ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+            // Beyond the held row finishing its checks, only each account's list is read again; every recent row's checks are kept.
+            Assert.AreEqual(requested + 4, ado.Requests.Count);
+            CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 1));
+
+            LoadChecks(opened.Window, 11);
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 11)), opened.Window);
+            CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 11));
+            Assert.IsNull(ListRowOf(opened.Window, 12).Details);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        static ListRow RowIn(Control content, int id) => ListRows(content).Single(row => row.Row.Id == id);
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("account")]
+    [DataRow("close")]
+    public Task ChecksAnsweredAfterTheirPageIsResetOrClosedAreDropped(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1);
+        var held = ado.Hold("threads:1");
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await held.Reached.Task;
+            var checks = ShownInsertions(opened.Window)!.Checks;
+            var content = InsertionsContent(opened.Window)!;
+            ToggleSettings(opened.Window, open: true);
+            if (scenario == "account")
+            {
+                // As when the window sees another GitHub account.
+                opened.Page.ResetForAccount();
+                await IdleAsync(opened.Window);
+            }
+            else
+            {
+                await CloseAsync(opened.Window);
+            }
+            Assert.IsFalse(content.IsAttachedToVisualTree());
+
+            held.Answer.SetResult(Regressions(1));
+            await held.Answered.Task;
+            await DrainAsync();
+            Assert.IsFalse(checks.ById.ContainsKey(1));
+            Assert.AreEqual(0, ado.Count("policies:1"));
+            Assert.IsNull(ListRows(content).Single().Details);
+            if (scenario == "account")
+            {
+                opened.Tokens.Next("x");
+                ToggleSettings(opened.Window, open: false);
+                await opened.Page.CurrentLoad;
+                await IdleAsync(opened.Window);
+                Assert.AreNotSame(checks, ShownInsertions(opened.Window)!.Checks);
+                await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+                CollectionAssert.AreEqual(new[] { 2, 1, 1 }, CheckRequests(ado, 1));
+            }
+            return true;
+        }
+        finally
+        {
+            if (opened.Window.IsVisible)
+                await CloseAsync(opened.Window);
         }
     }, TestContext.CancellationToken);
 }

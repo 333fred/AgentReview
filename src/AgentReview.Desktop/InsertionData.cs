@@ -22,11 +22,7 @@ internal sealed record InsertionDetails(InsertionChecks? Checks, string? Error)
     public bool IsStale => Checks is not null && Error is not null;
 }
 
-internal sealed record InsertionRow(int Id, string Title, string? Product, InsertionStatus Status, DateTimeOffset Created,
-    InsertionDetails Details);
-
-/// <param name="Error">Why the section couldn't load completely; with <paramref name="Stale"/>, the rows are from before.</param>
-internal sealed record InsertionSection(string Name, ImmutableArray<InsertionRow> Rows, string? Error, bool Stale);
+internal sealed record InsertionRow(int Id, string Title, string? Product, InsertionStatus Status, DateTimeOffset Created);
 
 /// <summary>What Azure DevOps returned, read strictly: anything malformed is an invalid response rather than skipped.</summary>
 internal static partial class InsertionData
@@ -48,7 +44,7 @@ internal static partial class InsertionData
             "completed" => InsertionStatus.Completed,
             "abandoned" => InsertionStatus.Abandoned,
             _ => throw Invalid(),
-        }, createdAt, new(null, null));
+        }, createdAt);
     }
 
     public static string Creator(JsonElement item) =>

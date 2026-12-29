@@ -1,4 +1,6 @@
+using System.Collections.Immutable;
 using System.Text;
+using System.Text.Json;
 using AgentReview.Core.AzureDevOps;
 using Avalonia.Controls;
 
@@ -27,8 +29,9 @@ internal sealed class AdoLoad(AdoClient client, string identityKey)
     public Task<AdoPages> GetAllAsync(string url, CancellationToken cancellationToken) =>
         client.GetAllAsync(url, cancellationToken);
 
-    public Task<AdoPages> GetSkipPagesAsync(string url, int pageSize, CancellationToken cancellationToken) =>
-        client.GetSkipPagesAsync(url, pageSize, cancellationToken);
+    /// <summary>Reads one page of <paramref name="url"/>, ignoring any continuation it returns.</summary>
+    public async Task<ImmutableArray<JsonElement>> GetPageAsync(string url, CancellationToken cancellationToken) =>
+        (await client.SendAsync(HttpMethod.Get, url, cancellationToken).ConfigureAwait(false)).Items;
 }
 
 /// <summary>The only text an Azure DevOps page shows about a failure. None of it comes from Azure CLI or Azure DevOps.</summary>

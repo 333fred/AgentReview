@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using AgentReview.Core.AzureDevOps;
 using Avalonia.Automation;
@@ -9,30 +10,64 @@ using Avalonia.Media;
 
 namespace AgentReview.Desktop;
 
+/// <summary>How far one account's insertion pull requests have been read.</summary>
+/// <param name="Read">How many pull requests Azure DevOps returned, before any were filtered or merged.</param>
+/// <param name="Done">Whether a page shorter than a full one was returned, so nothing is left to read.</param>
+internal sealed record InsertionCursor(string Creator, int Read, bool Done);
+
+/// <summary>
+/// The checks loaded for one account's insertion pull requests, kept across that account's loads so each page shows the
+/// newest. Only the content on screen writes to it, on the UI thread.
+/// </summary>
+internal sealed class InsertionChecksStore
+{
+    public Dictionary<int, InsertionDetails> ById { get; } = [];
+}
+
 internal sealed record InsertionsSnapshot : AdoSnapshot
 {
-    public InsertionsSnapshot(string identityKey, ImmutableArray<InsertionSection> sections, ImmutableArray<string> products,
-        InsertionProductChoice choice) : base(identityKey)
+    public InsertionsSnapshot(string identityKey, ImmutableArray<InsertionRow> rows, ImmutableArray<InsertionCursor> cursors,
+        string? error, bool stale, ImmutableArray<string> products, InsertionProductChoice choice, InsertionChecksStore checks,
+        AdoLoad load) : base(identityKey)
     {
-        Sections = sections;
+        Rows = rows;
+        Cursors = cursors;
+        Error = error;
+        Stale = stale;
         Products = products;
         Choice = choice;
+        Checks = checks;
+        Load = load;
     }
 
-    public ImmutableArray<InsertionSection> Sections { get; }
+    public ImmutableArray<InsertionRow> Rows { get; }
+
+    /// <summary>Where loading more continues; empty when the list couldn't be read.</summary>
+    public ImmutableArray<InsertionCursor> Cursors { get; }
+
+    /// <summary>Why the list couldn't be read; with <see cref="Stale"/>, the rows are from before.</summary>
+    public string? Error { get; }
+
+    public bool Stale { get; }
 
     /// <summary>The products the listed pull requests and the saved choices name, offered in the picker.</summary>
     public ImmutableArray<string> Products { get; }
 
     public InsertionProductChoice Choice { get; }
 
-    // The product picker stays on the page even when no section has rows.
+    public InsertionChecksStore Checks { get; }
+
+    /// <summary>What the page's later requests read through, so they stay with this load's account and its token.</summary>
+    public AdoLoad Load { get; }
+
+    // The product picker stays on the page even when nothing is listed.
     public override bool IsEmpty => false;
 }
 
 /// <summary>
-/// Insertion pull requests into the Visual Studio repository, read only, from the accounts that create them. Each section
-/// and each pull request's checks fail on their own; failures that end the load are left to the page.
+/// Insertion pull requests into the Visual Studio repository, read only, from the accounts that create them. Like
+/// jjonescz/vs-insertions, the list is shown first and the most recent pull requests' checks then load one by one; the rest
+/// load on request, and older pull requests a page at a time.
 /// </summary>
 internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<InsertionsSnapshot>
 {
@@ -40,9 +75,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     internal const string ProjectId = "0bdbc590-a062-4c3f-b0f6-9383f67865ee";
     internal static readonly ImmutableArray<string> CreatorIds =
         ["122d5278-3e55-4868-9d40-1e28c2515fc4", "ab734427-f175-6827-b257-5bd7b61f13a6"];
+    internal const int PageSize = 100;
+    internal const int RecentChecks = 10;
     private const string Api = "https://dev.azure.com/devdiv/devdiv/_apis";
     private const string Web = "https://dev.azure.com/devdiv/DevDiv";
-    private const int PageSize = 100;
+    private const string SectionName = "VS insertions";
     private const int DetailRequests = 4;
 
     private readonly InsertionProducts _products;
@@ -69,147 +106,340 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         CancellationToken cancellationToken)
     {
         var choice = _products.Load();
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var gate = new SemaphoreSlim(DetailRequests);
-        InsertionSection? Earlier(string name) => previous?.Sections.FirstOrDefault(section => section.Name == name);
-        // Checks are kept by pull request rather than by section, since one moves from Active to Closed when it completes.
-        var checks = previous?.Sections.SelectMany(section => section.Rows).DistinctBy(row => row.Id).ToDictionary(row => row.Id)
-            ?? new Dictionary<int, InsertionRow>();
-        var lists = await Task.WhenAll(ListAsync(load, ["active"], stop), ListAsync(load, ["completed", "abandoned"], stop))
-            .ConfigureAwait(false);
-        // A pull request whose status changed while the lists were read can be in both; it's shown once, under Closed.
-        if (lists[1].Rows is { } closed && lists[0].Rows is { } active)
-        {
-            var closedIds = closed.Select(row => row.Id).ToHashSet();
-            lists[0] = lists[0] with { Rows = [.. active.Where(row => !closedIds.Contains(row.Id))] };
-        }
-        var loaded = await Task.WhenAll(
-            SectionAsync(load, "Active", lists[0], lists[1], Earlier("Active"), checks, choice, gate, stop),
-            SectionAsync(load, "Closed", lists[1], lists[0], Earlier("Closed"), checks, choice, gate, stop)).ConfigureAwait(false);
-        var products = loaded.SelectMany(section => section.Products).OfType<string>()
-            .Concat(choice.Excluded)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
-        return new(load.IdentityKey, [.. loaded.Select(section => section.Section)], [.. products], choice);
-    }
-
-    /// <param name="Rows">The pull requests listed, or null when the list couldn't be read.</param>
-    /// <param name="Error">Why the list couldn't be read, or why only part of it was.</param>
-    private sealed record Listing(InsertionRow[]? Rows, string? Error);
-
-    /// <summary>Failures that leave the rest of the page to load. Sign-in failures and account changes end the whole load.</summary>
-    private static bool Local(AdoFailureException failure) => !failure.EndsLoad
-        && failure.Failure is AdoFailure.PermissionDenied or AdoFailure.NetworkFailure or AdoFailure.InvalidResponse or AdoFailure.Partial;
-
-    private static async Task<Listing> ListAsync(AdoLoad load, string[] statuses, CancellationTokenSource stop)
-    {
+        ImmutableArray<InsertionRow> rows;
+        ImmutableArray<InsertionCursor> cursors;
+        string? error = null;
         try
         {
-            var items = new List<JsonElement>();
-            string? partial = null;
+            var read = new List<InsertionRow>();
+            var reached = new List<InsertionCursor>();
             foreach (var creator in CreatorIds)
             {
-                foreach (var status in statuses)
+                var items = await load.GetPageAsync(ListUrl(creator, 0), cancellationToken).ConfigureAwait(false);
+                read.AddRange(Parse(items));
+                reached.Add(new(creator, items.Length, items.Length < PageSize));
+            }
+            rows = [.. read.DistinctBy(row => row.Id)];
+            cursors = [.. reached];
+        }
+        catch (AdoFailureException failure) when (Local(failure))
+        {
+            error = AzureDevOpsText.For(failure.Failure);
+            rows = previous?.Rows ?? [];
+            cursors = [];
+        }
+
+        var products = rows.Select(row => row.Product).OfType<string>().Concat(choice.Excluded)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
+        // The base never passes a snapshot of another account, so checks never carry from one to another.
+        return new(load.IdentityKey, rows, cursors, error, error is not null && rows.Length > 0, [.. products], choice,
+            previous?.Checks ?? new(), load);
+    }
+
+    /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
+    private static bool Local(AdoFailureException failure) => !failure.EndsLoad
+        && failure.Failure is AdoFailure.PermissionDenied or AdoFailure.NetworkFailure or AdoFailure.InvalidResponse;
+
+    private static string ListUrl(string creator, int skip) => $"{Api}/git/repositories/{RepositoryId}/pullrequests"
+        + $"?searchCriteria.creatorId={creator}&searchCriteria.status=all&$top={PageSize}&$skip={skip}&api-version=6.0";
+
+    private static IEnumerable<InsertionRow> Parse(ImmutableArray<JsonElement> items) => items
+        .Where(item => CreatorIds.Contains(InsertionData.Creator(item), StringComparer.OrdinalIgnoreCase))
+        .Select(InsertionData.Row).ToArray();
+
+    private static async Task<InsertionChecks> ChecksAsync(AdoLoad load, int id, CancellationToken cancellationToken)
+    {
+        var artifact = Uri.EscapeDataString($"vstfs:///CodeReview/CodeReviewId/{ProjectId}/{id}");
+        var threads = (await load.GetAllAsync($"{Api}/git/repositories/{RepositoryId}/pullrequests/{id}/threads?api-version=6.0",
+            cancellationToken).ConfigureAwait(false)).EnsureComplete();
+        var policies = (await load.GetAllAsync($"{Api}/policy/evaluations?artifactId={artifact}&api-version=6.0-preview.1",
+            cancellationToken).ConfigureAwait(false)).EnsureComplete();
+        var builds = (await load.GetAllAsync($"{Api}/build/builds?repositoryId={RepositoryId}&repositoryType=TfsGit"
+            + $"&branchName=refs/pull/{id}/merge&reasonFilter=pullRequest&api-version=6.0", cancellationToken).ConfigureAwait(false))
+            .EnsureComplete();
+        return new(InsertionData.FailingPolicies(policies), InsertionData.FailingBuilds(builds), builds.Length,
+            InsertionData.Validation(threads));
+    }
+
+    protected override Control CreateAdoContent(InsertionsSnapshot snapshot, IDiscoveryHost host) =>
+        new InsertionsView(this, snapshot, host).Control;
+
+    internal sealed record ListHeader;
+
+    internal sealed record ListRow(InsertionRow Row, InsertionDetails? Details, bool Loading);
+
+    internal sealed record ListFooter(bool More, bool Loading, string? Error);
+
+    /// <summary>
+    /// One snapshot's content. It requests checks and older pull requests only while it's on screen as the page's current
+    /// content, and drops results it asked for before it was replaced or removed.
+    /// </summary>
+    private sealed class InsertionsView
+    {
+        private readonly InsertionsProvider _provider;
+        private readonly InsertionsSnapshot _snapshot;
+        private readonly IDiscoveryHost _host;
+        private readonly IDiscoveryOpener? _opener;
+        private readonly ObservableCollection<object> _items = [];
+        private readonly List<InsertionRow> _rows;
+        private readonly InsertionCursor[] _cursors;
+        private readonly HashSet<int> _loading = [];
+        private CancellationTokenSource? _attached;
+        private SemaphoreSlim _gate = new(DetailRequests);
+        private bool _started;
+        private bool _loadingMore;
+        private string? _moreError;
+
+        public InsertionsView(InsertionsProvider provider, InsertionsSnapshot snapshot, IDiscoveryHost host)
+        {
+            _provider = provider;
+            _snapshot = snapshot;
+            _host = host;
+            _opener = host as IDiscoveryOpener;
+            _rows = [.. snapshot.Rows];
+            _cursors = [.. snapshot.Cursors];
+            var list = new ItemsControl
+            {
+                ItemsSource = _items,
+                ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+                ItemTemplate = new FuncDataTemplate<object?>((item, _) => item switch
                 {
-                    var pages = await load.GetSkipPagesAsync($"{Api}/git/repositories/{RepositoryId}/pullrequests"
-                        + $"?searchCriteria.creatorId={creator}&searchCriteria.status={status}&api-version=6.0", PageSize, stop.Token)
-                        .ConfigureAwait(false);
-                    if (pages.Failure == AdoFailure.InvalidResponse)
-                        throw new AdoFailureException(AdoFailure.InvalidResponse);
-                    if (pages.Failure is not null)
-                        partial = AzureDevOpsText.For(AdoFailure.Partial);
-                    items.AddRange(pages.Items);
+                    ListHeader => Header(),
+                    ListRow row => Row(row),
+                    ListFooter footer => Footer(footer),
+                    _ => new Panel(),
+                }),
+            };
+            var scroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+                Content = list,
+            };
+            Control = new DockPanel { Tag = snapshot, Children = { provider.Picker(snapshot, host), scroll } };
+            Control.AttachedToVisualTree += (_, _) => Attach();
+            Control.DetachedFromVisualTree += (_, _) => Detach();
+        }
+
+        public DockPanel Control { get; }
+
+        private InsertionChecksStore Checks => _snapshot.Checks;
+
+        private IEnumerable<InsertionRow> Visible => _rows.Where(row => _snapshot.Choice.Includes(row.Product))
+            .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id);
+
+        /// <summary>
+        /// Shows the account's checks as they are now and starts this content's requests. Content is attached only once the
+        /// page commits its snapshot, and detaching cancels its requests, so only the content on screen writes checks.
+        /// </summary>
+        private void Attach()
+        {
+            _attached = new();
+            _gate = new(DetailRequests);
+            Rebuild();
+            if (_started)
+                return;
+            _started = true;
+            foreach (var row in Visible.Take(RecentChecks).Where(row => !Checks.ById.ContainsKey(row.Id)))
+                _ = LoadChecksAsync(row, automatic: true);
+        }
+
+        private void Detach()
+        {
+            _attached?.Cancel();
+            _attached = null;
+            // What was loading can be asked for again once the content is back.
+            _loading.Clear();
+            _loadingMore = false;
+        }
+
+        // Requests start only from content that can be seen, not from a page covered by Settings or an opened item.
+        private CancellationToken? Requestable => _attached is { } attached && Control.IsEffectivelyVisible ? attached.Token : null;
+
+        private void Rebuild()
+        {
+            _items.Clear();
+            _items.Add(new ListHeader());
+            foreach (var row in Visible)
+                _items.Add(new ListRow(row, Checks.ById.GetValueOrDefault(row.Id), _loading.Contains(row.Id)));
+            _items.Add(new ListFooter(_cursors.Any(cursor => !cursor.Done), _loadingMore, _moreError));
+        }
+
+        private void Update(InsertionRow row)
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                if (_items[i] is ListRow { Row.Id: var id } && id == row.Id)
+                    _items[i] = new ListRow(row, Checks.ById.GetValueOrDefault(row.Id), _loading.Contains(row.Id));
+            }
+        }
+
+        private async Task LoadChecksAsync(InsertionRow row, bool automatic = false)
+        {
+            if ((automatic ? _attached?.Token : Requestable) is not { } token || !_loading.Add(row.Id))
+                return;
+            var gate = _gate;
+            Update(row);
+            InsertionDetails result;
+            try
+            {
+                await gate.WaitAsync(token);
+                try
+                {
+                    result = new(await ChecksAsync(_snapshot.Load, row.Id, token), null);
+                }
+                finally
+                {
+                    gate.Release();
                 }
             }
-
-            return new([.. items.Where(item => CreatorIds.Contains(InsertionData.Creator(item), StringComparer.OrdinalIgnoreCase))
-                .Select(InsertionData.Row).DistinctBy(row => row.Id)], partial);
-        }
-        catch (AdoFailureException failure) when (Local(failure))
-        {
-            return new(null, AzureDevOpsText.For(failure.Failure));
-        }
-        catch
-        {
-            // Nothing else this load requests can be shown, so the rest of it stops.
-            await stop.CancelAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    /// <param name="other">The other section's listing; a pull request it lists now isn't kept here as stale.</param>
-    private static async Task<(InsertionSection Section, IEnumerable<string?> Products)> SectionAsync(AdoLoad load, string name,
-        Listing listing, Listing other, InsertionSection? earlier, Dictionary<int, InsertionRow> before, InsertionProductChoice choice,
-        SemaphoreSlim gate, CancellationTokenSource stop)
-    {
-        if (listing.Rows is not { } listed)
-        {
-            var moved = other.Rows?.Select(row => row.Id).ToHashSet() ?? [];
-            ImmutableArray<InsertionRow> kept = [.. earlier?.Rows.Where(row => choice.Includes(row.Product) && !moved.Contains(row.Id)) ?? []];
-            return (new(name, kept, listing.Error, Stale: kept.Length > 0), kept.Select(row => row.Product));
-        }
-
-        var rows = await Task.WhenAll(listed.Where(row => choice.Includes(row.Product))
-            .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id)
-            .Select(row => DetailsAsync(load, row, before.GetValueOrDefault(row.Id), gate, stop))).ConfigureAwait(false);
-        return (new(name, [.. rows], listing.Error, Stale: false), listed.Select(row => row.Product));
-    }
-
-    private static async Task<InsertionRow> DetailsAsync(AdoLoad load, InsertionRow row, InsertionRow? earlier, SemaphoreSlim gate,
-        CancellationTokenSource stop)
-    {
-        await gate.WaitAsync(stop.Token).ConfigureAwait(false);
-        try
-        {
-            var artifact = Uri.EscapeDataString($"vstfs:///CodeReview/CodeReviewId/{ProjectId}/{row.Id}");
-            var threads = (await load.GetAllAsync($"{Api}/git/repositories/{RepositoryId}/pullrequests/{row.Id}/threads?api-version=6.0",
-                stop.Token).ConfigureAwait(false)).EnsureComplete();
-            var policies = (await load.GetAllAsync($"{Api}/policy/evaluations?artifactId={artifact}&api-version=6.0-preview.1",
-                stop.Token).ConfigureAwait(false)).EnsureComplete();
-            var builds = (await load.GetAllAsync($"{Api}/build/builds?repositoryId={RepositoryId}&repositoryType=TfsGit"
-                + $"&branchName=refs/pull/{row.Id}/merge&reasonFilter=pullRequest&api-version=6.0", stop.Token).ConfigureAwait(false))
-                .EnsureComplete();
-            return row with
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                Details = new(new(InsertionData.FailingPolicies(policies), InsertionData.FailingBuilds(builds), builds.Length,
-                    InsertionData.Validation(threads)), null),
-            };
-        }
-        catch (AdoFailureException failure) when (Local(failure))
-        {
-            return row with { Details = new(earlier?.Details.Checks, AzureDevOpsText.For(failure.Failure)) };
-        }
-        catch
-        {
-            await stop.CancelAsync().ConfigureAwait(false);
-            throw;
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    protected override Control CreateAdoContent(InsertionsSnapshot snapshot, IDiscoveryHost host)
-    {
-        var opener = host as IDiscoveryOpener;
-        var items = snapshot.Sections.SelectMany(section => section.Rows.Cast<object>().Prepend(section)).ToArray();
-        var list = new ItemsControl
-        {
-            ItemsSource = items,
-            ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
-            ItemTemplate = new FuncDataTemplate<object?>((item, _) => item switch
+                return;
+            }
+            catch (Exception error)
             {
-                InsertionSection section => Header(section),
-                InsertionRow row => Row(row, opener),
-                _ => new Panel(),
-            }),
-        };
-        var scroll = new ScrollViewer
+                result = new(null, Failure(error));
+            }
+
+            if (token.IsCancellationRequested)
+                return;
+            _loading.Remove(row.Id);
+            Checks.ById[row.Id] = result.Error is null ? result : result with { Checks = Checks.ById.GetValueOrDefault(row.Id)?.Checks };
+            Update(row);
+        }
+
+        private async Task LoadMoreAsync()
         {
-            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
-            Content = list,
-        };
-        return new DockPanel { Tag = snapshot, Children = { Picker(snapshot, host), scroll } };
+            if (Requestable is not { } token || _loadingMore)
+                return;
+            _loadingMore = true;
+            _moreError = null;
+            Rebuild();
+            string? error = null;
+            for (var i = 0; i < _cursors.Length; i++)
+            {
+                var cursor = _cursors[i];
+                if (cursor.Done)
+                    continue;
+                ImmutableArray<JsonElement> items;
+                InsertionRow[] read;
+                try
+                {
+                    items = await _snapshot.Load.GetPageAsync(ListUrl(cursor.Creator, cursor.Read), token);
+                    read = [.. Parse(items)];
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception failure)
+                {
+                    if (token.IsCancellationRequested)
+                        return;
+                    error = Failure(failure);
+                    continue;
+                }
+
+                if (token.IsCancellationRequested)
+                    return;
+                // An account's place moves only with a page that was kept, by all it returned, so a failure never skips one.
+                var known = _rows.Select(row => row.Id).ToHashSet();
+                _rows.AddRange(read.Where(row => known.Add(row.Id)));
+                _cursors[i] = cursor with { Read = cursor.Read + items.Length, Done = items.Length < PageSize };
+            }
+
+            _loadingMore = false;
+            _moreError = error;
+            Rebuild();
+        }
+
+        private string Failure(Exception error)
+        {
+            // The page's next load drops what this account loaded.
+            if (error is AdoFailureException { Failure: AdoFailure.AccountChanged })
+                _host.Refresh();
+            // Anything else could describe a request or carry a token, so only fixed text is shown.
+            return AzureDevOpsText.For(error is AdoFailureException failure ? failure.Failure : AdoFailure.InvalidResponse);
+        }
+
+        private Control Header()
+        {
+            var shown = Visible.Count();
+            var panel = new StackPanel { Spacing = 4, Margin = new(0, 12, 0, 6) };
+            panel.Children.Add(new SelectableTextBlock { Text = $"{SectionName} ({shown})", FontWeight = FontWeight.SemiBold });
+            if (_snapshot.Error is { } error)
+            {
+                panel.Children.Add(Colored(_snapshot.Stale ? $"Couldn't refresh {SectionName}; showing earlier results. {error}"
+                    : $"Couldn't load {SectionName}. {error}", "Red"));
+            }
+            else if (shown == 0)
+            {
+                panel.Children.Add(Colored("No insertion PRs for the selected products.", "Base04"));
+            }
+            return panel;
+        }
+
+        private Control Footer(ListFooter footer)
+        {
+            var panel = new StackPanel { Spacing = 4, Margin = new(0, 8, 0, 0) };
+            if (footer.Error is { } error)
+                panel.Children.Add(Colored($"Couldn't load more. {error}", "Red"));
+            if (footer.More)
+            {
+                var more = new Button { Content = footer.Loading ? "Loading more..." : "Load more", IsEnabled = !footer.Loading,
+                    HorizontalAlignment = HorizontalAlignment.Left };
+                AutomationProperties.SetName(more, "Load more insertions");
+                more.Click += (_, _) => _ = LoadMoreAsync();
+                panel.Children.Add(more);
+            }
+            return panel;
+        }
+
+        private Control Row(ListRow item)
+        {
+            var row = item.Row;
+            var text = new StackPanel { Spacing = 2 };
+            var title = Colored(row.Title, "Base06");
+            title.FontWeight = FontWeight.SemiBold;
+            text.Children.Add(title);
+            var status = row.Status.ToString().ToLowerInvariant();
+            text.Children.Add(Colored($"{row.Product ?? "Unknown product"} · {status} · {ReviewWindow.Ago(_provider._time.GetUtcNow() - row.Created)}", "Base04"));
+            var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
+            side.Children.Add(Link($"Open insertion PR {row.Id}", "Open", $"insertion PR {row.Id}",
+                new Uri($"{Web}/_git/VS/pullrequest/{row.Id}"), _opener));
+            if (item.Details?.Checks is { } checks)
+            {
+                if (checks.FailingPolicies.Length > 0)
+                    text.Children.Add(Colored($"Failing policies: {string.Join(", ", checks.FailingPolicies)}", "Red"));
+                foreach (var build in checks.FailingBuilds)
+                {
+                    text.Children.Add(Colored($"Failing build: {build.Definition} {build.Number}", "Red"));
+                    side.Children.Add(Link($"Open build {build.Definition} {build.Number}", "Open build", $"build {build.Id}",
+                        new Uri($"{Web}/_build/results?buildId={build.Id}"), _opener));
+                }
+                if (checks.FailingPolicies.Length == 0 && checks.FailingBuilds.Length == 0)
+                    text.Children.Add(Colored(checks.Builds == 0 ? "No failing policies; no builds found." : "No failing policies or builds.", "Base04"));
+                text.Children.Add(Colored($"Validation: {checks.Validation}", "Base04"));
+            }
+            if (item.Details?.Error is { } error)
+            {
+                text.Children.Add(Colored(item.Details.IsStale ? $"Couldn't refresh checks; showing earlier ones. {error}"
+                    : $"Couldn't load checks. {error}", "Red"));
+            }
+            if (item.Loading)
+                text.Children.Add(Colored("Loading checks...", "Base04"));
+            else if (item.Details is null)
+                text.Children.Add(Colored("Checks not loaded.", "Base04"));
+            var verb = item.Details?.Checks is null ? "Load checks" : "Refresh checks";
+            var load = new Button { Content = verb, Classes = { "ghost" }, FontSize = 12, IsEnabled = !item.Loading };
+            AutomationProperties.SetName(load, $"{verb} for insertion PR {row.Id}");
+            load.Click += (_, _) => _ = LoadChecksAsync(row);
+            side.Children.Add(load);
+            var grid = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, side } };
+            var border = new Border { Padding = new(12, 10), BorderThickness = new(0, 0, 0, 1), Child = grid };
+            border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("Line"));
+            return border;
+        }
     }
 
     private Control Picker(InsertionsSnapshot snapshot, IDiscoveryHost host)
@@ -270,61 +500,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         return box;
     }
 
-    private static Control Header(InsertionSection section)
-    {
-        var panel = new StackPanel { Spacing = 4, Margin = new(0, 12, 0, 6) };
-        panel.Children.Add(new SelectableTextBlock { Text = $"{section.Name} ({section.Rows.Length})", FontWeight = FontWeight.SemiBold });
-        if (section.Error is { } error)
-        {
-            panel.Children.Add(Colored(section switch
-            {
-                { Stale: true } => $"Couldn't refresh {section.Name}; showing earlier results. {error}",
-                { Rows.Length: > 0 } => error,
-                _ => $"Couldn't load {section.Name}. {error}",
-            }, "Red"));
-        }
-        else if (section.Rows.Length == 0)
-        {
-            panel.Children.Add(Colored("No insertion PRs for the selected products.", "Base04"));
-        }
-        return panel;
-    }
-
-    private Control Row(InsertionRow row, IDiscoveryOpener? opener)
-    {
-        var text = new StackPanel { Spacing = 2 };
-        var title = Colored(row.Title, "Base06");
-        title.FontWeight = FontWeight.SemiBold;
-        text.Children.Add(title);
-        var status = row.Status.ToString().ToLowerInvariant();
-        text.Children.Add(Colored($"{row.Product ?? "Unknown product"} · {status} · {ReviewWindow.Ago(_time.GetUtcNow() - row.Created)}", "Base04"));
-        var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
-        if (row.Details.Checks is { } checks)
-        {
-            if (checks.FailingPolicies.Length > 0)
-                text.Children.Add(Colored($"Failing policies: {string.Join(", ", checks.FailingPolicies)}", "Red"));
-            foreach (var build in checks.FailingBuilds)
-            {
-                text.Children.Add(Colored($"Failing build: {build.Definition} {build.Number}", "Red"));
-                side.Children.Add(Link($"Open build {build.Definition} {build.Number}", "Open build", $"build {build.Id}",
-                    new Uri($"{Web}/_build/results?buildId={build.Id}"), opener));
-            }
-            if (checks.FailingPolicies.Length == 0 && checks.FailingBuilds.Length == 0)
-                text.Children.Add(Colored(checks.Builds == 0 ? "No failing policies; no builds found." : "No failing policies or builds.", "Base04"));
-            text.Children.Add(Colored($"Validation: {checks.Validation}", "Base04"));
-        }
-        if (row.Details.Error is { } error)
-        {
-            text.Children.Add(Colored(row.Details.IsStale ? $"Couldn't refresh checks; showing earlier ones. {error}"
-                : $"Couldn't load checks. {error}", "Red"));
-        }
-        side.Children.Insert(0, Link($"Open insertion PR {row.Id}", "Open", $"insertion PR {row.Id}",
-            new Uri($"{Web}/_git/VS/pullrequest/{row.Id}"), opener));
-        var grid = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, side } };
-        var border = new Border { Padding = new(12, 10), BorderThickness = new(0, 0, 0, 1), Child = grid };
-        border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("Line"));
-        return border;
-    }
 
     private static Button Link(string name, string content, string label, Uri url, IDiscoveryOpener? opener)
     {
