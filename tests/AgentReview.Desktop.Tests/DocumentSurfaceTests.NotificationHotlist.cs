@@ -302,6 +302,7 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             var earlier = HoldHotlistLoad(api, [HotlistThread("11", "Mine")]);
             page.Refresh();
+            var earlierLoad = page.CurrentLoad;
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
 
             // The other account's first load resets the page, which loads once more.
@@ -309,18 +310,25 @@ public sealed partial class DocumentSurfaceTests
             var first = HoldHotlistLoad(api, [HotlistThread("21", "Theirs")], other);
             QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), [HotlistThread("21", "Theirs")], other);
             page.Refresh();
+            var firstLoad = page.CurrentLoad;
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 3, window);
+            Assert.IsFalse(earlierLoad.IsCompleted || firstLoad.IsCompleted, "Both loads are held until released.");
             if (otherFirst)
             {
                 first.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await firstLoad;
                 await WaitFor(() => HotlistTexts(window).Contains("Theirs"), window);
+                Assert.IsFalse(earlierLoad.IsCompleted);
                 earlier.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await earlierLoad;
             }
             else
             {
                 earlier.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
-                await IdleAsync(window);
+                await earlierLoad;
+                Assert.IsFalse(firstLoad.IsCompleted);
                 first.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await firstLoad;
             }
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
             await Settle(window, page);
@@ -335,7 +343,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task HotlistMarkSettlingAfterTheAccountChangedIsIgnored() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(true, DisplayName = "Account changes first")]
+    [DataRow(false, DisplayName = "Mark settles first")]
+    public Task HotlistMarkSettlingAfterTheAccountChangedIsIgnored(bool accountFirst) => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         string[] threads = [HotlistThread("11", "Shared")];
@@ -352,20 +362,43 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
 
+            // The Retry button starts this same mark; calling it directly lets the test await it.
             var patch = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             api.On(MarkUrl("11"), () => patch.Task);
-            ClickHotlist(window, "Retry marking Shared as read");
+            var retry = api.LastProvider.MarkReadAsync(api.Hotlist.Current.Rows.Single().Thread, api.Hotlist);
             await WaitFor(() => Marks(api, "11") == 2, window);
 
+            // The other account's feed is held so the mark can settle before the session learns of the change.
             const string other = """{"id":2,"login":"other"}""";
-            QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), threads, other);
+            var feed = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json(other));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json(other));
+            api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{string.Join(',', threads)}]"));
+            api.On(FakeNotificationsApi.AllPage(1), () => feed.Task);
+            api.On(FakeNotificationsApi.GraphQL, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")));
             QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}")), threads, other);
             page.Refresh();
-            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
-            await Settle(window, page);
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.AllPage(1)) == 3, window);
+            Assert.IsFalse(retry.IsCompleted, "The mark is held until released.");
+            if (accountFirst)
+            {
+                feed.SetResult(FakeNotificationsApi.Json($"[{string.Join(',', threads)}]"));
+                await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
+                await Settle(window, page);
+                Assert.IsFalse(retry.IsCompleted);
+                patch.SetResult(new HttpResponseMessage(HttpStatusCode.ResetContent));
+                await retry;
+            }
+            else
+            {
+                patch.SetResult(new HttpResponseMessage(HttpStatusCode.ResetContent));
+                await retry;
+                Assert.IsFalse(api.Hotlist.Current.Rows.Single().Thread.Unread, "The mark succeeded for the account it was made for.");
+                feed.SetResult(FakeNotificationsApi.Json($"[{string.Join(',', threads)}]"));
+                await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 4, window);
+                await Settle(window, page);
+            }
 
-            patch.SetResult(new HttpResponseMessage(HttpStatusCode.ResetContent));
-            await WaitFor(() => api.Hotlist.Current.Rows.Length == 1, window);
             await IdleAsync(window);
             var row = api.Hotlist.Current.Rows.Single();
             Assert.IsTrue(row.Thread.Unread, "The other account's thread isn't marked by the earlier account's mark.");
@@ -393,24 +426,34 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 1, window);
+            var oldLoad = page.CurrentLoad;
 
             // Under the saved rules both approvers are on the team, so it's settled.
             var saved = HoldHotlistLoad(api, threads);
             window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
             window.HotlistEditorForTesting.Save();
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
+            var savedLoad = page.CurrentLoad;
+            Assert.AreNotSame(oldLoad, savedLoad, "Saving started a load of its own.");
+            Assert.IsFalse(oldLoad.IsCompleted || savedLoad.IsCompleted, "Both loads are held until released.");
             if (newFirst)
             {
                 saved.SetResult(HotlistAnswer($"\"p42\":{SettledPr}"));
+                await savedLoad;
                 await WaitFor(() => HotlistTexts(window).Contains("No pull requests need you."), window);
+                Assert.IsFalse(oldLoad.IsCompleted);
                 old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await oldLoad;
             }
             else
             {
                 old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await oldLoad;
                 await IdleAsync(window);
                 Assert.DoesNotContain("Change", HotlistTexts(window));
+                Assert.IsFalse(savedLoad.IsCompleted);
                 saved.SetResult(HotlistAnswer($"\"p42\":{SettledPr}"));
+                await savedLoad;
             }
             await Settle(window, page);
             await IdleAsync(window);
@@ -438,20 +481,24 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 1, window);
+            var abandonedLoad = page.CurrentLoad;
             SelectWorkspace(window, workspace.Id);
             await IdleAsync(window);
+            Assert.IsFalse(abandonedLoad.IsCompleted, "The abandoned load is held until released.");
 
             QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("12", "Returned"));
             if (whileAway)
             {
                 abandoned.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
-                await IdleAsync(window);
+                await abandonedLoad;
                 await ShowNotifications(window, page);
             }
             else
             {
                 await ShowNotifications(window, page);
+                Assert.IsFalse(abandonedLoad.IsCompleted);
                 abandoned.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+                await abandonedLoad;
                 await IdleAsync(window);
             }
             Assert.Contains("Returned", HotlistTexts(window));

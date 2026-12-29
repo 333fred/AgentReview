@@ -70,8 +70,11 @@ public sealed partial class DocumentSurfaceTests
                 Hotlist = new NotificationSession(new NotificationFeed(client, all: true), client);
                 hotlist = new(Hotlist, new GitHubHotlistClient(client), rules.Load);
             }
-            return new(credentials, Session, time, preparation, hotlist);
+            return LastProvider = new(credentials, Session, time, preparation, hotlist);
         }
+
+        /// <summary>The last provider made, for awaiting a mark its buttons would start without returning.</summary>
+        public NotificationsProvider LastProvider { get; private set; } = null!;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
