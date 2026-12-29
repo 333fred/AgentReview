@@ -566,10 +566,15 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         var page = Page(window, "Notifications");
         int GraphQLs() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL);
-        void AssertShown(string because)
+        void AssertShown(string because, string title = "New")
         {
-            Assert.Contains("Change", HotlistTexts(window), because);
+            Assert.Contains(title, HotlistTexts(window), because);
+            Assert.DoesNotContain("Old", HotlistTexts(window), because);
             Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window), because);
+            string[] buttons = [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
+                .Select(button => AutomationProperties.GetName(button) ?? "")];
+            Assert.Contains($"Open {title}", buttons, because);
+            Assert.DoesNotContain("Open Old", buttons, because);
         }
         try
         {
@@ -577,10 +582,12 @@ public sealed partial class DocumentSurfaceTests
             QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
             window.HotlistEditorForTesting!.Save();
             await Settle(window, page);
-            AssertShown("Saving the same rules keeps the results.");
+            AssertShown("Saving the same rules keeps the results.", "Change");
 
             // This load reads the rules saved in the app, and is still running when they're edited on disk.
-            var old = HoldHotlistLoad(api, [HotlistThread("11", "Change")]);
+            // Its thread is apart from the later loads', so its results can't pass for theirs: a row shows the thread a load
+            // found, or the session's latest copy of it.
+            var old = HoldHotlistLoad(api, [HotlistThread("12", "Old")]);
             page.Refresh();
             var oldLoad = page.CurrentLoad;
             await WaitFor(() => GraphQLs() == 3, window);
@@ -589,23 +596,26 @@ public sealed partial class DocumentSurfaceTests
 
             for (var refresh = 0; refresh < 2; refresh++)
             {
-                QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+                QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "New"));
                 page.Refresh();
                 await Settle(window, page);
                 AssertShown("Loaded under the rules on disk, which no save in the app replaced since.");
             }
             Assert.IsFalse(oldLoad.IsCompleted, "The load under the earlier rules is held until released.");
+            Assert.IsFalse(old.Task.IsCompleted);
             old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
             await oldLoad;
             await IdleAsync(window);
             AssertShown("The superseded load isn't shown.");
 
             // The hotlist can't be refreshed, so it keeps what it last found under the rules on disk.
-            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), [HotlistThread("11", "Change")]);
+            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), [HotlistThread("11", "New")]);
             page.Refresh();
             await Settle(window, page);
             AssertShown("The results kept are from the rules on disk.");
             Assert.IsTrue(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist; showing results from", StringComparison.Ordinal)));
+            Assert.IsTrue(HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+                .Any(button => button.IsEffectivelyVisible && AutomationProperties.GetName(button) == "Retry loading the hotlist"));
             return true;
         }
         finally
