@@ -472,6 +472,202 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false, DisplayName = "Original rules' refresh fails")]
+    [DataRow(true, DisplayName = "Original rules' refresh loads the same results")]
+    public Task HotlistIsShownAgainWhenItsRulesAreSavedBack(bool loads) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        // The inbox is long enough to scroll; its other threads are in a repository the rules don't cover.
+        string[] threads = [HotlistThread("11", "Change"), .. Enumerable.Range(100, 40).Select(id => FakeNotificationsApi.Thread($"{id}", title: $"Row {id}"))];
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+        var (window, page, _) = HotlistWindow(api);
+        void FailInbox()
+        {
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+        }
+        string[] Buttons() => [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            .Where(button => button.IsEffectivelyVisible).Select(button => AutomationProperties.GetName(button) ?? "")];
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Change", HotlistTexts(window));
+            var editor = window.HotlistEditorForTesting!;
+            ScrollViewer Inbox() => window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ScrollViewer>()
+                .Single(scroller => scroller.Content is ItemsControl);
+
+            FailInbox();
+            editor.Drafts[0].EligibilityTeam = "org/b";
+            var before = page.CurrentLoad;
+            editor.Save();
+            Assert.AreNotSame(before, page.CurrentLoad);
+            await Settle(window, page);
+            Assert.Contains(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+            Assert.DoesNotContain("Change", HotlistTexts(window));
+
+            if (loads)
+                QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+            else
+                FailInbox();
+            editor.Drafts[0].EligibilityTeam = "org/team";
+            before = page.CurrentLoad;
+            editor.Save();
+            Assert.AreNotSame(before, page.CurrentLoad, "Saving the original rules refreshes the page.");
+            await Settle(window, page);
+
+            Assert.AreEqual(loads ? DiscoveryState.Populated : DiscoveryState.Stale, page.State);
+            Assert.Contains("Change", HotlistTexts(window), "Results under the rules saved again are offered again.");
+            Assert.Contains("Open Change", Buttons());
+            Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+            Assert.DoesNotContain("No pull requests need you.", HotlistTexts(window));
+            if (!loads)
+                return true;
+
+            // With no save since, a refresh finding the same keeps the page as it was.
+            var content = window.FindControl<ContentControl>("DiscoveryContent")!.Content;
+            Inbox().Offset = new(0, 600);
+            await IdleAsync(window);
+            var offset = Inbox().Offset;
+            Assert.AreNotEqual(0, offset.Y);
+            // Results found later are the same results.
+            Time.Advance(TimeSpan.FromSeconds(1));
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+            before = page.CurrentLoad;
+            page.Refresh();
+            Assert.AreNotSame(before, page.CurrentLoad);
+            await Settle(window, page);
+            Assert.AreSame(content, window.FindControl<ContentControl>("DiscoveryContent")!.Content, "The same results keep the page as it was.");
+            Assert.AreEqual(offset, Inbox().Offset);
+            Assert.Contains("Change", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HotlistLoadedUnderRulesEditedOnDiskAfterASaveIsShown() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
+        var rules = HotlistRulesIn(database);
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules)], hotlistRules: rules)
+        {
+            Width = 1000,
+            Height = 900,
+            LaunchTargetUri = _ => Task.FromResult(true),
+        };
+        window.Show();
+        var page = Page(window, "Notifications");
+        int GraphQLs() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL);
+        void AssertShown(string because)
+        {
+            Assert.Contains("Change", HotlistTexts(window), because);
+            Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window), because);
+        }
+        try
+        {
+            await ShowNotifications(window, page);
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+            window.HotlistEditorForTesting!.Save();
+            await Settle(window, page);
+            AssertShown("Saving the same rules keeps the results.");
+
+            // This load reads the rules saved in the app, and is still running when they're edited on disk.
+            var old = HoldHotlistLoad(api, [HotlistThread("11", "Change")]);
+            page.Refresh();
+            var oldLoad = page.CurrentLoad;
+            await WaitFor(() => GraphQLs() == 3, window);
+            rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", "org/team", [],
+                [new HotlistTitleEntry("Unrelated", HotlistTitleMatch.Prefix)], out _)!], out _)!);
+
+            for (var refresh = 0; refresh < 2; refresh++)
+            {
+                QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+                page.Refresh();
+                await Settle(window, page);
+                AssertShown("Loaded under the rules on disk, which no save in the app replaced since.");
+            }
+            Assert.IsFalse(oldLoad.IsCompleted, "The load under the earlier rules is held until released.");
+            old.SetResult(HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+            await oldLoad;
+            await IdleAsync(window);
+            AssertShown("The superseded load isn't shown.");
+
+            // The hotlist can't be refreshed, so it keeps what it last found under the rules on disk.
+            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), [HotlistThread("11", "Change")]);
+            page.Refresh();
+            await Settle(window, page);
+            AssertShown("The results kept are from the rules on disk.");
+            Assert.IsTrue(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist; showing results from", StringComparison.Ordinal)));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HotlistLoadedUnderRulesEditedBackOnDiskAfterASaveIsShown() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
+        var rules = HotlistRulesIn(database);
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules)], hotlistRules: rules)
+        {
+            Width = 1000,
+            Height = 900,
+            LaunchTargetUri = _ => Task.FromResult(true),
+        };
+        window.Show();
+        var page = Page(window, "Notifications");
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Change", HotlistTexts(window));
+
+            // Other rules are saved in the app, and the page can't load under them.
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
+            window.HotlistEditorForTesting.Save();
+            await Settle(window, page);
+            Assert.Contains(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+
+            // The file is edited back to the first rules, and a refresh finds the same results under them.
+            rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", "org/team", [], [], out _)!], out _)!);
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+            var before = page.CurrentLoad;
+            page.Refresh();
+            Assert.AreNotSame(before, page.CurrentLoad);
+            await Settle(window, page);
+
+            Assert.AreEqual(DiscoveryState.Populated, page.State);
+            Assert.Contains("Change", HotlistTexts(window), "Loaded under the rules on disk, which no save in the app replaced since.");
+            Assert.Contains("Open Change", HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+                .Where(button => button.IsEffectivelyVisible).Select(button => AutomationProperties.GetName(button) ?? "").ToArray());
+            Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+            Assert.DoesNotContain("No pull requests need you.", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true, DisplayName = "New rules finish first")]
     [DataRow(false, DisplayName = "Old rules finish first")]
     public Task HotlistLoadedWithRulesSavedOverIsNeverShown(bool newFirst) => s_session.Dispatch(async Task<bool> () =>
@@ -562,6 +758,65 @@ public sealed partial class DocumentSurfaceTests
             }
             Assert.Contains("Returned", HotlistTexts(window));
             Assert.DoesNotContain("Abandoned", HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task HotlistMarkSettlingWhileAwayIsShownOnReturning() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+        // Only another discovery page replaces the page's content; a workspace just covers it.
+        var database = SeedCatalog(new WorkspaceCatalog([], []));
+        var rules = HotlistRulesIn(database);
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules), PlaceholderDiscoveryProvider.Insertions],
+            hotlistRules: rules)
+        {
+            Width = 1000,
+            Height = 900,
+            LaunchTargetUri = _ => Task.FromResult(true),
+        };
+        window.Show();
+        var page = Page(window, "Notifications");
+        try
+        {
+            await ShowNotifications(window, page);
+            api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            await api.LastProvider.MarkReadAsync(api.Hotlist.Current.Rows.Single().Thread, api.Hotlist);
+            await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
+
+            // The Retry button starts this same mark; calling it directly lets the test await it.
+            var patch = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On(MarkUrl("11"), () => patch.Task);
+            var retry = api.LastProvider.MarkReadAsync(api.Hotlist.Current.Rows.Single().Thread, api.Hotlist);
+            await WaitFor(() => HotlistTexts(window).Contains("Marking as read..."), window);
+            var content = window.FindControl<ContentControl>("DiscoveryContent")!.Content as Control;
+
+            SelectDestination(window, "Insertions and flows");
+            await IdleAsync(window);
+            Assert.IsFalse(content!.IsAttachedToVisualTree(), "Another page's content replaced it.");
+            Assert.IsFalse(retry.IsCompleted, "The retry is held until released.");
+            patch.SetResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
+            await retry;
+            await IdleAsync(window);
+
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+            await ShowNotifications(window, page);
+            await Settle(window, page);
+            Assert.AreSame(content, window.FindControl<ContentControl>("DiscoveryContent")!.Content, "The same results keep the page as it was.");
+            var texts = HotlistTexts(window);
+            Assert.Contains("Couldn't mark as read. GitHub returned HTTP 502.", texts);
+            Assert.DoesNotContain("Marking as read...", texts);
+            Assert.IsTrue(HotlistRowDot(window, "Change"), "A failed mark leaves the thread unread.");
+            var buttons = HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible).ToArray();
+            Assert.IsTrue(buttons.Single(button => AutomationProperties.GetName(button) == "Open Change").IsEnabled);
+            Assert.ContainsSingle(buttons.Where(button => AutomationProperties.GetName(button) == "Retry marking Change as read"));
             return true;
         }
         finally
