@@ -72,6 +72,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var gate = new SemaphoreSlim(DetailRequests);
         InsertionSection? Earlier(string name) => previous?.Sections.FirstOrDefault(section => section.Name == name);
+        // Checks are kept by pull request rather than by section, since one moves from Active to Closed when it completes.
+        var checks = previous?.Sections.SelectMany(section => section.Rows).DistinctBy(row => row.Id).ToDictionary(row => row.Id)
+            ?? new Dictionary<int, InsertionRow>();
         var lists = await Task.WhenAll(ListAsync(load, ["active"], stop), ListAsync(load, ["completed", "abandoned"], stop))
             .ConfigureAwait(false);
         // A pull request whose status changed while the lists were read can be in both; it's shown once, under Closed.
@@ -81,8 +84,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             lists[0] = lists[0] with { Rows = [.. active.Where(row => !closedIds.Contains(row.Id))] };
         }
         var loaded = await Task.WhenAll(
-            SectionAsync(load, "Active", lists[0], lists[1], Earlier("Active"), choice, gate, stop),
-            SectionAsync(load, "Closed", lists[1], lists[0], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
+            SectionAsync(load, "Active", lists[0], lists[1], Earlier("Active"), checks, choice, gate, stop),
+            SectionAsync(load, "Closed", lists[1], lists[0], Earlier("Closed"), checks, choice, gate, stop)).ConfigureAwait(false);
         var products = loaded.SelectMany(section => section.Products).OfType<string>()
             .Concat(choice.Excluded)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
@@ -135,8 +138,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
     /// <param name="other">The other section's listing; a pull request it lists now isn't kept here as stale.</param>
     private static async Task<(InsertionSection Section, IEnumerable<string?> Products)> SectionAsync(AdoLoad load, string name,
-        Listing listing, Listing other, InsertionSection? earlier, InsertionProductChoice choice, SemaphoreSlim gate,
-        CancellationTokenSource stop)
+        Listing listing, Listing other, InsertionSection? earlier, Dictionary<int, InsertionRow> before, InsertionProductChoice choice,
+        SemaphoreSlim gate, CancellationTokenSource stop)
     {
         if (listing.Rows is not { } listed)
         {
@@ -145,7 +148,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             return (new(name, kept, listing.Error, Stale: kept.Length > 0), kept.Select(row => row.Product));
         }
 
-        var before = earlier?.Rows.ToDictionary(row => row.Id) ?? new Dictionary<int, InsertionRow>();
         var rows = await Task.WhenAll(listed.Where(row => choice.Includes(row.Product))
             .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id)
             .Select(row => DetailsAsync(load, row, before.GetValueOrDefault(row.Id), gate, stop))).ConfigureAwait(false);

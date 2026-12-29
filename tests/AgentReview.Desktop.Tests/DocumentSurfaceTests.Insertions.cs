@@ -246,6 +246,21 @@ public sealed partial class DocumentSurfaceTests
             texts = ContentTexts(opened.Window);
             CollectionAssert.Contains(texts, $"Couldn't refresh checks; showing earlier ones. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
             CollectionAssert.Contains(texts, "Failing build: CloudBuild - PR 20261227.4");
+
+            // A pull request that completed keeps its earlier checks under Closed when they can't be read there.
+            ado.Lists[(s_inserter, "active")] = [.. ado.Lists[(s_inserter, "active")].Where(pr => !pr.Contains("\"pullRequestId\":4,", StringComparison.Ordinal))];
+            ado.Lists[(s_inserter, "completed")] = [Pr(4, s_inserter, Roslyn(4), "completed", hoursAgo: 4)];
+            var before = ado.Respond;
+            ado.Respond = key => key == "threads:4" ? new HttpResponseMessage(HttpStatusCode.Forbidden) : before!(key);
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Id == 4));
+            var completed = Section(opened.Window, "Closed").Rows.Single(row => row.Id == 4);
+            Assert.AreEqual(InsertionStatus.Completed, completed.Status);
+            Assert.AreSame(refreshed[4].Details.Checks, completed.Details.Checks);
+            Assert.AreEqual(AzureDevOpsText.For(AdoFailure.PermissionDenied), completed.Details.Error);
+            CollectionAssert.Contains(ContentTexts(opened.Window),
+                $"Couldn't refresh checks; showing earlier ones. {AzureDevOpsText.For(AdoFailure.PermissionDenied)}");
             return true;
         }
         finally
