@@ -8,6 +8,8 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
@@ -266,27 +268,24 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, 11));
             CollectionAssert.AreEqual(others, ListRows(opened.Window).Where(row => row.Row.Id != 11).ToArray());
 
-            // Choosing products filters before any checks are asked for, and the choice is kept in its own file. Checks that
-            // were loaded are kept, so only a row that newly became one of the most recent is asked for.
+            // Choosing products filters at once, without reading the list again, and the choice is kept in its own file.
+            // Checks that were loaded are kept, so only a row that newly became one of the most recent is asked for.
             var requested = ado.Requests.Count;
-            opened.Tokens.Next("x");
             ProductBox(opened.Window, "Razor").IsChecked = false;
-            await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             StringAssert.Contains(File.ReadAllText(opened.Settings), "\"Razor\"");
             CollectionAssert.AreEqual(new[] { 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 900 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
             await WaitFor(() => Settled(ListRowOf(opened.Window, 12)), opened.Window);
-            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 0), ListKey(s_otherInserter, 0), "threads:12", "policies:12", "builds:12" },
-                ado.Requests.Skip(requested).ToArray());
+            CollectionAssert.AreEqual(new[] { "threads:12", "policies:12", "builds:12" }, ado.Requests.Skip(requested).ToArray());
 
-            // Showing every product clears every choice.
-            opened.Tokens.Next("x");
+            // Showing every product clears every choice; the rows it shows again already have their checks.
+            requested = ado.Requests.Count;
             ClickRow(opened.Window, "Show all products");
-            await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             Assert.AreEqual(13, ListRows(opened.Window).Length);
             Assert.AreEqual(0, new InsertionProducts(opened.Settings).Load().Excluded.Length);
             Assert.IsFalse(RowButton(opened.Window, "Show all products")!.IsEnabled);
+            Assert.AreEqual(requested, ado.Requests.Count);
             return true;
         }
         finally
@@ -435,40 +434,41 @@ public sealed partial class DocumentSurfaceTests
             await RefreshInsertions(opened);
             if (scenario == "read-only")
                 DenySettingsWrites(opened.Settings);
+            // A choice that can't be saved still applies to this page, and every control shows it; nothing is read again.
             var requested = ado.Requests.Count;
             var roslyn = ProductBox(opened.Window, "Roslyn");
             roslyn.IsChecked = false;
             await IdleAsync(opened.Window);
-            CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
+            var failed = $"Couldn't save the product choices to {opened.Settings}.";
+            CollectionAssert.Contains(ContentTexts(opened.Window), failed);
             Assert.AreEqual(false, roslyn.IsChecked);
             Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"), "Nothing reloaded as though the choice was saved.");
+            CollectionAssert.AreEqual(new[] { 2 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            Assert.IsTrue(RowButton(opened.Window, "Show all products")!.IsEnabled);
+            Assert.AreEqual(requested, ado.Requests.Count);
+            CollectionAssert.AreEqual(bytes, File.ReadAllBytes(opened.Settings));
+
+            // Showing every product that can't be saved either shows every row, with every box checked.
+            ClickRow(opened.Window, "Show all products");
+            await IdleAsync(opened.Window);
+            CollectionAssert.Contains(ContentTexts(opened.Window), failed);
+            Assert.AreEqual(true, roslyn.IsChecked);
+            Assert.AreEqual(true, ProductBox(opened.Window, "Razor").IsChecked);
+            CollectionAssert.AreEqual(new[] { 2, 1 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            Assert.IsFalse(RowButton(opened.Window, "Show all products")!.IsEnabled);
             Assert.AreEqual(requested, ado.Requests.Count);
             CollectionAssert.AreEqual(bytes, File.ReadAllBytes(opened.Settings));
 
             if (scenario == "read-only")
             {
-                // Once saving works again, the choice that couldn't be saved is saved along with the next one.
+                // Once saving works again, the next choice saves exactly what the boxes show.
                 AllowSettingsWrites(opened.Settings);
-                opened.Tokens.Next("x");
                 ProductBox(opened.Window, "Razor").IsChecked = false;
-                await opened.Page.CurrentLoad;
-                await IdleAsync(opened.Window);
-                CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
-                Assert.AreEqual(0, ListRows(opened.Window).Length);
-                Assert.IsFalse(ProductBox(opened.Window, "Roslyn").IsChecked);
-
-                // Showing every product when that can't be saved leaves the boxes, and the next save, as they were.
-                DenySettingsWrites(opened.Settings);
-                ClickRow(opened.Window, "Show all products");
-                await IdleAsync(opened.Window);
-                CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
-                AllowSettingsWrites(opened.Settings);
-                opened.Tokens.Next("x");
-                ProductBox(opened.Window, "Roslyn").IsChecked = true;
-                await opened.Page.CurrentLoad;
                 await IdleAsync(opened.Window);
                 CollectionAssert.AreEqual(new[] { "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
-                Assert.IsFalse(ProductBox(opened.Window, "Razor").IsChecked);
+                CollectionAssert.DoesNotContain(ContentTexts(opened.Window), failed);
+                CollectionAssert.AreEqual(new[] { 1 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+                Assert.AreEqual(requested, ado.Requests.Count);
             }
             return true;
         }
@@ -690,26 +690,35 @@ public sealed partial class DocumentSurfaceTests
             roslyn.IsChecked = false;
             await IdleAsync(opened.Window);
             CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
+            Assert.AreEqual(0, ListRows(opened.Window).Length);
 
             // The later page's product is offered beside the others, and the choice that couldn't be saved is kept.
             await ClickLoadMore(opened.Window);
             await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
-            Assert.AreEqual(106, ListRows(opened.Window).Length);
+            Assert.AreEqual(106, ShownInsertions(opened.Window)!.Shown.Rows.Length);
+            CollectionAssert.AreEqual(new[] { 101, 102, 103, 104, 105, 106 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
             CollectionAssert.AreEqual(new[] { "Razor", "Roslyn" }, Boxes());
             Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"));
             Assert.AreEqual(false, roslyn.IsChecked);
             Assert.AreEqual(true, ProductBox(opened.Window, "Razor").IsChecked);
 
             AllowSettingsWrites(opened.Settings);
-            opened.Tokens.Next("x");
             ProductBox(opened.Window, "Razor").IsChecked = false;
-            await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
-            // The refresh lists only the first page again, and the saved choice keeps the later page's product on offer.
-            Assert.AreEqual(0, ListRows(opened.Window).Length);
+            CollectionAssert.AreEqual(new[] { 106 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+
+            // A list that can't be read again keeps the later page's rows, filtered by the saved choice it offers.
+            ado.Respond = key => key == ListKey(s_inserter, 0) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.IsTrue(ShownInsertions(opened.Window)!.Stale);
+            Assert.AreEqual(106, ShownInsertions(opened.Window)!.Shown.Rows.Length);
+            CollectionAssert.AreEqual(new[] { 106 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
             CollectionAssert.AreEqual(new[] { "Razor", "Roslyn" }, Boxes());
             Assert.AreEqual(false, ProductBox(opened.Window, "Razor").IsChecked);
+            Assert.AreEqual(false, ProductBox(opened.Window, "Roslyn").IsChecked);
+            CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
             return true;
         }
         finally
@@ -720,6 +729,188 @@ public sealed partial class DocumentSurfaceTests
 
         string[] Boxes() => [.. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<CheckBox>()
             .Select(box => AutomationProperties.GetName(box)!)];
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ShowingAllProductsNeedsNoTokenOrRequest() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, "Razor 'main/1.3' Insertion into main", hoursAgo: 2)];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1,"excluded":["Roslyn"]}"""));
+        try
+        {
+            CollectionAssert.AreEqual(new[] { 2 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 2)), opened.Window);
+            // Were anything read again, it would end on this sign-in failure.
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            var tokens = opened.Tokens.Count;
+            var requested = ado.Requests.Count;
+            var content = InsertionsContent(opened.Window);
+
+            ClickRow(opened.Window, "Show all products");
+            await IdleAsync(opened.Window);
+            Assert.AreEqual(0, new InsertionProducts(opened.Settings).Load().Excluded.Length);
+            Assert.AreSame(content, InsertionsContent(opened.Window));
+            Assert.AreEqual(true, ProductBox(opened.Window, "Roslyn").IsChecked);
+            Assert.AreEqual(true, ProductBox(opened.Window, "Razor").IsChecked);
+            CollectionAssert.AreEqual(new[] { 1, 2 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            Assert.IsFalse(RowButton(opened.Window, "Show all products")!.IsEnabled);
+            Assert.IsNull(DiscoveryFailure(opened.Window));
+            Assert.AreEqual(tokens, opened.Tokens.Count);
+            // The row it shows again is among the most recent, so its checks load as they would have at first.
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            CollectionAssert.AreEqual(new[] { "threads:1", "policies:1", "builds:1" }, ado.Requests.Skip(requested).ToArray());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("saved")]
+    [DataRow("saved-while-loading")]
+    [DataRow("failed-while-loading")]
+    [DataRow("saved-while-loading-unreadable")]
+    public Task AChoiceSavedWhileTheListLoadsOutlastsTheFileThatLoadRead(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, "Razor 'main/1.3' Insertion into main", hoursAgo: 2)];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1}"""));
+        try
+        {
+            var before = File.ReadAllBytes(opened.Settings);
+            opened.Tokens.Next("x");
+            if (order == "saved")
+            {
+                ProductBox(opened.Window, "Roslyn").IsChecked = false;
+                await RefreshInsertions(opened);
+            }
+            else
+            {
+                if (order == "saved-while-loading-unreadable")
+                    File.WriteAllText(opened.Settings, """{"version":2}""");
+                // The load has read the file by the time it asks for the list.
+                var list = ado.Hold(ListKey(s_inserter, 0));
+                ClickNamed(opened.Window, "DiscoveryRefresh");
+                var load = opened.Page.CurrentLoad;
+                await list.Reached.Task;
+                if (order == "failed-while-loading")
+                    DenySettingsWrites(opened.Settings);
+                else if (order == "saved-while-loading-unreadable")
+                    File.WriteAllBytes(opened.Settings, before);
+                ProductBox(opened.Window, "Roslyn").IsChecked = false;
+                await IdleAsync(opened.Window);
+                list.Answer.SetResult(null);
+                await load;
+                await IdleAsync(opened.Window);
+            }
+
+            var saved = order != "failed-while-loading";
+            if (order != "saved")
+                Assert.IsTrue(ShownInsertions(opened.Window)!.Choice.Excluded.IsEmpty, "The load read the file before the choice was saved.");
+            Assert.AreEqual(!saved, ProductBox(opened.Window, "Roslyn").IsChecked);
+            CollectionAssert.AreEqual(saved ? new[] { 2 } : new[] { 1, 2 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            CollectionAssert.AreEqual(saved ? new[] { "Roslyn" } : Array.Empty<string>(),
+                new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+            CollectionAssert.DoesNotContain(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
+            if (!saved)
+                CollectionAssert.AreEqual(before, File.ReadAllBytes(opened.Settings));
+            // A file the load couldn't read is still reported, even though a choice saved since is the one shown.
+            Assert.AreEqual(order == "saved-while-loading-unreadable", ContentTexts(opened.Window).Contains(
+                $"The product choices in {opened.Settings} couldn't be read, so every product is shown. The file was left unchanged."));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+            AllowSettingsWrites(opened.Settings);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ProductBoxesKeepKeyboardFocusAsTheChoiceChanges() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        // The next page names a product sorted before the others, so its box is added before the focused one.
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 99).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id)),
+            Pr(100, s_inserter, "Razor 'main/1.3' Insertion into main", hoursAgo: 100),
+            Pr(101, s_inserter, "Arcade 'main/1.4' Insertion into main", hoursAgo: 101)];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1}"""));
+        try
+        {
+            var window = opened.Window;
+            var roslyn = ProductBox(window, "Roslyn");
+            var all = RowButton(window, "Show all products")!;
+            var failed = $"Couldn't save the product choices to {opened.Settings}.";
+
+            // Each press toggles the focused box once and saves it, and the box keeps focus.
+            Assert.IsTrue(roslyn.Focus(NavigationMethod.Tab));
+            await Press(window, PhysicalKey.Space);
+            Assert.AreEqual(false, roslyn.IsChecked);
+            CollectionAssert.AreEqual(new[] { "Roslyn" }, Saved());
+            Assert.AreSame(roslyn, Focused());
+            await Press(window, PhysicalKey.Space);
+            Assert.AreEqual(true, roslyn.IsChecked);
+            Assert.AreEqual(0, Saved().Length);
+            Assert.AreSame(roslyn, Focused());
+
+            // A press whose choice can't be saved still applies it, shows why, and keeps focus.
+            DenySettingsWrites(opened.Settings);
+            await Press(window, PhysicalKey.Space);
+            Assert.AreEqual(false, roslyn.IsChecked);
+            CollectionAssert.Contains(ContentTexts(window), failed);
+            Assert.AreSame(roslyn, Focused());
+
+            // Showing every product disables the button, so focus moves to the first product, whether or not it's saved.
+            Assert.IsTrue(all.Focus(NavigationMethod.Tab));
+            await Press(window, PhysicalKey.Space);
+            Assert.IsFalse(all.IsEnabled);
+            Assert.AreEqual(true, roslyn.IsChecked);
+            Assert.AreSame(ProductBox(window, "Razor"), Focused());
+            CollectionAssert.Contains(ContentTexts(window), failed);
+            Assert.AreEqual(0, Saved().Length);
+            AllowSettingsWrites(opened.Settings);
+            Assert.IsTrue(roslyn.Focus(NavigationMethod.Tab));
+            await Press(window, PhysicalKey.Space);
+            CollectionAssert.AreEqual(new[] { "Roslyn" }, Saved());
+            Assert.IsTrue(all.Focus(NavigationMethod.Tab));
+            await Press(window, PhysicalKey.Space);
+            Assert.IsFalse(all.IsEnabled);
+            Assert.AreEqual(0, Saved().Length);
+            CollectionAssert.DoesNotContain(ContentTexts(window), failed);
+            Assert.AreSame(ProductBox(window, "Razor"), Focused());
+
+            // A box added before the focused one leaves focus where it was.
+            Assert.IsTrue(roslyn.Focus(NavigationMethod.Tab));
+            await ClickLoadMore(window);
+            await WaitFor(() => !Footer(window).Loading, window);
+            Assert.IsNotNull(ProductBox(window, "Arcade"));
+            Assert.AreSame(roslyn, Focused());
+
+            // The page's next load counts every save this app made: exactly one per saved press.
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.AreEqual(4, ShownInsertions(window)!.ChoiceVersion);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+            AllowSettingsWrites(opened.Settings);
+        }
+
+        string[] Saved() => [.. new InsertionProducts(opened.Settings).Load().Excluded];
+
+        object? Focused() => opened.Window.FocusManager?.GetFocusedElement();
+
+        async Task Press(ReviewWindow window, PhysicalKey key)
+        {
+            window.KeyPressQwerty(key, RawInputModifiers.None);
+            window.KeyReleaseQwerty(key, RawInputModifiers.None);
+            await IdleAsync(window);
+        }
     }, TestContext.CancellationToken);
 
     [TestMethod]

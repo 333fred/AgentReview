@@ -8,11 +8,7 @@ namespace AgentReview.Desktop;
 /// The products the user turned off. Choices are kept as exclusions, so a product a load didn't happen to list stays shown.
 /// </param>
 /// <param name="Error">Why the saved choices couldn't be read; all products are shown meanwhile.</param>
-internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error)
-{
-    /// <summary>Whether rows of the product are shown. Titles with no known product are always shown, like a newly seen product.</summary>
-    public bool Includes(string? product) => product is null || !Excluded.Contains(product);
-}
+internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error);
 
 /// <summary>
 /// The insertion products the user chose, kept as a versioned JSON file apart from the workspace catalog. A file this

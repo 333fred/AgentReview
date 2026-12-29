@@ -5,6 +5,7 @@ using AgentReview.Core.AzureDevOps;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 
@@ -36,12 +37,14 @@ internal sealed class InsertionRowsStore(ImmutableArray<InsertionRow> rows)
 internal sealed record InsertionsSnapshot : AdoSnapshot
 {
     public InsertionsSnapshot(string identityKey, InsertionRowsStore shown, ImmutableArray<InsertionCursor> cursors,
-        string? error, InsertionProductChoice choice, InsertionChecksStore checks, AdoLoad load) : base(identityKey)
+        string? error, InsertionProductChoice choice, long choiceVersion, InsertionChecksStore checks, AdoLoad load)
+        : base(identityKey)
     {
         Shown = shown;
         Cursors = cursors;
         Error = error;
         Choice = choice;
+        ChoiceVersion = choiceVersion;
         Checks = checks;
         Load = load;
     }
@@ -57,7 +60,11 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
 
     public bool Stale => Error is not null && !Shown.Rows.IsEmpty;
 
+    /// <summary>The product choices as read from the file when this snapshot was loaded.</summary>
     public InsertionProductChoice Choice { get; }
+
+    /// <summary>How many choices this app had saved before <see cref="Choice"/> was read.</summary>
+    public long ChoiceVersion { get; }
 
     public InsertionChecksStore Checks { get; }
 
@@ -109,6 +116,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     protected override async Task<InsertionsSnapshot> LoadAdoAsync(AdoLoad load, InsertionsSnapshot? previous,
         CancellationToken cancellationToken)
     {
+        // Read before the file, so a choice saved while this load reads it is never older than what this snapshot holds.
+        var choiceVersion = Volatile.Read(ref _saved).Version;
         var choice = _products.Load();
         InsertionRowsStore shown;
         ImmutableArray<InsertionCursor> cursors;
@@ -135,8 +144,14 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
 
         // The base never passes a snapshot of another account, so rows and checks never carry from one to another.
-        return new(load.IdentityKey, shown, cursors, error, choice, previous?.Checks ?? new(), load);
+        return new(load.IdentityKey, shown, cursors, error, choice, choiceVersion, previous?.Checks ?? new(), load);
     }
+
+    /// <summary>The last product choice this app saved, numbered so content can tell it from an older read of the file.</summary>
+    private sealed record SavedChoice(long Version, ImmutableArray<string> Excluded);
+
+    // Written only on the UI thread, after a save succeeds; read by loads before they read the file.
+    private SavedChoice _saved = new(0, []);
 
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
@@ -183,11 +198,19 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private readonly IDiscoveryHost _host;
         private readonly IDiscoveryOpener? _opener;
         private readonly ObservableCollection<object> _items = [];
-        private readonly Action<IEnumerable<string>> _offer;
         private readonly InsertionCursor[] _cursors;
         private readonly HashSet<int> _loading = [];
+        private readonly WrapPanel _boxes = new();
+        private readonly Button _all;
+        private readonly SelectableTextBlock _saveFailure = Colored("", "Red");
+        private readonly List<string> _offered = [];
+        private readonly Dictionary<string, CheckBox> _boxByProduct = new(StringComparer.Ordinal);
         private CancellationTokenSource? _attached;
         private SemaphoreSlim _gate = new(DetailRequests);
+        private ImmutableArray<string> _choice;
+        private string? _saveError;
+        private bool _seeded;
+        private bool _rendering;
         private bool _started;
         private bool _loadingMore;
         private string? _moreError;
@@ -216,8 +239,17 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                 Content = list,
             };
-            var (picker, offer) = provider.Picker(snapshot.Choice, host);
-            _offer = offer;
+            var picker = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8), [DockPanel.DockProperty] = Dock.Top };
+            picker.Children.Add(new SelectableTextBlock { Text = "Products", FontWeight = FontWeight.SemiBold });
+            if (snapshot.Choice.Error is { } error)
+                picker.Children.Add(Colored(error, "Red"));
+            _all = new Button { Content = "Show all products", Classes = { "ghost" }, Margin = new(0, 0, 12, 0) };
+            AutomationProperties.SetName(_all, "Show all products");
+            _all.Click += (_, _) => Choose([]);
+            _boxes.Children.Add(_all);
+            picker.Children.Add(_boxes);
+            picker.Children.Add(_saveFailure);
+            _choice = snapshot.Choice.Excluded;
             Control = new DockPanel { Tag = snapshot, Children = { picker, scroll } };
             Control.AttachedToVisualTree += (_, _) => Attach();
             Control.DetachedFromVisualTree += (_, _) => Stop();
@@ -229,7 +261,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         private ImmutableArray<InsertionRow> Rows => _snapshot.Shown.Rows;
 
-        private IEnumerable<InsertionRow> Visible => Rows.Where(row => _snapshot.Choice.Includes(row.Product))
+        private IEnumerable<InsertionRow> Visible => Rows.Where(row => row.Product is null || !_choice.Contains(row.Product))
             .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id);
 
         /// <summary>
@@ -238,6 +270,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         /// </summary>
         private void Attach()
         {
+            if (!_seeded)
+            {
+                // A choice saved after this snapshot read the file is newer than what it read.
+                _seeded = true;
+                if (Volatile.Read(ref _provider._saved) is { } saved && saved.Version > _snapshot.ChoiceVersion)
+                    _choice = saved.Excluded;
+            }
             _attached = new();
             _gate = new(DetailRequests);
             Rebuild();
@@ -264,12 +303,76 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         private void Rebuild()
         {
-            _offer(Rows.Select(row => row.Product).OfType<string>());
+            RenderPicker();
             _items.Clear();
             _items.Add(new ListHeader());
             foreach (var row in Visible)
                 _items.Add(new ListRow(row, Checks.ById.GetValueOrDefault(row.Id), _loading.Contains(row.Id)));
             _items.Add(new ListFooter(_cursors.Any(cursor => !cursor.Done), _loadingMore, _moreError));
+        }
+
+        /// <summary>
+        /// Brings every product control in line with the one choice the rows are filtered by. Boxes are kept by product, so
+        /// the one with focus keeps it when boxes for products loaded later are added beside it.
+        /// </summary>
+        private void RenderPicker()
+        {
+            _rendering = true;
+            try
+            {
+                foreach (var product in Rows.Select(row => row.Product).OfType<string>().Concat(_choice))
+                {
+                    if (_boxByProduct.ContainsKey(product))
+                        continue;
+                    var at = _offered.BinarySearch(product, StringComparer.CurrentCultureIgnoreCase);
+                    at = at < 0 ? ~at : at;
+                    _offered.Insert(at, product);
+                    var box = Box(product);
+                    box.IsCheckedChanged += (_, _) =>
+                    {
+                        if (!_rendering)
+                            Choose(box.IsChecked == true ? _choice.Remove(product) : [.. _choice.Append(product).Distinct()]);
+                    };
+                    _boxByProduct.Add(product, box);
+                    _boxes.Children.Insert(at + 1, box);
+                }
+                foreach (var (product, box) in _boxByProduct)
+                    box.IsChecked = !_choice.Contains(product);
+                var focused = _all.IsFocused;
+                _all.IsEnabled = !_choice.IsEmpty;
+                // Show all can't keep focus once it's disabled, so focus moves to the choices it changed.
+                if (focused && !_all.IsEnabled && _offered.Count > 0)
+                    _boxByProduct[_offered[0]].Focus(NavigationMethod.Tab);
+                _saveFailure.Text = _saveError;
+                _saveFailure.IsVisible = _saveError is not null;
+            }
+            finally
+            {
+                _rendering = false;
+            }
+        }
+
+        /// <summary>
+        /// Applies a choice to the rows at once, as nothing needs to be read again, and saves it. A choice that couldn't be
+        /// saved stays in effect on this content until the page next loads, and shows the error.
+        /// </summary>
+        private void Choose(ImmutableArray<string> excluded)
+        {
+            _choice = excluded;
+            try
+            {
+                _provider._products.Save(excluded);
+                _saveError = null;
+                Volatile.Write(ref _provider._saved, new(_provider._saved.Version + 1, excluded));
+            }
+            catch (Exception saving) when (saving is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                _saveError = $"Couldn't save the product choices to {_provider._products.FilePath}.";
+            }
+            Rebuild();
+            // Rows the choice now shows among the most recent load their checks, as on first showing.
+            foreach (var row in Visible.Take(RecentChecks).Where(row => !Checks.ById.ContainsKey(row.Id)).ToArray())
+                _ = LoadChecksAsync(row);
         }
 
         private void Update(InsertionRow row)
@@ -458,75 +561,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
     }
 
-    /// <summary>
-    /// The product boxes, and what offers boxes for products the listed rows name. Rows loaded later can name products not
-    /// yet offered, so their boxes are added beside the others, leaving a choice that couldn't be saved as the boxes show it.
-    /// </summary>
-    private (Control Picker, Action<IEnumerable<string>> Offer) Picker(InsertionProductChoice choice, IDiscoveryHost host)
-    {
-        var panel = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8), [DockPanel.DockProperty] = Dock.Top };
-        panel.Children.Add(new SelectableTextBlock { Text = "Products", FontWeight = FontWeight.SemiBold });
-        if (choice.Error is { } error)
-            panel.Children.Add(Colored(error, "Red"));
-        var failure = Colored("", "Red");
-        failure.IsVisible = false;
-        var excluded = choice.Excluded;
-        bool Save(ImmutableArray<string> next)
-        {
-            // The boxes keep a choice that couldn't be saved, so the next save includes it.
-            excluded = next;
-            try
-            {
-                _products.Save(next);
-            }
-            catch (Exception saving) when (saving is IOException or UnauthorizedAccessException or InvalidDataException)
-            {
-                failure.Text = $"Couldn't save the product choices to {_products.FilePath}.";
-                failure.IsVisible = true;
-                return false;
-            }
-            host.Refresh();
-            return true;
-        }
-
-        var boxes = new WrapPanel();
-        var all = new Button { Content = "Show all products", Classes = { "ghost" }, IsEnabled = !excluded.IsEmpty, Margin = new(0, 0, 12, 0) };
-        AutomationProperties.SetName(all, "Show all products");
-        all.Click += (_, _) =>
-        {
-            // The boxes don't change until the page reloads, so a choice that couldn't be saved stays as they show it.
-            var shown = excluded;
-            if (!Save([]))
-                excluded = shown;
-        };
-        boxes.Children.Add(all);
-        var offered = new List<string>();
-        var known = new HashSet<string>(StringComparer.Ordinal);
-        void Offer(IEnumerable<string> products)
-        {
-            foreach (var product in products)
-            {
-                if (!known.Add(product))
-                    continue;
-                var at = offered.BinarySearch(product, StringComparer.CurrentCultureIgnoreCase);
-                at = at < 0 ? ~at : at;
-                offered.Insert(at, product);
-                var box = Box(product, !excluded.Contains(product));
-                box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
-                    ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
-                boxes.Children.Insert(at + 1, box);
-            }
-        }
-        Offer(excluded);
-        panel.Children.Add(boxes);
-        panel.Children.Add(failure);
-        return (panel, Offer);
-    }
-
-    private static CheckBox Box(string label, bool chosen)
+    private static CheckBox Box(string label)
     {
         // A text header, so underscores in a product's name aren't taken as access keys.
-        var box = new CheckBox { Content = new TextBlock { Text = label }, IsChecked = chosen, Margin = new(0, 0, 12, 0) };
+        var box = new CheckBox { Content = new TextBlock { Text = label }, Margin = new(0, 0, 12, 0) };
         AutomationProperties.SetName(box, label);
         return box;
     }
