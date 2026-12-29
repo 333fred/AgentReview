@@ -133,8 +133,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             var acquired = await credential.WaitAsync(cancellationToken).ConfigureAwait(false);
             var snapshot = await session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false);
-            var part = hotlist is null ? null
-                : await LoadHotlistAsync(hotlist, credential, acquired, snapshot.Account, cancellationToken).ConfigureAwait(false);
+            HotlistPart? part = null;
+            var poll = TimeSpan.Zero;
+            if (hotlist is not null)
+                (part, poll) = await LoadHotlistAsync(hotlist, credential, acquired, snapshot.Account, cancellationToken).ConfigureAwait(false);
             var prepared = Prepare(session.Current, part);
             if (part is not null)
                 HotlistLoaded?.Invoke();
@@ -147,7 +149,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 prepared = shown;
             return new DiscoveryResult.Loaded(prepared)
             {
-                NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), snapshot.PollInterval),
+                // Both feeds are walked again on the next poll, so it waits as long as either asked.
+                NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), poll > snapshot.PollInterval ? poll : snapshot.PollInterval),
                 AccountKey = snapshot.Account.Key,
             };
         }
@@ -173,7 +176,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// Loads the hotlist with the rules saved now. When it can't, the last hotlist loaded for the same account under
     /// the same rules stays, with why it couldn't be refreshed. It never fails the page: the notifications themselves loaded.
     /// </summary>
-    private async Task<HotlistPart> LoadHotlistAsync(HotlistSources sources, Task<GitHubCredential> credential,
+    /// <returns>The hotlist, and how long GitHub asked to wait before the feed it read is read again.</returns>
+    private async Task<(HotlistPart Part, TimeSpan Poll)> LoadHotlistAsync(HotlistSources sources, Task<GitHubCredential> credential,
         GitHubCredential acquired, GitHubAccount account, CancellationToken cancellationToken)
     {
         long start;
@@ -181,13 +185,14 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             start = ++_hotlistStarts;
         string? error;
         string? signature = null;
+        var poll = TimeSpan.Zero;
         try
         {
             var rules = sources.Rules();
             if (rules.Rules is { } loaded)
             {
                 signature = Signature(loaded);
-                await sources.Session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false);
+                poll = (await sources.Session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false)).PollInterval;
                 var rows = sources.Session.Current;
                 var result = await sources.Client.LoadAsync(acquired, account, rows.Rows.Select(row => row.Thread), loaded,
                     cancellationToken).ConfigureAwait(false);
@@ -198,7 +203,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                     if (start > _hotlistLast.Start)
                         _hotlistLast = (start, account.Id, signature, part);
                 }
-                return part;
+                return (part, poll);
             }
             error = rules.Error;
         }
@@ -216,7 +221,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             // Results under rules since replaced, or under rules that can't be read now, would show the wrong pull requests.
             var last = _hotlistLast.Account == account.Id && signature is not null && _hotlistLast.Rules == signature
                 ? _hotlistLast.Part : null;
-            return new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error);
+            return (new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error), poll);
         }
     }
 

@@ -66,11 +66,14 @@ public sealed partial class DocumentSurfaceTests
             $"The last {what} at {shown} is outside the page at {content} in a {window.ClientSize.Height} window.");
     }
 
-    private static Task AssertEverythingReachable(ReviewWindow window) =>
-        AssertLastReachable(HotlistScrollOf(window), () => HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>()
-            .LastOrDefault(text => text.Text == "PR 40"), window, "hotlist entry").ContinueWith(_ => AssertLastReachable(InboxScrollOf(window),
+    private static async Task AssertEverythingReachable(ReviewWindow window)
+    {
+        await AssertLastReachable(HotlistScrollOf(window), () => HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>()
+            .LastOrDefault(text => text.Text == "PR 40"), window, "hotlist entry");
+        await AssertLastReachable(InboxScrollOf(window),
             () => InboxScrollOf(window).GetVisualDescendants().OfType<SelectableTextBlock>().LastOrDefault(text => text.Text == "PR 40"),
-            window, "notification"), TaskScheduler.FromCurrentSynchronizationContext()).Unwrap();
+            window, "notification");
+    }
 
     private static void AssertBudget(ReviewWindow window)
     {

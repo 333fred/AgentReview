@@ -54,13 +54,19 @@ public sealed partial class DocumentSurfaceTests
         return held;
     }
 
+    private static HotlistRulesStore HotlistRulesIn(string database, string team = "org/team")
+    {
+        var rules = new HotlistRulesStore(Path.ChangeExtension(database, ".hotlist-rules.json"));
+        rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", team, [], [], out _)!], out _)!);
+        return rules;
+    }
+
     private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) HotlistWindow(FakeNotificationsApi api,
         string team = "org/team")
     {
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
-        var rules = new HotlistRulesStore(Path.ChangeExtension(database, ".hotlist-rules.json"));
-        rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", team, [], [], out _)!], out _)!);
+        var rules = HotlistRulesIn(database, team);
         var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules)], hotlistRules: rules)
         {
@@ -183,6 +189,33 @@ public sealed partial class DocumentSurfaceTests
         {
             await CloseAsync(window);
         }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("60", "300", 0, 300, DisplayName = "The all-notifications feed asks to wait longer")]
+    [DataRow("300", "60", 0, 300, DisplayName = "The unread feed asks to wait longer")]
+    [DataRow("60", "300", 1, 300, DisplayName = "Pull request activity fails after the all-notifications feed loaded")]
+    [DataRow("120", null, 2, 120, DisplayName = "The all-notifications feed fails")]
+    public Task NotificationsWaitAsLongAsEitherFeedAsks(string unreadPoll, string? allPoll, int failure, int seconds) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        var threads = $"[{HotlistThread("11", "Newest")}]";
+        api.User();
+        api.User();
+        api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json(threads, poll: unreadPoll));
+        api.On(FakeNotificationsApi.AllPage(1), () => failure == 2
+            ? new HttpResponseMessage(HttpStatusCode.BadGateway) : FakeNotificationsApi.Json(threads, poll: allPoll));
+        api.On(FakeNotificationsApi.GraphQL, () => failure == 1
+            ? new HttpResponseMessage(HttpStatusCode.BadGateway) : HotlistAnswer($"\"p42\":{HotlistPr(42)}"));
+        var provider = api.Provider(Time, rules: HotlistRulesIn(SeedCatalog(new WorkspaceCatalog([], []))));
+        var now = Time.GetUtcNow();
+
+        var result = await provider.LoadAsync(new DiscoveryContext(0), TestContext.CancellationToken);
+        var hotlist = ((NotificationsSnapshot)((DiscoveryResult.Loaded)result).Snapshot).Hotlist!;
+        Assert.AreEqual(failure != 0, hotlist.Error is not null, "The load failed where it was meant to, and only there.");
+        Assert.AreEqual(now + TimeSpan.FromSeconds(seconds), result.NextPoll);
+        return true;
     }, TestContext.CancellationToken);
 
     [TestMethod]
