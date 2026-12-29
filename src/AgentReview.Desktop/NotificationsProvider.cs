@@ -45,8 +45,11 @@ internal sealed record HotlistSources(NotificationSession Session, GitHubHotlist
 /// <param name="Epoch">The hotlist session's account change the result belongs to.</param>
 internal sealed record HotlistPart(HotlistResult? Result, long Epoch, DateTimeOffset? LoadedAt, string? Error)
 {
+    /// <summary>The rules the result was loaded under.</summary>
+    public string? Rules { get; init; }
+
     // A refresh that found the same hotlist keeps the page as it is; when it's current, its age isn't shown.
-    public bool Equals(HotlistPart? other) => other is not null && Error == other.Error && Epoch == other.Epoch
+    public bool Equals(HotlistPart? other) => other is not null && Error == other.Error && Epoch == other.Epoch && Rules == other.Rules
         && (Error is null || LoadedAt == other.LoadedAt) && Signature().SequenceEqual(other.Signature());
 
     public override int GetHashCode() => HashCode.Combine(Error, Epoch);
@@ -98,6 +101,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     /// <summary>Raised after each hotlist load, so a hotlist kept as it was still shows how old its results are now.</summary>
     private event Action? HotlistLoaded;
+
+    private event Action? HotlistRulesChanged;
 
     private readonly record struct HandoffKey(long AccountEpoch, string Thread, string Host, long RepositoryId,
         WorkspaceItemKind Kind, int Number)
@@ -196,7 +201,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 var rows = sources.Session.Current;
                 var result = await sources.Client.LoadAsync(acquired, account, rows.Rows.Select(row => row.Thread), loaded,
                     cancellationToken).ConfigureAwait(false);
-                var part = new HotlistPart(result, rows.AccountEpoch, time.GetUtcNow(), null);
+                var part = new HotlistPart(result, rows.AccountEpoch, time.GetUtcNow(), null) { Rules = signature };
                 lock (_lock)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -221,7 +226,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             // Results under rules since replaced, or under rules that can't be read now, would show the wrong pull requests.
             var last = _hotlistLast.Account == account.Id && signature is not null && _hotlistLast.Rules == signature
                 ? _hotlistLast.Part : null;
-            return (new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error), poll);
+            return (new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error) { Rules = last?.Rules }, poll);
         }
     }
 
@@ -395,23 +400,34 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             filter.SizeChanged += Budget;
             void ShowHotlist() => HotlistSection(rows, part, sources.Session, host);
             void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
+            void RulesSaved() => Dispatcher.UIThread.Post(() =>
+            {
+                var current = UnderSavedRules(part, sources);
+                if (ReferenceEquals(current, part))
+                    return;
+                part = current;
+                ShowHotlist();
+            });
             // Only the status's age changes, so nothing focused or selected in the rows is replaced.
             void Aged() => Dispatcher.UIThread.Post(() =>
             {
                 foreach (var status in rows.Children.OfType<SelectableTextBlock>().Where(text => text.Tag is HotlistPart))
                     status.Text = HotlistStatus((HotlistPart)status.Tag!);
             });
+            part = UnderSavedRules(part, sources);
             ShowHotlist();
             page.Children.Add(region);
             page.AttachedToVisualTree += (_, _) =>
             {
                 sources.Session.Changed += Marked;
                 HotlistLoaded += Aged;
+                HotlistRulesChanged += RulesSaved;
             };
             page.DetachedFromVisualTree += (_, _) =>
             {
                 sources.Session.Changed -= Marked;
                 HotlistLoaded -= Aged;
+                HotlistRulesChanged -= RulesSaved;
             };
         }
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
@@ -743,9 +759,31 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         }
     }
 
-    private string HotlistStatus(HotlistPart part) => part.LoadedAt is { } at
-        ? $"Couldn't refresh the hotlist; showing results from {ReviewWindow.Ago(time.GetUtcNow() - at)}. {part.Error}"
-        : $"Couldn't load the hotlist. {part.Error}";
+    private string HotlistStatus(HotlistPart part) => part switch
+    {
+        { LoadedAt: { } at } => $"Couldn't refresh the hotlist; showing results from {ReviewWindow.Ago(time.GetUtcNow() - at)}. {part.Error}",
+        { Error: RulesChangedMessage } => RulesChangedMessage,
+        _ => $"Couldn't load the hotlist. {part.Error}",
+    };
+
+    internal const string RulesChangedMessage = "The hotlist rules changed since it loaded. It shows pull requests again once it loads with the saved rules.";
+
+    /// <summary>
+    /// The part as it may be shown under the rules saved now. Results under other rules, or rules that can't be read,
+    /// would show the wrong pull requests.
+    /// </summary>
+    private static HotlistPart UnderSavedRules(HotlistPart part, HotlistSources sources)
+    {
+        if (part.Result is null)
+            return part;
+        var saved = sources.Rules();
+        if (saved.Rules is { } rules && Signature(rules) == part.Rules)
+            return part;
+        return new(null, part.Epoch, null, saved.Rules is null ? saved.Error ?? RulesChangedMessage : RulesChangedMessage);
+    }
+
+    /// <summary>Called when hotlist rules are saved, so a hotlist shown under other rules stops offering their results.</summary>
+    internal void HotlistRulesSaved() => HotlistRulesChanged?.Invoke();
 
     private static SelectableTextBlock Colored(SelectableTextBlock text, string color)
     {

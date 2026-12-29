@@ -413,6 +413,65 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("changed", DisplayName = "Team changed")]
+    [DataRow("removed", DisplayName = "All rules removed")]
+    [DataRow("unchanged", DisplayName = "Same rules saved")]
+    public Task HotlistUnderReplacedRulesIsWithdrawnWhenTheRefreshFails(string save) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Change", HotlistTexts(window));
+
+            // The inbox itself can't be read, so the load never reaches the hotlist.
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            var editor = window.HotlistEditorForTesting!;
+            if (save == "changed")
+                editor.Drafts[0].EligibilityTeam = "org/b";
+            else if (save == "removed")
+                editor.Remove(editor.Drafts[0]);
+            var before = page.CurrentLoad;
+            editor.Save();
+            Assert.AreNotSame(before, page.CurrentLoad, "Saving refreshes the page.");
+            await Settle(window, page);
+            Assert.AreEqual(DiscoveryState.Stale, page.State);
+            Assert.Contains("GitHub returned HTTP 502.", window.FindControl<SelectableTextBlock>("DiscoveryErrorText")!.Text ?? "");
+
+            string[] buttons = [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
+                .Select(button => AutomationProperties.GetName(button) ?? "")];
+            if (save == "unchanged")
+            {
+                Assert.Contains("Change", HotlistTexts(window), "Results under the same rules stay.");
+                Assert.Contains("Open Change", buttons);
+                Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+                return true;
+            }
+            Assert.DoesNotContain("Change", HotlistTexts(window), "Results under other rules aren't offered.");
+            Assert.DoesNotContain("Open Change", buttons);
+            Assert.DoesNotContain("No pull requests need you.", HotlistTexts(window), "Withdrawn results aren't an empty hotlist.");
+            Assert.Contains(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
+            before = page.CurrentLoad;
+            ClickHotlist(window, "Retry loading the hotlist");
+            Assert.AreNotSame(before, page.CurrentLoad, "Retry loads the page again.");
+            await Settle(window, page);
+            Assert.AreEqual(DiscoveryState.Populated, page.State);
+            Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true, DisplayName = "New rules finish first")]
     [DataRow(false, DisplayName = "Old rules finish first")]
     public Task HotlistLoadedWithRulesSavedOverIsNeverShown(bool newFirst) => s_session.Dispatch(async Task<bool> () =>
