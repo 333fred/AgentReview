@@ -390,17 +390,23 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             filter.SizeChanged += Budget;
             void ShowHotlist() => HotlistSection(rows, part, sources.Session, host);
             void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
+            // Only the status's age changes, so nothing focused or selected in the rows is replaced.
+            void Aged() => Dispatcher.UIThread.Post(() =>
+            {
+                foreach (var status in rows.Children.OfType<SelectableTextBlock>().Where(text => text.Tag is HotlistPart))
+                    status.Text = HotlistStatus((HotlistPart)status.Tag!);
+            });
             ShowHotlist();
             page.Children.Add(region);
             page.AttachedToVisualTree += (_, _) =>
             {
                 sources.Session.Changed += Marked;
-                HotlistLoaded += Marked;
+                HotlistLoaded += Aged;
             };
             page.DetachedFromVisualTree += (_, _) =>
             {
                 sources.Session.Changed -= Marked;
-                HotlistLoaded -= Marked;
+                HotlistLoaded -= Aged;
             };
         }
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
@@ -670,11 +676,11 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             Text = text, FontSize = 12, TextWrapping = TextWrapping.Wrap,
         }, color);
-        if (part.Error is { } error)
+        if (part.Error is not null)
         {
-            section.Children.Add(Line(part.LoadedAt is { } at
-                ? $"Couldn't refresh the hotlist; showing results from {ReviewWindow.Ago(time.GetUtcNow() - at)}. {error}"
-                : $"Couldn't load the hotlist. {error}", "Red"));
+            var status = Line(HotlistStatus(part), "Red");
+            status.Tag = part;
+            section.Children.Add(status);
             section.Children.Add(Retry("Retry loading the hotlist", () => { host.Refresh(); return Task.CompletedTask; }));
         }
         if (part.Result is not { } result)
@@ -731,6 +737,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                     () => { host.Refresh(); return Task.CompletedTask; })));
         }
     }
+
+    private string HotlistStatus(HotlistPart part) => part.LoadedAt is { } at
+        ? $"Couldn't refresh the hotlist; showing results from {ReviewWindow.Ago(time.GetUtcNow() - at)}. {part.Error}"
+        : $"Couldn't load the hotlist. {part.Error}";
 
     private static SelectableTextBlock Colored(SelectableTextBlock text, string color)
     {

@@ -195,16 +195,21 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
+            Button OpenButton() => HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+                .Single(button => AutomationProperties.GetName(button) == "Open Newest");
+            Button? open = null;
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 Time.Advance(TimeSpan.FromMinutes(attempt * 5));
                 QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
                 page.Refresh();
                 await Settle(window, page);
+                open ??= OpenButton();
             }
             // The same failure again leaves the page as it was, but not how old it says its results are.
             await WaitFor(() => HotlistTexts(window).Contains(
                 "Couldn't refresh the hotlist; showing results from 5 minutes ago. GitHub returned HTTP 502."), window);
+            Assert.AreSame(open, OpenButton(), "The rows aren't rebuilt, so what's focused or selected in them stays.");
             return true;
         }
         finally
