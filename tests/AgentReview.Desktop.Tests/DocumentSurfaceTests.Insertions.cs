@@ -561,6 +561,168 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task AListThatCantBeReadAgainKeepsTheRowsLoadMoreAdded() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        // The first account has a third page and the other only a second; one product is named only on a later page.
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 250).Select(id =>
+            Pr(id, s_inserter, id == 150 ? "Razor 'main/1.3' Insertion into main" : Roslyn(id), hoursAgo: id))];
+        ado.Lists[s_otherInserter] = [.. Enumerable.Range(1001, 120).Select(id => Pr(id, s_otherInserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            CollectionAssert.AreEqual(Ids(200, 120), Shown());
+            var content = InsertionsContent(opened.Window);
+
+            // A refresh that ends the load keeps the page as it is, and where loading more continues.
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            await RefreshInsertions(opened);
+            Assert.AreSame(content, InsertionsContent(opened.Window));
+            CollectionAssert.AreEqual(Ids(200, 120), Shown());
+            var requested = ado.Requests.Count;
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 200) }, ado.Requests.Skip(requested).ToArray());
+            CollectionAssert.AreEqual(Ids(250, 120), Shown());
+
+            // A list that can't be read again shows every row the page had, once, but can't load more from them.
+            ado.Respond = key => key == ListKey(s_inserter, 0) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+            opened.Tokens.Next("x");
+            requested = ado.Requests.Count;
+            await RefreshInsertions(opened);
+            await DrainAsync();
+            Assert.AreNotSame(content, InsertionsContent(opened.Window));
+            CollectionAssert.AreEqual(Ids(250, 120), Shown());
+            Assert.IsTrue(ShownInsertions(opened.Window)!.Stale);
+            CollectionAssert.Contains(ContentTexts(opened.Window),
+                $"Couldn't refresh VS insertions; showing earlier results. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
+            Assert.IsFalse(Footer(opened.Window).More);
+            Assert.IsNotNull(ProductBox(opened.Window, "Razor"));
+            // Only the list was asked for again; the most recent rows kept their checks.
+            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 0) }, ado.Requests.Skip(requested).ToArray());
+
+            // A list read again starts over from each account's first page.
+            ado.Respond = null;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            CollectionAssert.AreEqual(Ids(100, 100), Shown());
+            requested = ado.Requests.Count;
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            CollectionAssert.AreEqual(new[] { ListKey(s_inserter, 100), ListKey(s_otherInserter, 100) }, ado.Requests.Skip(requested).ToArray());
+            CollectionAssert.AreEqual(Ids(200, 120), Shown());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        static int[] Ids(int first, int other) => [.. Enumerable.Range(1, first).Concat(Enumerable.Range(1001, other)).Order()];
+
+        int[] Shown() => [.. ListRows(opened.Window).Select(row => row.Row.Id).Order()];
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task RowsLoadedMoreAreKeptByAFailedRefreshOnlyIfTheyArriveFirst(bool moreFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 150).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            var earlier = InsertionsContent(opened.Window)!;
+            var more = ado.Hold(ListKey(s_inserter, 100));
+            await ClickLoadMore(opened.Window);
+            await more.Reached.Task;
+            var list = ado.Hold(ListKey(s_inserter, 0));
+            opened.Tokens.Next("x");
+            ClickNamed(opened.Window, "DiscoveryRefresh");
+            var load = opened.Page.CurrentLoad;
+            await list.Reached.Task;
+            if (moreFirst)
+            {
+                more.Answer.SetResult(null);
+                await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+                Assert.AreEqual(150, ListRows(opened.Window).Length);
+            }
+            list.Answer.SetResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            await load;
+            await IdleAsync(opened.Window);
+            Assert.AreNotSame(earlier, InsertionsContent(opened.Window));
+            Assert.IsFalse(earlier.IsAttachedToVisualTree());
+            if (!moreFirst)
+            {
+                // The page it was loading more for has been replaced, so its late page is dropped.
+                more.Answer.SetResult(null);
+                await more.Answered.Task;
+                await DrainAsync();
+            }
+            var count = moreFirst ? 150 : 100;
+            CollectionAssert.AreEqual(Enumerable.Range(1, count).ToArray(), ListRows(opened.Window).Select(row => row.Row.Id).Order().ToArray());
+            Assert.AreEqual(count, ShownInsertions(opened.Window)!.Shown.Rows.Length);
+            Assert.IsFalse(Footer(opened.Window).More);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ProductsFirstListedByLoadMoreCanBeChosenToo() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 100).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id)),
+            .. Enumerable.Range(101, 5).Select(id => Pr(id, s_inserter, "Razor 'main/1.3' Insertion into main", hoursAgo: id)),
+            Pr(106, s_inserter, "Update dependencies", hoursAgo: 106)];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1}"""));
+        try
+        {
+            CollectionAssert.AreEqual(new[] { "Roslyn" }, Boxes());
+            DenySettingsWrites(opened.Settings);
+            var roslyn = ProductBox(opened.Window, "Roslyn");
+            roslyn.IsChecked = false;
+            await IdleAsync(opened.Window);
+            CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
+
+            // The later page's product is offered beside the others, and the choice that couldn't be saved is kept.
+            await ClickLoadMore(opened.Window);
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            Assert.AreEqual(106, ListRows(opened.Window).Length);
+            CollectionAssert.AreEqual(new[] { "Razor", "Roslyn" }, Boxes());
+            Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"));
+            Assert.AreEqual(false, roslyn.IsChecked);
+            Assert.AreEqual(true, ProductBox(opened.Window, "Razor").IsChecked);
+
+            AllowSettingsWrites(opened.Settings);
+            opened.Tokens.Next("x");
+            ProductBox(opened.Window, "Razor").IsChecked = false;
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+            // The refresh lists only the first page again, and the saved choice keeps the later page's product on offer.
+            Assert.AreEqual(0, ListRows(opened.Window).Length);
+            CollectionAssert.AreEqual(new[] { "Razor", "Roslyn" }, Boxes());
+            Assert.AreEqual(false, ProductBox(opened.Window, "Razor").IsChecked);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+            AllowSettingsWrites(opened.Settings);
+        }
+
+        string[] Boxes() => [.. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<CheckBox>()
+            .Select(box => AutomationProperties.GetName(box)!)];
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
     public Task LoadMoreReadsEachAccountsNextPageWithoutSkippingOne(bool laterAccountFails) => s_session.Dispatch(async Task<bool> () =>

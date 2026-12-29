@@ -24,23 +24,30 @@ internal sealed class InsertionChecksStore
     public Dictionary<int, InsertionDetails> ById { get; } = [];
 }
 
+/// <summary>
+/// The pull requests a page lists, including those loaded later, kept so a list that can't be read again still shows every
+/// row the page showed. Only the content on screen writes it, on the UI thread.
+/// </summary>
+internal sealed class InsertionRowsStore(ImmutableArray<InsertionRow> rows)
+{
+    public ImmutableArray<InsertionRow> Rows { get; set; } = rows;
+}
+
 internal sealed record InsertionsSnapshot : AdoSnapshot
 {
-    public InsertionsSnapshot(string identityKey, ImmutableArray<InsertionRow> rows, ImmutableArray<InsertionCursor> cursors,
-        string? error, bool stale, ImmutableArray<string> products, InsertionProductChoice choice, InsertionChecksStore checks,
-        AdoLoad load) : base(identityKey)
+    public InsertionsSnapshot(string identityKey, InsertionRowsStore shown, ImmutableArray<InsertionCursor> cursors,
+        string? error, InsertionProductChoice choice, InsertionChecksStore checks, AdoLoad load) : base(identityKey)
     {
-        Rows = rows;
+        Shown = shown;
         Cursors = cursors;
         Error = error;
-        Stale = stale;
-        Products = products;
         Choice = choice;
         Checks = checks;
         Load = load;
     }
 
-    public ImmutableArray<InsertionRow> Rows { get; }
+    /// <summary>The rows; when the list couldn't be read, those of the page before, which only the UI thread may read.</summary>
+    public InsertionRowsStore Shown { get; }
 
     /// <summary>Where loading more continues; empty when the list couldn't be read.</summary>
     public ImmutableArray<InsertionCursor> Cursors { get; }
@@ -48,10 +55,7 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
     /// <summary>Why the list couldn't be read; with <see cref="Stale"/>, the rows are from before.</summary>
     public string? Error { get; }
 
-    public bool Stale { get; }
-
-    /// <summary>The products the listed pull requests and the saved choices name, offered in the picker.</summary>
-    public ImmutableArray<string> Products { get; }
+    public bool Stale => Error is not null && !Shown.Rows.IsEmpty;
 
     public InsertionProductChoice Choice { get; }
 
@@ -106,7 +110,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         CancellationToken cancellationToken)
     {
         var choice = _products.Load();
-        ImmutableArray<InsertionRow> rows;
+        InsertionRowsStore shown;
         ImmutableArray<InsertionCursor> cursors;
         string? error = null;
         try
@@ -119,21 +123,19 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 read.AddRange(Parse(items));
                 reached.Add(new(creator, items.Length, items.Length < PageSize));
             }
-            rows = [.. read.DistinctBy(row => row.Id)];
+            shown = new([.. read.DistinctBy(row => row.Id)]);
             cursors = [.. reached];
         }
         catch (AdoFailureException failure) when (Local(failure))
         {
             error = AzureDevOpsText.For(failure.Failure);
-            rows = previous?.Rows ?? [];
+            // The same store, so rows loaded later into the page before are kept too, up to when this content is shown.
+            shown = previous?.Shown ?? new([]);
             cursors = [];
         }
 
-        var products = rows.Select(row => row.Product).OfType<string>().Concat(choice.Excluded)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
-        // The base never passes a snapshot of another account, so checks never carry from one to another.
-        return new(load.IdentityKey, rows, cursors, error, error is not null && rows.Length > 0, [.. products], choice,
-            previous?.Checks ?? new(), load);
+        // The base never passes a snapshot of another account, so rows and checks never carry from one to another.
+        return new(load.IdentityKey, shown, cursors, error, choice, previous?.Checks ?? new(), load);
     }
 
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
@@ -181,7 +183,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private readonly IDiscoveryHost _host;
         private readonly IDiscoveryOpener? _opener;
         private readonly ObservableCollection<object> _items = [];
-        private readonly List<InsertionRow> _rows;
+        private readonly Action<IEnumerable<string>> _offer;
         private readonly InsertionCursor[] _cursors;
         private readonly HashSet<int> _loading = [];
         private CancellationTokenSource? _attached;
@@ -196,7 +198,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _snapshot = snapshot;
             _host = host;
             _opener = host as IDiscoveryOpener;
-            _rows = [.. snapshot.Rows];
             _cursors = [.. snapshot.Cursors];
             var list = new ItemsControl
             {
@@ -215,21 +216,25 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                 Content = list,
             };
-            Control = new DockPanel { Tag = snapshot, Children = { provider.Picker(snapshot, host), scroll } };
+            var (picker, offer) = provider.Picker(snapshot.Choice, host);
+            _offer = offer;
+            Control = new DockPanel { Tag = snapshot, Children = { picker, scroll } };
             Control.AttachedToVisualTree += (_, _) => Attach();
-            Control.DetachedFromVisualTree += (_, _) => Detach();
+            Control.DetachedFromVisualTree += (_, _) => Stop();
         }
 
         public DockPanel Control { get; }
 
         private InsertionChecksStore Checks => _snapshot.Checks;
 
-        private IEnumerable<InsertionRow> Visible => _rows.Where(row => _snapshot.Choice.Includes(row.Product))
+        private ImmutableArray<InsertionRow> Rows => _snapshot.Shown.Rows;
+
+        private IEnumerable<InsertionRow> Visible => Rows.Where(row => _snapshot.Choice.Includes(row.Product))
             .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id);
 
         /// <summary>
-        /// Shows the account's checks as they are now and starts this content's requests. Content is attached only once the
-        /// page commits its snapshot, and detaching cancels its requests, so only the content on screen writes checks.
+        /// Shows the account's rows and checks as they are now and starts this content's requests. Content is attached only
+        /// once the page commits its snapshot, and detaching cancels its requests, so only the content on screen writes them.
         /// </summary>
         private void Attach()
         {
@@ -243,7 +248,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 _ = LoadChecksAsync(row, automatic: true);
         }
 
-        private void Detach()
+        private void Stop()
         {
             _attached?.Cancel();
             _attached = null;
@@ -257,6 +262,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         private void Rebuild()
         {
+            _offer(Rows.Select(row => row.Product).OfType<string>());
             _items.Clear();
             _items.Add(new ListHeader());
             foreach (var row in Visible)
@@ -343,8 +349,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 if (token.IsCancellationRequested)
                     return;
                 // An account's place moves only with a page that was kept, by all it returned, so a failure never skips one.
-                var known = _rows.Select(row => row.Id).ToHashSet();
-                _rows.AddRange(read.Where(row => known.Add(row.Id)));
+                var known = Rows.Select(row => row.Id).ToHashSet();
+                _snapshot.Shown.Rows = Rows.AddRange(read.Where(row => known.Add(row.Id)));
                 _cursors[i] = cursor with { Read = cursor.Read + items.Length, Done = items.Length < PageSize };
             }
 
@@ -442,15 +448,19 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
     }
 
-    private Control Picker(InsertionsSnapshot snapshot, IDiscoveryHost host)
+    /// <summary>
+    /// The product boxes, and what offers boxes for products the listed rows name. Rows loaded later can name products not
+    /// yet offered, so their boxes are added beside the others, leaving a choice that couldn't be saved as the boxes show it.
+    /// </summary>
+    private (Control Picker, Action<IEnumerable<string>> Offer) Picker(InsertionProductChoice choice, IDiscoveryHost host)
     {
         var panel = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8), [DockPanel.DockProperty] = Dock.Top };
         panel.Children.Add(new SelectableTextBlock { Text = "Products", FontWeight = FontWeight.SemiBold });
-        if (snapshot.Choice.Error is { } error)
+        if (choice.Error is { } error)
             panel.Children.Add(Colored(error, "Red"));
         var failure = Colored("", "Red");
         failure.IsVisible = false;
-        var excluded = snapshot.Choice.Excluded;
+        var excluded = choice.Excluded;
         bool Save(ImmutableArray<string> next)
         {
             // The boxes keep a choice that couldn't be saved, so the next save includes it.
@@ -480,16 +490,27 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 excluded = shown;
         };
         boxes.Children.Add(all);
-        foreach (var product in snapshot.Products)
+        var offered = new List<string>();
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        void Offer(IEnumerable<string> products)
         {
-            var box = Box(product, !excluded.Contains(product));
-            box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
-                ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
-            boxes.Children.Add(box);
+            foreach (var product in products)
+            {
+                if (!known.Add(product))
+                    continue;
+                var at = offered.BinarySearch(product, StringComparer.CurrentCultureIgnoreCase);
+                at = at < 0 ? ~at : at;
+                offered.Insert(at, product);
+                var box = Box(product, !excluded.Contains(product));
+                box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
+                    ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
+                boxes.Children.Insert(at + 1, box);
+            }
         }
+        Offer(excluded);
         panel.Children.Add(boxes);
         panel.Children.Add(failure);
-        return panel;
+        return (panel, Offer);
     }
 
     private static CheckBox Box(string label, bool chosen)
