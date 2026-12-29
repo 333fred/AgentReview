@@ -78,10 +78,11 @@ internal sealed class FakeGitHub : HttpMessageHandler
     public static string Threads(params string[] threads) => $"[{string.Join(',', threads)}]";
 
     public static string Thread(string id, string type = "PullRequest", string? url = "default", string fullName = "octo/repo",
-        long repositoryId = 7, string updated = "2026-01-01T00:00:00Z", string title = "Title", string owner = """{"type":"User"}""")
+        long repositoryId = 7, string updated = "2026-01-01T00:00:00Z", string title = "Title", string owner = """{"type":"User"}""",
+        bool unread = true, string reason = "mention")
     {
         url = url == "default" ? $"https://api.github.com/repos/{fullName}/pulls/{id}" : url;
         var subjectUrl = url is null ? "null" : $"\"{url}\"";
-        return $$$$"""{"id":"{{{{id}}}}","reason":"mention","updated_at":"{{{{updated}}}}","subject":{"title":"{{{{title}}}}","url":{{{{subjectUrl}}}},"type":"{{{{type}}}}"},"repository":{"id":{{{{repositoryId}}}},"full_name":"{{{{fullName}}}}","owner":{{{{owner}}}}}}""";
+        return $$$$"""{"id":"{{{{id}}}}","unread":{{{{(unread ? "true" : "false")}}}},"reason":"{{{{reason}}}}","updated_at":"{{{{updated}}}}","subject":{"title":"{{{{title}}}}","url":{{{{subjectUrl}}}},"type":"{{{{type}}}}"},"repository":{"id":{{{{repositoryId}}}},"full_name":"{{{{fullName}}}}","owner":{{{{owner}}}}}}""";
     }
 }

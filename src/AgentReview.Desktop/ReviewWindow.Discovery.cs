@@ -159,7 +159,16 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         // The editor belongs to the window rather than the page's content, which each load can replace.
         var notifications = page.Kind == "notifications";
         if (notifications && _hotlistEditor is null)
+        {
             HotlistRulesScroll.Content = _hotlistEditor = new HotlistRulesEditor(_hotlistRules, _catalog.Repositories);
+            // A load started under the old rules is superseded rather than shown, and what's shown stops offering them.
+            _hotlistEditor.Saved += () =>
+            {
+                var hotlistPage = _discoveryPages.FirstOrDefault(destination => destination.Kind == "notifications");
+                (hotlistPage?.Provider as NotificationsProvider)?.HotlistRulesSaved();
+                hotlistPage?.Refresh();
+            };
+        }
         HotlistRulesSection.IsVisible = notifications;
     }
 

@@ -177,7 +177,7 @@ public sealed class HotlistEvaluatorTests
     }
 
     [TestMethod]
-    public void UnreviewedMentionsComeFirstThenRecentThenRepositoryAndNumber()
+    public void UnreviewedMentionsComeFirstThenRecentThenNumberThenRepository()
     {
         var fixture = new Fixture
         {
@@ -187,10 +187,13 @@ public sealed class HotlistEvaluatorTests
         fixture.Add(5, 2, repository: 2);
         fixture.Add(8, 2);
         fixture.Add(5, 2);
+        fixture.Add(6, 2, repository: 2);
+        fixture.Add(4, 2);
         fixture.Add(7, 3, Pr("333fred:Approved", posts: [new("teammate", Mention("333fred"))]), reason: "mention");
         fixture.Add(9, 1, Pr(posts: [new("teammate", Mention("333fred"))]), reason: "mention");
 
-        CollectionAssert.AreEqual(new[] { (9, Roslyn, true), (7, Roslyn, false), (5, 2L, false), (5, Roslyn, false), (8, Roslyn, false) },
+        CollectionAssert.AreEqual(new[] { (9, Roslyn, true), (7, Roslyn, false), (4, Roslyn, false), (5, 2L, false), (5, Roslyn, false),
+                (6, 2L, false), (8, Roslyn, false) },
             fixture.Run().Entries.Select(entry => (entry.Group.Key.Number, entry.Group.Key.Repository.Id, entry.MentionedUnreviewed)).ToArray());
     }
 

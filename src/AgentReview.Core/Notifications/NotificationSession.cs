@@ -12,7 +12,8 @@ public sealed record NotificationRows(ImmutableArray<NotificationRow> Rows, long
 
 /// <summary>
 /// The notifications of the verified account, with the marks made from them. Load starts and mark settlements share one
-/// sequence, so a load that started before a mark settled can't undo it: a read thread stays hidden, and a failure stays
+/// sequence, so a load that started before a mark settled can't undo it: a read thread stays hidden, or shown as read when
+/// the feed includes read threads, and a failure stays
 /// shown, until a load that started later says otherwise. Entries belong to one verified account and are dropped when it
 /// changes; a completion from before that change is ignored.
 /// </summary>
@@ -48,7 +49,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
     public event Action? Changed;
 
     /// <summary>
-    /// Loads every unread thread. Only the latest load started with the current sign-in, and not cancelled, changes what's
+    /// Loads every thread the feed lists. Only the latest load started with the current sign-in, and not cancelled, changes what's
     /// shown.
     /// </summary>
     public async Task<NotificationSnapshot> LoadAsync(GitHubCredential credential, CancellationToken cancellationToken)
@@ -100,9 +101,9 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
                 var settled = entry.Status switch
                 {
                     MarkStatus.InFlight => false,
-                    MarkStatus.Succeeded => newer || later && thread is null,
+                    MarkStatus.Succeeded => newer || later && (thread is null || !thread.Unread),
                     // An error stays until a load that started after it shows it no longer applies.
-                    MarkStatus.Failed => later && (newer || thread is null),
+                    MarkStatus.Failed => later && (newer || thread is null || !thread.Unread),
                     _ => newer || later,
                 };
                 if (settled)
@@ -200,7 +201,9 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
             var rows = ShownThreads()
                 .Select(thread => _marks.GetValueOrDefault(thread.Id) switch
                 {
-                    { Status: MarkStatus.Succeeded } => null,
+                    // A feed with read threads keeps listing a thread once it's read.
+                    { Status: MarkStatus.Succeeded } => feed.All
+                        ? new NotificationRow(thread with { Unread = false }, NotificationMarkState.None, null) : null,
                     { Status: MarkStatus.InFlight } => new NotificationRow(thread, NotificationMarkState.Marking, null),
                     { Status: MarkStatus.Failed, Error: var error } => new NotificationRow(thread, NotificationMarkState.Failed, error),
                     _ => new NotificationRow(thread, NotificationMarkState.None, null),

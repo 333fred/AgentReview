@@ -573,4 +573,105 @@ public sealed class NotificationSessionTests
         Assert.AreEqual(2, github.To(Mark1).Count());
         Assert.HasCount(2, github.Sent.Where(request => request.Method == HttpMethod.Patch));
     }
+
+    private static readonly string AllPage1 = GitHubNotificationsClient.PageUrl(1, all: true);
+
+    private static (FakeGitHub GitHub, NotificationSession Session) CreateAll()
+    {
+        var github = new FakeGitHub();
+        var client = github.NotificationsClient();
+        return (github, new NotificationSession(new NotificationFeed(client, all: true), client));
+    }
+
+    private async Task LoadAll(FakeGitHub github, NotificationSession session, bool unread)
+    {
+        github.User();
+        github.On(AllPage1, () => Json(Threads(Thread("1", unread: unread))));
+        await session.LoadAsync(Credential(), TestContext.CancellationToken);
+    }
+
+    private static string ShownAll(NotificationSession session) =>
+        string.Join(",", session.Rows.Select(row => $"{row.Thread.Id}:{row.Mark}:{(row.Thread.Unread ? "unread" : "read")}"));
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task WithReadThreadsAMarkShowsReadUntilALaterLoadReportsItRead(bool markSettlesFirst)
+    {
+        var (github, session) = CreateAll();
+        var token = TestContext.CancellationToken;
+        await LoadAll(github, session, unread: true);
+
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, AllPage1);
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, AllPage1, 2);
+        // This load started before the mark settled, so its unread copy can't undo the mark in either order.
+        if (markSettlesFirst)
+        {
+            patch.SetResult(Status(HttpStatusCode.ResetContent));
+            await mark;
+            page.SetResult(Json(Threads(Thread("1"))));
+            await early;
+        }
+        else
+        {
+            page.SetResult(Json(Threads(Thread("1"))));
+            await early;
+            Assert.AreEqual("1:Marking:unread", ShownAll(session));
+            patch.SetResult(Status(HttpStatusCode.ResetContent));
+            await mark;
+        }
+        Assert.AreEqual("1:None:read", ShownAll(session), "The thread stays listed, as read.");
+
+        await LoadAll(github, session, unread: true);
+        Assert.AreEqual("1:None:read", ShownAll(session), "GitHub not reporting the mark yet doesn't undo it.");
+        await LoadAll(github, session, unread: false);
+        Assert.AreEqual("1:None:read", ShownAll(session));
+        // Settled, so GitHub decides again.
+        await LoadAll(github, session, unread: true);
+        Assert.AreEqual("1:None:unread", ShownAll(session));
+    }
+
+    [TestMethod]
+    public async Task WithReadThreadsAFailedMarkClearsOnceALaterLoadReportsItRead()
+    {
+        var (github, session) = CreateAll();
+        var token = TestContext.CancellationToken;
+        await LoadAll(github, session, unread: true);
+
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, AllPage1);
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, AllPage1, 2);
+        patch.SetResult(Status(HttpStatusCode.BadGateway));
+        await mark;
+        // Started before the mark failed, so it can't tell whether the failure still applies.
+        page.SetResult(Json(Threads(Thread("1", unread: false))));
+        await early;
+        Assert.AreEqual("1:Failed:read", ShownAll(session));
+
+        await LoadAll(github, session, unread: false);
+        Assert.AreEqual("1:None:read", ShownAll(session), "Read on GitHub meanwhile, so the error no longer applies.");
+    }
+
+    [TestMethod]
+    public async Task WithReadThreadsAnAbandonedMarkShowsWhatWasLoaded()
+    {
+        var (github, session) = CreateAll();
+        await LoadAll(github, session, unread: true);
+        using var abandon = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), abandon.Token);
+        await WaitForRequest(github, Mark1, 1);
+
+        abandon.Cancel();
+        await mark;
+
+        Assert.AreEqual("1:None:unread", ShownAll(session));
+    }
 }

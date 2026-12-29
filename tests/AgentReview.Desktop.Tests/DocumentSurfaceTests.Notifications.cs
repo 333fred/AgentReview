@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using AgentReview.Core.Notifications;
 using Avalonia.Controls;
 using Avalonia.VisualTree;
@@ -18,6 +19,8 @@ public sealed partial class DocumentSurfaceTests
         public ConcurrentQueue<string> Sent { get; } = new();
         /// <summary>Each request with the token it was sent with; gh gives each run its own token, token1 first.</summary>
         public ConcurrentQueue<(string Url, string? Token)> Authorized { get; } = new();
+        /// <summary>Each GraphQL query sent, in order.</summary>
+        public ConcurrentQueue<string> GraphQLQueries { get; } = new();
         public int TokenRuns => Volatile.Read(ref _tokenRuns);
         private int _tokenRuns;
 
@@ -46,7 +49,14 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>The session of the last provider made.</summary>
         public NotificationSession Session { get; private set; } = null!;
 
-        public NotificationsProvider Provider(TimeProvider time, TaskScheduler? preparation = null)
+        /// <summary>The read and unread session of the last provider made with hotlist rules.</summary>
+        public NotificationSession Hotlist { get; private set; } = null!;
+
+        public const string GraphQL = "https://api.github.com/graphql";
+
+        public static string AllPage(int page) => $"https://api.github.com/notifications?all=true&per_page=50&page={page}";
+
+        public NotificationsProvider Provider(TimeProvider time, TaskScheduler? preparation = null, HotlistRulesStore? rules = null)
         {
             var client = new GitHubNotificationsClient(new HttpClient(this), time);
             var credentials = new GitHubCredentialSource((_, _, _, _) =>
@@ -54,14 +64,26 @@ public sealed partial class DocumentSurfaceTests
                 return Task.FromResult($"token{Interlocked.Increment(ref _tokenRuns)}");
             });
             Session = new NotificationSession(new NotificationFeed(client), client);
-            return new(credentials, Session, time, preparation);
+            HotlistSources? hotlist = null;
+            if (rules is not null)
+            {
+                Hotlist = new NotificationSession(new NotificationFeed(client, all: true), client);
+                hotlist = new(Hotlist, new GitHubHotlistClient(client), rules.Load);
+            }
+            return LastProvider = new(credentials, Session, time, preparation, hotlist);
         }
+
+        /// <summary>The last provider made, for awaiting a mark its buttons would start without returning.</summary>
+        public NotificationsProvider LastProvider { get; private set; } = null!;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var url = request.RequestUri!.OriginalString;
             Sent.Enqueue(url);
             Authorized.Enqueue((url, request.Headers.Authorization?.Parameter));
+            if (request.Content is { } content)
+                GraphQLQueries.Enqueue(System.Text.Json.JsonDocument.Parse(content.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult())
+                    .RootElement.GetProperty("query").GetString()!);
             return _routes.TryGetValue(url, out var queue) && queue.TryDequeue(out var respond)
                 ? respond()
                 : Task.FromResult(new HttpResponseMessage((HttpStatusCode)599));
@@ -80,11 +102,12 @@ public sealed partial class DocumentSurfaceTests
         }
 
         public static string Thread(string id, string type = "PullRequest", string repository = "octo/repo", string title = "Title",
-            long repositoryId = 7, string? subject = null, string reason = "mention", string ownerType = "User")
+            long repositoryId = 7, string? subject = null, string reason = "mention", string ownerType = "User",
+            string updated = "2026-01-01T00:00:00Z", bool unread = true)
         {
             var url = subject is not null ? $"\"{subject}\""
                 : type == "PullRequest" ? $"\"https://api.github.com/repos/{repository}/pulls/{id}\"" : "null";
-            return $$$$"""{"id":"{{{{id}}}}","reason":"{{{{reason}}}}","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"{{{{title}}}}","url":{{{{url}}}},"type":"{{{{type}}}}"},"repository":{"id":{{{{repositoryId}}}},"full_name":"{{{{repository}}}}","owner":{"type":"{{{{ownerType}}}}"}}}""";
+            return $$$$"""{"id":"{{{{id}}}}","unread":{{{{(unread ? "true" : "false")}}}},"reason":"{{{{reason}}}}","updated_at":"{{{{updated}}}}","subject":{"title":"{{{{title}}}}","url":{{{{url}}}},"type":"{{{{type}}}}"},"repository":{"id":{{{{repositoryId}}}},"full_name":"{{{{repository}}}}","owner":{"type":"{{{{ownerType}}}}"}}}""";
         }
     }
 
