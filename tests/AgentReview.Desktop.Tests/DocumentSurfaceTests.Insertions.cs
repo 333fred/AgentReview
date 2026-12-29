@@ -154,14 +154,18 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · active · 1 hour ago");
             CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · draft · 2 hours ago");
 
-            // Choosing products filters before any checks are asked for, and the choice is kept in its own file.
+            // Choosing products filters before any checks are asked for, and the choice is kept in its own file. Turning one
+            // off leaves shown a product this load didn't list.
+            ado.Lists[(s_inserter, "completed")] = [Pr(1000, s_inserter, Roslyn(1000), "completed", hoursAgo: 50),
+                Pr(1002, s_inserter, "Vsix 'main/1.2' Insertion into main", "completed", hoursAgo: 51)];
             var requested = ado.Requests.Count;
             opened.Tokens.Next("x");
             ProductBox(opened.Window, "Razor").IsChecked = false;
             await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
-            StringAssert.Contains(File.ReadAllText(opened.Settings), "\"Roslyn\"");
+            StringAssert.Contains(File.ReadAllText(opened.Settings), "\"Razor\"");
             Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Product != "Roslyn"));
+            CollectionAssert.AreEqual(new[] { 1000, 1002, 1001 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).ToArray());
             Assert.IsFalse(ado.Requests.Skip(requested).Any(key => key is "threads:3" or "threads:900"));
             return true;
         }

@@ -76,7 +76,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             SectionAsync(load, "Active", ["active"], Earlier("Active"), choice, gate, stop),
             SectionAsync(load, "Closed", ["completed", "abandoned"], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
         var products = loaded.SelectMany(section => section.Products).OfType<string>()
-            .Concat(choice.Selected ?? ImmutableArray<string>.Empty)
+            .Concat(choice.Excluded)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
         return new(load.IdentityKey, [.. loaded.Select(section => section.Section)], [.. products], choice);
     }
@@ -194,8 +194,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             panel.Children.Add(Colored(error, "Red"));
         var failure = Colored("", "Red");
         failure.IsVisible = false;
-        var selected = snapshot.Choice.Selected;
-        void Save(ImmutableArray<string>? next)
+        var excluded = snapshot.Choice.Excluded;
+        void Save(ImmutableArray<string> next)
         {
             try
             {
@@ -207,22 +207,19 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 failure.IsVisible = true;
                 return;
             }
-            selected = next;
+            excluded = next;
             host.Refresh();
         }
 
         var boxes = new WrapPanel();
-        var all = Box("All products", selected is null);
-        all.IsCheckedChanged += (_, _) => Save(all.IsChecked == true ? null : ImmutableArray<string>.Empty);
+        var all = Box("All products", excluded.IsEmpty);
+        all.IsCheckedChanged += (_, _) => Save(all.IsChecked == true ? [] : snapshot.Products);
         boxes.Children.Add(all);
         foreach (var product in snapshot.Products)
         {
-            var box = Box(product, selected?.Contains(product) ?? true);
-            box.IsCheckedChanged += (_, _) =>
-            {
-                var current = selected ?? snapshot.Products;
-                Save(box.IsChecked == true ? [.. current.Append(product).Distinct()] : [.. current.Where(name => name != product)]);
-            };
+            var box = Box(product, !excluded.Contains(product));
+            box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
+                ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
             boxes.Children.Add(box);
         }
         panel.Children.Add(boxes);

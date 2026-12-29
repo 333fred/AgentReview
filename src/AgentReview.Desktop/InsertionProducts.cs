@@ -4,11 +4,14 @@ using AgentReview.Core;
 
 namespace AgentReview.Desktop;
 
-/// <param name="Selected">The products chosen, or null for all of them, including titles no product was found in.</param>
+/// <param name="Excluded">
+/// The products the user turned off. Choices are kept as exclusions, so a product a load didn't happen to list stays shown.
+/// </param>
 /// <param name="Error">Why the saved choices couldn't be read; all products are shown meanwhile.</param>
-internal sealed record InsertionProductChoice(ImmutableArray<string>? Selected, string? Error)
+internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error)
 {
-    public bool Includes(string? product) => Selected is not { } selected || product is not null && selected.Contains(product);
+    /// <summary>Whether rows of the product are shown; titles with no known product only while nothing is excluded.</summary>
+    public bool Includes(string? product) => product is null ? Excluded.IsEmpty : !Excluded.Contains(product);
 }
 
 /// <summary>
@@ -33,7 +36,7 @@ internal sealed class InsertionProducts(string filePath)
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
-            return new(null, null);
+            return new([], null);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -47,11 +50,11 @@ internal sealed class InsertionProducts(string filePath)
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("version", out var version)
                 || version.ValueKind != JsonValueKind.Number || version.GetRawText() != "1")
                 return Unreadable();
-            if (!root.TryGetProperty("products", out var products) || products.ValueKind == JsonValueKind.Null)
-                return new(null, null);
-            if (products.ValueKind != JsonValueKind.Array || products.EnumerateArray().Any(product => product.ValueKind != JsonValueKind.String))
+            if (!root.TryGetProperty("excluded", out var excluded))
+                return new([], null);
+            if (excluded.ValueKind != JsonValueKind.Array || excluded.EnumerateArray().Any(product => product.ValueKind != JsonValueKind.String))
                 return Unreadable();
-            return new([.. products.EnumerateArray().Select(product => product.GetString()!).Distinct(StringComparer.Ordinal)], null);
+            return new([.. excluded.EnumerateArray().Select(product => product.GetString()!).Distinct(StringComparer.Ordinal)], null);
         }
         catch (JsonException)
         {
@@ -61,7 +64,7 @@ internal sealed class InsertionProducts(string filePath)
 
     /// <summary>Saves the choice, unless the file holds choices this build couldn't read.</summary>
     /// <exception cref="InvalidDataException">The existing file couldn't be read, so it's left as it is.</exception>
-    public void Save(ImmutableArray<string>? selected)
+    public void Save(ImmutableArray<string> excluded)
     {
         if (Load().Error is { } error)
             throw new InvalidDataException(error);
@@ -71,13 +74,10 @@ internal sealed class InsertionProducts(string filePath)
         {
             writer.WriteStartObject();
             writer.WriteNumber("version", Version);
-            if (selected is { } products)
-            {
-                writer.WriteStartArray("products");
-                foreach (var product in products)
-                    writer.WriteStringValue(product);
-                writer.WriteEndArray();
-            }
+            writer.WriteStartArray("excluded");
+            foreach (var product in excluded)
+                writer.WriteStringValue(product);
+            writer.WriteEndArray();
             writer.WriteEndObject();
         }
 
@@ -97,5 +97,5 @@ internal sealed class InsertionProducts(string filePath)
     }
 
     private InsertionProductChoice Unreadable() =>
-        new(null, $"The product choices in {FilePath} couldn't be read, so every product is shown. The file was left unchanged.");
+        new([], $"The product choices in {FilePath} couldn't be read, so every product is shown. The file was left unchanged.");
 }
