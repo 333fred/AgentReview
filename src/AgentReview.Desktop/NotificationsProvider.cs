@@ -651,7 +651,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             var row = rows.GetValueOrDefault(group.Newest.ThreadId);
             var thread = row?.Thread ?? result.Threads[group.Newest.ThreadId];
-            var dot = new Ellipse { Width = 8, Height = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top,
+            var dot = new Ellipse { Width = 8, Height = 8,
                 IsVisible = thread.Unread && row?.Mark is null or NotificationMarkState.None };
             dot.Bind(Shape.FillProperty, dot.GetResourceObservable("Blue"));
             var text = new StackPanel { Spacing = 2, [Grid.ColumnProperty] = 1 };
@@ -679,7 +679,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 open.Click += async (_, _) => await OpenAsync(thread, opener, marks);
                 actions.Children.Add(open);
             }
-            return new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 10, Children = { dot, text, actions } };
+            var dotColumn = new Panel { Width = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top, Children = { dot } };
+            return new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 10, Children = { dotColumn, text, actions } };
         }
 
         foreach (var entry in result.Evaluation.Entries)
