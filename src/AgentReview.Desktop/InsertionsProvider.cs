@@ -221,6 +221,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         var excluded = snapshot.Choice.Excluded;
         void Save(ImmutableArray<string> next)
         {
+            // The boxes keep a choice that couldn't be saved, so the next save includes it.
+            excluded = next;
             try
             {
                 _products.Save(next);
@@ -231,7 +233,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 failure.IsVisible = true;
                 return;
             }
-            excluded = next;
             host.Refresh();
         }
 

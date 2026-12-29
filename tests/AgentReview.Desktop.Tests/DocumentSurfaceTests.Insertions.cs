@@ -84,7 +84,8 @@ public sealed partial class DocumentSurfaceTests
         var tokens = new AdoTokens(clock);
         tokens.Next("x");
         var database = SeedCatalog(WorkspaceCatalog.Empty);
-        var settings = Path.ChangeExtension(database, ".insertion-products.json");
+        // A directory of its own, so a test can deny writes to it.
+        var settings = Path.Combine(Directory.CreateDirectory(Path.ChangeExtension(database, ".insertions")).FullName, "insertion-products.json");
         prepareSettings?.Invoke(settings);
         var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, new HttpClient(ado), clock);
         var launched = new ConcurrentQueue<Uri>();
@@ -260,12 +261,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var ado = new FakeVs();
         var bytes = scenario == "unreadable" ? "{\"version\":2}"u8.ToArray() : "{\"version\":1}"u8.ToArray();
-        var opened = await OpenInsertions(ado, settings =>
-        {
-            File.WriteAllBytes(settings, bytes);
-            if (scenario == "read-only")
-                File.SetAttributes(settings, FileAttributes.ReadOnly);
-        });
+        var opened = await OpenInsertions(ado, settings => File.WriteAllBytes(settings, bytes));
         try
         {
             var texts = ContentTexts(opened.Window);
@@ -273,9 +269,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(scenario == "unreadable", texts.Contains(unreadable));
             Assert.AreEqual(2, texts.Count(text => text == "No insertion PRs for the selected products."));
 
-            ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1))];
+            ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1)), Pr(2, s_inserter, "Razor 'main/1.3' Insertion into main")];
             opened.Tokens.Next("x");
             await RefreshInsertions(opened);
+            if (scenario == "read-only")
+                DenySettingsWrites(opened.Settings);
             var requested = ado.Requests.Count;
             var roslyn = ProductBox(opened.Window, "Roslyn");
             roslyn.IsChecked = false;
@@ -285,14 +283,70 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"), "Nothing reloaded as though the choice was saved.");
             Assert.AreEqual(requested, ado.Requests.Count);
             CollectionAssert.AreEqual(bytes, File.ReadAllBytes(opened.Settings));
+
+            if (scenario == "read-only")
+            {
+                // Once saving works again, the choice that couldn't be saved is saved along with the next one.
+                AllowSettingsWrites(opened.Settings);
+                opened.Tokens.Next("x");
+                ProductBox(opened.Window, "Razor").IsChecked = false;
+                await opened.Page.CurrentLoad;
+                await IdleAsync(opened.Window);
+                CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+                Assert.AreEqual(0, Section(opened.Window, "Active").Rows.Length);
+                Assert.IsFalse(ProductBox(opened.Window, "Roslyn").IsChecked);
+            }
             return true;
         }
         finally
         {
             await CloseAsync(opened.Window);
-            File.SetAttributes(opened.Settings, FileAttributes.Normal);
+            AllowSettingsWrites(opened.Settings);
         }
     }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Makes saving the product choices fail. Replacing a file needs write access to its directory on Unix, but to the file
+    /// itself on Windows.
+    /// </summary>
+    private static void DenySettingsWrites(string settings)
+    {
+        var directory = Path.GetDirectoryName(settings)!;
+        if (OperatingSystem.IsWindows())
+            File.SetAttributes(settings, FileAttributes.ReadOnly);
+        else
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        // An account that ignores these permissions, such as root, can't show the failure.
+        var probe = Path.Combine(directory, ".probe");
+        try
+        {
+            if (OperatingSystem.IsWindows())
+                File.OpenWrite(settings).Dispose();
+            else
+                File.WriteAllBytes(probe, []);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return;
+        }
+        File.Delete(probe);
+        AllowSettingsWrites(settings);
+        Assert.Inconclusive("This account can write the settings despite its permissions.");
+    }
+
+    private static void AllowSettingsWrites(string settings)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (File.Exists(settings))
+                File.SetAttributes(settings, FileAttributes.Normal);
+        }
+        else
+        {
+            File.SetUnixFileMode(Path.GetDirectoryName(settings)!, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
 
     [TestMethod]
     [DataRow(true)]
