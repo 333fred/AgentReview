@@ -36,20 +36,34 @@ public sealed partial class DocumentSurfaceTests
     private static Rect InWindow(Visual visual, ReviewWindow window) =>
         new(visual.TranslatePoint(default, window)!.Value, visual.Bounds.Size);
 
-    /// <summary>The space under the filter that the hotlist and the inbox share.</summary>
-    private static double Remaining(ReviewWindow window) =>
-        window.FindControl<ContentControl>("DiscoveryContent")!.Bounds.Height - FilterOf(window).Bounds.Height;
+    private static Grid PageOf(ReviewWindow window) => (Grid)window.FindControl<ContentControl>("DiscoveryContent")!.Content!;
 
-    /// <summary>Scrolls to the end and checks the last item is then inside the scroller's viewport.</summary>
+    private static Control PageRow(ReviewWindow window, int row) => PageOf(window).Children.Single(child => Grid.GetRow(child) == row);
+
+    /// <summary>The space under the whole filter, its margin included, that the hotlist and the inbox share.</summary>
+    private static double Remaining(ReviewWindow window)
+    {
+        var filter = PageRow(window, 0);
+        return PageOf(window).Bounds.Height - filter.Bounds.Height - filter.Margin.Bottom;
+    }
+
+    /// <summary>
+    /// Scrolls to the end and checks the last item is then inside the scroller's viewport and inside the window, so a
+    /// scroller taller than the page can't pass.
+    /// </summary>
     private static async Task AssertLastReachable(ScrollViewer scroll, Func<Visual?> last, ReviewWindow window, string what)
     {
         scroll.Offset = new(0, scroll.Extent.Height);
         await IdleAsync(window);
         var item = last();
         Assert.IsNotNull(item, $"The last {what} was never realized.");
-        var top = item.TranslatePoint(default, scroll)!.Value.Y;
-        Assert.IsTrue(top >= -1 && top + item.Bounds.Height <= scroll.Viewport.Height + 1,
-            $"The last {what} is at {top} in a {scroll.Viewport.Height} viewport.");
+        var shown = InWindow(item, window);
+        var viewport = InWindow(scroll, window);
+        var content = InWindow(window.FindControl<ContentControl>("DiscoveryContent")!, window);
+        Assert.IsTrue(shown.Top >= viewport.Top - 1 && shown.Bottom <= viewport.Bottom + 1,
+            $"The last {what} at {shown} is outside its scroller at {viewport}.");
+        Assert.IsTrue(shown.Top >= 0 && shown.Bottom <= Math.Min(content.Bottom, window.ClientSize.Height) + 1,
+            $"The last {what} at {shown} is outside the page at {content} in a {window.ClientSize.Height} window.");
     }
 
     private static Task AssertEverythingReachable(ReviewWindow window) =>
@@ -63,11 +77,16 @@ public sealed partial class DocumentSurfaceTests
         var remaining = Remaining(window);
         var region = HotlistSectionOf(window)!;
         var filter = InWindow(FilterOf(window), window);
+        var content = InWindow(window.FindControl<ContentControl>("DiscoveryContent")!, window);
+        var inbox = InWindow(PageRow(window, 2), window);
         Assert.IsTrue(filter.Top >= 0 && filter.Bottom <= window.ClientSize.Height, $"The filter at {filter} is outside the window.");
         Assert.IsTrue(filter.Bottom <= InWindow(region, window).Top + 1, "The filter comes before the hotlist.");
-        Assert.IsTrue(region.Bounds.Height <= remaining / 2 + 1, $"The hotlist is {region.Bounds.Height} of {remaining}.");
-        Assert.IsTrue(InboxScrollOf(window).Viewport.Height >= remaining / 2 - 80,
-            $"The inbox shows {InboxScrollOf(window).Viewport.Height} of {remaining}.");
+        // The approved budget: half of the page under the filter's own bounds.
+        var budget = (PageOf(window).Bounds.Height - PageRow(window, 0).Bounds.Height) / 2;
+        Assert.IsTrue(region.Bounds.Height <= budget + 1, $"The hotlist is {region.Bounds.Height} for a budget of {budget}.");
+        Assert.IsTrue(inbox.Bottom <= content.Bottom + 1, $"The inbox at {inbox} runs past the page at {content}.");
+        // Everything under the filter's row that the hotlist, at its limit and with its 16px margin, leaves.
+        Assert.IsTrue(inbox.Height >= remaining - (budget + 16) - 1, $"The inbox is {inbox.Height} of {remaining}.");
     }
 
     [TestMethod]
