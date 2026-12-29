@@ -47,6 +47,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public string Kind => provider.Kind;
     public string Name => provider.Name;
     public string Icon => provider.Icon;
+    public IDiscoveryProvider Provider => provider;
     public DiscoveryState State { get; private set; }
     public DiscoverySnapshot? Snapshot { get; private set; }
     public string? Error { get; private set; }

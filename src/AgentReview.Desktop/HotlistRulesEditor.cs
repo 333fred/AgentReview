@@ -141,7 +141,11 @@ internal sealed class HotlistRulesEditor : UserControl
         _dirty = false;
         ShowStatus("Saved.", "Base04");
         UpdateCommands();
+        Saved?.Invoke();
     }
+
+    /// <summary>Raised after the rules are saved, so what uses them can load them again.</summary>
+    public event Action? Saved;
 
     internal void Add(RepositoryRecord repository)
     {

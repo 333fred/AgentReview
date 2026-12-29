@@ -41,10 +41,16 @@ public sealed partial class ReviewWindow : Window
     }
 
     public ReviewWindow(string? checkout)
+        : this(checkout, HotlistRulesStore.CreateDefault())
+    {
+    }
+
+    // The editor and the hotlist share one store, so a save is what the next load reads.
+    private ReviewWindow(string? checkout, HotlistRulesStore hotlistRules)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
             MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault(),
-            discovery: [NotificationsProvider.Create(TimeProvider.System), PlaceholderDiscoveryProvider.Insertions],
-            hotlistRules: HotlistRulesStore.CreateDefault())
+            discovery: [NotificationsProvider.Create(TimeProvider.System, hotlistRules), PlaceholderDiscoveryProvider.Insertions],
+            hotlistRules: hotlistRules)
     {
     }
 

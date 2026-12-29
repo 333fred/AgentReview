@@ -43,8 +43,12 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
 
     internal TimeProvider Time => time;
 
-    internal static string PageUrl(int page) =>
-        $"{Api}/notifications?per_page={PageSize}&page={page.ToString(CultureInfo.InvariantCulture)}";
+    // GitHub limits GraphQL separately from REST, so its waits never hold back the notification feed.
+    private readonly Dictionary<long, DateTimeOffset> _graphQLNotBefore = [];
+
+    /// <param name="all">Whether read threads are included, rather than only unread ones.</param>
+    internal static string PageUrl(int page, bool all = false) =>
+        $"{Api}/notifications?{(all ? "all=true&" : "")}per_page={PageSize}&page={page.ToString(CultureInfo.InvariantCulture)}";
 
     /// <summary>The account the credential belongs to, verified with that same credential.</summary>
     public async Task<GitHubAccount> GetAccountAsync(GitHubCredential credential, CancellationToken cancellationToken)
@@ -71,17 +75,17 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         await GetAccountAsync(credential, cancellationToken).ConfigureAwait(false);
     }
     internal async Task<NotificationPageResult> GetPageAsync(GitHubCredential credential, GitHubAccount account, int page, NotificationPage? cached,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool all = false)
     {
         var validators = cached is { HasValidators: true } ? cached : null;
-        using var response = await SendAsync(HttpMethod.Get, PageUrl(page), credential, account, validators,
+        using var response = await SendAsync(HttpMethod.Get, PageUrl(page, all), credential, account, validators,
             status => status is HttpStatusCode.OK or HttpStatusCode.NotModified, cancellationToken).ConfigureAwait(false);
         var poll = response.Headers.TryGetValues("X-Poll-Interval", out var values)
             && int.TryParse(values.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
             && seconds > 0 ? TimeSpan.FromSeconds(Math.Max(seconds, MinimumWait.TotalSeconds)) : MinimumWait;
         try
         {
-            var hasNext = HasNext(response, page);
+            var hasNext = HasNext(response, page, all);
             if (response.StatusCode == HttpStatusCode.NotModified)
             {
                 // A 304 without validators sent, or naming a different next page than the cached one, contradicts it.
@@ -101,7 +105,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
                 threads.Add(new(id, repository.Id, repository.FullName ?? "", subject.Type ?? "", subject.Title ?? "",
                     thread.Reason, thread.UpdatedAt,
                     NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName),
-                    ownerType == "Organization"));
+                    ownerType == "Organization", thread.Unread ?? true));
             }
             return new(new(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, threads.MoveToImmutable(),
                 hasNext ?? false), false, poll);
@@ -123,16 +127,52 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             .ConfigureAwait(false);
     }
 
-    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
-        GitHubAccount? account, NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs a GraphQL query for the hotlist. Errors GitHub ties to part of the query are returned with what it could
+    /// answer; a response with no data, or errors tied to nothing, fails as a whole.
+    /// </summary>
+    internal async Task<Hotlist.GraphQLResponse> GraphQLAsync(GitHubCredential credential, GitHubAccount account, string query,
+        Dictionary<string, string>? variables, CancellationToken cancellationToken)
     {
+        var body = JsonSerializer.Serialize(new Hotlist.GraphQLRequest(query, variables),
+            Hotlist.HotlistJsonContext.Default.GraphQLRequest);
+        using var response = await SendAsync(HttpMethod.Post, $"{Api}/graphql", credential, account, null,
+            status => status == HttpStatusCode.OK, cancellationToken,
+            new StringContent(body, System.Text.Encoding.UTF8, "application/json")).ConfigureAwait(false);
+        Hotlist.GraphQLResponse? result;
+        try
+        {
+            result = await ReadAsync(response, Hotlist.HotlistJsonContext.Default.GraphQLResponse, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent)
+        {
+            throw new GitHubNotificationsException(NotificationFailureKind.Inconsistent,
+                "GitHub returned an unexpected pull request activity response.");
+        }
+        var errors = result?.Errors ?? [];
+        // GitHub answers an exhausted GraphQL limit with 200 and the limit headers.
+        if (errors.Any(error => error.Type == "RATE_LIMITED"))
+            throw Gate(response.Headers, _graphQLNotBefore, account.Id);
+        if (result?.Data is null || errors.Any(error => error.Path is not [{ ValueKind: JsonValueKind.String }, ..]))
+            throw new GitHubNotificationsException(NotificationFailureKind.Network, "GitHub couldn't return pull request activity.");
+        return result;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
+        GitHubAccount? account, NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken,
+        HttpContent? content = null)
+    {
+        // Only GraphQL sends a body, and it's always for a verified account.
+        var graphQL = content is not null;
         // The account a wait applies to: the one the request acts for, else the one the generation was verified as.
         long? gated;
         lock (_lock)
         {
             gated = account?.Id ?? (_verified.TryGetValue(credential.Generation, out var known) ? known : null);
-            var notBefore = _generationNotBefore.GetValueOrDefault(credential.Generation);
-            if (gated is { } gatedId && _accountNotBefore.GetValueOrDefault(gatedId) is var accountNotBefore
+            var notBefore = graphQL ? _graphQLNotBefore.GetValueOrDefault(account!.Id)
+                : _generationNotBefore.GetValueOrDefault(credential.Generation);
+            if (!graphQL && gated is { } gatedId && _accountNotBefore.GetValueOrDefault(gatedId) is var accountNotBefore
                 && accountNotBefore > notBefore)
             {
                 notBefore = accountNotBefore;
@@ -147,7 +187,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
                     "The GitHub sign-in isn't confirmed for this account. Reload notifications.");
         }
 
-        using var request = new HttpRequestMessage(method, url);
+        using var request = new HttpRequestMessage(method, url) { Content = content };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential.Token);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
@@ -171,9 +211,9 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             return response;
         using (response)
         {
-            var failure = await ClassifyAsync(response, gated is null ? _generationNotBefore : _accountNotBefore,
-                gated ?? credential.Generation, cancellationToken).ConfigureAwait(false);
-            if (gated is { } gatedId && failure.NotBefore is { } limited)
+            var failure = await ClassifyAsync(response, graphQL ? _graphQLNotBefore : gated is null ? _generationNotBefore : _accountNotBefore,
+                gated ?? credential.Generation, graphQL, cancellationToken).ConfigureAwait(false);
+            if (!graphQL && gated is { } gatedId && failure.NotBefore is { } limited)
             {
                 lock (_lock)
                 {
@@ -187,7 +227,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     }
 
     private async Task<GitHubNotificationsException> ClassifyAsync(HttpResponseMessage response,
-        Dictionary<long, DateTimeOffset> gates, long key, CancellationToken cancellationToken)
+        Dictionary<long, DateTimeOffset> gates, long key, bool graphQL, CancellationToken cancellationToken)
     {
         var status = response.StatusCode;
         if (status == HttpStatusCode.Unauthorized)
@@ -197,18 +237,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         if (status is not (HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests))
             return new(NotificationFailureKind.Network, $"GitHub returned HTTP {(int)status}.");
 
-        var headers = response.Headers;
-        var serverNow = headers.Date ?? time.GetUtcNow();
-        var exhausted = headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0";
-        TimeSpan? declared = headers.RetryAfter switch
-        {
-            { Delta: { } delta } => delta,
-            { Date: { } date } => date - serverNow,
-            _ => exhausted && headers.TryGetValues("X-RateLimit-Reset", out var reset)
-                && long.TryParse(reset.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
-                ? DateTimeOffset.FromUnixTimeSeconds(Math.Min(seconds, DateTimeOffset.MaxValue.ToUnixTimeSeconds())) - serverNow
-                : null,
-        };
+        var (declared, exhausted) = Declared(response.Headers);
         // Headers decide; the message is only a tie-break for a secondary limit without them.
         if (status == HttpStatusCode.Forbidden && declared is null && !exhausted)
         {
@@ -224,10 +253,33 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
                 body = "";
             }
             if (!body.Contains("secondary rate limit", StringComparison.OrdinalIgnoreCase))
-                return new(NotificationFailureKind.Permission,
-                    "GitHub didn't allow reading notifications. The sign-in needs the notifications or repo scope.");
+                return new(NotificationFailureKind.Permission, graphQL
+                    ? "GitHub didn't allow reading pull request activity for the hotlist."
+                    : "GitHub didn't allow reading notifications. The sign-in needs the notifications or repo scope.");
         }
+        return Gate(response.Headers, gates, key);
+    }
 
+    private (TimeSpan? Declared, bool Exhausted) Declared(HttpResponseHeaders headers)
+    {
+        var serverNow = headers.Date ?? time.GetUtcNow();
+        var exhausted = headers.TryGetValues("X-RateLimit-Remaining", out var remaining) && remaining.FirstOrDefault() == "0";
+        TimeSpan? declared = headers.RetryAfter switch
+        {
+            { Delta: { } delta } => delta,
+            { Date: { } date } => date - serverNow,
+            _ => exhausted && headers.TryGetValues("X-RateLimit-Reset", out var reset)
+                && long.TryParse(reset.FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)
+                ? DateTimeOffset.FromUnixTimeSeconds(Math.Min(seconds, DateTimeOffset.MaxValue.ToUnixTimeSeconds())) - serverNow
+                : null,
+        };
+        return (declared, exhausted);
+    }
+
+    /// <summary>Holds requests back for the wait the headers declare, or the minimum when they don't.</summary>
+    private GitHubNotificationsException Gate(HttpResponseHeaders headers, Dictionary<long, DateTimeOffset> gates, long key)
+    {
+        var declared = Declared(headers).Declared;
         var wait = declared > MinimumWait ? declared.Value : MinimumWait;
         var now = time.GetUtcNow();
         var notBefore = wait < DateTimeOffset.MaxValue - now ? now + wait : DateTimeOffset.MaxValue;
@@ -240,7 +292,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
     }
 
     /// <summary>Whether the response names a next page: null without a Link header.</summary>
-    private static bool? HasNext(HttpResponseMessage response, int page)
+    private static bool? HasNext(HttpResponseMessage response, int page, bool all)
     {
         if (!response.Headers.TryGetValues("Link", out var links))
             return null;
@@ -251,7 +303,7 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         return next switch
         {
             [] => false,
-            [var link] when IsNextPage(link.Target, page + 1) => true,
+            [var link] when IsNextPage(link.Target, page + 1, all) => true,
             _ => throw Inconsistent(),
         };
     }
@@ -342,14 +394,14 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         }
     }
 
-    private static bool IsNextPage(string link, int page)
+    private static bool IsNextPage(string link, int page, bool all)
     {
         const string prefix = Api + "/notifications?";
         if (!link.StartsWith(prefix, StringComparison.Ordinal))
             return false;
-        var query = link[prefix.Length..].Split('&');
-        return query.Length == 2 && query.Order(StringComparer.Ordinal).SequenceEqual(
-            [$"page={page.ToString(CultureInfo.InvariantCulture)}", $"per_page={PageSize}"], StringComparer.Ordinal);
+        string[] expected = [$"page={page.ToString(CultureInfo.InvariantCulture)}", $"per_page={PageSize}", .. all ? ["all=true"] : Array.Empty<string>()];
+        return link[prefix.Length..].Split('&').Order(StringComparer.Ordinal)
+            .SequenceEqual(expected.Order(StringComparer.Ordinal), StringComparer.Ordinal);
     }
 
     private static async Task<T?> ReadAsync<T>(HttpResponseMessage response,

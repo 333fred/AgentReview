@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using AgentReview.Core.Notifications;
 using Avalonia.Automation;
 using Avalonia.Controls;
@@ -24,15 +25,44 @@ internal sealed record NotificationItem(NotificationRow Row, string Reason, stri
 internal sealed record NotificationHandoff(string Text, bool Pending, bool Failed);
 
 /// <param name="AccountEpoch">The session's account change the rows belong to.</param>
-internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items, long AccountEpoch) : DiscoverySnapshot
+/// <param name="Hotlist">The hotlist loaded with the rows, when the page has one.</param>
+internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> Items, long AccountEpoch, HotlistPart? Hotlist = null)
+    : DiscoverySnapshot
 {
     /// <summary>Whether a list showing this snapshot may be updated in place to <paramref name="rows"/>.</summary>
     public bool Accepts(NotificationsSnapshot rows) => rows.AccountEpoch == AccountEpoch;
 
-    public bool SameRows(NotificationsSnapshot other) => Accepts(other) && Items.SequenceEqual(other.Items);
+    public bool SameRows(NotificationsSnapshot other) => Accepts(other) && Items.SequenceEqual(other.Items) && Equals(Hotlist, other.Hotlist);
 
     // The page says itself that nothing is unread, which is clearer than the generic empty text.
     public override bool IsEmpty => false;
+}
+
+/// <summary>What the hotlist needs: a session over read and unread threads, the lookups, and the saved rules.</summary>
+internal sealed record HotlistSources(NotificationSession Session, GitHubHotlistClient Client, Func<HotlistRulesLoad> Rules);
+
+/// <summary>The hotlist as last loaded, or the last success with why it couldn't be refreshed.</summary>
+/// <param name="Epoch">The hotlist session's account change the result belongs to.</param>
+internal sealed record HotlistPart(HotlistResult? Result, long Epoch, DateTimeOffset? LoadedAt, string? Error)
+{
+    /// <summary>The rules the result was loaded under.</summary>
+    public string? Rules { get; init; }
+
+    /// <summary>How many times rules had been saved in the app before they were read for the result.</summary>
+    public long Saves { get; init; }
+
+    // A refresh that found the same hotlist keeps the page as it is; when it's current, its age isn't shown.
+    public bool Equals(HotlistPart? other) => other is not null && Error == other.Error && Epoch == other.Epoch && Rules == other.Rules && Saves == other.Saves
+        && (Error is null || LoadedAt == other.LoadedAt) && Signature().SequenceEqual(other.Signature());
+
+    public override int GetHashCode() => HashCode.Combine(Error, Epoch);
+
+    private IEnumerable<string> Signature() => Result is not { } result ? [] :
+        result.Evaluation.Entries.Select(entry => $"{Describe(result, entry.Group)}|{entry.Group.Unread}|{entry.MentionedUnreviewed}")
+            .Concat(result.Evaluation.Unresolved.Select(entry => $"{Describe(result, entry.Group)}|{result.Reason(entry)}"));
+
+    private static string Describe(HotlistResult result, HotlistGroup group) =>
+        $"{group.Key}|{group.Newest.ThreadId}|{group.UpdatedAt:O}|{result.Threads[group.Newest.ThreadId].Title}";
 }
 
 /// <summary>
@@ -40,16 +70,17 @@ internal sealed record NotificationsSnapshot(ImmutableArray<NotificationItem> It
 /// page, so a renewed sign-in takes effect the next time the page is shown, or on retry after a sign-in or permission failure.
 /// </summary>
 internal sealed class NotificationsProvider(GitHubCredentialSource credentials, NotificationSession session, TimeProvider time,
-    TaskScheduler? preparation = null)
+    TaskScheduler? preparation = null, HotlistSources? hotlist = null)
     : DiscoveryProvider<NotificationsSnapshot>
 {
     internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
 
     /// <summary>The page the app ships, signed in as gh is on this computer.</summary>
-    internal static NotificationsProvider Create(TimeProvider time)
+    internal static NotificationsProvider Create(TimeProvider time, HotlistRulesStore rules)
     {
         var client = new GitHubNotificationsClient();
-        return new(new GitHubCredentialSource(), new NotificationSession(new NotificationFeed(client), client), time);
+        return new(new GitHubCredentialSource(), new NotificationSession(new NotificationFeed(client), client), time, hotlist:
+            new(new NotificationSession(new NotificationFeed(client, all: true), client), new GitHubHotlistClient(client), rules.Load));
     }
 
     private readonly Lock _lock = new();
@@ -58,6 +89,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private long _generation;
     private int _failures;
     private NotificationsSnapshot? _last;
+    // The latest-started hotlist load that succeeded, so one that finishes later than a newer one can't replace it.
+    private (long Start, long Account, string? Rules, HotlistPart? Part) _hotlistLast;
+    private long _hotlistStarts;
     // What each shown list was last updated to, by the snapshot it was created from.
     private readonly ConditionalWeakTable<NotificationsSnapshot, Synced> _synced = new();
     // Handoffs belong to the thread and the item it was about, within one account, never to a row's place in the list.
@@ -67,6 +101,14 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
     private event Action? HandoffsChanged;
+
+    /// <summary>Raised after each hotlist load, so a hotlist kept as it was still shows how old its results are now.</summary>
+    private event Action? HotlistLoaded;
+
+    private event Action? HotlistRulesChanged;
+
+    /// <summary>How many times rules were saved in the app, the last saved by <see cref="Signature"/>, or why they couldn't be read.</summary>
+    private (long Saves, string? Signature, string? Error) _savedRules;
 
     private readonly record struct HandoffKey(long AccountEpoch, string Thread, string Host, long RepositoryId,
         WorkspaceItemKind Kind, int Number)
@@ -100,9 +142,15 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
         try
         {
-            var snapshot = await session.LoadAsync(await credential.WaitAsync(cancellationToken).ConfigureAwait(false),
-                cancellationToken).ConfigureAwait(false);
-            var prepared = Prepare(session.Current);
+            var acquired = await credential.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = await session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false);
+            HotlistPart? part = null;
+            var poll = TimeSpan.Zero;
+            if (hotlist is not null)
+                (part, poll) = await LoadHotlistAsync(hotlist, credential, acquired, snapshot.Account, cancellationToken).ConfigureAwait(false);
+            var prepared = Prepare(session.Current, part);
+            if (part is not null)
+                HotlistLoaded?.Invoke();
             lock (_lock)
                 _failures = 0;
             // A list already updated to these rows stays, rather than being built again with a new scroll and focus.
@@ -112,7 +160,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 prepared = shown;
             return new DiscoveryResult.Loaded(prepared)
             {
-                NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), snapshot.PollInterval),
+                // Both feeds are walked again on the next poll, so it waits as long as either asked.
+                NextPoll = NotificationPollPolicy.AfterSuccess(time.GetUtcNow(), poll > snapshot.PollInterval ? poll : snapshot.PollInterval),
                 AccountKey = snapshot.Account.Key,
             };
         }
@@ -134,6 +183,68 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         }
     }
 
+    /// <summary>
+    /// Loads the hotlist with the rules saved now. When it can't, the last hotlist loaded for the same account under
+    /// the same rules stays, with why it couldn't be refreshed. It never fails the page: the notifications themselves loaded.
+    /// </summary>
+    /// <returns>The hotlist, and how long GitHub asked to wait before the feed it read is read again.</returns>
+    private async Task<(HotlistPart Part, TimeSpan Poll)> LoadHotlistAsync(HotlistSources sources, Task<GitHubCredential> credential,
+        GitHubCredential acquired, GitHubAccount account, CancellationToken cancellationToken)
+    {
+        long start, saves;
+        lock (_lock)
+        {
+            start = ++_hotlistStarts;
+            saves = _savedRules.Saves;
+        }
+        string? error;
+        string? signature = null;
+        var poll = TimeSpan.Zero;
+        try
+        {
+            var rules = sources.Rules();
+            if (rules.Rules is { } loaded)
+            {
+                signature = Signature(loaded);
+                poll = (await sources.Session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false)).PollInterval;
+                var rows = sources.Session.Current;
+                var result = await sources.Client.LoadAsync(acquired, account, rows.Rows.Select(row => row.Thread), loaded,
+                    cancellationToken).ConfigureAwait(false);
+                var part = new HotlistPart(result, rows.AccountEpoch, time.GetUtcNow(), null) { Rules = signature, Saves = saves };
+                lock (_lock)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (start > _hotlistLast.Start)
+                        _hotlistLast = (start, account.Id, signature, part);
+                }
+                return (part, poll);
+            }
+            error = rules.Error;
+        }
+        catch (GitHubNotificationsException failure)
+        {
+            error = Describe(failure);
+            if (failure.PollInterval > poll)
+                poll = failure.PollInterval.Value;
+            lock (_lock)
+            {
+                if (failure.Kind is NotificationFailureKind.Auth or NotificationFailureKind.Permission && _credential == credential)
+                    _credential = null;
+            }
+        }
+        lock (_lock)
+        {
+            // Results under rules since replaced, or under rules that can't be read now, would show the wrong pull requests.
+            var last = _hotlistLast.Account == account.Id && signature is not null && _hotlistLast.Rules == signature
+                ? _hotlistLast.Part : null;
+            return (new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error) { Rules = last?.Rules, Saves = last?.Saves ?? 0 }, poll);
+        }
+    }
+
+    private static string Signature(HotlistRules rules) => string.Join('\n', rules.RuleSets.Select(set =>
+        $"{set.Key} {set.EligibilityTeam} {string.Join(',', set.MentionAuthorTeams)} " +
+        string.Concat(set.AutomatedTitles.Select(title => $"{title.Match}:{title.Text.Length}:{title.Text}"))));
+
     private static string Describe(GitHubNotificationsException failure) => failure switch
     {
         { Kind: NotificationFailureKind.RateLimited, NotBefore: { } notBefore } when notBefore < DateTimeOffset.MaxValue.AddDays(-1) =>
@@ -142,7 +253,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     };
 
     /// <summary>Builds the rows' text, returning the last snapshot when nothing changed.</summary>
-    private NotificationsSnapshot Prepare(NotificationRows rows)
+    private NotificationsSnapshot Prepare(NotificationRows rows, HotlistPart? hotlistPart)
     {
         lock (_lock)
         {
@@ -158,7 +269,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 },
                 row.Thread.Target is NotificationTarget.Item { Target: var target }
                     ? _handoffs.GetValueOrDefault(new(rows.AccountEpoch, row.Thread.Id, target)) : null)).ToImmutableArray();
-            var prepared = new NotificationsSnapshot(items, rows.AccountEpoch);
+            var prepared = new NotificationsSnapshot(items, rows.AccountEpoch, hotlistPart);
             if (_last is { } last && last.SameRows(prepared))
                 return last;
             return _last = prepared;
@@ -274,7 +385,55 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             itemsControl.ItemsSource = items = new(Matching(snapshot.Items));
             ShowItems();
         };
-        var page = new DockPanel { Children = { filter, shown } };
+        var page = new Grid { RowDefinitions = new("Auto,Auto,*"), Children = { filter } };
+        shown[Grid.RowProperty] = 2;
+        page.Children.Add(shown);
+        if (snapshot.Hotlist is { } part && hotlist is { } sources)
+        {
+            // The rows are rebuilt as marks change, inside a scroller that stays, so its position does too.
+            var rows = new StackPanel { Spacing = 6 };
+            var heading = new SelectableTextBlock { Text = "Hotlist", FontWeight = FontWeight.SemiBold, Margin = new(0, 0, 0, 6),
+                [DockPanel.DockProperty] = Dock.Top };
+            var region = new DockPanel
+            {
+                Margin = new(0, 0, 0, 16),
+                [Grid.RowProperty] = 1,
+                Children =
+                {
+                    heading,
+                    new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = rows },
+                },
+            };
+            // Half the space under the filter, from sizes the hotlist doesn't affect, so it never crowds out the inbox.
+            void Budget(object? sender, SizeChangedEventArgs args) =>
+                region.MaxHeight = Math.Max(0, (page.Bounds.Height - filter.Bounds.Height - filter.Margin.Bottom) / 2);
+            page.SizeChanged += Budget;
+            filter.SizeChanged += Budget;
+            void ShowHotlist() => HotlistSection(rows, UnderSavedRules(part), sources.Session, host);
+            void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
+            // Only the status's age changes, so nothing focused or selected in the rows is replaced.
+            void Aged() => Dispatcher.UIThread.Post(() =>
+            {
+                foreach (var status in rows.Children.OfType<SelectableTextBlock>().Where(text => text.Tag is HotlistPart))
+                    status.Text = HotlistStatus(UnderSavedRules(part));
+            });
+            ShowHotlist();
+            page.Children.Add(region);
+            page.AttachedToVisualTree += (_, _) =>
+            {
+                sources.Session.Changed += Marked;
+                HotlistLoaded += Aged;
+                HotlistRulesChanged += Marked;
+                // Marks may have settled while the page was away.
+                ShowHotlist();
+            };
+            page.DetachedFromVisualTree += (_, _) =>
+            {
+                sources.Session.Changed -= Marked;
+                HotlistLoaded -= Aged;
+                HotlistRulesChanged -= Marked;
+            };
+        }
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
         // in place so the list keeps its scroll position and focus.
         long version = 0;
@@ -282,7 +441,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             var mine = Interlocked.Increment(ref version);
             var rows = session.Current;
-            _ = Task.Factory.StartNew(() => Prepare(rows), CancellationToken.None, TaskCreationOptions.None,
+            _ = Task.Factory.StartNew(() => Prepare(rows, createdFrom.Hotlist), CancellationToken.None, TaskCreationOptions.None,
                 preparation ?? TaskScheduler.Default).ContinueWith(prepared => Dispatcher.UIThread.Post(() =>
             {
                 // Rows of another account wait for that account's own load, rather than appearing in this list.
@@ -341,7 +500,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// Marks the thread read with the sign-in of the current visit. Leaving the page doesn't cancel it, so a mark GitHub
     /// may already have received still settles, and its result shows when the page is next shown.
     /// </summary>
-    internal async Task MarkReadAsync(NotificationThread thread)
+    internal async Task MarkReadAsync(NotificationThread thread, NotificationSession? marks = null)
     {
         Task<GitHubCredential>? credential;
         lock (_lock)
@@ -356,9 +515,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
         }
         // Reloading gets a new sign-in.
+        marks ??= session;
         if (acquired is null)
-            session.RecordMarkFailure(thread, NoSignInMessage);
-        else if (await session.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false))
+            marks.RecordMarkFailure(thread, NoSignInMessage);
+        else if (await marks.MarkReadAsync(thread, acquired, CancellationToken.None).ConfigureAwait(false))
         {
             // The sign-in lacks permission, so a retry needs the renewed one that reloading gets.
             lock (_lock)
@@ -371,7 +531,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// Opens the thread's subject and, only once it opened, marks the thread read. A repository page shown in place of a
     /// subject GitHub gave no link for isn't the notification, so it never marks it read.
     /// </summary>
-    internal async Task OpenAsync(NotificationThread thread, IDiscoveryOpener opener)
+    internal async Task OpenAsync(NotificationThread thread, IDiscoveryOpener opener, NotificationSession? marks = null)
     {
         var result = thread.Target switch
         {
@@ -384,7 +544,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         };
         if (thread.Target is not NotificationTarget.None
             && result?.Outcome is TargetOpenOutcome.Opened or TargetOpenOutcome.External)
-            await MarkReadAsync(thread);
+            await MarkReadAsync(thread, marks);
     }
 
     private static string Label(NotificationThread thread, string noun) =>
@@ -522,12 +682,128 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         return row;
     }
 
-    // The window's muted style is keyed to TextBlock itself, so selectable text takes the color directly.
-    private static SelectableTextBlock Muted(SelectableTextBlock text)
+    /// <summary>
+    /// Fills <paramref name="section"/> with the hotlist: its status, the pull requests that need the viewer, then those
+    /// that can't be decided yet. Opening one opens and marks only its newest thread.
+    /// </summary>
+    private void HotlistSection(StackPanel section, HotlistPart part, NotificationSession marks, IDiscoveryHost host)
     {
-        text.Bind(TextBlock.ForegroundProperty, text.GetResourceObservable("Base04"));
+        var opener = host as IDiscoveryOpener;
+        section.Children.Clear();
+        Button Retry(string name, Func<Task> retry)
+        {
+            var button = new Button { Content = "Retry", Classes = { "ghost" }, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Left };
+            AutomationProperties.SetName(button, name);
+            button.Click += async (_, _) => await retry();
+            return button;
+        }
+        SelectableTextBlock Line(string text, string color) => Colored(new SelectableTextBlock
+        {
+            Text = text, FontSize = 12, TextWrapping = TextWrapping.Wrap,
+        }, color);
+        if (part.Error is not null)
+        {
+            var status = Line(HotlistStatus(part), "Red");
+            status.Tag = part;
+            section.Children.Add(status);
+            section.Children.Add(Retry("Retry loading the hotlist", () => { host.Refresh(); return Task.CompletedTask; }));
+        }
+        if (part.Result is not { } result)
+            return;
+        // Marks made since the hotlist loaded, for the account it loaded for.
+        var current = marks.Current;
+        var rows = current.AccountEpoch == part.Epoch
+            ? current.Rows.ToDictionary(row => row.Thread.Id, StringComparer.Ordinal) : [];
+        if (result.Evaluation.Entries.IsEmpty && result.Evaluation.Unresolved.IsEmpty)
+            section.Children.Add(Line("No pull requests need you.", "Base04"));
+
+        Control Row(HotlistGroup group, string? note, Control? action)
+        {
+            var row = rows.GetValueOrDefault(group.Newest.ThreadId);
+            var thread = row?.Thread ?? result.Threads[group.Newest.ThreadId];
+            var dot = new Ellipse { Width = 8, Height = 8,
+                IsVisible = thread.Unread };
+            dot.Bind(Shape.FillProperty, dot.GetResourceObservable("Blue"));
+            var text = new StackPanel { Spacing = 2, [Grid.ColumnProperty] = 1 };
+            text.Children.Add(Line($"{thread.RepositoryFullName}#{group.Key.Number.ToString(CultureInfo.InvariantCulture)} · "
+                + ReviewWindow.Ago(time.GetUtcNow() - group.UpdatedAt), "Base04"));
+            var title = new SelectableTextBlock { Text = thread.Title, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+            text.Children.Add(Colored(title, "Base06"));
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, [Grid.ColumnProperty] = 2 };
+            if (note is not null)
+                text.Children.Add(Line(note, action is null ? "Yellow" : "Base04"));
+            if (row is { Mark: NotificationMarkState.Marking })
+                text.Children.Add(Line("Marking as read...", "Base04"));
+            if (row is { Mark: NotificationMarkState.Failed, Error: var markError })
+            {
+                text.Children.Add(Line(markError ?? "", "Red"));
+                actions.Children.Add(Retry($"Retry marking {thread.Title} as read", () => MarkReadAsync(thread, marks)));
+            }
+            if (action is not null)
+                actions.Children.Add(action);
+            else if (opener is not null && thread.Target is NotificationTarget.Item)
+            {
+                var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12,
+                    IsEnabled = row?.Mark != NotificationMarkState.Marking };
+                AutomationProperties.SetName(open, $"Open {thread.Title}");
+                open.Click += async (_, _) => await OpenAsync(thread, opener, marks);
+                actions.Children.Add(open);
+            }
+            var dotColumn = new Panel { Width = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top, Children = { dot } };
+            return new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 10, Children = { dotColumn, text, actions } };
+        }
+
+        foreach (var entry in result.Evaluation.Entries)
+            section.Children.Add(Row(entry.Group, entry.MentionedUnreviewed ? "Mentioned by the team before you reviewed." : null, null));
+        foreach (var unresolved in result.Evaluation.Unresolved)
+        {
+            section.Children.Add(Row(unresolved.Group, $"Can't tell yet whether this needs you. {result.Reason(unresolved)}",
+                Retry($"Retry checking {result.Threads[unresolved.Group.Newest.ThreadId].Title}",
+                    () => { host.Refresh(); return Task.CompletedTask; })));
+        }
+    }
+
+    private string HotlistStatus(HotlistPart part) => part switch
+    {
+        { LoadedAt: { } at } => $"Couldn't refresh the hotlist; showing results from {ReviewWindow.Ago(time.GetUtcNow() - at)}. {part.Error}",
+        { Error: RulesChangedMessage } => RulesChangedMessage,
+        _ => $"Couldn't load the hotlist. {part.Error}",
+    };
+
+    internal const string RulesChangedMessage = "The hotlist rules changed since it loaded. It shows pull requests again once it loads with the saved rules.";
+
+    /// <summary>
+    /// The loaded part as it may be shown under the rules saved now. Results under other rules, or rules that can't be
+    /// read, would show the wrong pull requests. Only a save in the app after the rules were read for it can replace them.
+    /// </summary>
+    private HotlistPart UnderSavedRules(HotlistPart loaded)
+    {
+        (long Saves, string? Signature, string? Error) now;
+        lock (_lock)
+            now = _savedRules;
+        if (loaded.Result is null || now.Saves <= loaded.Saves || now.Signature is not null && now.Signature == loaded.Rules)
+            return loaded;
+        return new(null, loaded.Epoch, null, now.Error ?? RulesChangedMessage);
+    }
+
+    /// <summary>Called when hotlist rules are saved, so a hotlist shown under other rules stops offering their results.</summary>
+    internal void HotlistRulesSaved()
+    {
+        if (hotlist?.Rules() is not { } saved)
+            return;
+        lock (_lock)
+            _savedRules = (_savedRules.Saves + 1, saved.Rules is { } rules ? Signature(rules) : null, saved.Rules is null ? saved.Error ?? RulesChangedMessage : null);
+        HotlistRulesChanged?.Invoke();
+    }
+
+    private static SelectableTextBlock Colored(SelectableTextBlock text, string color)
+    {
+        text.Bind(TextBlock.ForegroundProperty, text.GetResourceObservable(color));
         return text;
     }
+
+    // The window's muted style is keyed to TextBlock itself, so selectable text takes the color directly.
+    private static SelectableTextBlock Muted(SelectableTextBlock text) => Colored(text, "Base04");
 
     /// <summary>"PullRequest" as "Pull request".</summary>
     private static string TypeLabel(string type)
