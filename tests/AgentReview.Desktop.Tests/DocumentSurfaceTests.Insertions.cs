@@ -425,7 +425,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             var texts = ContentTexts(opened.Window);
-            var unreadable = $"The product choices in {opened.Settings} couldn't be read, so every product is shown. The file was left unchanged.";
+            var unreadable = $"Couldn't read the product choices in {opened.Settings} when this page loaded.";
             Assert.AreEqual(scenario == "unreadable", texts.Contains(unreadable));
             Assert.AreEqual(1, texts.Count(text => text == "No insertion PRs for the selected products."));
 
@@ -441,6 +441,8 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(opened.Window);
             var failed = $"Couldn't save the product choices to {opened.Settings}.";
             CollectionAssert.Contains(ContentTexts(opened.Window), failed);
+            // The read error stays a fact about the load, true even though the rows are now filtered.
+            Assert.AreEqual(scenario == "unreadable", ContentTexts(opened.Window).Contains(unreadable));
             Assert.AreEqual(false, roslyn.IsChecked);
             Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"), "Nothing reloaded as though the choice was saved.");
             CollectionAssert.AreEqual(new[] { 2 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
@@ -819,7 +821,7 @@ public sealed partial class DocumentSurfaceTests
                 CollectionAssert.AreEqual(before, File.ReadAllBytes(opened.Settings));
             // A file the load couldn't read is still reported, even though a choice saved since is the one shown.
             Assert.AreEqual(order == "saved-while-loading-unreadable", ContentTexts(opened.Window).Contains(
-                $"The product choices in {opened.Settings} couldn't be read, so every product is shown. The file was left unchanged."));
+                $"Couldn't read the product choices in {opened.Settings} when this page loaded."));
             return true;
         }
         finally

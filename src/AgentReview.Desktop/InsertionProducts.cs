@@ -7,7 +7,10 @@ namespace AgentReview.Desktop;
 /// <param name="Excluded">
 /// The products the user turned off. Choices are kept as exclusions, so a product a load didn't happen to list stays shown.
 /// </param>
-/// <param name="Error">Why the saved choices couldn't be read; all products are shown meanwhile.</param>
+/// <param name="Error">
+/// That the saved choices couldn't be read when this choice was loaded. It says nothing of the rows or the file since, as a
+/// choice saved later may be in effect.
+/// </param>
 internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error);
 
 /// <summary>
@@ -93,5 +96,5 @@ internal sealed class InsertionProducts(string filePath)
     }
 
     private InsertionProductChoice Unreadable() =>
-        new([], $"The product choices in {FilePath} couldn't be read, so every product is shown. The file was left unchanged.");
+        new([], $"Couldn't read the product choices in {FilePath} when this page loaded.");
 }
