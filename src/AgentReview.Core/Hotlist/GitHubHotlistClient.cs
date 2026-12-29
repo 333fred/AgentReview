@@ -40,8 +40,11 @@ public sealed class GitHubHotlistClient(GitHubNotificationsClient client)
         + "...on PullRequestCommit{commit{committedDate author{user{login}}}} "
         + "...on HeadRefForcePushedEvent{actor{__typename login} createdAt} "
         + "...on ReadyForReviewEvent{actor{__typename login} createdAt} ...on ReopenedEvent{actor{__typename login} createdAt}";
+    // Inline review comments can mention the viewer too; a batch asks for up to 25 × 20 × 20 of them before paging.
+    private const string ThreadNodes = $"id comments(first:20){{{Page} nodes{{{CommentNodes}}}}}";
     private const string PullRequest = $"id state title bodyHTML author{{login}} reviews(first:50){{{Page} nodes{{{ReviewNodes}}}}} "
-        + $"comments(first:50){{{Page} nodes{{{CommentNodes}}}}} timelineItems(last:10{TimelineArgs}){{{Page} nodes{{{TimelineNodes}}}}}";
+        + $"comments(first:50){{{Page} nodes{{{CommentNodes}}}}} timelineItems(last:10{TimelineArgs}){{{Page} nodes{{{TimelineNodes}}}}} "
+        + $"reviewThreads(first:20){{{Page} nodes{{{ThreadNodes}}}}}";
 
     /// <summary>Evaluates the threads about pull requests in repositories that have rules.</summary>
     public async Task<HotlistResult> LoadAsync(GitHubCredential credential, GitHubAccount account,
@@ -159,8 +162,19 @@ public sealed class GitHubHotlistClient(GitHubNotificationsClient client)
         var timeline = await AllAsync(credential, account, pr.TimelineItems, pr.Id, "PullRequest", "timelineItems", TimelineArgs,
             TimelineNodes, true, nodes => unread || nodes.Select(Event).Any(item => item is { Pending: false, Actor: not null, IsBot: false }),
             cancellationToken).ConfigureAwait(false);
-        if (reviews is null || comments is null || timeline is null)
+        var threads = await AllAsync(credential, account, pr.ReviewThreads, pr.Id, "PullRequest", "reviewThreads", "", ThreadNodes,
+            false, null, cancellationToken).ConfigureAwait(false);
+        if (reviews is null || comments is null || timeline is null || threads is null)
             return null;
+        var inline = new List<NodeJson>();
+        foreach (var thread in threads)
+        {
+            var found = await AllAsync(credential, account, thread.Comments, thread.Id, "PullRequestReviewThread", "comments", "",
+                CommentNodes, false, null, cancellationToken).ConfigureAwait(false);
+            if (found is null)
+                return null;
+            inline.AddRange(found);
+        }
 
         var states = reviews.Select(node => node.State switch
         {
@@ -180,6 +194,7 @@ public sealed class GitHubHotlistClient(GitHubNotificationsClient client)
                 new(pr.Author?.Login, pr.BodyHTML),
                 .. comments.Select(node => new HotlistPost(node.Author?.Login, node.BodyHTML)),
                 .. reviews.Select(node => new HotlistPost(node.Author?.Login, node.BodyHTML, node.State == "PENDING")),
+                .. inline.Select(node => new HotlistPost(node.Author?.Login, node.BodyHTML)),
             ]);
     }
 
@@ -231,7 +246,7 @@ internal sealed record GraphQLResponse(Dictionary<string, JsonElement>? Data, Gr
 internal sealed record GraphQLError(string? Type, JsonElement[]? Path);
 
 internal sealed record PullRequestJson(string? Id, string? State, string? Title, string? BodyHTML, ActorJson? Author,
-    ConnectionJson? Reviews, ConnectionJson? Comments, ConnectionJson? TimelineItems);
+    ConnectionJson? Reviews, ConnectionJson? Comments, ConnectionJson? TimelineItems, ConnectionJson? ReviewThreads);
 
 internal sealed record TeamJson(string? Id, ConnectionJson? Members);
 
@@ -239,9 +254,9 @@ internal sealed record ConnectionJson(PageInfoJson? PageInfo, NodeJson?[]? Nodes
 
 internal sealed record PageInfoJson(bool HasNextPage, string? EndCursor, bool HasPreviousPage, string? StartCursor);
 
-/// <summary>A review, comment, timeline item or team member: whichever fields the query asked for.</summary>
+/// <summary>A review, comment, review thread, timeline item or team member: whichever fields the query asked for.</summary>
 internal sealed record NodeJson(ActorJson? Author, ActorJson? Actor, string? State, string? BodyHTML, DateTimeOffset? CreatedAt,
-    DateTimeOffset? SubmittedAt, CommitJson? Commit, string? Login);
+    DateTimeOffset? SubmittedAt, CommitJson? Commit, string? Login, string? Id = null, ConnectionJson? Comments = null);
 
 internal sealed record ActorJson([property: JsonPropertyName("__typename")] string? Typename, string? Login);
 

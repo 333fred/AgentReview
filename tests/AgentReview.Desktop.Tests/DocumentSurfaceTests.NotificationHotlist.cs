@@ -23,7 +23,7 @@ public sealed partial class DocumentSurfaceTests
         """{"pageInfo":{"hasNextPage":false,"endCursor":null,"hasPreviousPage":false,"startCursor":null},"nodes":[""" + nodes + "]}";
 
     private static string HotlistPr(int number, string reviews = "") =>
-        $$"""{"id":"PR_{{number}}","state":"OPEN","title":"t","bodyHTML":"","author":{"login":"author"},"reviews":{{HotlistConnection(reviews)}},"comments":{{HotlistConnection()}},"timelineItems":{{HotlistConnection()}}}""";
+        $$"""{"id":"PR_{{number}}","state":"OPEN","title":"t","bodyHTML":"","author":{"login":"author"},"reviews":{{HotlistConnection(reviews)}},"comments":{{HotlistConnection()}},"timelineItems":{{HotlistConnection()}},"reviewThreads":{{HotlistConnection()}}}""";
 
     /// <summary>A GraphQL answer about pull requests in else/renamed, with the rule team's members a and b.</summary>
     private static HttpResponseMessage HotlistAnswer(string prs, string errors = "") => FakeNotificationsApi.Json(

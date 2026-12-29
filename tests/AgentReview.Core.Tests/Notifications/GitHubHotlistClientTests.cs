@@ -28,15 +28,24 @@ public sealed class GitHubHotlistClientTests
     private static string Item(string login, string type, string at) =>
         $$"""{"author":{"__typename":"{{type}}","login":"{{login}}"},"createdAt":"{{at}}"}""";
 
-    private static string Pr(int number, string? reviews = null, string? timeline = null) =>
-        $$"""{"id":"PR_{{number}}","state":"OPEN","title":"PR {{number}}","bodyHTML":"","author":{"login":"author"},"reviews":{{reviews ?? Connection()}},"comments":{{Connection()}},"timelineItems":{{timeline ?? Connection()}}}""";
+    private static string Pr(int number, string? reviews = null, string? timeline = null, string? threads = null) =>
+        $$"""{"id":"PR_{{number}}","state":"OPEN","title":"PR {{number}}","bodyHTML":"","author":{"login":"author"},"reviews":{{reviews ?? Connection()}},"comments":{{Connection()}},"timelineItems":{{timeline ?? Connection()}},"reviewThreads":{{threads ?? Connection()}}}""";
+
+    /// <summary>An inline review comment by <paramref name="login"/> that mentions the viewer.</summary>
+    private static string InlineMention(string login) =>
+        $$"""{"author":{"login":"{{login}}"},"bodyHTML":"<p><a class=\"user-mention notranslate\" href=\"https://github.com/octo\">@octo</a> why?</p>"}""";
+
+    private static string ReviewThread(string comments) => $$"""{"id":"RT_1","comments":{{comments}}}""";
+
+    private static readonly HotlistRules MentionRules =
+        HotlistRules.Create([HotlistRuleSet.Create("github.com", 7, "octo/repo", "org/team", ["org/team"], [], out _)!], out _)!;
 
     private static string Members(params string[] logins) => string.Join(',', logins.Select(login => $$"""{"login":"{{login}}"}"""));
 
     private static string Team1(string? members = null) => $$"""{"id":"T_1","members":{{members ?? Connection(Members("a", "b"))}}}""";
 
-    private static NotificationThread PrThread(int number, bool unread = true, int day = 0) => new(number.ToString(), 7, "octo/repo",
-        "PullRequest", $"PR {number}", "subscribed", new DateTimeOffset(2026, 1, 1 + day, 0, 0, 0, TimeSpan.Zero),
+    private static NotificationThread PrThread(int number, bool unread = true, int day = 0, string reason = "subscribed") => new(number.ToString(), 7, "octo/repo",
+        "PullRequest", $"PR {number}", reason, new DateTimeOffset(2026, 1, 1 + day, 0, 0, 0, TimeSpan.Zero),
         new NotificationTarget.Item(new GitHubItemTarget("github.com", 7, number, AgentReview.Core.WorkspaceItemKind.PullRequest,
             $"PR {number}", "octo/repo", new($"https://github.com/octo/repo/pull/{number}"))), false, unread);
 
@@ -147,6 +156,59 @@ public sealed class GitHubHotlistClientTests
         Assert.IsEmpty(result.Evaluation.Entries, "A page that couldn't be read never counts as the end of the reviews.");
         var unresolved = Assert.ContainsSingle(result.Evaluation.Unresolved);
         Assert.AreEqual("Couldn't read this pull request's activity.", result.Reason(unresolved));
+    }
+
+    [TestMethod]
+    [DataRow("a", true, DisplayName = "Team member")]
+    [DataRow("z", false, DisplayName = "Someone outside the team")]
+    public async Task AnInlineReviewCommentMentioningTheViewerCountsAsTheTeamMentioningThem(string author, bool mentioned)
+    {
+        var (github, client) = await Create();
+        // The mention is only in an inline comment: nothing else on the older pull request mentions anyone.
+        Batch(github, number => number == 1 ? Pr(1, threads: Connection(ReviewThread(Connection(InlineMention(author))))) : Pr(number));
+
+        var result = await client.LoadAsync(Credential(), Octo, [PrThread(1, reason: "mention"), PrThread(2, day: 1, reason: "mention")],
+            MentionRules, TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(mentioned ? new[] { (1, true), (2, false) } : new[] { (2, false), (1, false) },
+            result.Evaluation.Entries.Select(entry => (entry.Group.Key.Number, entry.MentionedUnreviewed)).ToArray());
+    }
+
+    [TestMethod]
+    [DataRow("threads", "read")]
+    [DataRow("threads", "missing")]
+    [DataRow("threads", "failed")]
+    [DataRow("comments", "read")]
+    [DataRow("comments", "missing")]
+    [DataRow("comments", "failed")]
+    public async Task InlineReviewCommentsAreReadToTheirLastPage(string level, string page)
+    {
+        var (github, client) = await Create();
+        Batch(github, number => Pr(number, threads: level == "threads"
+            ? Connection(ReviewThread(Connection(InlineMention("z"))), next: true, cursor: "H1")
+            : Connection(ReviewThread(Connection(InlineMention("z"), next: true, cursor: "K1")))));
+        if (page == "read")
+            Node(github, level == "threads" ? Connection(ReviewThread(Connection(InlineMention("a")))) : Connection(InlineMention("a")));
+        else if (page == "missing")
+            MissingNode(github);
+        else
+            github.On(GraphQL, () => Status(HttpStatusCode.BadGateway));
+
+        var result = await client.LoadAsync(Credential(), Octo, [PrThread(1, reason: "mention")], MentionRules, TestContext.CancellationToken);
+
+        var queries = Queries(github);
+        Assert.HasCount(2, queries);
+        StringAssert.Contains(queries[1], level == "threads"
+            ? "node(id:$id){...on PullRequest{c:reviewThreads(first:100,after:$c)"
+            : "node(id:$id){...on PullRequestReviewThread{c:comments(first:100,after:$c)");
+        Assert.AreEqual(level == "threads" ? """{"id":"PR_1","c":"H1"}""" : """{"id":"RT_1","c":"K1"}""", Variables(github, 1));
+        if (page == "read")
+        {
+            Assert.IsTrue(Assert.ContainsSingle(result.Evaluation.Entries).MentionedUnreviewed, "The team's mention was on the next page.");
+            return;
+        }
+        Assert.IsEmpty(result.Evaluation.Entries, "A page that couldn't be read never counts as the end of the inline comments.");
+        Assert.AreEqual("Couldn't read this pull request's activity.", result.Reason(Assert.ContainsSingle(result.Evaluation.Unresolved)));
     }
 
     [TestMethod]
