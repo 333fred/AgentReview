@@ -153,6 +153,13 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("reason:participating")]
     [DataRow("-repo:octo/repo")]
     [DataRow("fix repo:octo/repo author:octocat")]
+    [DataRow("-wip")]
+    [DataRow("-Fix")]
+    [DataRow("fix -parser")]
+    [DataRow("org:acme/tools")]
+    [DataRow("org:acme:tools")]
+    [DataRow("repo:octo:x/repo")]
+    [DataRow("repo:octo/repo:x")]
     public Task NotificationsUnsupportedQueryIsAnErrorThatSurvivesRefresh(string query) => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();

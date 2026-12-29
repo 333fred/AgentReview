@@ -52,6 +52,9 @@ internal sealed class NotificationQuery
         var query = new NotificationQuery();
         foreach (var term in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
+            // A lone dash is title text, as in "Release - notes".
+            if (term.Length > 1 && term.StartsWith('-'))
+                return new() { Error = "Excluding with - isn't supported." };
             var colon = term.IndexOf(':', StringComparison.Ordinal);
             if (colon < 0)
             {
@@ -61,11 +64,12 @@ internal sealed class NotificationQuery
             var (name, value) = (term[..colon], term[(colon + 1)..]);
             var error = name.ToLowerInvariant() switch
             {
-                _ when name.StartsWith('-') => "Excluding with - isn't supported.",
                 "repo" or "org" or "reason" or "is" when value.Length == 0 => $"{name}: needs a value.",
-                "repo" when value.Split('/') is [{ Length: > 0 }, { Length: > 0 }] =>
+                // Neither an owner nor a repository name can contain a colon, nor an owner a slash.
+                "repo" when value.Split('/') is [{ Length: > 0 }, { Length: > 0 }] && !value.Contains(':') =>
                     Add(query, thread => thread.RepositoryFullName.Equals(value, StringComparison.OrdinalIgnoreCase)),
                 "repo" => "repo: needs an owner and repository, as in repo:owner/repository.",
+                "org" when value.AsSpan().ContainsAny('/', ':') => "org: needs one organization, as in org:organization.",
                 "org" => Add(query, thread => thread.OwnedByOrganization
                     && thread.RepositoryFullName.StartsWith(value + "/", StringComparison.OrdinalIgnoreCase)),
                 "reason" when value.Equals("participating", StringComparison.OrdinalIgnoreCase) =>
