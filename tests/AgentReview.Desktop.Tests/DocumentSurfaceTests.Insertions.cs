@@ -787,39 +787,22 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("before")]
-    [DataRow("checks")]
-    public Task AnAzureCliAccountChangeDropsInsertionsIncludingStaleOnes(string when) => s_session.Dispatch(async Task<bool> () =>
+    public Task AnAzureCliAccountChangeDropsInsertionsIncludingStaleOnes() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
         ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
-        var opened = await OpenInsertions(ado, height: 2000, prepareTokens: tokens => tokens.Lifetime = TimeSpan.FromMinutes(10));
+        var opened = await OpenInsertions(ado, height: 2000);
         try
         {
             await WaitFor(() => ListRowOf(opened.Window, 10) is { Loading: false, Details: not null }, opened.Window);
-            if (when == "before")
-            {
-                // The account's rows are shown as stale after its list fails.
-                ado.Respond = key => key.StartsWith("list:", StringComparison.Ordinal) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
-                opened.Tokens.Next("x");
-                await RefreshInsertions(opened);
-                Assert.IsTrue(ShownInsertions(opened.Window)!.Stale);
-                ado.Respond = null;
-                opened.Tokens.Next("y");
-                await RefreshInsertions(opened);
-            }
-            else
-            {
-                // Loading one row's checks needs a new token, and it's for another account; the page drops the old one's rows.
-                opened.Clock.Now += TimeSpan.FromMinutes(6);
-                opened.Tokens.Next("y");
-                opened.Tokens.Next("y");
-                LoadChecks(opened.Window, 11);
-                await WaitFor(() => ShownInsertions(opened.Window) is null, opened.Window);
-                await opened.Page.CurrentLoad;
-                await IdleAsync(opened.Window);
-                Assert.AreEqual(0, ado.Count("threads:11"));
-            }
+            // The account's rows are shown as stale after its list fails.
+            ado.Respond = key => key.StartsWith("list:", StringComparison.Ordinal) ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.IsTrue(ShownInsertions(opened.Window)!.Stale);
+            ado.Respond = null;
+            opened.Tokens.Next("y");
+            await RefreshInsertions(opened);
             Assert.IsNull(ShownInsertions(opened.Window));
             Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
 
@@ -830,6 +813,149 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(0, ListRows(opened.Window).Length);
             Assert.IsFalse(ShownInsertions(opened.Window)!.Stale);
             Assert.AreEqual(0, ShownInsertions(opened.Window)!.Checks.ById.Count);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("shown")]
+    [DataRow("covered")]
+    [DataRow("refreshing")]
+    public Task AnAccountChangeARowFindsDropsInsertionsEvenIfNoTokenCanBeHadNext(string when) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado, height: 2000, prepareTokens: tokens => tokens.Lifetime = TimeSpan.FromMinutes(10));
+        try
+        {
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 10)), opened.Window);
+            var checks = ShownInsertions(opened.Window)!.Checks;
+            var content = InsertionsContent(opened.Window)!;
+            VsHold? held = null;
+            VsHold? other = null;
+            Task? earlierLoad = null;
+            if (when == "covered")
+            {
+                // Two rows' checks started before Settings covered the page, and they finish with it covered.
+                held = ado.Hold("threads:11");
+                other = ado.Hold("threads:12");
+                LoadChecks(opened.Window, 11);
+                LoadChecks(opened.Window, 12);
+                await held.Reached.Task;
+                await other.Reached.Task;
+                ToggleSettings(opened.Window, open: true);
+            }
+            else if (when == "refreshing")
+            {
+                // A refresh as the earlier account is still reading its list.
+                held = ado.Hold(ListKey(s_inserter, 0));
+                opened.Tokens.Next("x");
+                ClickNamed(opened.Window, "DiscoveryRefresh");
+                earlierLoad = opened.Page.CurrentLoad;
+                await held.Reached.Task;
+            }
+
+            // The row's next request needs a new token, and it's for another account. The token after that can't be had.
+            opened.Clock.Now += TimeSpan.FromMinutes(6);
+            opened.Tokens.Next("y");
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            var acquired = opened.Tokens.Count;
+            if (when == "covered")
+            {
+                held!.Answer.SetResult(null);
+                await held.Answered.Task;
+                await WaitFor(() => opened.Tokens.Count == acquired + 1, opened.Window);
+                await DrainAsync();
+                CollectionAssert.AreEqual(new[] { 1, 0, 0 }, CheckRequests(ado, 11));
+                // The other row's request stopped with the account change, so it asks for nothing more as the earlier account.
+                other!.Answer.SetResult(null);
+                await other.Answered.Task;
+                await DrainAsync();
+                CollectionAssert.AreEqual(new[] { 1, 0, 0 }, CheckRequests(ado, 12));
+                Assert.AreEqual(acquired + 1, opened.Tokens.Count);
+                Assert.IsTrue(content.IsAttachedToVisualTree());
+                var requested = ado.Requests.Count;
+                ToggleSettings(opened.Window, open: false);
+                Assert.AreEqual(requested, ado.Requests.Count, "Nothing more is asked for as the earlier account.");
+            }
+            else
+            {
+                LoadChecks(opened.Window, 11);
+            }
+            await WaitFor(() => ShownInsertions(opened.Window) is null, opened.Window);
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEqual(when == "covered" ? new[] { 1, 0, 0 } : new[] { 0, 0, 0 }, CheckRequests(ado, 11));
+            if (earlierLoad is not null)
+            {
+                // The refresh as the earlier account finishes after the page was dropped, and doesn't bring it back.
+                held!.Answer.SetResult(null);
+                await earlierLoad;
+                await IdleAsync(opened.Window);
+            }
+            Assert.IsNull(ShownInsertions(opened.Window));
+            Assert.IsNull(InsertionsContent(opened.Window));
+            Assert.IsFalse(content.IsAttachedToVisualTree());
+            Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
+            Assert.AreEqual(acquired + 1, opened.Tokens.Count, "Dropping the page asked for no token.");
+
+            // The next load says why no token could be had, still without the earlier account's rows.
+            await RefreshInsertions(opened);
+            Assert.AreEqual(Couldnt(AzureDevOpsText.For(AdoFailure.Expired)), DiscoveryFailure(opened.Window));
+            Assert.IsNull(ShownInsertions(opened.Window));
+
+            // A load as the new account carries none of the earlier account's checks.
+            opened.Tokens.Next("y");
+            await RefreshInsertions(opened);
+            Assert.AreNotSame(checks, ShownInsertions(opened.Window)!.Checks);
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            CollectionAssert.AreEqual(new[] { 2, 2, 2 }, CheckRequests(ado, 1));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AnAccountChangeFoundByReplacedContentLeavesTheNewPageAlone() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 12).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id))];
+        var opened = await OpenInsertions(ado, height: 2000, prepareTokens: tokens => tokens.Lifetime = TimeSpan.FromMinutes(10));
+        try
+        {
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 10)), opened.Window);
+            var earlier = InsertionsContent(opened.Window)!;
+            opened.Clock.Now += TimeSpan.FromMinutes(6);
+            var renewal = opened.Tokens.Next("y", gated: true, inline: true)!;
+            var asked = opened.Tokens.Count;
+            LoadChecks(opened.Window, 11);
+            await WaitFor(() => opened.Tokens.Count == asked + 1, opened.Window);
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.AreNotSame(earlier, InsertionsContent(opened.Window));
+            var shown = ShownInsertions(opened.Window)!;
+            var load = opened.Page.CurrentLoad;
+            var acquired = opened.Tokens.Count;
+
+            // The replaced content's renewal finds another account only after it was replaced. Released off the UI thread, its
+            // callers run until they queue their UI-thread continuation, before this one.
+            await Task.Run(renewal.SetResult);
+            await DrainAsync();
+            await IdleAsync(opened.Window);
+            Assert.AreSame(shown, ShownInsertions(opened.Window));
+            Assert.IsFalse(shown.AccountChangeSeen);
+            Assert.IsFalse(((InsertionsSnapshot)earlier.Tag!).AccountChangeSeen);
+            Assert.AreSame(load, opened.Page.CurrentLoad, "Nothing refreshed the page.");
+            Assert.AreEqual(acquired, opened.Tokens.Count);
+            Assert.IsNull(DiscoveryFailure(opened.Window));
+            CollectionAssert.AreEqual(new[] { 0, 0, 0 }, CheckRequests(ado, 11));
             return true;
         }
         finally

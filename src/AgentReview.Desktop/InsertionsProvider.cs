@@ -257,8 +257,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _loadingMore = false;
         }
 
-        // Requests start only from content that can be seen, not from a page covered by Settings or an opened item.
-        private CancellationToken? Requestable => _attached is { } attached && Control.IsEffectivelyVisible ? attached.Token : null;
+        // Requests start only from content that can be seen, not from a page covered by Settings or an opened item, and not
+        // once the content found that its account changed.
+        private CancellationToken? Requestable => _attached is { } attached && Control.IsEffectivelyVisible
+            && !_snapshot.AccountChangeSeen ? attached.Token : null;
 
         private void Rebuild()
         {
@@ -304,7 +306,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             catch (Exception error)
             {
-                result = new(null, Failure(error));
+                result = new(null, Failure(error, token));
             }
 
             if (token.IsCancellationRequested)
@@ -342,7 +344,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 {
                     if (token.IsCancellationRequested)
                         return;
-                    error = Failure(failure);
+                    error = Failure(failure, token);
+                    if (token.IsCancellationRequested)
+                        return;
                     continue;
                 }
 
@@ -359,11 +363,17 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             Rebuild();
         }
 
-        private string Failure(Exception error)
+        private string Failure(Exception error, CancellationToken token)
         {
-            // The page's next load drops what this account loaded.
-            if (error is AdoFailureException { Failure: AdoFailure.AccountChanged })
+            // Content that's still the page's marks its snapshot, so the page's next load drops it even if no token can be had
+            // then, and stops asking as this account. Refreshing is ignored while the page is covered, until it's shown again.
+            if (error is AdoFailureException { Failure: AdoFailure.AccountChanged } && !token.IsCancellationRequested)
+            {
+                _snapshot.SeeAccountChange();
+                Stop();
+                Rebuild();
                 _host.Refresh();
+            }
             // Anything else could describe a request or carry a token, so only fixed text is shown.
             return AzureDevOpsText.For(error is AdoFailureException failure ? failure.Failure : AdoFailure.InvalidResponse);
         }

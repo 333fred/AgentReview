@@ -18,6 +18,17 @@ internal abstract record AdoSnapshot : DiscoverySnapshot
     /// <summary>The account the data is for. It's only compared with the account of the next load, never shown or logged.</summary>
     public string IdentityKey { get; }
 
+    private int _accountChanged;
+
+    /// <summary>
+    /// Whether content showing this snapshot found that Azure CLI switched to another account. The page's next load then
+    /// drops it before asking for a token, since a token that can't be had would otherwise leave it shown as stale.
+    /// </summary>
+    public bool AccountChangeSeen => Volatile.Read(ref _accountChanged) != 0;
+
+    /// <summary>Only the content showing this snapshot calls this, on the UI thread.</summary>
+    public void SeeAccountChange() => Volatile.Write(ref _accountChanged, 1);
+
     protected override bool PrintMembers(StringBuilder builder) => base.PrintMembers(builder);
 }
 
@@ -81,6 +92,8 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
         {
             // Only this provider's snapshots are expected; anything else can't be tied to an account, so it's dropped.
             if (context.Current is { } current && current is not AdoSnapshot)
+                return AccountChanged();
+            if (context.Current is AdoSnapshot { AccountChangeSeen: true })
                 return AccountChanged();
             await session.GetAsync(cancellationToken).ConfigureAwait(false);
             if (session.IdentityKey is not { } identity)
