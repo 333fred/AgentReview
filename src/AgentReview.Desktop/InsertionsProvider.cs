@@ -81,8 +81,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             lists[0] = lists[0] with { Rows = [.. active.Where(row => !closedIds.Contains(row.Id))] };
         }
         var loaded = await Task.WhenAll(
-            SectionAsync(load, "Active", lists[0], Earlier("Active"), choice, gate, stop),
-            SectionAsync(load, "Closed", lists[1], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
+            SectionAsync(load, "Active", lists[0], lists[1], Earlier("Active"), choice, gate, stop),
+            SectionAsync(load, "Closed", lists[1], lists[0], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
         var products = loaded.SelectMany(section => section.Products).OfType<string>()
             .Concat(choice.Excluded)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
@@ -133,12 +133,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
     }
 
+    /// <param name="other">The other section's listing; a pull request it lists now isn't kept here as stale.</param>
     private static async Task<(InsertionSection Section, IEnumerable<string?> Products)> SectionAsync(AdoLoad load, string name,
-        Listing listing, InsertionSection? earlier, InsertionProductChoice choice, SemaphoreSlim gate, CancellationTokenSource stop)
+        Listing listing, Listing other, InsertionSection? earlier, InsertionProductChoice choice, SemaphoreSlim gate,
+        CancellationTokenSource stop)
     {
         if (listing.Rows is not { } listed)
         {
-            ImmutableArray<InsertionRow> kept = [.. earlier?.Rows.Where(row => choice.Includes(row.Product)) ?? []];
+            var moved = other.Rows?.Select(row => row.Id).ToHashSet() ?? [];
+            ImmutableArray<InsertionRow> kept = [.. earlier?.Rows.Where(row => choice.Includes(row.Product) && !moved.Contains(row.Id)) ?? []];
             return (new(name, kept, listing.Error, Stale: kept.Length > 0), kept.Select(row => row.Product));
         }
 

@@ -316,8 +316,10 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(activeHasRows ? new[] { 1, 2 } : [], Section(opened.Window, "Active").Rows.Select(row => row.Id).Order().ToArray());
             Assert.AreEqual(!activeHasRows, texts.Contains("No insertion PRs for the selected products."));
 
-            // Within the same account, a section that fails keeps its earlier rows as stale while the other reloads.
+            // Within the same account, a section that fails keeps its earlier rows as stale while the other reloads, except one
+            // the other section now lists.
             ado.Lists[(s_otherInserter, "completed")] = [Pr(3, s_otherInserter, Roslyn(3), "completed")];
+            ado.Lists[(s_inserter, "completed")] = [Pr(2, s_inserter, Roslyn(2), "completed")];
             ado.Respond = key => key.StartsWith("list:" + s_inserter + ":active:", StringComparison.Ordinal)
                 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) : null;
             opened.Tokens.Next("x");
@@ -325,11 +327,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsNull(DiscoveryFailure(opened.Window));
             var active = Section(opened.Window, "Active");
             Assert.AreEqual(activeHasRows, active.Stale);
-            CollectionAssert.AreEqual(activeHasRows ? new[] { 1, 2 } : [], active.Rows.Select(row => row.Id).Order().ToArray());
+            CollectionAssert.AreEqual(activeHasRows ? new[] { 1 } : [], active.Rows.Select(row => row.Id).Order().ToArray());
             CollectionAssert.Contains(ContentTexts(opened.Window), activeHasRows
                 ? $"Couldn't refresh Active; showing earlier results. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}"
                 : $"Couldn't load Active. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
-            Assert.AreEqual(3, Section(opened.Window, "Closed").Rows.Single().Id);
+            CollectionAssert.AreEqual(new[] { 2, 3 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).Order().ToArray());
             Assert.IsNull(Section(opened.Window, "Closed").Error);
             return true;
         }
