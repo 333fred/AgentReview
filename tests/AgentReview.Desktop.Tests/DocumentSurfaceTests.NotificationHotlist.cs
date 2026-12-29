@@ -82,6 +82,9 @@ public sealed partial class DocumentSurfaceTests
             ? [.. section.GetVisualDescendants().OfType<SelectableTextBlock>().Where(text => text.IsEffectivelyVisible).Select(text => text.Text ?? "")]
             : [];
 
+    private static int HotlistDots(ReviewWindow window) =>
+        HotlistSectionOf(window)!.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Count(dot => dot.IsVisible);
+
     private static void ClickHotlist(ReviewWindow window, string name) =>
         HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name)
             .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -113,6 +116,7 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.IsSubsetOf(new[] { "Newest", "Hidden",
                 "Can't tell yet whether this needs you. GitHub didn't allow reading this pull request's activity." }, texts);
             Assert.DoesNotContain("Oldest", texts, "A pull request's threads are one row, shown by its newest.");
+            Assert.AreEqual(2, HotlistDots(window), "Unread entries and undecided rows both show the unread dot.");
 
             api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
             ClickHotlist(window, "Open Newest");

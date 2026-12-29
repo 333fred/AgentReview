@@ -652,7 +652,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             var row = rows.GetValueOrDefault(group.Newest.ThreadId);
             var thread = row?.Thread ?? result.Threads[group.Newest.ThreadId];
             var dot = new Ellipse { Width = 8, Height = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top,
-                IsVisible = action is not null && thread.Unread && row?.Mark is null or NotificationMarkState.None };
+                IsVisible = thread.Unread && row?.Mark is null or NotificationMarkState.None };
             dot.Bind(Shape.FillProperty, dot.GetResourceObservable("Blue"));
             var text = new StackPanel { Spacing = 2, [Grid.ColumnProperty] = 1 };
             text.Children.Add(Line($"{thread.RepositoryFullName}#{group.Key.Number.ToString(CultureInfo.InvariantCulture)} · "
