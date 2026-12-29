@@ -310,6 +310,19 @@ public sealed partial class DocumentSurfaceTests
                 CollectionAssert.AreEquivalent(new[] { "Roslyn", "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
                 Assert.AreEqual(0, Section(opened.Window, "Active").Rows.Length);
                 Assert.IsFalse(ProductBox(opened.Window, "Roslyn").IsChecked);
+
+                // Showing every product when that can't be saved leaves the boxes, and the next save, as they were.
+                DenySettingsWrites(opened.Settings);
+                ClickRow(opened.Window, "Show all products");
+                await IdleAsync(opened.Window);
+                CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
+                AllowSettingsWrites(opened.Settings);
+                opened.Tokens.Next("x");
+                ProductBox(opened.Window, "Roslyn").IsChecked = true;
+                await opened.Page.CurrentLoad;
+                await IdleAsync(opened.Window);
+                CollectionAssert.AreEqual(new[] { "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+                Assert.IsFalse(ProductBox(opened.Window, "Razor").IsChecked);
             }
             return true;
         }

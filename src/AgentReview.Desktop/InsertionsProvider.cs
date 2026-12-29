@@ -221,7 +221,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         var failure = Colored("", "Red");
         failure.IsVisible = false;
         var excluded = snapshot.Choice.Excluded;
-        void Save(ImmutableArray<string> next)
+        bool Save(ImmutableArray<string> next)
         {
             // The boxes keep a choice that couldn't be saved, so the next save includes it.
             excluded = next;
@@ -233,15 +233,22 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             {
                 failure.Text = $"Couldn't save the product choices to {_products.FilePath}.";
                 failure.IsVisible = true;
-                return;
+                return false;
             }
             host.Refresh();
+            return true;
         }
 
         var boxes = new WrapPanel();
         var all = new Button { Content = "Show all products", Classes = { "ghost" }, IsEnabled = !excluded.IsEmpty, Margin = new(0, 0, 12, 0) };
         AutomationProperties.SetName(all, "Show all products");
-        all.Click += (_, _) => Save([]);
+        all.Click += (_, _) =>
+        {
+            // The boxes don't change until the page reloads, so a choice that couldn't be saved stays as they show it.
+            var shown = excluded;
+            if (!Save([]))
+                excluded = shown;
+        };
         boxes.Children.Add(all);
         foreach (var product in snapshot.Products)
         {
