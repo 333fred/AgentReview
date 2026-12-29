@@ -359,15 +359,34 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             itemsControl.ItemsSource = items = new(Matching(snapshot.Items));
             ShowItems();
         };
-        var page = new DockPanel { Children = { filter, shown } };
+        var page = new Grid { RowDefinitions = new("Auto,Auto,*"), Children = { filter } };
+        shown[Grid.RowProperty] = 2;
+        page.Children.Add(shown);
         if (snapshot.Hotlist is { } part && hotlist is { } sources)
         {
-            // Rebuilt as marks change; the list below keeps its scroll position.
-            var section = new ContentControl { [DockPanel.DockProperty] = Dock.Top };
-            void ShowHotlist() => section.Content = HotlistSection(part, sources.Session, host);
+            // The rows are rebuilt as marks change, inside a scroller that stays, so its position does too.
+            var rows = new StackPanel { Spacing = 6 };
+            var heading = new SelectableTextBlock { Text = "Hotlist", FontWeight = FontWeight.SemiBold, Margin = new(0, 0, 0, 6),
+                [DockPanel.DockProperty] = Dock.Top };
+            var region = new DockPanel
+            {
+                Margin = new(0, 0, 0, 16),
+                [Grid.RowProperty] = 1,
+                Children =
+                {
+                    heading,
+                    new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = rows },
+                },
+            };
+            // Half the space under the filter, from sizes the hotlist doesn't affect, so it never crowds out the inbox.
+            void Budget(object? sender, SizeChangedEventArgs args) =>
+                region.MaxHeight = Math.Max(0, (page.Bounds.Height - filter.Bounds.Height) / 2);
+            page.SizeChanged += Budget;
+            filter.SizeChanged += Budget;
+            void ShowHotlist() => HotlistSection(rows, part, sources.Session, host);
             void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
             ShowHotlist();
-            page.Children.Insert(0, section);
+            page.Children.Add(region);
             page.AttachedToVisualTree += (_, _) => sources.Session.Changed += Marked;
             page.DetachedFromVisualTree += (_, _) => sources.Session.Changed -= Marked;
         }
@@ -620,14 +639,13 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     }
 
     /// <summary>
-    /// The hotlist above the notifications: pull requests that need the viewer, then those that can't be decided yet. Opening
-    /// one opens and marks only its newest thread.
+    /// Fills <paramref name="section"/> with the hotlist: its status, the pull requests that need the viewer, then those
+    /// that can't be decided yet. Opening one opens and marks only its newest thread.
     /// </summary>
-    private Control HotlistSection(HotlistPart part, NotificationSession marks, IDiscoveryHost host)
+    private void HotlistSection(StackPanel section, HotlistPart part, NotificationSession marks, IDiscoveryHost host)
     {
         var opener = host as IDiscoveryOpener;
-        var section = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 16) };
-        section.Children.Add(new SelectableTextBlock { Text = "Hotlist", FontWeight = FontWeight.SemiBold });
+        section.Children.Clear();
         Button Retry(string name, Func<Task> retry)
         {
             var button = new Button { Content = "Retry", Classes = { "ghost" }, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Left };
@@ -647,7 +665,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             section.Children.Add(Retry("Retry loading the hotlist", () => { host.Refresh(); return Task.CompletedTask; }));
         }
         if (part.Result is not { } result)
-            return section;
+            return;
         // Marks made since the hotlist loaded, for the account it loaded for.
         var current = marks.Current;
         var rows = current.AccountEpoch == part.Epoch
@@ -699,7 +717,6 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 Retry($"Retry checking {result.Threads[unresolved.Group.Newest.ThreadId].Title}",
                     () => { host.Refresh(); return Task.CompletedTask; })));
         }
-        return section;
     }
 
     private static SelectableTextBlock Colored(SelectableTextBlock text, string color)

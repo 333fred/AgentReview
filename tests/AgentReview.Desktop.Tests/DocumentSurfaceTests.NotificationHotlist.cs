@@ -72,10 +72,10 @@ public sealed partial class DocumentSurfaceTests
         return (window, Page(window, "Notifications"), workspace);
     }
 
-    /// <summary>The hotlist section, which the page puts above its filter and list.</summary>
+    /// <summary>The hotlist section, which the page puts between its filter and list.</summary>
     private static Control? HotlistSectionOf(ReviewWindow window) =>
-        window.FindControl<ContentControl>("DiscoveryContent")!.Content is DockPanel { Children: [ContentControl section, ..] }
-            ? section : null;
+        window.FindControl<ContentControl>("DiscoveryContent")!.Content is Grid page
+            ? page.Children.FirstOrDefault(child => Grid.GetRow(child) == 1) : null;
 
     private static string[] HotlistTexts(ReviewWindow window) =>
         HotlistSectionOf(window) is { } section
