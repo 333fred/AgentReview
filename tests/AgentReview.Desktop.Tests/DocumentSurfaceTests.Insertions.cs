@@ -30,6 +30,19 @@ public sealed partial class DocumentSurfaceTests
         public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<HttpResponseMessage?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Answered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Whether the response arrives on a thread-pool thread, as a real one does, rather than the UI thread.</summary>
+        public bool OnPool { get; init; }
+    }
+
+    /// <summary>A JSON body that signals once the client has read it and disposed of it.</summary>
+    private sealed class ReadSignal(string json, ManualResetEventSlim read) : StringContent(json, Encoding.UTF8, "application/json")
+    {
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            read.Set();
+        }
     }
 
     /// <summary>
@@ -51,9 +64,9 @@ public sealed partial class DocumentSurfaceTests
         public Func<string, Task>? Before { get; set; }
 
         /// <summary>Holds the next request with <paramref name="key"/> until the test answers it.</summary>
-        public VsHold Hold(string key)
+        public VsHold Hold(string key, bool onPool = false)
         {
-            var hold = new VsHold();
+            var hold = new VsHold { OnPool = onPool };
             _holds.GetOrAdd(key, _ => new()).Enqueue(hold);
             return hold;
         }
@@ -81,7 +94,7 @@ public sealed partial class DocumentSurfaceTests
             if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
             {
                 hold.Reached.SetResult();
-                var held = await hold.Answer.Task;
+                var held = hold.OnPool ? await hold.Answer.Task.ConfigureAwait(false) : await hold.Answer.Task;
                 hold.Answered.SetResult();
                 if (held is not null)
                     return held;
@@ -747,6 +760,64 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("DDRIT: 2 regressions", ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
             Assert.AreEqual("DDRIT: 2 regressions", checks.ById[1].Checks!.Validation);
             CollectionAssert.AreEqual(new[] { 2, 1, 1 }, CheckRequests(ado, 1));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("left")]
+    [DataRow("account")]
+    public Task AResultAlreadyReadWhenItsContentIsDetachedNeverReachesItsChecks(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = Roslyns(1);
+        var old = ado.Hold("builds:1", onPool: true);
+        var opened = await OpenInsertions(ado, otherPage: true);
+        try
+        {
+            await old.Reached.Task;
+            var checks = ShownInsertions(opened.Window)!.Checks;
+            var content = InsertionsContent(opened.Window)!;
+            var fresh = ado.Hold("threads:1");
+            using var read = new ManualResetEventSlim();
+            old.Answer.SetResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ReadSignal("""{"value":[{"id":11843210,"buildNumber":"20261229.12","result":"failed","definition":{"id":8,"name":"CloudBuild - PR"}}]}""", read),
+            });
+            // Holding the UI thread until the old request has read its whole response leaves nothing that can cancel it, so its
+            // result reaches the UI thread only after the content is detached here.
+            Assert.IsTrue(read.Wait(TimeSpan.FromSeconds(30)));
+            if (scenario == "left")
+                SelectDestination(opened.Window, OtherPage);
+            else
+                opened.Page.ResetForAccount();
+            Assert.IsFalse(content.IsAttachedToVisualTree());
+            await DrainAsync();
+            Assert.IsFalse(checks.ById.ContainsKey(1));
+            Assert.IsNull(ListRows(content).Single().Details);
+
+            opened.Tokens.Next("x");
+            if (scenario == "left")
+                SelectDestination(opened.Window, "Insertions and flows");
+            else
+                opened.Page.Refresh();
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            Assert.AreNotSame(content, InsertionsContent(opened.Window));
+            // The new content found no checks for the pull request, so it asks for them itself.
+            await WaitFor(() => fresh.Reached.Task.IsCompleted, opened.Window);
+            Assert.IsTrue(ListRowOf(opened.Window, 1).Loading);
+            fresh.Answer.SetResult(Regressions(2));
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            var shown = ListRowOf(opened.Window, 1).Details!.Checks!;
+            Assert.AreEqual("DDRIT: 2 regressions", shown.Validation);
+            Assert.IsTrue(shown.FailingBuilds.IsEmpty);
+            Assert.AreSame(shown, ShownInsertions(opened.Window)!.Checks.ById[1].Checks);
+            CollectionAssert.AreEqual(new[] { 2, 2, 2 }, CheckRequests(ado, 1));
             return true;
         }
         finally
