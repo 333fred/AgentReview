@@ -78,6 +78,9 @@ public sealed partial class DocumentSurfaceTests
                 FakeNotificationsApi.Thread("4", title: "Fix later", reason: "review_requested"),
                 FakeNotificationsApi.Thread("5", "Release", title: "Release notes", reason: "review_requested"),
                 FakeNotificationsApi.Thread("6", "Discussion", "acme/tools", "Fix review_requested", ownerType: "Organization"),
+                // Repositories whose names start with the ones queried, which repo: and org: must not match.
+                FakeNotificationsApi.Thread("7", repository: "octo/repo-two", title: "Fix elsewhere", reason: "review_requested"),
+                FakeNotificationsApi.Thread("8", "Discussion", "acmecorp/x", "Fix elsewhere", ownerType: "Organization"),
             ]);
         var (window, page, _) = OpenNotificationsWindow(api);
         try
@@ -102,13 +105,13 @@ public sealed partial class DocumentSurfaceTests
                 ("émoji 😀", ["3"]),
                 ("org:ACME", ["6"]),
                 ("org:octo", []),
-                ("is:issue", ["1", "2", "3", "4"]),
-                ("is:pr", ["1", "2", "3", "4"]),
-                ("is:pull-request", ["1", "2", "3", "4"]),
+                ("is:issue", ["1", "2", "3", "4", "7"]),
+                ("is:pr", ["1", "2", "3", "4", "7"]),
+                ("is:pull-request", ["1", "2", "3", "4", "7"]),
                 ("is:issue-or-pull-request repo:octo/other", ["2"]),
                 ("is:release", ["5"]),
                 ("is:discussion org:acme", ["6"]),
-                ("", ["1", "2", "3", "4", "5", "6"]),
+                ("", ["1", "2", "3", "4", "5", "6", "7", "8"]),
             ];
             foreach (var (query, ids) in cases)
             {
