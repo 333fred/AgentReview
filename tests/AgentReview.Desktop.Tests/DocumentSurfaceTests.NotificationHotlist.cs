@@ -177,6 +177,34 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task HotlistThatCantBeRefreshedAfterARulesSaveDropsTheOldResults() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [HotlistThread("11", "Change")];
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+        var (window, page, _) = HotlistWindow(api, team: "org/a");
+        try
+        {
+            await ShowNotifications(window, page);
+            Assert.Contains("Change", HotlistTexts(window));
+
+            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
+            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
+            window.HotlistEditorForTesting.Save();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
+            await Settle(window, page);
+            var texts = HotlistTexts(window);
+            Assert.Contains("Couldn't load the hotlist. GitHub returned HTTP 502.", texts);
+            Assert.DoesNotContain("Change", texts, "It was found under rules that were saved over.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true, DisplayName = "Other account finishes first")]
     [DataRow(false, DisplayName = "Earlier account finishes first")]
     public Task HotlistLoadedForAnEarlierAccountIsNeverShown(bool otherFirst) => s_session.Dispatch(async Task<bool> () =>

@@ -84,7 +84,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private int _failures;
     private NotificationsSnapshot? _last;
     // The latest-started hotlist load that succeeded, so one that finishes later than a newer one can't replace it.
-    private (long Start, long Account, HotlistPart? Part) _hotlistLast;
+    private (long Start, long Account, string? Rules, HotlistPart? Part) _hotlistLast;
     private long _hotlistStarts;
     // What each shown list was last updated to, by the snapshot it was created from.
     private readonly ConditionalWeakTable<NotificationsSnapshot, Synced> _synced = new();
@@ -165,8 +165,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     }
 
     /// <summary>
-    /// Loads the hotlist with the rules saved now. When it can't, the last hotlist loaded for the same account stays,
-    /// with why it couldn't be refreshed. It never fails the page: the notifications themselves loaded.
+    /// Loads the hotlist with the rules saved now. When it can't, the last hotlist loaded for the same account under
+    /// the same rules stays, with why it couldn't be refreshed. It never fails the page: the notifications themselves loaded.
     /// </summary>
     private async Task<HotlistPart> LoadHotlistAsync(HotlistSources sources, Task<GitHubCredential> credential,
         GitHubCredential acquired, GitHubAccount account, CancellationToken cancellationToken)
@@ -175,11 +175,13 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         lock (_lock)
             start = ++_hotlistStarts;
         string? error;
+        string? signature = null;
         try
         {
             var rules = sources.Rules();
             if (rules.Rules is { } loaded)
             {
+                signature = Signature(loaded);
                 await sources.Session.LoadAsync(acquired, cancellationToken).ConfigureAwait(false);
                 var rows = sources.Session.Current;
                 var result = await sources.Client.LoadAsync(acquired, account, rows.Rows.Select(row => row.Thread), loaded,
@@ -189,7 +191,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (start > _hotlistLast.Start)
-                        _hotlistLast = (start, account.Id, part);
+                        _hotlistLast = (start, account.Id, signature, part);
                 }
                 return part;
             }
@@ -206,10 +208,16 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         }
         lock (_lock)
         {
-            var last = _hotlistLast.Account == account.Id ? _hotlistLast.Part : null;
+            // Results under rules since replaced, or under rules that can't be read now, would show the wrong pull requests.
+            var last = _hotlistLast.Account == account.Id && signature is not null && _hotlistLast.Rules == signature
+                ? _hotlistLast.Part : null;
             return new(last?.Result, last?.Epoch ?? 0, last?.LoadedAt, error);
         }
     }
+
+    private static string Signature(HotlistRules rules) => string.Join('\n', rules.RuleSets.Select(set =>
+        $"{set.Key} {set.EligibilityTeam} {string.Join(',', set.MentionAuthorTeams)} " +
+        string.Concat(set.AutomatedTitles.Select(title => $"{title.Match}:{title.Text.Length}:{title.Text}"))));
 
     private static string Describe(GitHubNotificationsException failure) => failure switch
     {
