@@ -21,7 +21,10 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
 
     public ImmutableArray<InsertionSection> Sections { get; }
 
-    /// <summary>The products the listed pull requests and the saved choices name, offered in the picker.</summary>
+    /// <summary>
+    /// The products the listed pull requests and the saved choices name, offered in the picker. Titles no product was found
+    /// in are offered under <see cref="InsertionProductChoice.Unknown"/>.
+    /// </summary>
     public ImmutableArray<string> Products { get; }
 
     public InsertionProductChoice Choice { get; }
@@ -72,21 +75,32 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var gate = new SemaphoreSlim(DetailRequests);
         InsertionSection? Earlier(string name) => previous?.Sections.FirstOrDefault(section => section.Name == name);
+        var lists = await Task.WhenAll(ListAsync(load, ["active"], stop), ListAsync(load, ["completed", "abandoned"], stop))
+            .ConfigureAwait(false);
+        // A pull request that closed while the lists were read is in both; it's shown once, as closed.
+        if (lists[1].Rows is { } closed && lists[0].Rows is { } active)
+        {
+            var closedIds = closed.Select(row => row.Id).ToHashSet();
+            lists[0] = lists[0] with { Rows = [.. active.Where(row => !closedIds.Contains(row.Id))] };
+        }
         var loaded = await Task.WhenAll(
-            SectionAsync(load, "Active", ["active"], Earlier("Active"), choice, gate, stop),
-            SectionAsync(load, "Closed", ["completed", "abandoned"], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
-        var products = loaded.SelectMany(section => section.Products).OfType<string>()
-            .Concat(choice.Excluded)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
+            SectionAsync(load, "Active", lists[0], Earlier("Active"), choice, gate, stop),
+            SectionAsync(load, "Closed", lists[1], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
+        var products = loaded.SelectMany(section => section.Products).Select(product => product ?? InsertionProductChoice.Unknown)
+            .Concat(choice.Excluded).Distinct(StringComparer.Ordinal)
+            .OrderBy(product => product == InsertionProductChoice.Unknown).ThenBy(product => product, StringComparer.CurrentCultureIgnoreCase);
         return new(load.IdentityKey, [.. loaded.Select(section => section.Section)], [.. products], choice);
     }
+
+    /// <param name="Rows">The pull requests listed, or null when the list couldn't be read.</param>
+    /// <param name="Error">Why the list couldn't be read, or why only part of it was.</param>
+    private sealed record Listing(InsertionRow[]? Rows, string? Error);
 
     /// <summary>Failures that leave the rest of the page to load. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
         && failure.Failure is AdoFailure.PermissionDenied or AdoFailure.NetworkFailure or AdoFailure.InvalidResponse or AdoFailure.Partial;
 
-    private static async Task<(InsertionSection Section, IEnumerable<string?> Products)> SectionAsync(AdoLoad load, string name,
-        string[] statuses, InsertionSection? earlier, InsertionProductChoice choice, SemaphoreSlim gate, CancellationTokenSource stop)
+    private static async Task<Listing> ListAsync(AdoLoad load, string[] statuses, CancellationTokenSource stop)
     {
         try
         {
@@ -107,18 +121,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 }
             }
 
-            var listed = items.Where(item => CreatorIds.Contains(InsertionData.Creator(item), StringComparer.OrdinalIgnoreCase))
-                .Select(InsertionData.Row).DistinctBy(row => row.Id).ToArray();
-            var before = earlier?.Rows.ToDictionary(row => row.Id) ?? new Dictionary<int, InsertionRow>();
-            var rows = await Task.WhenAll(listed.Where(row => choice.Includes(row.Product))
-                .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id)
-                .Select(row => DetailsAsync(load, row, before.GetValueOrDefault(row.Id), gate, stop))).ConfigureAwait(false);
-            return (new(name, [.. rows], partial, Stale: false), listed.Select(row => row.Product));
+            return new([.. items.Where(item => CreatorIds.Contains(InsertionData.Creator(item), StringComparer.OrdinalIgnoreCase))
+                .Select(InsertionData.Row).DistinctBy(row => row.Id)], partial);
         }
         catch (AdoFailureException failure) when (Local(failure))
         {
-            ImmutableArray<InsertionRow> kept = [.. earlier?.Rows.Where(row => choice.Includes(row.Product)) ?? []];
-            return (new(name, kept, AzureDevOpsText.For(failure.Failure), Stale: kept.Length > 0), kept.Select(row => row.Product));
+            return new(null, AzureDevOpsText.For(failure.Failure));
         }
         catch
         {
@@ -126,6 +134,22 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             await stop.CancelAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private static async Task<(InsertionSection Section, IEnumerable<string?> Products)> SectionAsync(AdoLoad load, string name,
+        Listing listing, InsertionSection? earlier, InsertionProductChoice choice, SemaphoreSlim gate, CancellationTokenSource stop)
+    {
+        if (listing.Rows is not { } listed)
+        {
+            ImmutableArray<InsertionRow> kept = [.. earlier?.Rows.Where(row => choice.Includes(row.Product)) ?? []];
+            return (new(name, kept, listing.Error, Stale: kept.Length > 0), kept.Select(row => row.Product));
+        }
+
+        var before = earlier?.Rows.ToDictionary(row => row.Id) ?? new Dictionary<int, InsertionRow>();
+        var rows = await Task.WhenAll(listed.Where(row => choice.Includes(row.Product))
+            .OrderByDescending(row => row.Created).ThenByDescending(row => row.Id)
+            .Select(row => DetailsAsync(load, row, before.GetValueOrDefault(row.Id), gate, stop))).ConfigureAwait(false);
+        return (new(name, [.. rows], listing.Error, Stale: false), listed.Select(row => row.Product));
     }
 
     private static async Task<InsertionRow> DetailsAsync(AdoLoad load, InsertionRow row, InsertionRow? earlier, SemaphoreSlim gate,
@@ -212,12 +236,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
 
         var boxes = new WrapPanel();
-        var all = Box("All products", excluded.IsEmpty);
-        all.IsCheckedChanged += (_, _) => Save(all.IsChecked == true ? [] : snapshot.Products);
+        var all = new Button { Content = "Show all products", Classes = { "ghost" }, IsEnabled = !excluded.IsEmpty, Margin = new(0, 0, 12, 0) };
+        AutomationProperties.SetName(all, "Show all products");
+        all.Click += (_, _) => Save([]);
         boxes.Children.Add(all);
         foreach (var product in snapshot.Products)
         {
-            var box = Box(product, !excluded.Contains(product));
+            var box = Box(product == InsertionProductChoice.Unknown ? "Unknown product" : product, !excluded.Contains(product));
             box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
                 ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
             boxes.Children.Add(box);

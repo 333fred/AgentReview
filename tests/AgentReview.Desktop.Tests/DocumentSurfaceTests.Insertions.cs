@@ -130,8 +130,10 @@ public sealed partial class DocumentSurfaceTests
         // Two full pages and a short one, with a pull request another account created mixed in.
         ado.Lists[(s_inserter, "active")] = [.. Enumerable.Range(1, 230).Select(id => id == 7
             ? Pr(id, Decoy, Roslyn(id)) : Pr(id, s_inserter, id == 3 ? "Razor 'main/1.3' Insertion into main" : Roslyn(id), draft: id == 2, hoursAgo: id))];
-        // The same pull request listed for both accounts is shown once, and a title in no known form is still listed.
-        ado.Lists[(s_otherInserter, "active")] = [Pr(5, s_otherInserter, Roslyn(5)), Pr(900, s_otherInserter, "Update dependencies", hoursAgo: 300)];
+        // The same pull request listed for both accounts is shown once, and a title in no known form is still listed. One that
+        // closed while the lists were read is shown only as closed, and its checks are read once.
+        ado.Lists[(s_otherInserter, "active")] = [Pr(5, s_otherInserter, Roslyn(5)), Pr(900, s_otherInserter, "Update dependencies", hoursAgo: 300),
+            Pr(1000, s_inserter, Roslyn(1000), hoursAgo: 50)];
         ado.Lists[(s_inserter, "completed")] = [Pr(1000, s_inserter, Roslyn(1000), "completed", hoursAgo: 50)];
         ado.Lists[(s_otherInserter, "abandoned")] = [Pr(1001, s_otherInserter, Roslyn(1001), "abandoned", hoursAgo: 60)];
         var opened = await OpenInsertions(ado);
@@ -151,6 +153,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsNull(active.Rows.Single(row => row.Id == 900).Product);
             CollectionAssert.AreEqual(new[] { (1000, InsertionStatus.Completed), (1001, InsertionStatus.Abandoned) },
                 Section(opened.Window, "Closed").Rows.Select(row => (row.Id, row.Status)).ToArray());
+            Assert.AreEqual(1, ado.Requests.Count(key => key == "threads:1000"));
             CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · active · 1 hour ago");
             CollectionAssert.Contains(ContentTexts(opened.Window), "Roslyn · draft · 2 hours ago");
 
@@ -164,9 +167,30 @@ public sealed partial class DocumentSurfaceTests
             await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             StringAssert.Contains(File.ReadAllText(opened.Settings), "\"Razor\"");
-            Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Product != "Roslyn"));
+            var shown = Section(opened.Window, "Active").Rows;
+            Assert.IsFalse(shown.Any(row => row.Product is not ("Roslyn" or null)));
+            Assert.IsTrue(shown.Any(row => row.Id == 900), "Turning off one product leaves titles with no known product shown.");
             CollectionAssert.AreEqual(new[] { 1000, 1002, 1001 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).ToArray());
-            Assert.IsFalse(ado.Requests.Skip(requested).Any(key => key is "threads:3" or "threads:900"));
+            Assert.IsFalse(ado.Requests.Skip(requested).Any(key => key is "threads:3"));
+
+            // Titles with no known product have a choice of their own.
+            opened.Tokens.Next("x");
+            ProductBox(opened.Window, "Unknown product").IsChecked = false;
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Id == 900));
+            Assert.IsTrue(Section(opened.Window, "Active").Rows.Any(row => row.Id == 1));
+            Assert.IsFalse(ProductBox(opened.Window, "Razor").IsChecked);
+
+            // Showing every product clears every choice.
+            opened.Tokens.Next("x");
+            ClickRow(opened.Window, "Show all products");
+            await opened.Page.CurrentLoad;
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEquivalent(Enumerable.Range(1, 230).Where(id => id != 7).Append(900).ToArray(),
+                Section(opened.Window, "Active").Rows.Select(row => row.Id).ToArray());
+            Assert.AreEqual(0, new InsertionProducts(opened.Settings).Load().Excluded.Length);
+            Assert.IsFalse(RowButton(opened.Window, "Show all products")!.IsEnabled);
             return true;
         }
         finally
@@ -215,6 +239,21 @@ public sealed partial class DocumentSurfaceTests
                 new Uri("https://dev.azure.com/devdiv/DevDiv/_build/results?buildId=4242"),
                 new Uri("https://dev.azure.com/devdiv/DevDiv/_git/VS/pullrequest/3"),
             }, opened.Launched.ToArray());
+
+            // A refresh that can't read a pull request's checks keeps its earlier ones, matched by pull request even after a
+            // newer one moves every row down.
+            ado.Lists[(s_inserter, "active")] = [.. ado.Lists[(s_inserter, "active")], Pr(7, s_inserter, Roslyn(7), hoursAgo: 0)];
+            var respond = ado.Respond;
+            ado.Respond = key => key == "threads:3" ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : respond!(key);
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            var refreshed = Section(opened.Window, "Active").Rows.ToDictionary(row => row.Id);
+            Assert.AreSame(rows[3].Details.Checks, refreshed[3].Details.Checks);
+            Assert.IsTrue(refreshed[3].Details.IsStale);
+            Assert.AreEqual(new InsertionDetails(null, AzureDevOpsText.For(AdoFailure.NetworkFailure)), refreshed[1].Details);
+            texts = ContentTexts(opened.Window);
+            CollectionAssert.Contains(texts, $"Couldn't refresh checks; showing earlier ones. {AzureDevOpsText.For(AdoFailure.NetworkFailure)}");
+            CollectionAssert.Contains(texts, "Failing build: CloudBuild - PR 20261227.4");
             return true;
         }
         finally
@@ -243,13 +282,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(scenario == "unreadable", texts.Contains(unreadable));
             Assert.AreEqual(2, texts.Count(text => text == "No insertion PRs for the selected products."));
 
+            ado.Lists[(s_inserter, "active")] = [Pr(1, s_inserter, Roslyn(1))];
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
             var requested = ado.Requests.Count;
-            var all = ProductBox(opened.Window, "All products");
-            all.IsChecked = false;
+            var roslyn = ProductBox(opened.Window, "Roslyn");
+            roslyn.IsChecked = false;
             await IdleAsync(opened.Window);
             CollectionAssert.Contains(ContentTexts(opened.Window), $"Couldn't save the product choices to {opened.Settings}.");
-            Assert.AreEqual(false, all.IsChecked);
-            Assert.AreSame(all, ProductBox(opened.Window, "All products"), "Nothing reloaded as though the choice was saved.");
+            Assert.AreEqual(false, roslyn.IsChecked);
+            Assert.AreSame(roslyn, ProductBox(opened.Window, "Roslyn"), "Nothing reloaded as though the choice was saved.");
             Assert.AreEqual(requested, ado.Requests.Count);
             CollectionAssert.AreEqual(bytes, File.ReadAllBytes(opened.Settings));
             return true;

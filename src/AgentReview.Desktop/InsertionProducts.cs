@@ -10,8 +10,10 @@ namespace AgentReview.Desktop;
 /// <param name="Error">Why the saved choices couldn't be read; all products are shown meanwhile.</param>
 internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error)
 {
-    /// <summary>Whether rows of the product are shown; titles with no known product only while nothing is excluded.</summary>
-    public bool Includes(string? product) => product is null ? Excluded.IsEmpty : !Excluded.Contains(product);
+    /// <summary>Stands for titles no product was found in. Product names are never empty, so it can't name one.</summary>
+    public const string Unknown = "";
+
+    public bool Includes(string? product) => !Excluded.Contains(product ?? Unknown);
 }
 
 /// <summary>
