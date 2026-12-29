@@ -91,6 +91,12 @@ public sealed partial class DocumentSurfaceTests
     private static int HotlistDots(ReviewWindow window) =>
         HotlistSectionOf(window)!.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Count(dot => dot.IsVisible);
 
+    /// <summary>Whether the hotlist row titled <paramref name="title"/> shows the unread dot.</summary>
+    private static bool HotlistRowDot(ReviewWindow window, string title) =>
+        HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Text == title)
+            .GetVisualAncestors().OfType<Grid>().First(grid => grid.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Any())
+            .GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Single().IsVisible;
+
     private static void ClickHotlist(ReviewWindow window, string name) =>
         HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name)
             .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -131,11 +137,15 @@ public sealed partial class DocumentSurfaceTests
             ClickShownDestination(window);
             await Settle(window, page);
             await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
+            Assert.IsTrue(HotlistRowDot(window, "Newest"), "A failed mark leaves the thread unread, so its row still says so.");
+            Assert.IsNotNull(HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+                .SingleOrDefault(button => AutomationProperties.GetName(button) == "Retry marking Newest as read"));
 
             api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
             ClickHotlist(window, "Retry marking Newest as read");
             await WaitFor(() => Marks(api, "11") == 2 && !api.Hotlist.Current.Rows.Single(row => row.Thread.Id == "11").Thread.Unread, window);
             await IdleAsync(window);
+            Assert.IsFalse(HotlistRowDot(window, "Newest"), "Only a successful mark shows the row as read.");
             Assert.AreEqual(0, Marks(api, "10"), "Only the newest thread is marked.");
             Assert.AreEqual(0, Marks(api, "12"));
             Assert.Contains("Newest", HotlistTexts(window), "A read pull request stays on the hotlist.");
