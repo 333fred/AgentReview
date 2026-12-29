@@ -41,6 +41,8 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             await PrepareQueued(preparation);
             await IdleAsync(window);
+            // A query the other account's rows also match, so the list would show them if it took them.
+            await TypeQuery(window, "repo:octo/repo");
             var shown = ShownItems(window);
             var added = new List<string>();
             shown.CollectionChanged += (_, args) =>
@@ -85,6 +87,8 @@ public sealed partial class DocumentSurfaceTests
             }, window);
             await IdleAsync(window);
             Assert.IsEmpty(added, "Another account's rows never joined the earlier account's list.");
+            Assert.AreEqual("", QueryInput(window).Text ?? "", "A query belongs to the account it was typed for.");
+            AssertCountShowsRows(window);
             Assert.AreEqual(pages + 2, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "The page reloads once as the other account.");
             return true;
         }
@@ -116,7 +120,7 @@ public sealed partial class DocumentSurfaceTests
             foreach (var task in preparation.Queued)
                 await Prepare(task);
             var content = window.FindControl<ContentControl>("DiscoveryContent")!;
-            ScrollViewer Scroller() => content.GetVisualDescendants().OfType<ScrollViewer>().Single();
+            ScrollViewer Scroller() => content.GetVisualDescendants().OfType<ScrollViewer>().Single(scroller => scroller.Content is ItemsControl);
             Scroller().Offset = new(0, 600);
             await IdleAsync(window);
             var offset = Scroller().Offset;

@@ -79,6 +79,9 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             CollectionAssert.AreEqual(new[] { "3", "5" }, ShownThreadIds(window));
             api.On(MarkUrl("5"), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+            // Filtered, the thread is the list's first row rather than its second.
+            await TypeQuery(window, "nine");
+            CollectionAssert.AreEqual(new[] { "5" }, ShownThreadIds(window));
 
             ClickRow(window, "Open Nine");
             if (!opens)
@@ -87,6 +90,8 @@ public sealed partial class DocumentSurfaceTests
                 await IdleAsync(window);
                 Assert.IsFalse(TargetViewShown(window));
                 Assert.AreEqual(0, Marks(api), "A thread whose subject didn't open stays unread.");
+                CollectionAssert.AreEqual(new[] { "5" }, ShownThreadIds(window));
+                await TypeQuery(window, "");
                 CollectionAssert.AreEqual(new[] { "3", "5" }, ShownThreadIds(window));
                 Assert.AreEqual(NotificationMarkState.None, RealizedRows(window).Single(row => row.Item.Row.Thread.Id == "5").Item.Row.Mark);
                 return true;
@@ -124,6 +129,11 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => !TargetViewShown(window) && page.State == DiscoveryState.Populated, window);
             await IdleAsync(window);
             Assert.AreEqual(loads + 1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "Returning loads the page once.");
+            Assert.AreEqual("nine", QueryInput(window).Text);
+            CollectionAssert.AreEqual(new[] { "5" }, ShownThreadIds(window));
+            AssertCountShowsRows(window);
+            await TypeQuery(window, "");
+            CollectionAssert.AreEqual(new[] { "3", "5" }, ShownThreadIds(window));
             CollectionAssert.AreEqual(new[] { "5" }, ShownThreadIds(window, NotificationMarkState.Failed));
             Assert.IsNotNull(RowButton(window, "Retry marking Nine as read"));
             Assert.IsNull(RowButton(window, "Retry marking Other as read"));
@@ -134,6 +144,19 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.Page(1)) == loads + 2, window);
             await page.CurrentLoad;
             Assert.AreEqual(loads + 2, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)), "Polling resumes once returned.");
+
+            // Retrying from the filtered list marks the same thread, which then leaves the list as any read thread does.
+            await IdleAsync(window);
+            await TypeQuery(window, "nine");
+            api.On(MarkUrl("5"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
+            ClickRow(window, "Retry marking Nine as read");
+            await WaitFor(() => Marks(api, "5") == 2 && ShownThreadIds(window).Length == 0, window);
+            await IdleAsync(window);
+            Assert.Contains("No unread notifications match.", ContentTexts(window));
+            Assert.AreEqual(0, Marks(api, "3"));
+            await TypeQuery(window, "");
+            CollectionAssert.AreEqual(new[] { "3" }, ShownThreadIds(window));
+            AssertCountShowsRows(window);
             return true;
         }
         finally

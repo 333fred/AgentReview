@@ -95,11 +95,13 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
             var threads = ImmutableArray.CreateBuilder<NotificationThread>(json.Length);
             foreach (var thread in json)
             {
-                if (thread is not { Id: { } id, Subject: { } subject, Repository: { } repository } || !ThreadIdPattern().IsMatch(id))
+                if (thread is not { Id: { } id, Subject: { } subject, Repository: { Owner.Type: { } ownerType } repository }
+                    || !ThreadIdPattern().IsMatch(id))
                     throw Unexpected();
                 threads.Add(new(id, repository.Id, repository.FullName ?? "", subject.Type ?? "", subject.Title ?? "",
                     thread.Reason, thread.UpdatedAt,
-                    NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName)));
+                    NotificationTargets.Map(subject.Type, subject.Url, subject.Title, repository.Id, repository.FullName),
+                    ownerType == "Organization"));
             }
             return new(new(response.Headers.ETag?.ToString(), response.Content.Headers.LastModified, threads.MoveToImmutable(),
                 hasNext ?? false), false, poll);

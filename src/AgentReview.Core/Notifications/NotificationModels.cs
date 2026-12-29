@@ -25,8 +25,9 @@ public abstract record NotificationTarget
     public sealed record None(string Message, Uri? RepositoryPage) : NotificationTarget;
 }
 
+/// <param name="OwnedByOrganization">Whether the repository's owner is an organization rather than a user.</param>
 public sealed record NotificationThread(string Id, long RepositoryId, string RepositoryFullName, string SubjectType,
-    string Title, string? Reason, DateTimeOffset UpdatedAt, NotificationTarget Target);
+    string Title, string? Reason, DateTimeOffset UpdatedAt, NotificationTarget Target, bool OwnedByOrganization);
 
 /// <summary>Every unread thread from one complete chain of pages.</summary>
 public sealed record NotificationSnapshot(GitHubAccount Account, ImmutableArray<NotificationThread> Threads,
@@ -71,7 +72,10 @@ internal sealed record NotificationSubjectJson(
 
 internal sealed record NotificationRepositoryJson(
     [property: JsonPropertyName("id")] long Id,
-    [property: JsonPropertyName("full_name")] string? FullName);
+    [property: JsonPropertyName("full_name")] string? FullName,
+    [property: JsonPropertyName("owner")] NotificationOwnerJson? Owner);
+
+internal sealed record NotificationOwnerJson([property: JsonPropertyName("type")] string? Type);
 
 internal sealed record GitHubUserJson(
     [property: JsonPropertyName("id")] long Id,

@@ -47,6 +47,23 @@ public sealed class NotificationFeedTests
     }
 
     [TestMethod]
+    [DataRow("null")]
+    [DataRow("{}")]
+    [DataRow("""{"type":null}""")]
+    public async Task ThreadWithoutItsRepositoryOwnersTypeIsAnUnexpectedResponse(string owner)
+    {
+        var github = new FakeGitHub();
+        github.User();
+        github.On(Page(1), () => Json(Threads(Thread("1"), Thread("2", owner: owner))));
+        github.On(Page(1), () => Json(Threads(Thread("1"), Thread("2", owner: owner))));
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubNotificationsException>(() =>
+            new NotificationFeed(github.NotificationsClient()).LoadAsync(Credential(), TestContext.CancellationToken));
+
+        Assert.AreEqual(NotificationFailureKind.Inconsistent, error.Kind);
+    }
+
+    [TestMethod]
     public async Task FullFinalPageWithoutNextLinkIsComplete()
     {
         var github = new FakeGitHub();
