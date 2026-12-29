@@ -128,7 +128,7 @@ internal static partial class InsertionData
                 Nested(comment, "author", "displayName")?.StartsWith("VSEng", StringComparison.Ordinal) == true);
             parts.Add($"{name}: {(report.ValueKind == JsonValueKind.Undefined ? "running" : Outcome(Content(report)))}");
         }
-        return parts.Count == 0 ? "No validation runs found." : string.Join(" · ", parts);
+        return parts.Count == 0 ? "No DDRIT or Speedometer runs found." : string.Join(" · ", parts);
     }
 
     private static string Outcome(string text)

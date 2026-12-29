@@ -734,6 +734,87 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("hidden first page")]
+    [DataRow("recent rows loaded")]
+    [DataRow("covered")]
+    public Task LoadMoreLoadsChecksForTheRecentRowsItFirstShows(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        var later = scenario == "recent rows loaded" ? "Roslyn 'main/1.3' Insertion into main" : "Razor 'main/1.3' Insertion into main";
+        ado.Lists[s_inserter] = [.. Enumerable.Range(1, 100).Select(id => Pr(id, s_inserter, Roslyn(id), hoursAgo: id)),
+            .. Enumerable.Range(101, 3).Select(id => Pr(id, s_inserter, later, hoursAgo: id))];
+        var excluded = scenario == "recent rows loaded" ? "[]" : """["Roslyn"]""";
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, $$"""{"version":1,"excluded":{{excluded}}}"""));
+        try
+        {
+            if (scenario == "recent rows loaded")
+                await WaitFor(() => Enumerable.Range(1, 10).All(id => Settled(ListRowOf(opened.Window, id))), opened.Window);
+            else
+                Assert.AreEqual(0, ListRows(opened.Window).Length);
+            var checks = CheckCount();
+
+            var list = scenario == "covered" ? ado.Hold(ListKey(s_inserter, 100)) : null;
+            await ClickLoadMore(opened.Window);
+            if (list is not null)
+            {
+                // The page arrives while Settings covers the list, so nothing new is asked for.
+                await list.Reached.Task;
+                ToggleSettings(opened.Window, open: true);
+                await IdleAsync(opened.Window);
+                list.Answer.SetResult(null);
+            }
+            await WaitFor(() => !Footer(opened.Window).Loading, opened.Window);
+            await DrainAsync();
+            Assert.AreEqual(103, ShownInsertions(opened.Window)!.Shown.Rows.Length);
+            if (scenario == "hidden first page")
+            {
+                // The later page's rows are the most recent shown, so their checks load as the first page's would have.
+                await WaitFor(() => Enumerable.Range(101, 3).All(id => Settled(ListRowOf(opened.Window, id))), opened.Window);
+                foreach (var id in new[] { 101, 102, 103 })
+                    CollectionAssert.AreEqual(new[] { 1, 1, 1 }, CheckRequests(ado, id));
+                Assert.AreEqual(checks + 9, CheckCount());
+            }
+            else
+            {
+                Assert.AreEqual(checks, CheckCount());
+            }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        int CheckCount() => ado.Requests.Count(key => !key.StartsWith("list:", StringComparison.Ordinal));
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AValidationSummaryNamesOnlyTheRunsItLooksFor() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [Pr(1, s_inserter, Roslyn(1))];
+        // Required Tests ran and failed; it's reported as the policy it is, and the summary doesn't claim nothing ran.
+        ado.Respond = key => key switch
+        {
+            "threads:1" => Json("""{"value":[{"comments":[{"content":"__Required__ tests have been launched","author":{"displayName":"VSEng Bot"}}]}]}"""),
+            "policies:1" => Json("""{"value":[{"status":"rejected","configuration":{"settings":{"displayName":"Required Tests"}}}]}"""),
+            _ => null,
+        };
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            var checks = ListRowOf(opened.Window, 1).Details!.Checks!;
+            CollectionAssert.AreEqual(new[] { "Required Tests" }, checks.FailingPolicies.ToArray());
+            Assert.AreEqual("No DDRIT or Speedometer runs found.", checks.Validation);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+    [TestMethod]
     public Task ShowingAllProductsNeedsNoTokenOrRequest() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
@@ -1446,7 +1527,7 @@ public sealed partial class DocumentSurfaceTests
                 await old.Answered.Task;
                 await DrainAsync();
             }
-            Assert.AreEqual(order is "old answers first" or "new answers first" ? "DDRIT: 2 regressions" : "No validation runs found.",
+            Assert.AreEqual(order is "old answers first" or "new answers first" ? "DDRIT: 2 regressions" : "No DDRIT or Speedometer runs found.",
                 ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
             // The request that was left never asked for the rest of its checks; the content on screen asked for them once.
             CollectionAssert.AreEqual(new[] { 2, 1, 1 }, CheckRequests(ado, 1));

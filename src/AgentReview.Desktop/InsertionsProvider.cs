@@ -283,8 +283,14 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             if (_started)
                 return;
             _started = true;
-            foreach (var row in Visible.Take(RecentChecks).Where(row => !Checks.ById.ContainsKey(row.Id)))
-                _ = LoadChecksAsync(row, automatic: true);
+            LoadRecentChecks(automatic: true);
+        }
+
+        /// <summary>Loads checks for the most recent shown rows that have none, as vs-insertions does.</summary>
+        private void LoadRecentChecks(bool automatic = false)
+        {
+            foreach (var row in Visible.Take(RecentChecks).Where(row => !Checks.ById.ContainsKey(row.Id)).ToArray())
+                _ = LoadChecksAsync(row, automatic);
         }
 
         private void Stop()
@@ -371,8 +377,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             Rebuild();
             // Rows the choice now shows among the most recent load their checks, as on first showing.
-            foreach (var row in Visible.Take(RecentChecks).Where(row => !Checks.ById.ContainsKey(row.Id)).ToArray())
-                _ = LoadChecksAsync(row);
+            LoadRecentChecks();
         }
 
         private void Update(InsertionRow row)
@@ -464,6 +469,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _loadingMore = false;
             _moreError = error;
             Rebuild();
+            // Older pages can still bring the most recent shown rows, when the choice hid every earlier one.
+            LoadRecentChecks();
         }
 
         private string Failure(Exception error, CancellationToken token)
