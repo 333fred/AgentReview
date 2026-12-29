@@ -21,10 +21,7 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
 
     public ImmutableArray<InsertionSection> Sections { get; }
 
-    /// <summary>
-    /// The products the listed pull requests and the saved choices name, offered in the picker. Titles no product was found
-    /// in are offered under <see cref="InsertionProductChoice.Unknown"/>.
-    /// </summary>
+    /// <summary>The products the listed pull requests and the saved choices name, offered in the picker.</summary>
     public ImmutableArray<string> Products { get; }
 
     public InsertionProductChoice Choice { get; }
@@ -86,9 +83,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         var loaded = await Task.WhenAll(
             SectionAsync(load, "Active", lists[0], Earlier("Active"), choice, gate, stop),
             SectionAsync(load, "Closed", lists[1], Earlier("Closed"), choice, gate, stop)).ConfigureAwait(false);
-        var products = loaded.SelectMany(section => section.Products).Select(product => product ?? InsertionProductChoice.Unknown)
-            .Concat(choice.Excluded).Distinct(StringComparer.Ordinal)
-            .OrderBy(product => product == InsertionProductChoice.Unknown).ThenBy(product => product, StringComparer.CurrentCultureIgnoreCase);
+        var products = loaded.SelectMany(section => section.Products).OfType<string>()
+            .Concat(choice.Excluded)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.CurrentCultureIgnoreCase);
         return new(load.IdentityKey, [.. loaded.Select(section => section.Section)], [.. products], choice);
     }
 
@@ -242,7 +239,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         boxes.Children.Add(all);
         foreach (var product in snapshot.Products)
         {
-            var box = Box(product == InsertionProductChoice.Unknown ? "Unknown product" : product, !excluded.Contains(product));
+            var box = Box(product, !excluded.Contains(product));
             box.IsCheckedChanged += (_, _) => Save(box.IsChecked == true
                 ? excluded.Remove(product) : [.. excluded.Append(product).Distinct()]);
             boxes.Children.Add(box);

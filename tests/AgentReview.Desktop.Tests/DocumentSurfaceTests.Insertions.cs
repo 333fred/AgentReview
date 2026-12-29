@@ -173,15 +173,6 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { 1000, 1002, 1001 }, Section(opened.Window, "Closed").Rows.Select(row => row.Id).ToArray());
             Assert.IsFalse(ado.Requests.Skip(requested).Any(key => key is "threads:3"));
 
-            // Titles with no known product have a choice of their own.
-            opened.Tokens.Next("x");
-            ProductBox(opened.Window, "Unknown product").IsChecked = false;
-            await opened.Page.CurrentLoad;
-            await IdleAsync(opened.Window);
-            Assert.IsFalse(Section(opened.Window, "Active").Rows.Any(row => row.Id == 900));
-            Assert.IsTrue(Section(opened.Window, "Active").Rows.Any(row => row.Id == 1));
-            Assert.IsFalse(ProductBox(opened.Window, "Razor").IsChecked);
-
             // Showing every product clears every choice.
             opened.Tokens.Next("x");
             ClickRow(opened.Window, "Show all products");
