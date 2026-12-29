@@ -74,7 +74,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         InsertionSection? Earlier(string name) => previous?.Sections.FirstOrDefault(section => section.Name == name);
         var lists = await Task.WhenAll(ListAsync(load, ["active"], stop), ListAsync(load, ["completed", "abandoned"], stop))
             .ConfigureAwait(false);
-        // A pull request that closed while the lists were read is in both; it's shown once, as closed.
+        // A pull request whose status changed while the lists were read can be in both; it's shown once, under Closed.
         if (lists[1].Rows is { } closed && lists[0].Rows is { } active)
         {
             var closedIds = closed.Select(row => row.Id).ToHashSet();
