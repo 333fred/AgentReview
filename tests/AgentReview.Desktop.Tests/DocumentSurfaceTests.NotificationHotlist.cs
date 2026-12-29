@@ -186,6 +186,34 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task HotlistThatKeepsFailingShowsItsResultsGettingOlder() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        string[] threads = [HotlistThread("11", "Newest")];
+        QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
+        var (window, page, _) = HotlistWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                Time.Advance(TimeSpan.FromMinutes(attempt * 5));
+                QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
+                page.Refresh();
+                await Settle(window, page);
+            }
+            // The same failure again leaves the page as it was, but not how old it says its results are.
+            await WaitFor(() => HotlistTexts(window).Contains(
+                "Couldn't refresh the hotlist; showing results from 5 minutes ago. GitHub returned HTTP 502."), window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task HotlistThatCantBeRefreshedAfterARulesSaveDropsTheOldResults() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();

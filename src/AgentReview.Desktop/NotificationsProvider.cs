@@ -96,6 +96,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
     private event Action? HandoffsChanged;
 
+    /// <summary>Raised after each hotlist load, so a hotlist kept as it was still shows how old its results are now.</summary>
+    private event Action? HotlistLoaded;
+
     private readonly record struct HandoffKey(long AccountEpoch, string Thread, string Host, long RepositoryId,
         WorkspaceItemKind Kind, int Number)
     {
@@ -133,6 +136,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             var part = hotlist is null ? null
                 : await LoadHotlistAsync(hotlist, credential, acquired, snapshot.Account, cancellationToken).ConfigureAwait(false);
             var prepared = Prepare(session.Current, part);
+            if (part is not null)
+                HotlistLoaded?.Invoke();
             lock (_lock)
                 _failures = 0;
             // A list already updated to these rows stays, rather than being built again with a new scroll and focus.
@@ -387,8 +392,16 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
             ShowHotlist();
             page.Children.Add(region);
-            page.AttachedToVisualTree += (_, _) => sources.Session.Changed += Marked;
-            page.DetachedFromVisualTree += (_, _) => sources.Session.Changed -= Marked;
+            page.AttachedToVisualTree += (_, _) =>
+            {
+                sources.Session.Changed += Marked;
+                HotlistLoaded += Marked;
+            };
+            page.DetachedFromVisualTree += (_, _) =>
+            {
+                sources.Session.Changed -= Marked;
+                HotlistLoaded -= Marked;
+            };
         }
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
         // in place so the list keeps its scroll position and focus.
