@@ -80,11 +80,11 @@ public sealed partial class DocumentSurfaceTests
         }
 
         public static string Thread(string id, string type = "PullRequest", string repository = "octo/repo", string title = "Title",
-            long repositoryId = 7, string? subject = null)
+            long repositoryId = 7, string? subject = null, string reason = "mention", string ownerType = "User")
         {
             var url = subject is not null ? $"\"{subject}\""
                 : type == "PullRequest" ? $"\"https://api.github.com/repos/{repository}/pulls/{id}\"" : "null";
-            return $$$"""{"id":"{{{id}}}","reason":"mention","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"{{{title}}}","url":{{{url}}},"type":"{{{type}}}"},"repository":{"id":{{{repositoryId}}},"full_name":"{{{repository}}}"}}""";
+            return $$$$"""{"id":"{{{{id}}}}","reason":"{{{{reason}}}}","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"{{{{title}}}}","url":{{{{url}}}},"type":"{{{{type}}}}"},"repository":{"id":{{{{repositoryId}}}},"full_name":"{{{{repository}}}}","owner":{"type":"{{{{ownerType}}}}"}}}""";
         }
     }
 
@@ -185,7 +185,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
-            CollectionAssert.AreEqual(new[] { "No unread notifications." }, ContentTexts(window));
+            CollectionAssert.AreEqual(new[] { NotificationQuery.Help, "No unread notifications." }, ContentTexts(window));
             Assert.IsNull(DiscoveryFailure(window));
             return true;
         }
@@ -236,6 +236,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
+            await TypeQuery(window, "One");
             var shown = window.FindControl<ContentControl>("DiscoveryContent")!.Content;
 
             api.User();
@@ -250,6 +251,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(shown, window.FindControl<ContentControl>("DiscoveryContent")!.Content);
             Assert.AreEqual("Couldn't refresh Notifications; showing results from 1 minute ago. GitHub returned HTTP 500.",
                 DiscoveryFailure(window));
+            Assert.AreEqual("One", QueryInput(window).Text);
+            CollectionAssert.AreEqual(new[] { "1" }, ShownThreadIds(window), "The last complete rows stay filtered.");
+            AssertCountShowsRows(window);
             return true;
         }
         finally
@@ -593,7 +597,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var content = window.FindControl<ContentControl>("DiscoveryContent")!;
-            ScrollViewer Scroller() => content.GetVisualDescendants().OfType<ScrollViewer>().Single();
+            ScrollViewer Scroller() => content.GetVisualDescendants().OfType<ScrollViewer>().Single(scroller => scroller.Content is ItemsControl);
             Scroller().Offset = new(0, 600);
             await IdleAsync(window);
             var offset = Scroller().Offset;
@@ -737,6 +741,7 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             foreach (var task in preparation.Queued)
                 await Prepare(task);
+            await TypeQuery(window, "One");
             var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             api.On("https://api.github.com/notifications/threads/1", () => held.Task);
 
@@ -763,6 +768,8 @@ public sealed partial class DocumentSurfaceTests
             }
             Assert.Contains(error, ContentTexts(window));
             Assert.DoesNotContain("Marking as read...", ContentTexts(window));
+            CollectionAssert.AreEqual(new[] { "1" }, ShownThreadIds(window), "Rows prepared later are still filtered by the query.");
+            AssertCountShowsRows(window);
             return true;
         }
         finally

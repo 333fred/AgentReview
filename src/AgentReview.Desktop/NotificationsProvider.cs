@@ -62,6 +62,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private readonly ConditionalWeakTable<NotificationsSnapshot, Synced> _synced = new();
     // Handoffs belong to the thread and the item it was about, within one account, never to a row's place in the list.
     private readonly Dictionary<HandoffKey, NotificationHandoff> _handoffs = [];
+    // The query typed on the page, for the account change it was typed in. Only the UI thread uses it.
+    private (long AccountEpoch, string Text) _query = (-1, "");
 
     /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
     private event Action? HandoffsChanged;
@@ -196,23 +198,33 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     protected override Control CreateContent(NotificationsSnapshot snapshot, IDiscoveryHost host)
     {
         var createdFrom = snapshot;
-        var items = new ObservableCollection<NotificationItem>(snapshot.Items);
+        var text = _query.AccountEpoch == snapshot.AccountEpoch ? _query.Text : "";
+        var query = NotificationQuery.Parse(text);
+        IEnumerable<NotificationItem> Matching(ImmutableArray<NotificationItem> all) =>
+            query.IsEmpty ? all : all.Where(item => query.Matches(item.Row.Thread));
+        var items = new ObservableCollection<NotificationItem>(Matching(snapshot.Items));
+        var itemsControl = new ItemsControl
+        {
+            ItemsSource = items,
+            ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
+            // Recycled containers can briefly have no item.
+            ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel()
+                : Row(item, host as IDiscoveryOpener, host as IDiscoveryWorkspaces, createdFrom.AccountEpoch)),
+        };
         var list = new ScrollViewer
         {
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
-            Content = new ItemsControl
-            {
-                ItemsSource = items,
-                ItemsPanel = new FuncTemplate<Panel?>(() => new VirtualizingStackPanel()),
-                // Recycled containers can briefly have no item.
-                ItemTemplate = new FuncDataTemplate<NotificationItem?>((item, _) => item is null ? new Panel()
-                    : Row(item, host as IDiscoveryOpener, host as IDiscoveryWorkspaces, createdFrom.AccountEpoch)),
-            },
+            Content = itemsControl,
         };
         var empty = new Border
         {
             Padding = new(12, 10),
             Child = Muted(new SelectableTextBlock { Text = "No unread notifications." }),
+        };
+        var noMatch = new Border
+        {
+            Padding = new(12, 10),
+            Child = Muted(new SelectableTextBlock { Text = "No unread notifications match." }),
         };
         var count = new SelectableTextBlock { FontWeight = FontWeight.SemiBold };
         var header = new Border { Padding = new(12, 8), Child = count, [DockPanel.DockProperty] = Dock.Top };
@@ -220,13 +232,6 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         header.Bind(Border.BorderBrushProperty, header.GetResourceObservable("Line"));
         header.BorderThickness = new(0, 0, 0, 1);
         var body = new ContentControl();
-        void ShowItems()
-        {
-            body.Content = items.Count == 0 ? empty : list;
-            header.IsVisible = items.Count > 0;
-            count.Text = items.Count == 1 ? "1 notification" : $"{items.Count.ToString("N0", CultureInfo.CurrentCulture)} notifications";
-        }
-        ShowItems();
         // Laid out like GitHub's inbox: one bordered list with a header and a line between rows.
         var shown = new Border
         {
@@ -238,6 +243,38 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             Child = new DockPanel { Children = { header, body } },
         };
         shown.Bind(Border.BorderBrushProperty, shown.GetResourceObservable("Line"));
+        void ShowItems()
+        {
+            shown.IsVisible = query.Error is null;
+            body.Content = items.Count > 0 ? list : query.IsEmpty ? empty : noMatch;
+            header.IsVisible = items.Count > 0;
+            count.Text = items.Count == 1 ? "1 notification" : $"{items.Count.ToString("N0", CultureInfo.CurrentCulture)} notifications";
+        }
+        ShowItems();
+
+        var input = new TextBox { Text = text, PlaceholderText = "Filter notifications" };
+        AutomationProperties.SetName(input, "Filter notifications");
+        var error = new SelectableTextBlock { Text = query.Error, IsVisible = query.Error is not null, TextWrapping = TextWrapping.Wrap };
+        error.Bind(TextBlock.ForegroundProperty, error.GetResourceObservable("Red"));
+        var help = Muted(new SelectableTextBlock { Text = NotificationQuery.Help, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+        var filter = new StackPanel
+        {
+            Spacing = 6,
+            Margin = new(0, 0, 0, 12),
+            [DockPanel.DockProperty] = Dock.Top,
+            Children = { input, help, error },
+        };
+        input.TextChanged += (_, _) =>
+        {
+            _query = (createdFrom.AccountEpoch, input.Text ?? "");
+            query = NotificationQuery.Parse(_query.Text);
+            error.Text = query.Error;
+            error.IsVisible = query.Error is not null;
+            // A new collection resets the list once, rather than once for every row the query adds or removes.
+            itemsControl.ItemsSource = items = new(Matching(snapshot.Items));
+            ShowItems();
+        };
+        var page = new DockPanel { Children = { filter, shown } };
         // Marks change rows between loads, so the content follows the session while it's on screen. Rows are updated
         // in place so the list keeps its scroll position and focus.
         long version = 0;
@@ -253,24 +290,24 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                     || !createdFrom.Accepts(prepared.Result))
                     return;
                 snapshot = prepared.Result;
-                Sync(items, snapshot.Items);
+                Sync(items, [.. Matching(snapshot.Items)]);
                 lock (_lock)
                     _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
                 ShowItems();
             }), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
-        shown.AttachedToVisualTree += (_, _) =>
+        page.AttachedToVisualTree += (_, _) =>
         {
             session.Changed += Follow;
             HandoffsChanged += Follow;
             Follow();
         };
-        shown.DetachedFromVisualTree += (_, _) =>
+        page.DetachedFromVisualTree += (_, _) =>
         {
             session.Changed -= Follow;
             HandoffsChanged -= Follow;
         };
-        return shown;
+        return page;
     }
 
     private static void Sync(ObservableCollection<NotificationItem> items, ImmutableArray<NotificationItem> target)
