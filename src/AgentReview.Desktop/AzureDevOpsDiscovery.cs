@@ -26,6 +26,9 @@ internal sealed class AdoLoad(AdoClient client, string identityKey)
 
     public Task<AdoPages> GetAllAsync(string url, CancellationToken cancellationToken) =>
         client.GetAllAsync(url, cancellationToken);
+
+    public Task<AdoPages> GetSkipPagesAsync(string url, int pageSize, CancellationToken cancellationToken) =>
+        client.GetSkipPagesAsync(url, pageSize, cancellationToken);
 }
 
 /// <summary>The only text an Azure DevOps page shows about a failure. None of it comes from Azure CLI or Azure DevOps.</summary>
@@ -63,7 +66,8 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
     {
     }
 
-    protected abstract Task<TSnapshot> LoadAdoAsync(AdoLoad load, CancellationToken cancellationToken);
+    /// <param name="previous">What the page showed for the same account, which a load may keep as stale where it fails.</param>
+    protected abstract Task<TSnapshot> LoadAdoAsync(AdoLoad load, TSnapshot? previous, CancellationToken cancellationToken);
 
     protected abstract Control CreateAdoContent(TSnapshot snapshot, IDiscoveryHost host);
 
@@ -80,8 +84,8 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
                 return Failed(AdoFailure.InvalidResponse);
             if (context.Current is AdoSnapshot shown && shown.IdentityKey != identity)
                 return AccountChanged();
-            var snapshot = await LoadAdoAsync(new AdoLoad(new AdoClient(http, session), identity), cancellationToken)
-                .ConfigureAwait(false);
+            var snapshot = await LoadAdoAsync(new AdoLoad(new AdoClient(http, session), identity), context.Current as TSnapshot,
+                cancellationToken).ConfigureAwait(false);
             return snapshot?.IdentityKey == identity ? new DiscoveryResult.Loaded(snapshot) : Failed(AdoFailure.InvalidResponse);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

@@ -105,7 +105,8 @@ public sealed partial class DocumentSurfaceTests
         public override string Name => AdoPageName;
         public override string Icon => "I";
 
-        protected override async Task<AdoTestSnapshot> LoadAdoAsync(AdoLoad load, CancellationToken cancellationToken)
+        protected override async Task<AdoTestSnapshot> LoadAdoAsync(AdoLoad load, AdoTestSnapshot? previous,
+            CancellationToken cancellationToken)
         {
             var items = (await load.GetAllAsync(AdoUrl, cancellationToken)).EnsureComplete();
             return new(string.Join(",", items.Select(item => item.GetProperty("label").GetString())), load.IdentityKey);
