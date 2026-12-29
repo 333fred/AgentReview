@@ -103,7 +103,7 @@ public sealed class NotificationSession(NotificationFeed feed, GitHubNotificatio
                     MarkStatus.InFlight => false,
                     MarkStatus.Succeeded => newer || later && (thread is null || !thread.Unread),
                     // An error stays until a load that started after it shows it no longer applies.
-                    MarkStatus.Failed => later && (newer || thread is null),
+                    MarkStatus.Failed => later && (newer || thread is null || !thread.Unread),
                     _ => newer || later,
                 };
                 if (settled)

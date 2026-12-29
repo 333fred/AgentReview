@@ -143,7 +143,10 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task HotlistThatCantBeRefreshedKeepsTheLastOneWithItsAge() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(0, "GitHub returned HTTP 502.", DisplayName = "HTTP failure")]
+    [DataRow(1, "GitHub returned an unexpected pull request activity response.", DisplayName = "Malformed JSON")]
+    [DataRow(2, "GitHub couldn't return pull request activity.", DisplayName = "Error without a path")]
+    public Task HotlistThatCantBeRefreshedKeepsTheLastOneWithItsAge(int failure, string message) => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         string[] threads = [HotlistThread("11", "Newest")];
@@ -154,11 +157,17 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             Assert.Contains("Newest", HotlistTexts(window));
 
-            QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
+            QueueHotlistLoad(api, () => Task.FromResult(failure switch
+            {
+                0 => new HttpResponseMessage(HttpStatusCode.BadGateway),
+                1 => FakeNotificationsApi.Json("""{"data":{"r0":"""),
+                // GitHub's data is present, but an error it can't attribute could affect any part of it.
+                _ => HotlistAnswer($"\"p42\":{HotlistPr(42)}", ""","errors":[{"message":"Something went wrong"}]"""),
+            }), threads);
             page.Refresh();
             await Settle(window, page);
             var texts = HotlistTexts(window);
-            Assert.Contains("Couldn't refresh the hotlist; showing results from less than a minute ago. GitHub returned HTTP 502.", texts);
+            Assert.Contains($"Couldn't refresh the hotlist; showing results from less than a minute ago. {message}", texts);
             Assert.Contains("Newest", texts);
             Assert.IsNull(DiscoveryFailure(window), "The notifications themselves loaded.");
 

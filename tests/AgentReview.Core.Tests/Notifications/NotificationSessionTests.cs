@@ -636,6 +636,30 @@ public sealed class NotificationSessionTests
     }
 
     [TestMethod]
+    public async Task WithReadThreadsAFailedMarkClearsOnceALaterLoadReportsItRead()
+    {
+        var (github, session) = CreateAll();
+        var token = TestContext.CancellationToken;
+        await LoadAll(github, session, unread: true);
+
+        var patch = Hold(github, Mark1);
+        var mark = session.MarkReadAsync(session.Rows[0].Thread, Credential(), token);
+        github.User();
+        var page = Hold(github, AllPage1);
+        var early = session.LoadAsync(Credential(), token);
+        await WaitForRequest(github, AllPage1, 2);
+        patch.SetResult(Status(HttpStatusCode.BadGateway));
+        await mark;
+        // Started before the mark failed, so it can't tell whether the failure still applies.
+        page.SetResult(Json(Threads(Thread("1", unread: false))));
+        await early;
+        Assert.AreEqual("1:Failed:read", ShownAll(session));
+
+        await LoadAll(github, session, unread: false);
+        Assert.AreEqual("1:None:read", ShownAll(session), "Read on GitHub meanwhile, so the error no longer applies.");
+    }
+
+    [TestMethod]
     public async Task WithReadThreadsAnAbandonedMarkShowsWhatWasLoaded()
     {
         var (github, session) = CreateAll();

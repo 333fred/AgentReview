@@ -139,8 +139,17 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         using var response = await SendAsync(HttpMethod.Post, $"{Api}/graphql", credential, account, null,
             status => status == HttpStatusCode.OK, cancellationToken,
             new StringContent(body, System.Text.Encoding.UTF8, "application/json")).ConfigureAwait(false);
-        var result = await ReadAsync(response, Hotlist.HotlistJsonContext.Default.GraphQLResponse, cancellationToken)
-            .ConfigureAwait(false);
+        Hotlist.GraphQLResponse? result;
+        try
+        {
+            result = await ReadAsync(response, Hotlist.HotlistJsonContext.Default.GraphQLResponse, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (GitHubNotificationsException error) when (error.Kind == NotificationFailureKind.Inconsistent)
+        {
+            throw new GitHubNotificationsException(NotificationFailureKind.Inconsistent,
+                "GitHub returned an unexpected pull request activity response.");
+        }
         var errors = result?.Errors ?? [];
         // GitHub answers an exhausted GraphQL limit with 200 and the limit headers.
         if (errors.Any(error => error.Type == "RATE_LIMITED"))
