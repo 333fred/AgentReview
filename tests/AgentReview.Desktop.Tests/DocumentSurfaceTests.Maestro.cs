@@ -724,6 +724,54 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
+    public Task ARefreshThatChangesManyRepositoriesKeepsTheControlsAndTheChoice() => s_session.Dispatch(async Task<bool> () =>
+    {
+        static string Roslyn(string source) => Sub($"https://github.com/{source}", "https://github.com/dotnet/roslyn", "C");
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList([Arcade(), Roslyn("dotnet/Fsharp"), Roslyn("dotnet/gone"), Roslyn("dotnet/m"), Roslyn("dotnet/razor"),
+                Roslyn("dotnet/x")]),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn", "DotNet/Razor"));
+        try
+        {
+            await FlowsSettled(opened.Window);
+            CollectionAssert.AreEqual(new[] { "dotnet/arcade", "dotnet/Fsharp", "dotnet/gone", "dotnet/m", "dotnet/x" }, Offered(opened.Window));
+            var held = await RefreshHoldingFlows(opened);
+            var content = InsertionsContent(opened.Window);
+            var choices = Repositories(opened.Window);
+            choices.SelectedItem = "dotnet/x";
+            var removeRazor = RowButton(opened.Window, "Remove favorite DotNet/Razor")!;
+            var removeRoslyn = RowButton(opened.Window, "Remove favorite dotnet/roslyn")!;
+            removeRazor.Focus(NavigationMethod.Tab);
+            await IdleAsync(opened.Window);
+            var changes = 0;
+            choices.SelectionChanged += (_, _) => changes++;
+
+            // Repositories arrive before the first, between two others and after the last, one goes, and one changes only
+            // its case, all in one read.
+            await Answer(opened, held, JsonList([Roslyn("dotnet/zzz"), Roslyn("dotnet/n2"), Arcade(), Roslyn("dotnet/fsharp"),
+                Roslyn("dotnet/m"), Roslyn("dotnet/n1"), Roslyn("dotnet/razor"), Roslyn("dotnet/x"), Roslyn("dotnet/aaa")]));
+            Assert.AreSame(content, InsertionsContent(opened.Window));
+            Assert.AreSame(choices, Repositories(opened.Window));
+            CollectionAssert.AreEqual(new[] { "dotnet/aaa", "dotnet/arcade", "dotnet/fsharp", "dotnet/m", "dotnet/n1", "dotnet/n2", "dotnet/x", "dotnet/zzz" },
+                Offered(opened.Window));
+            Assert.AreEqual("dotnet/x", choices.SelectedItem);
+            Assert.AreEqual(0, changes);
+            Assert.IsTrue(RowButton(opened.Window, "Add favorite repository")!.IsEnabled);
+            Assert.AreSame(removeRazor, RowButton(opened.Window, "Remove favorite DotNet/Razor"));
+            Assert.AreSame(removeRoslyn, RowButton(opened.Window, "Remove favorite dotnet/roslyn"));
+            Assert.AreSame(removeRazor, Focused(opened.Window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task FavoriteControlsKeepFocusAndSelectionByRepository() => s_session.Dispatch(async Task<bool> () =>
     {
         string[] earlier = [Arcade(), Sub("https://github.com/dotnet/razor", "https://github.com/dotnet/x", "R"),

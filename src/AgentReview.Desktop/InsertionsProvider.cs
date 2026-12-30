@@ -570,11 +570,14 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private void RenderFavorites()
         {
             var selected = _repositories.SelectedItem as string;
-            string[] offered = [.. (ShownFlows?.Repositories ?? []).Where(repository =>
-                !_favorites.Contains(repository, StringComparer.OrdinalIgnoreCase))];
+            // Sets, so a rebuild with nothing changed takes time in proportion to the repositories rather than their square.
+            // Each repository that's really inserted still moves the ones after it.
+            var favorite = new HashSet<string>(_favorites, StringComparer.OrdinalIgnoreCase);
+            string[] offered = [.. (ShownFlows?.Repositories ?? []).Where(repository => !favorite.Contains(repository))];
+            var keep = new HashSet<string>(offered, StringComparer.Ordinal);
             for (var i = _offeredRepositories.Count - 1; i >= 0; i--)
             {
-                if (!offered.Contains(_offeredRepositories[i], StringComparer.Ordinal))
+                if (!keep.Contains(_offeredRepositories[i]))
                     _offeredRepositories.RemoveAt(i);
             }
             for (var i = 0; i < offered.Length; i++)
@@ -586,7 +589,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _addFavorite.IsEnabled = _repositories.SelectedItem is not null;
 
             string[] favorites = [.. _favorites.Order(StringComparer.OrdinalIgnoreCase)];
-            foreach (var removed in _favoriteByRepository.Keys.Where(key => !favorites.Contains(key, StringComparer.OrdinalIgnoreCase)).ToArray())
+            foreach (var removed in _favoriteByRepository.Keys.Where(key => !favorite.Contains(key)).ToArray())
             {
                 _favoriteList.Children.Remove(_favoriteByRepository[removed]);
                 _favoriteByRepository.Remove(removed);
