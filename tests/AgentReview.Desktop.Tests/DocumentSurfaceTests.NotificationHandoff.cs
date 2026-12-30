@@ -34,10 +34,19 @@ public sealed partial class DocumentSurfaceTests
     /// </summary>
     private static async Task<string[]> AddFromRowAsync(ReviewWindow window, string title, string? workspace)
     {
-        var add = RowButton(window, $"Add {title} to a workspace")!;
-        Assert.IsTrue(add.IsEnabled);
+        Button? add = null;
+        var center = default(Point);
+        // A row just laid out can be hit-tested as the list behind it until it renders, which would swallow the click.
+        await WaitFor(() =>
+        {
+            add = RowButton(window, $"Add {title} to a workspace");
+            if (add?.TranslatePoint(new Point(add.Bounds.Width / 2, add.Bounds.Height / 2), window) is not { } point)
+                return false;
+            center = point;
+            return window.InputHitTest(center) is Visual hit && (hit == add || add.IsVisualAncestorOf(hit));
+        }, window);
+        Assert.IsTrue(add!.IsEnabled);
         // A real click, so the menu opens as it does for someone using the app.
-        var center = add.TranslatePoint(new Point(add.Bounds.Width / 2, add.Bounds.Height / 2), window)!.Value;
         window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
         window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
         await IdleAsync(window);
