@@ -55,6 +55,12 @@ public interface IDiscoveryHost
     /// <c>GitHubAccount.Key</c>. One different from the account earlier loads verified resets every page.
     /// </summary>
     void GitHubAccountSeen(string accountKey);
+
+    /// <summary>
+    /// Raised on the UI thread once a load that ended while the page is shown has been published. Content still on screen
+    /// then was kept, as when the load failed, and can ask again for what it gave up while the page was covered.
+    /// </summary>
+    event Action? LoadEnded;
 }
 
 /// <summary>

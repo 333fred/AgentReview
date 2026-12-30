@@ -403,6 +403,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             _attached = new();
             _gate = new(DetailRequests);
+            _host.LoadEnded -= LoadEnded;
+            _host.LoadEnded += LoadEnded;
             Rebuild();
             if (_started)
             {
@@ -426,6 +428,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         private void Stop()
         {
+            _host.LoadEnded -= LoadEnded;
             _attached?.Cancel();
             _attached = null;
             // What was loading can be asked for again once the content is back.
@@ -436,6 +439,23 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             foreach (var (favorite, state) in _codeflow.Where(entry => !entry.Value.Done || entry.Value.SignInFailed).ToArray())
                 Drop(favorite, state, update: false);
             _github = null;
+        }
+
+        /// <summary>
+        /// The page kept this content through a load, as when it failed. Favorites whose reads were dropped while the page
+        /// was covered are read again, and a refresh asks again for a sign-in that failed.
+        /// </summary>
+        private void LoadEnded()
+        {
+            if (Requestable is null)
+                return;
+            if (_githubError is not null)
+            {
+                foreach (var (favorite, state) in _codeflow.Where(entry => entry.Value.SignInFailed).ToArray())
+                    Drop(favorite, state, update: false);
+                _github = null;
+            }
+            StartCodeflow(_favorites);
         }
 
         // Requests start only from content that can be seen, not from a page covered by Settings or an opened item, and not
@@ -570,7 +590,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         /// <summary>
         /// Whether the read is still the favorite's on content that can be seen. A read that isn't is dropped rather than
-        /// shown or kept, and the page reads again once it's shown.
+        /// shown or kept; content shown again, or kept through the page's next load, reads it again.
         /// </summary>
         private bool Current(string favorite, CodeflowFavorite state) => !state.Cancel.IsCancellationRequested
             && _codeflow.TryGetValue(favorite, out var current) && current == state && Requestable is not null;

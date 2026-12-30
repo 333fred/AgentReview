@@ -57,6 +57,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public bool IsFromEarlierVisit => Snapshot is not null && _snapshotVisit < _visit;
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
     public event Action<DiscoveryDestination>? Changed;
+    public event Action? LoadEnded;
 
     /// <summary>The provider's content for the current snapshot, or null when it's empty.</summary>
     public Control? Content => ReferenceEquals(Snapshot, _contentSnapshot) ? _content : null;
@@ -222,6 +223,9 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (_shown && result?.NextPoll is { } next)
             PollAt(next);
         Changed?.Invoke(this);
+        // After Changed, so content the load replaced is already off screen.
+        if (_shown)
+            LoadEnded?.Invoke();
     }
 
     /// <summary>Loads again at <paramref name="at"/>, unless the page is refreshed, left, or reset first.</summary>

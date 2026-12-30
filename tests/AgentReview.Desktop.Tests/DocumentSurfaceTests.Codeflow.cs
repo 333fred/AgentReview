@@ -932,6 +932,70 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task CodeflowDroppedWhileSettingsCoversThePageIsReadAgainWhenItsRefreshFails() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(2, "from dotnet/arcade")];
+        var covered = github.Hold(SearchKey(Incoming("dotnet/roslyn")));
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(covered.Reached.Task);
+            ToggleSettings(window, open: true);
+            covered.Answer.SetResult(ArcadePr(1));
+            await CodeflowEnded(opened, 1);
+            var content = InsertionsContent(window);
+
+            // The refresh closing Settings starts fails, so the page keeps the content whose read was dropped.
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            ToggleSettings(window, open: false);
+            await opened.Page.CurrentLoad;
+            await CodeflowEnded(opened, 2);
+            Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
+            Assert.AreSame(content, InsertionsContent(window));
+            Assert.AreEqual(2, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.AreEqual(2, github.Searches);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ARefreshThatKeepsTheContentAsksAgainForAFailedSignIn() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow { SignInFails = true };
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            Assert.IsNotNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual(1, github.TokenRuns);
+            var content = InsertionsContent(window);
+
+            github.SignInFails = false;
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            await RefreshInsertions(opened);
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
+            Assert.AreSame(content, InsertionsContent(window));
+            Assert.AreEqual(2, github.TokenRuns);
+            Assert.IsNull(FlowsOf(window).GitHubError);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task InsertionsAndFlowsShowWhileCodeflowWaitsForGitHub() => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new FakeCodeflow();
