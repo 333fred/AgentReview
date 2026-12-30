@@ -397,7 +397,9 @@ public sealed class AzureCliTests
     }
 
     [TestMethod]
-    public async Task TheCommandRunsWithFixedArgumentsInTheSystemDirectory()
+    [DataRow(false, "account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --output json")]
+    [DataRow(true, "account get-access-token --scope api://54c17f3d-7325-4eca-9db7-f090bfc765a8/Maestro.User --output json")]
+    public async Task TheCommandRunsWithFixedArgumentsInTheSystemDirectory(bool maestro, string expected)
     {
         var record = Path.Combine(_directory, "record.txt");
         var token = AzureDevOpsClientTests.Jwt("t", "a", Sentinel);
@@ -405,11 +407,12 @@ public sealed class AzureCliTests
             ? $"@echo %*> \"{record}\"\r\n@cd>> \"{record}\"\r\n@echo {TokenJson(token)}\r\n@echo {Sentinel} 1>&2\r\n"
             : $"#!/bin/sh\necho \"$@\" > '{record}'\npwd >> '{record}'\necho '{TokenJson(token)}'\necho {Sentinel} >&2\n");
 
-        var acquired = await new AzureCliTokenSource(cancel => Resolve().RunAsync(TimeSpan.FromSeconds(30), cancel))
+        var acquired = await new AzureCliTokenSource(cancel => Resolve().RunAsync(TimeSpan.FromSeconds(30), cancel,
+                maestro ? AzureCliCommand.MaestroArguments : default))
             .AcquireAsync(TestContext.CancellationToken);
 
         var lines = File.ReadAllLines(record);
-        Assert.AreEqual(string.Join(' ', AzureCliCommand.Arguments), lines[0].Trim());
+        Assert.AreEqual(expected, lines[0].Trim());
         Assert.AreEqual(OperatingSystem.IsWindows() ? Environment.SystemDirectory : "/", lines[1].Trim(), ignoreCase: true);
         Assert.AreEqual(token, acquired.Value);
         Assert.IsNotNull(acquired.IdentityKey);

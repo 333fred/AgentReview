@@ -142,6 +142,67 @@ public sealed class AzureDevOpsClientTests
     }
 
     [TestMethod]
+    [DataRow("POST", MaestroRequestGuard.Subscriptions)]
+    [DataRow("HEAD", MaestroRequestGuard.DefaultChannels)]
+    [DataRow("GET", "http://maestro.dot.net/api/subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://MAESTRO.dot.net/api/subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net:443/api/subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://user@maestro.dot.net/api/subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions?api-version=2020-02-20#f")]
+    [DataRow("GET", "https://maestro.dot.net/api/./subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/%73ubscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api//subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api\\subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/Subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions?api-version=2020-02-20&")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions?enabled=true&api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions?api-version=2020-02-20&enabled=true")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions/1?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions/1/trigger?api-version=2020-02-20")]
+    [DataRow("GET", "https://maestro.dot.net/api/subscriptions")]
+    [DataRow("GET", "https://maestro.dot.net.evil.com/api/subscriptions?api-version=2020-02-20")]
+    [DataRow("GET", Url)]
+    public async Task MaestroReadsOtherThanTheTwoListsGetNoToken(string method, string url)
+    {
+        var clock = new Clock();
+        var tokens = new Tokens(clock);
+        var handler = new Handler((_, _) => Json("[]"));
+        var client = new AdoClient(new HttpClient(handler), new AdoTokenSession(tokens, clock), MaestroRequestGuard.Check);
+
+        var failure = await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
+            client.SendAsync(new HttpMethod(method), url, TestContext.CancellationToken));
+
+        Assert.AreEqual(AdoFailure.InvalidResponse, failure.Failure);
+        Assert.AreEqual(0, tokens.Count);
+        Assert.IsEmpty(handler.Requests);
+    }
+
+    [TestMethod]
+    public async Task MaestroAndAzureDevOpsClientsEachSendOnlyTheirOwnToken()
+    {
+        var clock = new Clock();
+        var handler = new Handler((request, _) => Json(request.RequestUri!.Host == "maestro.dot.net" ? "[]" : """{"value":[]}"""));
+        var http = new HttpClient(handler);
+        var adoTokens = new Tokens(clock).Then("x", TimeSpan.FromHours(1), "ado");
+        var maestroTokens = new Tokens(clock).Then("x", TimeSpan.FromHours(1), "maestro");
+        var ado = new AdoClient(http, new AdoTokenSession(adoTokens, clock));
+        var maestro = new AdoClient(http, new AdoTokenSession(maestroTokens, clock), MaestroRequestGuard.Check);
+
+        await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
+            ado.SendAsync(HttpMethod.Get, MaestroRequestGuard.Subscriptions, TestContext.CancellationToken));
+        await Assert.ThrowsExactlyAsync<AdoFailureException>(() =>
+            maestro.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken));
+        var subscriptions = await maestro.SendAsync(HttpMethod.Get, MaestroRequestGuard.Subscriptions, TestContext.CancellationToken);
+        var channels = await maestro.SendAsync(HttpMethod.Get, MaestroRequestGuard.DefaultChannels, TestContext.CancellationToken);
+        await ado.SendAsync(HttpMethod.Get, Url, TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new[] { ("maestro.dot.net", "maestro"), ("maestro.dot.net", "maestro"), ("dev.azure.com", "ado") },
+            handler.Requests.Select(request => (request.Uri.Host, request.Token)).ToArray());
+        Assert.AreEqual(System.Text.Json.JsonValueKind.Array, subscriptions.Root);
+        Assert.AreEqual(System.Text.Json.JsonValueKind.Array, channels.Root);
+    }
+
+    [TestMethod]
     [DataRow("https://dev.azure.com/devdiv/DevDiv/_apis/git/repositories?api-version=7.1")]
     [DataRow("https://dev.azure.com/dnceng/internal/_apis/build/builds")]
     [DataRow("HTTPS://DEV.AZURE.COM/DevDiv/_apis/projects")]

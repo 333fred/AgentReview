@@ -80,6 +80,9 @@ internal abstract class AzureDevOpsDiscoveryProvider<TSnapshot>(IAdoTokenSource 
     {
     }
 
+    /// <summary>The client requests go through, for reads a provider makes with tokens of its own.</summary>
+    protected HttpClient Http => http;
+
     /// <param name="previous">What the page showed for the same account, which a load may keep as stale where it fails.</param>
     protected abstract Task<TSnapshot> LoadAdoAsync(AdoLoad load, TSnapshot? previous, CancellationToken cancellationToken);
 

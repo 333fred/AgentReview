@@ -81,6 +81,23 @@ internal static class AdoRequestGuard
     }
 }
 
+/// <summary>Allows only the two Maestro reads the insertions page makes, exactly as written.</summary>
+internal static class MaestroRequestGuard
+{
+    internal const string Subscriptions = "https://maestro.dot.net/api/subscriptions?api-version=2020-02-20";
+    internal const string DefaultChannels = "https://maestro.dot.net/api/default-channels?api-version=2020-02-20";
+
+    public static Uri? Check(HttpMethod method, string url)
+    {
+        if (method != HttpMethod.Get || !(string.Equals(url, Subscriptions, StringComparison.Ordinal)
+            || string.Equals(url, DefaultChannels, StringComparison.Ordinal)))
+            return null;
+        var uri = new Uri(url, UriKind.Absolute);
+        return uri.Host == "maestro.dot.net" && uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0
+            && uri.Scheme == Uri.UriSchemeHttps ? uri : null;
+    }
+}
+
 /// <summary>
 /// The tokens for one load, including requests made from its results after they're shown. A new load starts a new session,
 /// and every request in a session stays with the account its first token was for.
@@ -171,8 +188,12 @@ internal sealed class AdoPages(ImmutableArray<JsonElement> items, AdoFailure? fa
         : throw new AdoFailureException(Failure == AdoFailure.InvalidResponse ? AdoFailure.InvalidResponse : AdoFailure.Partial);
 }
 
-/// <summary>Reads from Azure DevOps. Every request, including later pages and retries, passes the guard before a token is attached.</summary>
-internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session)
+/// <summary>
+/// Reads from Azure DevOps, or from another service through its own guard and session. Every request, including later
+/// pages and retries, passes the guard before a token is attached.
+/// </summary>
+/// <param name="guard">The reads the client may make; <see cref="AdoRequestGuard.Check"/> when not given.</param>
+internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session, Func<HttpMethod, string, Uri?>? guard = null)
 {
     internal const int MaximumPages = 50;
     private const string ContinuationHeader = "x-ms-continuationtoken";
@@ -234,7 +255,7 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
 
     internal async Task<Page> SendAsync(HttpMethod method, string url, CancellationToken cancellationToken)
     {
-        var uri = AdoRequestGuard.Check(method, url) ?? throw new AdoFailureException(AdoFailure.InvalidResponse, endsLoad: true);
+        var uri = (guard ?? AdoRequestGuard.Check)(method, url) ?? throw new AdoFailureException(AdoFailure.InvalidResponse, endsLoad: true);
         var token = await session.GetAsync(cancellationToken).ConfigureAwait(false);
         using (var response = await SendOnceAsync(method, uri, token, cancellationToken).ConfigureAwait(false))
         {
@@ -309,7 +330,7 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
                         && root.EnumerateObject().Any(property => property.Value.ValueKind == JsonValueKind.String
                             && property.Value.GetString()!.Length > 0
                             && property.Name is "nextLink" or "@odata.nextLink" or "continuationToken"));
-                return new(items, continuation, unfollowed);
+                return new(items, continuation, unfollowed, root.ValueKind);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -336,5 +357,7 @@ internal sealed partial class AdoClient(HttpClient http, AdoTokenSession session
         });
     }
 
-    internal readonly record struct Page(ImmutableArray<JsonElement> Items, string? Continuation, bool UnfollowedNextPage);
+    /// <param name="Root">The kind of the response's root; an array root is the only item.</param>
+    internal readonly record struct Page(ImmutableArray<JsonElement> Items, string? Continuation, bool UnfollowedNextPage,
+        JsonValueKind Root);
 }
