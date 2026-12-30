@@ -548,9 +548,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             Rebuild();
             if (_started)
             {
-                // Flows a detached page didn't finish reading are read again once it's shown, and so are codeflow PRs.
-                if (_flows is null && _flowsError is null && Requestable is { } token)
-                    _ = LoadFlowsAsync(token);
                 ShowAgain();
                 return;
             }
@@ -780,6 +777,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         /// </summary>
         private void ShowAgain()
         {
+            // Flows a detached page didn't finish reading are read once it's shown, which can be after it's attached, as
+            // when it's attached under an opened item that then closes. Flows that failed wait for a refresh.
+            if (_flows is null && _flowsError is null && Requestable is { } token)
+                _ = LoadFlowsAsync(token);
             if (Requestable is not null
                 && _codeflow.Values.Any(state => state.Result is not null || state.Read is not null && state.AwaitingSignIn))
                 _provider.SignIn(_host);

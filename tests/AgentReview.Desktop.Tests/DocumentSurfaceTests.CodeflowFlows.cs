@@ -1,6 +1,9 @@
 using System.Net;
 using AgentReview.Core.AzureDevOps;
 using AgentReview.Desktop;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using FlowsRow = AgentReview.Desktop.InsertionsProvider.FlowsRow;
 
@@ -80,6 +83,157 @@ public sealed partial class DocumentSurfaceTests
             AssertEveryFavoriteShowsItsCodeflow(window);
             Assert.AreEqual(searches, github.Searches, "Nothing is searched for against the earlier flows.");
             Assert.AreEqual(users, github.Count("user"));
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Content left while its flows load, then shown again by choosing the page over an item another page opened, reads
+    /// its flows even when the page's refresh fails and keeps it.
+    /// </summary>
+    [TestMethod]
+    public Task ContentShownAgainOverAnOpenedItemReadsTheFlowsItWasLeftWithout() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load("60", [IssueThread("5", "Nine")]);
+        var gh = new TargetGitHub();
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        var ado = ArcadeIntoRoslyn();
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github, reviews: gh.Service(),
+            notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+
+            opened.Tokens.Next("x");
+            var held = ado.Hold("maestro:subscriptions");
+            await RefreshInsertions(opened);
+            await WaitForSignal(held.Reached.Task);
+            await IdleAsync(window);
+            var content = InsertionsContent(window);
+            Assert.AreEqual(CodeflowData.FlowsPendingNote, GroupOf(window, "dotnet/roslyn").Codeflow);
+
+            var notifications = Page(window, "Notifications");
+            await ShowNotifications(window, notifications);
+            Assert.IsTrue(held.Token.IsCancellationRequested, "Leaving the page ended its flows read.");
+            held.Answer.SetResult(Status(HttpStatusCode.InternalServerError));
+            await WaitForSignal(held.Answered.Task);
+            ClickRow(window, "Open Nine");
+            await WaitFor(() => TargetViewShown(window), window);
+            await IdleAsync(window);
+
+            var subscriptions = ado.MaestroRequests.Count(request => request == "maestro:subscriptions");
+            var restarted = ado.Hold("maestro:subscriptions");
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            SelectDestination(window, opened.Page.Name);
+            await opened.Page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.IsFalse(TargetViewShown(window));
+            Assert.AreEqual(opened.Page.Name, ShownDestination(window));
+            Assert.AreSame(content, InsertionsContent(window), "The failed refresh kept the content.");
+            Assert.IsTrue(InsertionsContent(window)!.IsEffectivelyVisible);
+            Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
+            Assert.AreEqual(CodeflowData.FlowsPendingNote, GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.IsFalse(GroupOf(window, "dotnet/roslyn").CodeflowFailed);
+            Assert.IsFalse(FlowsOf(window).Failed);
+            AssertEveryFavoriteShowsItsCodeflow(window);
+
+            await WaitFor(() => restarted.Reached.Task.IsCompleted, window, condition: "the content shown again to read its flows");
+            Assert.AreEqual(subscriptions + 1, SubscriptionReads());
+            (int users, int searches) = (github.Count("user"), github.Searches);
+
+            // The page keeping the content through another load doesn't read the flows again while they're being read.
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            await RefreshInsertions(opened);
+            Assert.AreSame(content, InsertionsContent(window));
+            Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
+            await IdleAsync(window);
+            Assert.AreEqual(subscriptions + 1, SubscriptionReads(), "Flows being read aren't read twice.");
+            Assert.AreEqual(CodeflowData.FlowsPendingNote, GroupOf(window, "dotnet/roslyn").Codeflow);
+            AssertEveryFavoriteShowsItsCodeflow(window);
+
+            // Settings covering the page doesn't end the read; the flows it brings apply, but codeflow waits to be seen.
+            var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.IsFalse(InsertionsContent(window)!.IsEffectivelyVisible);
+            Assert.IsFalse(restarted.Token.IsCancellationRequested);
+            restarted.Answer.SetResult(null);
+            await WaitForSignal(restarted.Answered.Task);
+            await WaitFor(() => GroupOf(window, "dotnet/roslyn").Codeflow != CodeflowData.FlowsPendingNote, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|C|enabled" }, FlowTexts(window));
+            Assert.AreEqual(users, github.Count("user"));
+            Assert.AreEqual(searches, github.Searches, "Covered content doesn't search.");
+
+            opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+            settings.IsChecked = false;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Page.CurrentLoad;
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            Assert.AreSame(content, InsertionsContent(window));
+            await WaitFor(() => RowButton(window, "Open codeflow PR dotnet/roslyn#7") is not null, window);
+            Assert.AreEqual(subscriptions + 1, SubscriptionReads(), "Flows read while covered aren't read again.");
+            Assert.AreEqual(searches + 1, github.Searches);
+            AssertEveryFavoriteShowsItsCodeflow(window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        int SubscriptionReads() => ado.MaestroRequests.Count(request => request == "maestro:subscriptions");
+    }, TestContext.CancellationToken);
+
+    /// <summary>Content whose flows read found another account asks nothing more of Maestro when the page is chosen again.</summary>
+    [TestMethod]
+    public Task ContentThatFoundAnotherAccountReadsNoFlowsWhenChosenAgain() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load("60", [IssueThread("5", "Nine")]);
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        var ado = ArcadeIntoRoslyn();
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github, notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+
+            opened.Tokens.Next("x");
+            var asked = opened.Maestro.Count;
+            var other = opened.Maestro.Next("y", gated: true)!;
+            await RefreshInsertions(opened);
+            await WaitFor(() => opened.Maestro.Count == asked + 1, window);
+            var shown = ShownInsertions(window)!;
+
+            var settings = window.FindControl<ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            other.SetResult();
+            await WaitFor(() => shown.AccountChangeSeen, window);
+
+            await ShowNotifications(window, Page(window, "Notifications"));
+            // With the earlier token expired, any read would have to ask Azure CLI for another.
+            opened.Clock.Now += TimeSpan.FromHours(2);
+            var maestro = opened.Maestro.Count;
+            var subscriptions = ado.MaestroRequests.Count(request => request == "maestro:subscriptions");
+            SelectDestination(window, opened.Page.Name);
+            await opened.Page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryState.Failed, opened.Page.State);
+            Assert.AreNotSame(shown, ShownInsertions(window), "The page dropped the earlier account's content.");
+            Assert.AreEqual(maestro, opened.Maestro.Count, "Nothing is asked of Maestro as the earlier account.");
+            Assert.AreEqual(subscriptions, ado.MaestroRequests.Count(request => request == "maestro:subscriptions"));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
         }
     }, TestContext.CancellationToken);
 }
