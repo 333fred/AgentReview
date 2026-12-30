@@ -778,11 +778,22 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(1, api.Sent.Count(url => url == "https://api.github.com/user"));
             Assert.AreEqual(1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
 
-            opened.Tokens.Next("x");
+            // The content shown again while its page refreshes reads what its leaving dropped, so its probe is held until the
+            // refreshed content has replaced it.
+            var refresh = opened.Tokens.Next("x", gated: true)!;
+            var reattached = codeflowFirst ? null : github.Hold("user");
             SelectDestination(window, insertions.Name);
             Assert.AreEqual(DiscoveryState.Refreshing, insertions.State, "Returning refreshes what it showed rather than loading anew.");
+            if (reattached is not null)
+                await WaitForSignal(reattached.Reached.Task);
+            refresh.SetResult();
             await insertions.CurrentLoad;
-            await CodeflowEnded(opened, 2);
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            if (reattached is not null)
+            {
+                reattached.Answer.SetResult(null);
+                await CodeflowEnded(opened, 3);
+            }
             Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The new content's probe reported.");
             Assert.AreEqual(epoch, window.AccountEpochForTesting);
             Assert.AreSame(notificationsSnapshot, notifications.Snapshot);
@@ -792,7 +803,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(1, api.Sent.Count(url => url == "https://api.github.com/user"), "Notifications didn't load again.");
             Assert.AreEqual(1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
             // Each content shown verifies its sign-in once; only shown content searches.
-            Assert.AreEqual(2, github.Count("user"));
+            Assert.AreEqual(codeflowFirst ? 2 : 3, github.Count("user"));
             Assert.AreEqual(codeflowFirst ? 2 : 1, github.Searches);
             return true;
         }
