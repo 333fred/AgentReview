@@ -669,8 +669,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 // Until its read ends, or while it waits to be read again.
                 { Result: not null } => ("Refreshing codeflow PRs; showing earlier results.", false),
                 not null => ("Loading codeflow PRs...", false),
-                // Favorites are read once the page has flows, which shows when it doesn't.
-                null when _flows is null || unnamed => (null, false),
+                // Favorites are read once the page has flows. Without any, the section says so; with the account's earlier
+                // ones shown, each favorite does, since nothing is read for them.
+                null when unnamed || _flows is null && ShownFlows is null => (null, false),
+                null when _flows is null && _flowsError is not null => (CodeflowData.FlowsFailedNote, true),
+                null when _flows is null => (CodeflowData.FlowsPendingNote, false),
                 null => ("Loading codeflow PRs...", false),
             };
             return new(repository, unnamed, text, failed);

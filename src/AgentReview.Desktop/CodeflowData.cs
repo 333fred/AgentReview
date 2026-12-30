@@ -77,6 +77,8 @@ internal static partial class CodeflowData
 
     internal const string ConflictingNote = "Flows name this repository at more than one location, so its codeflow PRs aren't looked up.";
     internal const string IncompleteNote = "No match in the codeflow PRs GitHub returned; GitHub couldn't return some of them.";
+    internal const string FlowsPendingNote = "Codeflow PRs are read once Maestro flows load.";
+    internal const string FlowsFailedNote = "Codeflow PRs weren't read because Maestro flows couldn't be loaded.";
     internal const string UnsearchableNote = "This repository's name can't be searched on GitHub, so its codeflow PRs aren't looked up.";
 
     /// <summary>The repository's <c>owner/name</c> when the address is a repository on github.com, or null.</summary>
