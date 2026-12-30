@@ -46,8 +46,10 @@ public sealed partial class DocumentSurfaceTests
                 return null;
             gate.OnUiThread = Dispatcher.UIThread.CheckAccess();
             gate.Reached.SetResult();
-            // Resolving on the UI thread blocks the test here too, so the wait ends and the test fails rather than hangs.
-            gate.Released.Wait(TimeSpan.FromSeconds(10));
+            // Resolving on the UI thread blocks the test here too, so the wait ends and the test fails rather than hangs. A
+            // load that stopped waiting wasn't held in the order the test chose, so releasing it fails.
+            if (!gate.Released.Wait(TimeSpan.FromSeconds(10)))
+                return () => gate.Finished.TrySetException(new TimeoutException("The held resolution stopped waiting before it was released."));
             return () => gate.Finished.TrySetResult();
         }
     }
