@@ -192,6 +192,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     // Written only on the UI thread, after a save succeeds; read by loads before they read the file.
     private SavedChoice _saved = new(0, [], []);
 
+    /// <summary>Runs on the thread that resolves each load's flows, just before it does.</summary>
+    internal Action? ResolvingForTesting { get; set; }
+
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
         && failure.Failure is AdoFailure.PermissionDenied or AdoFailure.NetworkFailure or AdoFailure.InvalidResponse;
@@ -300,7 +303,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                 Content = list,
             };
-            var picker = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8), [DockPanel.DockProperty] = Dock.Top };
+            var picker = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8) };
             picker.Children.Add(new SelectableTextBlock { Text = "Products", FontWeight = FontWeight.SemiBold });
             if (snapshot.Choice.Error is { } error)
                 picker.Children.Add(Colored(error, "Red"));
@@ -315,12 +318,25 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _repositories.SelectionChanged += (_, _) => _addFavorite.IsEnabled = _repositories.SelectedItem is not null;
             AutomationProperties.SetName(_addFavorite, "Add favorite repository");
             _addFavorite.Click += (_, _) => AddFavorite();
-            picker.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _repositories, _addFavorite } });
+            _repositories.Margin = new(0, 0, 8, 4);
+            _repositories.ItemTemplate = new FuncDataTemplate<string>((repository, _) =>
+                new TextBlock { Text = repository, TextTrimming = TextTrimming.CharacterEllipsis });
+            // Wrapping keeps Add and each Remove on the page however long the repository name is.
+            picker.Children.Add(new WrapPanel { Children = { _repositories, _addFavorite } });
             picker.Children.Add(_favoriteList);
             picker.Children.Add(_saveFailure);
             _choice = snapshot.Choice.Excluded;
             _favorites = snapshot.Choice.Favorites;
-            Control = new DockPanel { Tag = snapshot, Children = { picker, scroll } };
+            // However many products and favorites there are, the controls scroll within half the page and leave the rest
+            // to the list.
+            var controls = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+                Content = picker,
+                [DockPanel.DockProperty] = Dock.Top,
+            };
+            Control = new DockPanel { Tag = snapshot, Children = { controls, scroll } };
+            Control.SizeChanged += (_, e) => controls.MaxHeight = e.NewSize.Height / 2;
             Control.AttachedToVisualTree += (_, _) => Attach();
             Control.DetachedFromVisualTree += (_, _) => Stop();
         }
@@ -570,11 +586,17 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 var remove = new Button { Content = "Remove", Classes = { "ghost" }, FontSize = 12 };
                 AutomationProperties.SetName(remove, $"Remove favorite {repository}");
                 remove.Click += (_, _) => RemoveFavorite(repository);
-                var entry = new StackPanel
+                var entry = new WrapPanel
                 {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
-                    Children = { new SelectableTextBlock { Text = repository, VerticalAlignment = VerticalAlignment.Center }, remove },
+                    Children =
+                    {
+                        new SelectableTextBlock
+                        {
+                            Text = repository, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new(0, 0, 8, 0),
+                        },
+                        remove,
+                    },
                 };
                 _favoriteByRepository.Add(repository, entry);
                 _favoriteList.Children.Insert(i, entry);
@@ -608,14 +630,23 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 else
                 {
                     var subscriptions = await maestro.SubscriptionsAsync(token);
+                    ImmutableArray<MaestroDefaultChannel> channels = default;
+                    string? channelsError = null;
                     try
                     {
-                        flows = MaestroData.Resolve(subscriptions, await maestro.DefaultChannelsAsync(token), null);
+                        channels = await maestro.DefaultChannelsAsync(token);
                     }
                     catch (AdoFailureException failure) when (failure.Failure != AdoFailure.AccountChanged && !token.IsCancellationRequested)
                     {
-                        flows = MaestroData.Resolve(subscriptions, default, MaestroText.For(failure.Failure));
+                        channelsError = MaestroText.For(failure.Failure);
                     }
+                    // Resolving grows with both lists, so it stays off the UI thread like the reads.
+                    var resolving = _provider.ResolvingForTesting;
+                    flows = await Task.Run(() =>
+                    {
+                        resolving?.Invoke();
+                        return MaestroData.Resolve(subscriptions, channels, channelsError);
+                    }, token);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)

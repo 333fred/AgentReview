@@ -74,22 +74,38 @@ internal static class MaestroData
 
     /// <param name="channels">The default channels, or default when they couldn't be read.</param>
     public static MaestroFlows Resolve(ImmutableArray<MaestroSubscription> subscriptions, ImmutableArray<MaestroDefaultChannel> channels,
-        string? channelsError) =>
-        new([.. subscriptions.Select(subscription => new MaestroFlow(subscription,
-            channels.IsDefault ? DefaultChannelState.Unknown : Resolve(subscription, channels)))], channelsError);
+        string? channelsError)
+    {
+        Dictionary<string, bool>? anyEnabled = null;
+        if (!channels.IsDefault)
+        {
+            anyEnabled = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var channel in channels)
+            {
+                var key = Key(channel.Repository, channel.Channel);
+                anyEnabled[key] = anyEnabled.GetValueOrDefault(key) || channel.Enabled;
+            }
+        }
+        return new([.. subscriptions.Select(subscription => new MaestroFlow(subscription,
+            anyEnabled is null ? DefaultChannelState.Unknown : Resolve(subscription, anyEnabled)))], channelsError);
+    }
 
     /// <summary>
     /// Adapted from ResolveDefaultChannel in jjonescz/vs-insertions: the source repository's default channel for the
-    /// subscription's channel or its validation channel, preferring enabled mappings, then the exact channel.
+    /// subscription's channel or its validation channel, preferring enabled mappings, then the exact channel. Only whether a
+    /// mapping is enabled reaches the result, so any enabled mapping of either channel decides it.
     /// </summary>
-    private static DefaultChannelState Resolve(MaestroSubscription subscription, ImmutableArray<MaestroDefaultChannel> channels) =>
-        channels.Where(channel => (channel.Channel.Equals(subscription.Channel, StringComparison.OrdinalIgnoreCase)
-                || channel.Channel.Equals(subscription.Channel + " - Validation", StringComparison.OrdinalIgnoreCase))
-                && channel.Repository.Equals(subscription.Source, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(channel => channel.Enabled)
-            .ThenBy(channel => channel.Channel.Equals(subscription.Channel, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-            .Select(channel => channel.Enabled ? DefaultChannelState.Enabled : DefaultChannelState.Disabled)
-            .DefaultIfEmpty(DefaultChannelState.None).First();
+    private static DefaultChannelState Resolve(MaestroSubscription subscription, Dictionary<string, bool> anyEnabled)
+    {
+        var exact = anyEnabled.TryGetValue(Key(subscription.Source, subscription.Channel), out var enabled) ? enabled : (bool?)null;
+        var validation = anyEnabled.TryGetValue(Key(subscription.Source, subscription.Channel + " - Validation"), out enabled) ? enabled : (bool?)null;
+        return exact is true || validation is true ? DefaultChannelState.Enabled
+            : exact is not null || validation is not null ? DefaultChannelState.Disabled
+            : DefaultChannelState.None;
+    }
+
+    // Repositories never contain control characters, so the first line break ends the repository.
+    private static string Key(string repository, string channel) => repository + "\n" + channel;
 
     /// <summary>
     /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it, from a URL with its credentials,

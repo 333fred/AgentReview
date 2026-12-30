@@ -164,7 +164,8 @@ public sealed partial class DocumentSurfaceTests
     /// Queues Maestro tokens; once they run out, each is for the account Azure DevOps last gave a token for.
     /// </param>
     private async Task<InsertionsWindow> OpenInsertions(FakeVs ado, Action<string>? prepareSettings = null, double height = 900,
-        Action<AdoTokens>? prepareTokens = null, bool otherPage = false, Action<AdoTokens>? prepareMaestro = null)
+        Action<AdoTokens>? prepareTokens = null, bool otherPage = false, Action<AdoTokens>? prepareMaestro = null,
+        double width = 1000, ResolveGates? resolving = null)
     {
         var clock = new AdoClock();
         var tokens = new AdoTokens(clock);
@@ -176,14 +177,17 @@ public sealed partial class DocumentSurfaceTests
         // A directory of its own, so a test can deny writes to it.
         var settings = Path.Combine(Directory.CreateDirectory(Path.ChangeExtension(database, ".insertions")).FullName, "insertion-products.json");
         prepareSettings?.Invoke(settings);
-        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, maestro, new HttpClient(ado), clock);
+        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, maestro, new HttpClient(ado), clock)
+        {
+            ResolvingForTesting = resolving is null ? null : resolving.Run,
+        };
         IDiscoveryProvider[] providers = otherPage ? [provider, new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")] : [provider];
         var launched = new ConcurrentQueue<Uri>();
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
             reviewState: new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")),
             sessions: Sessions, watchers: Watches.Service, time: Time, discovery: providers)
         {
-            Width = 1000,
+            Width = width,
             Height = height,
             LaunchTargetUri = uri =>
             {
