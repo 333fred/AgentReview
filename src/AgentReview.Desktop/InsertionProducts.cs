@@ -11,11 +11,15 @@ namespace AgentReview.Desktop;
 /// That the saved choices couldn't be read when this choice was loaded. It says nothing of the rows or the file since, as a
 /// choice saved later may be in effect.
 /// </param>
-internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error);
+internal sealed record InsertionProductChoice(ImmutableArray<string> Excluded, string? Error)
+{
+    /// <summary>The repositories whose Maestro flows the page shows, by normalized name.</summary>
+    public ImmutableArray<string> Favorites { get; init; } = [];
+}
 
 /// <summary>
-/// The insertion products the user chose, kept as a versioned JSON file apart from the workspace catalog. A file this
-/// build can't read is reported and left as it is.
+/// The insertion products and favorite repositories the user chose, kept as a versioned JSON file apart from the workspace
+/// catalog. A file this build can't read is reported and left as it is.
 /// </summary>
 internal sealed class InsertionProducts(string filePath)
 {
@@ -47,13 +51,13 @@ internal sealed class InsertionProducts(string filePath)
             using var document = JsonDocument.Parse(bytes);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("version", out var version)
-                || version.ValueKind != JsonValueKind.Number || version.GetRawText() != "1")
+                || version.ValueKind != JsonValueKind.Number || version.GetRawText() != "1"
+                || Strings(root, "excluded") is not { } excluded || Strings(root, "favorites") is not { } favorites)
                 return Unreadable();
-            if (!root.TryGetProperty("excluded", out var excluded))
-                return new([], null);
-            if (excluded.ValueKind != JsonValueKind.Array || excluded.EnumerateArray().Any(product => product.ValueKind != JsonValueKind.String))
-                return Unreadable();
-            return new([.. excluded.EnumerateArray().Select(product => product.GetString()!).Distinct(StringComparer.Ordinal)], null);
+            return new([.. excluded.Distinct(StringComparer.Ordinal)], null)
+            {
+                Favorites = [.. favorites.Distinct(StringComparer.OrdinalIgnoreCase)],
+            };
         }
         catch (JsonException)
         {
@@ -61,9 +65,15 @@ internal sealed class InsertionProducts(string filePath)
         }
     }
 
-    /// <summary>Saves the choice, unless the file holds choices this build couldn't read.</summary>
+    /// <summary>A list of strings, empty when absent, or null when it's anything else.</summary>
+    private static string[]? Strings(JsonElement root, string name) =>
+        !root.TryGetProperty(name, out var values) ? []
+        : values.ValueKind == JsonValueKind.Array && values.EnumerateArray().All(value => value.ValueKind == JsonValueKind.String)
+            ? [.. values.EnumerateArray().Select(value => value.GetString()!)] : null;
+
+    /// <summary>Saves the whole choice, unless the file holds choices this build couldn't read.</summary>
     /// <exception cref="InvalidDataException">The existing file couldn't be read, so it's left as it is.</exception>
-    public void Save(ImmutableArray<string> excluded)
+    public void Save(ImmutableArray<string> excluded, ImmutableArray<string> favorites)
     {
         if (Load().Error is { } error)
             throw new InvalidDataException(error);
@@ -76,6 +86,10 @@ internal sealed class InsertionProducts(string filePath)
             writer.WriteStartArray("excluded");
             foreach (var product in excluded)
                 writer.WriteStringValue(product);
+            writer.WriteEndArray();
+            writer.WriteStartArray("favorites");
+            foreach (var repository in favorites)
+                writer.WriteStringValue(repository);
             writer.WriteEndArray();
             writer.WriteEndObject();
         }

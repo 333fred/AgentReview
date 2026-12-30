@@ -35,6 +35,9 @@ public sealed partial class DocumentSurfaceTests
 
         /// <summary>Whether the response arrives on a thread-pool thread, as a real one does, rather than the UI thread.</summary>
         public bool OnPool { get; init; }
+
+        /// <summary>The cancellation the held request was sent with.</summary>
+        public CancellationToken Token { get; set; }
     }
 
     /// <summary>A JSON body that signals once the client has read it and disposed of it.</summary>
@@ -56,6 +59,17 @@ public sealed partial class DocumentSurfaceTests
         private readonly ConcurrentDictionary<string, ConcurrentQueue<VsHold>> _holds = new();
 
         public ConcurrentQueue<string> Requests { get; } = new();
+
+        /// <summary>Requests to Maestro, kept apart so counts of Azure DevOps requests don't depend on when flows load.</summary>
+        public ConcurrentQueue<string> MaestroRequests { get; } = new();
+
+        /// <summary>The host and token label of every request.</summary>
+        public ConcurrentQueue<(string Host, string Label)> Bearers { get; } = new();
+
+        /// <summary>The bodies Maestro answers with, unless a test answers otherwise.</summary>
+        public string Subscriptions { get; set; } = "[]";
+
+        public string DefaultChannels { get; set; } = "[]";
 
         /// <summary>Each account's pull requests, as Azure DevOps lists them for <c>searchCriteria.status=all</c>.</summary>
         public ConcurrentDictionary<string, string[]> Lists { get; } = new();
@@ -81,8 +95,11 @@ public sealed partial class DocumentSurfaceTests
             var query = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
                 .Select(part => part.Split('=', 2)).ToDictionary(part => part[0], part => Uri.UnescapeDataString(part[1]));
             var path = uri.AbsolutePath;
+            Bearers.Enqueue((uri.Host, request.Headers.Authorization!.Parameter!.Split('.')[^1]));
             string key;
-            if (path.EndsWith("/pullrequests", StringComparison.Ordinal))
+            if (uri.Host == "maestro.dot.net")
+                key = path.EndsWith("/subscriptions", StringComparison.Ordinal) ? "maestro:subscriptions" : "maestro:default-channels";
+            else if (path.EndsWith("/pullrequests", StringComparison.Ordinal))
                 key = $"list:{query["searchCriteria.creatorId"]}:{query["searchCriteria.status"]}:{query["$skip"]}";
             else if (path.EndsWith("/threads", StringComparison.Ordinal))
                 key = $"threads:{path.Split('/')[^2]}";
@@ -90,11 +107,12 @@ public sealed partial class DocumentSurfaceTests
                 key = $"policies:{query["artifactId"].Split('/')[^1]}";
             else
                 key = $"builds:{query["branchName"].Split('/')[2]}";
-            Requests.Enqueue(key);
+            (key.StartsWith("maestro:", StringComparison.Ordinal) ? MaestroRequests : Requests).Enqueue(key);
             if (Before is { } before)
                 await before(key);
             if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
             {
+                hold.Token = cancellationToken;
                 hold.Reached.SetResult();
                 var held = hold.OnPool ? await hold.Answer.Task.ConfigureAwait(false) : await hold.Answer.Task;
                 hold.Answered.SetResult();
@@ -103,6 +121,10 @@ public sealed partial class DocumentSurfaceTests
             }
             if (Respond?.Invoke(key) is { } answer)
                 return answer;
+            if (key == "maestro:subscriptions")
+                return Json(Subscriptions);
+            if (key == "maestro:default-channels")
+                return Json(DefaultChannels);
             if (!key.StartsWith("list:", StringComparison.Ordinal))
                 return Json("""{"value":[]}""");
             var items = Lists.GetValueOrDefault(query["searchCriteria.creatorId"]) ?? [];
@@ -135,21 +157,26 @@ public sealed partial class DocumentSurfaceTests
     private static string ListKey(string creator, int skip) => $"list:{creator}:all:{skip}";
 
     private sealed record InsertionsWindow(ReviewWindow Window, AdoTokens Tokens, FakeVs Ado, AdoClock Clock, DiscoveryDestination Page,
-        string Settings, ConcurrentQueue<Uri> Launched);
+        string Settings, ConcurrentQueue<Uri> Launched, AdoTokens Maestro);
 
     /// <param name="otherPage">Adds a second page to switch to, after the insertions page.</param>
+    /// <param name="prepareMaestro">
+    /// Queues Maestro tokens; once they run out, each is for the account Azure DevOps last gave a token for.
+    /// </param>
     private async Task<InsertionsWindow> OpenInsertions(FakeVs ado, Action<string>? prepareSettings = null, double height = 900,
-        Action<AdoTokens>? prepareTokens = null, bool otherPage = false)
+        Action<AdoTokens>? prepareTokens = null, bool otherPage = false, Action<AdoTokens>? prepareMaestro = null)
     {
         var clock = new AdoClock();
         var tokens = new AdoTokens(clock);
         tokens.Next("x");
         prepareTokens?.Invoke(tokens);
+        var maestro = new AdoTokens(clock) { Prefix = "maestro-", Fallback = () => tokens.LastAccount };
+        prepareMaestro?.Invoke(maestro);
         var database = SeedCatalog(WorkspaceCatalog.Empty);
         // A directory of its own, so a test can deny writes to it.
         var settings = Path.Combine(Directory.CreateDirectory(Path.ChangeExtension(database, ".insertions")).FullName, "insertion-products.json");
         prepareSettings?.Invoke(settings);
-        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, new HttpClient(ado), clock);
+        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, maestro, new HttpClient(ado), clock);
         IDiscoveryProvider[] providers = otherPage ? [provider, new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")] : [provider];
         var launched = new ConcurrentQueue<Uri>();
         var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
@@ -169,7 +196,7 @@ public sealed partial class DocumentSurfaceTests
         var page = Page(window, provider.Name);
         await page.CurrentLoad;
         await IdleAsync(window);
-        return new(window, tokens, ado, clock, page, settings, launched);
+        return new(window, tokens, ado, clock, page, settings, launched, maestro);
     }
 
     private static async Task RefreshInsertions(InsertionsWindow opened)
@@ -186,14 +213,14 @@ public sealed partial class DocumentSurfaceTests
 
     /// <summary>The rows <paramref name="content"/> lists, in order, including any it doesn't realize on screen.</summary>
     private static ListRow[] ListRows(Control? content) =>
-        [.. content?.GetLogicalDescendants().OfType<ItemsControl>().First().ItemsSource?.OfType<ListRow>() ?? []];
+        [.. content?.GetLogicalDescendants().OfType<ItemsControl>().First(control => control is not ComboBox).ItemsSource?.OfType<ListRow>() ?? []];
 
     private static ListRow[] ListRows(ReviewWindow window) => ListRows(InsertionsContent(window));
 
     private static ListRow ListRowOf(ReviewWindow window, int id) => ListRows(window).Single(row => row.Row.Id == id);
 
     private static InsertionsProvider.ListFooter Footer(ReviewWindow window) =>
-        InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First().ItemsSource!.OfType<InsertionsProvider.ListFooter>().Single();
+        InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First(control => control is not ComboBox).ItemsSource!.OfType<InsertionsProvider.ListFooter>().Single();
 
     private static bool Settled(ListRow row) => row is { Loading: false, Details: not null };
 
@@ -224,7 +251,7 @@ public sealed partial class DocumentSurfaceTests
     /// <summary>The control the list builds for its last item, scrolled into view so it's realized.</summary>
     private static async Task<Button> LoadMoreButton(ReviewWindow window)
     {
-        var list = InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First();
+        var list = InsertionsContent(window)!.GetLogicalDescendants().OfType<ItemsControl>().First(control => control is not ComboBox);
         list.ScrollIntoView(list.ItemCount - 1);
         await DrainAsync();
         return RowButton(window, "Load more insertions")!;

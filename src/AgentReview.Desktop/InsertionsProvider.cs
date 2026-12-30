@@ -34,10 +34,30 @@ internal sealed class InsertionRowsStore(ImmutableArray<InsertionRow> rows)
     public ImmutableArray<InsertionRow> Rows { get; set; } = rows;
 }
 
+/// <summary>
+/// The Maestro flows one account's pages last read whole, with the load that read them. Only the content on screen writes
+/// it, on the UI thread.
+/// </summary>
+internal sealed class MaestroStore
+{
+    public MaestroFlows? Last { get; private set; }
+
+    private long _sequence;
+
+    public void Keep(MaestroFlows flows, long sequence)
+    {
+        if (sequence < _sequence)
+            return;
+        Last = flows;
+        _sequence = sequence;
+    }
+}
+
 internal sealed record InsertionsSnapshot : AdoSnapshot
 {
     public InsertionsSnapshot(string identityKey, InsertionRowsStore shown, ImmutableArray<InsertionCursor> cursors,
-        string? error, InsertionProductChoice choice, long choiceVersion, InsertionChecksStore checks, AdoLoad load)
+        string? error, InsertionProductChoice choice, long choiceVersion, InsertionChecksStore checks, AdoLoad load,
+        MaestroLoad maestro, MaestroStore flows, long sequence)
         : base(identityKey)
     {
         Shown = shown;
@@ -47,6 +67,9 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
         ChoiceVersion = choiceVersion;
         Checks = checks;
         Load = load;
+        Maestro = maestro;
+        Flows = flows;
+        Sequence = sequence;
     }
 
     /// <summary>The rows; when the list couldn't be read, those of the page before, which only the UI thread may read.</summary>
@@ -71,6 +94,15 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
     /// <summary>What the page's later requests read through, so they stay with this load's account and its token.</summary>
     public AdoLoad Load { get; }
 
+    /// <summary>The Maestro reads the content makes once it's shown, so they never hold up the insertion list.</summary>
+    public MaestroLoad Maestro { get; }
+
+    /// <summary>The flows the account's pages last read, shown while this page's own read is pending or failed.</summary>
+    public MaestroStore Flows { get; }
+
+    /// <summary>The order the provider's loads started in, so an older page never replaces a newer page's flows.</summary>
+    public long Sequence { get; }
+
     // The product picker stays on the page even when nothing is listed.
     public override bool IsEmpty => false;
 }
@@ -94,18 +126,23 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     private const int DetailRequests = 4;
 
     private readonly InsertionProducts _products;
+    private readonly IAdoTokenSource _maestroTokens;
     private readonly TimeProvider _time;
+    private long _loads;
 
     public InsertionsProvider(InsertionProducts products)
     {
         _products = products;
+        _maestroTokens = new AzureCliTokenSource(AzureCliCommand.MaestroArguments);
         _time = TimeProvider.System;
     }
 
-    internal InsertionsProvider(InsertionProducts products, IAdoTokenSource tokens, HttpClient http, TimeProvider time)
+    internal InsertionsProvider(InsertionProducts products, IAdoTokenSource tokens, IAdoTokenSource maestroTokens, HttpClient http,
+        TimeProvider time)
         : base(tokens, http, time)
     {
         _products = products;
+        _maestroTokens = maestroTokens;
         _time = time;
     }
 
@@ -118,6 +155,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     {
         // Read before the file, so a choice saved while this load reads it is never older than what this snapshot holds.
         var choiceVersion = Volatile.Read(ref _saved).Version;
+        var sequence = Interlocked.Increment(ref _loads);
         var choice = _products.Load();
         InsertionRowsStore shown;
         ImmutableArray<InsertionCursor> cursors;
@@ -143,15 +181,16 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             cursors = [];
         }
 
-        // The base never passes a snapshot of another account, so rows and checks never carry from one to another.
-        return new(load.IdentityKey, shown, cursors, error, choice, choiceVersion, previous?.Checks ?? new(), load);
+        // The base never passes a snapshot of another account, so rows, checks and flows never carry from one to another.
+        return new(load.IdentityKey, shown, cursors, error, choice, choiceVersion, previous?.Checks ?? new(), load,
+            new MaestroLoad(_maestroTokens, Http, _time), previous?.Flows ?? new(), sequence);
     }
 
-    /// <summary>The last product choice this app saved, numbered so content can tell it from an older read of the file.</summary>
-    private sealed record SavedChoice(long Version, ImmutableArray<string> Excluded);
+    /// <summary>The last choice this app saved, numbered so content can tell it from an older read of the file.</summary>
+    private sealed record SavedChoice(long Version, ImmutableArray<string> Excluded, ImmutableArray<string> Favorites);
 
     // Written only on the UI thread, after a save succeeds; read by loads before they read the file.
-    private SavedChoice _saved = new(0, []);
+    private SavedChoice _saved = new(0, [], []);
 
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
@@ -187,6 +226,16 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
     internal sealed record ListFooter(bool More, bool Loading, string? Error);
 
+    /// <param name="Status">What the read is doing or why it failed, or null when the flows shown are its own.</param>
+    /// <param name="Failed">Whether <paramref name="Status"/> is a failure rather than progress.</param>
+    internal sealed record FlowsHeader(string? Status, bool Failed, string? ChannelsError, bool NoFavorites);
+
+    /// <param name="Unnamed">Whether the flows shown name the repository nowhere.</param>
+    internal sealed record FlowsGroup(string Repository, bool Unnamed);
+
+    /// <param name="Direction">Incoming, Outgoing, or Self for a repository flowing to itself.</param>
+    internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction);
+
     /// <summary>
     /// One snapshot's content. It requests checks and older pull requests only while it's on screen as the page's current
     /// content, and drops results it asked for before it was replaced or removed.
@@ -208,6 +257,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private CancellationTokenSource? _attached;
         private SemaphoreSlim _gate = new(DetailRequests);
         private ImmutableArray<string> _choice;
+        private ImmutableArray<string> _favorites;
+        private readonly ComboBox _repositories = new() { MinWidth = 260, PlaceholderText = "Repository" };
+        private readonly ObservableCollection<string> _offeredRepositories = [];
+        private readonly Button _addFavorite = new() { Content = "Add favorite", IsEnabled = false };
+        private readonly StackPanel _favoriteList = new() { Spacing = 4 };
+        private readonly Dictionary<string, Control> _favoriteByRepository = new(StringComparer.OrdinalIgnoreCase);
+        private MaestroFlows? _flows;
+        private string? _flowsError;
+        private bool _flowsLoading;
         private string? _saveError;
         private bool _seeded;
         private bool _rendering;
@@ -231,6 +289,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     ListHeader => Header(),
                     ListRow row => Row(row),
                     ListFooter footer => Footer(footer),
+                    FlowsHeader header => FlowsTitle(header),
+                    FlowsGroup group => FlowsGroupTitle(group),
+                    FlowsRow row => FlowRow(row),
                     _ => new Panel(),
                 }),
             };
@@ -248,8 +309,17 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _all.Click += (_, _) => Choose([]);
             _boxes.Children.Add(_all);
             picker.Children.Add(_boxes);
+            picker.Children.Add(new SelectableTextBlock { Text = "Favorite repositories", FontWeight = FontWeight.SemiBold });
+            AutomationProperties.SetName(_repositories, "Favorite repository");
+            _repositories.ItemsSource = _offeredRepositories;
+            _repositories.SelectionChanged += (_, _) => _addFavorite.IsEnabled = _repositories.SelectedItem is not null;
+            AutomationProperties.SetName(_addFavorite, "Add favorite repository");
+            _addFavorite.Click += (_, _) => AddFavorite();
+            picker.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _repositories, _addFavorite } });
+            picker.Children.Add(_favoriteList);
             picker.Children.Add(_saveFailure);
             _choice = snapshot.Choice.Excluded;
+            _favorites = snapshot.Choice.Favorites;
             Control = new DockPanel { Tag = snapshot, Children = { picker, scroll } };
             Control.AttachedToVisualTree += (_, _) => Attach();
             Control.DetachedFromVisualTree += (_, _) => Stop();
@@ -275,15 +345,24 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 // A choice saved after this snapshot read the file is newer than what it read.
                 _seeded = true;
                 if (Volatile.Read(ref _provider._saved) is { } saved && saved.Version > _snapshot.ChoiceVersion)
+                {
                     _choice = saved.Excluded;
+                    _favorites = saved.Favorites;
+                }
             }
             _attached = new();
             _gate = new(DetailRequests);
             Rebuild();
             if (_started)
+            {
+                // Flows a detached page didn't finish reading are read again once it's shown.
+                if (_flows is null && _flowsError is null && Requestable is { } token)
+                    _ = LoadFlowsAsync(token);
                 return;
+            }
             _started = true;
             LoadRecentChecks(automatic: true);
+            _ = LoadFlowsAsync(_attached.Token);
         }
 
         /// <summary>Loads checks for the most recent shown rows that have none, as vs-insertions does.</summary>
@@ -300,6 +379,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             // What was loading can be asked for again once the content is back.
             _loading.Clear();
             _loadingMore = false;
+            _flowsLoading = false;
         }
 
         // Requests start only from content that can be seen, not from a page covered by Settings or an opened item, and not
@@ -315,6 +395,45 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             foreach (var row in Visible)
                 _items.Add(new ListRow(row, Checks.ById.GetValueOrDefault(row.Id), _loading.Contains(row.Id)));
             _items.Add(new ListFooter(_cursors.Any(cursor => !cursor.Done), _loadingMore, _moreError));
+            AddFlows();
+        }
+
+        /// <summary>The flows this page read, or while its read is pending or failed, the account's earlier ones.</summary>
+        private MaestroFlows? ShownFlows => _flows ?? _snapshot.Flows.Last;
+
+        /// <summary>
+        /// Lists the favorites' flows from the flows shown and the favorites now, so a favorite changed while a read is
+        /// pending applies to what it returns.
+        /// </summary>
+        private void AddFlows()
+        {
+            var shown = ShownFlows;
+            var earlier = _flows is null && shown is not null;
+            var status = _flowsLoading ? earlier ? "Refreshing Maestro flows; showing earlier results." : "Loading Maestro flows..."
+                : _flowsError is { } error ? earlier ? $"Couldn't refresh Maestro flows; showing earlier results. {error}"
+                    : $"Couldn't load Maestro flows. {error}"
+                : shown is null ? "Maestro flows not loaded." : null;
+            _items.Add(new FlowsHeader(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty));
+            foreach (var repository in _favorites.Order(StringComparer.OrdinalIgnoreCase))
+            {
+                FlowsRow[] rows = [.. (shown?.Flows ?? []).Select(flow => new FlowsRow(repository, flow, Direction(flow, repository)))
+                    .Where(row => row.Direction.Length != 0)
+                    .OrderBy(row => row.Direction == "Outgoing")
+                    .ThenBy(row => row.Direction == "Outgoing" ? row.Flow.Subscription.Target : row.Flow.Subscription.Source, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(row => row.Flow.Subscription.Channel, StringComparer.OrdinalIgnoreCase)];
+                _items.Add(new FlowsGroup(repository, shown is not null && rows.Length == 0));
+                foreach (var row in rows)
+                    _items.Add(row);
+            }
+            RenderFavorites();
+        }
+
+        /// <summary>As vs-insertions lists them: a flow into the repository is incoming, and one to itself is listed once.</summary>
+        private static string Direction(MaestroFlow flow, string repository)
+        {
+            var into = flow.Subscription.Target.Equals(repository, StringComparison.OrdinalIgnoreCase);
+            var from = flow.Subscription.Source.Equals(repository, StringComparison.OrdinalIgnoreCase);
+            return into && from ? "Self" : into ? "Incoming" : from ? "Outgoing" : "";
         }
 
         /// <summary>
@@ -365,19 +484,164 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private void Choose(ImmutableArray<string> excluded)
         {
             _choice = excluded;
+            Save();
+            Rebuild();
+            // Rows the choice now shows among the most recent load their checks, as on first showing.
+            LoadRecentChecks();
+        }
+
+        /// <summary>
+        /// Saves the products and favorites together, so saving one never drops the other. A choice that couldn't be saved
+        /// stays in effect on this content until the page next loads, and shows the error.
+        /// </summary>
+        private void Save()
+        {
             try
             {
-                _provider._products.Save(excluded);
+                _provider._products.Save(_choice, _favorites);
                 _saveError = null;
-                Volatile.Write(ref _provider._saved, new(_provider._saved.Version + 1, excluded));
+                Volatile.Write(ref _provider._saved, new(_provider._saved.Version + 1, _choice, _favorites));
             }
             catch (Exception saving) when (saving is IOException or UnauthorizedAccessException or InvalidDataException)
             {
                 _saveError = $"Couldn't save the product choices to {_provider._products.FilePath}.";
             }
+        }
+
+        private void AddFavorite()
+        {
+            if (_repositories.SelectedItem is not string repository)
+                return;
+            _favorites = _favorites.Add(repository);
+            Save();
             Rebuild();
-            // Rows the choice now shows among the most recent load their checks, as on first showing.
-            LoadRecentChecks();
+            // The chosen repository leaves the choices and Add can't keep focus, so focus goes back to the choices.
+            _repositories.Focus(NavigationMethod.Tab);
+        }
+
+        private void RemoveFavorite(string repository)
+        {
+            var ordered = _favorites.Order(StringComparer.OrdinalIgnoreCase).ToList();
+            var at = ordered.FindIndex(favorite => favorite.Equals(repository, StringComparison.OrdinalIgnoreCase));
+            var next = at + 1 < ordered.Count ? ordered[at + 1] : at > 0 ? ordered[at - 1] : null;
+            _favorites = [.. _favorites.Where(favorite => !favorite.Equals(repository, StringComparison.OrdinalIgnoreCase))];
+            Save();
+            Rebuild();
+            // Focus moves to a neighboring favorite's Remove, as its own button is gone, or to the choices after the last.
+            if (next is not null && _favoriteByRepository.TryGetValue(next, out var neighbor))
+                ((Panel)neighbor).Children.OfType<Button>().Single().Focus(NavigationMethod.Tab);
+            else
+                _repositories.Focus(NavigationMethod.Tab);
+        }
+
+        /// <summary>
+        /// Brings the favorite controls in line with the favorites and the flows shown. Controls are kept by repository, and
+        /// the selected choice by name, so the control with focus keeps it and the selection stays on the same repository.
+        /// </summary>
+        private void RenderFavorites()
+        {
+            var selected = _repositories.SelectedItem as string;
+            string[] offered = [.. (ShownFlows?.Repositories ?? []).Where(repository =>
+                !_favorites.Contains(repository, StringComparer.OrdinalIgnoreCase))];
+            for (var i = _offeredRepositories.Count - 1; i >= 0; i--)
+            {
+                if (!offered.Contains(_offeredRepositories[i], StringComparer.Ordinal))
+                    _offeredRepositories.RemoveAt(i);
+            }
+            for (var i = 0; i < offered.Length; i++)
+            {
+                if (i >= _offeredRepositories.Count || _offeredRepositories[i] != offered[i])
+                    _offeredRepositories.Insert(i, offered[i]);
+            }
+            _repositories.SelectedItem = offered.FirstOrDefault(repository => repository.Equals(selected, StringComparison.OrdinalIgnoreCase));
+            _addFavorite.IsEnabled = _repositories.SelectedItem is not null;
+
+            string[] favorites = [.. _favorites.Order(StringComparer.OrdinalIgnoreCase)];
+            foreach (var removed in _favoriteByRepository.Keys.Where(key => !favorites.Contains(key, StringComparer.OrdinalIgnoreCase)).ToArray())
+            {
+                _favoriteList.Children.Remove(_favoriteByRepository[removed]);
+                _favoriteByRepository.Remove(removed);
+            }
+            for (var i = 0; i < favorites.Length; i++)
+            {
+                if (_favoriteByRepository.ContainsKey(favorites[i]))
+                    continue;
+                var repository = favorites[i];
+                var remove = new Button { Content = "Remove", Classes = { "ghost" }, FontSize = 12 };
+                AutomationProperties.SetName(remove, $"Remove favorite {repository}");
+                remove.Click += (_, _) => RemoveFavorite(repository);
+                var entry = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children = { new SelectableTextBlock { Text = repository, VerticalAlignment = VerticalAlignment.Center }, remove },
+                };
+                _favoriteByRepository.Add(repository, entry);
+                _favoriteList.Children.Insert(i, entry);
+            }
+        }
+
+        /// <summary>
+        /// Reads the flows once the page is shown. Only an Azure CLI account change leaves the section: it drops the page as
+        /// a request for the insertion list would. Anything else Maestro or Azure CLI fails with shows in the section.
+        /// </summary>
+        private async Task LoadFlowsAsync(CancellationToken token)
+        {
+            if (_flowsLoading)
+                return;
+            _flowsLoading = true;
+            Rebuild();
+            var maestro = _snapshot.Maestro;
+            MaestroFlows? flows = null;
+            string? error = null;
+            try
+            {
+                var identity = await maestro.IdentityAsync(token);
+                if (identity is null)
+                {
+                    error = MaestroText.UnknownAccount;
+                }
+                else if (identity != _snapshot.IdentityKey)
+                {
+                    throw new AdoFailureException(AdoFailure.AccountChanged);
+                }
+                else
+                {
+                    var subscriptions = await maestro.SubscriptionsAsync(token);
+                    try
+                    {
+                        flows = MaestroData.Resolve(subscriptions, await maestro.DefaultChannelsAsync(token), null);
+                    }
+                    catch (AdoFailureException failure) when (failure.Failure != AdoFailure.AccountChanged && !token.IsCancellationRequested)
+                    {
+                        flows = MaestroData.Resolve(subscriptions, default, MaestroText.For(failure.Failure));
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (AdoFailureException failure)
+            {
+                if (token.IsCancellationRequested)
+                    return;
+                if (failure.Failure == AdoFailure.AccountChanged)
+                {
+                    Failure(failure, token);
+                    return;
+                }
+                error = MaestroText.For(failure.Failure);
+            }
+
+            if (token.IsCancellationRequested)
+                return;
+            _flowsLoading = false;
+            _flows = flows;
+            _flowsError = error;
+            if (flows is not null)
+                _snapshot.Flows.Keep(flows, _snapshot.Sequence);
+            Rebuild();
         }
 
         private void Update(InsertionRow row)
@@ -519,6 +783,45 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 panel.Children.Add(more);
             }
             return panel;
+        }
+
+        private Control FlowsTitle(FlowsHeader header)
+        {
+            var panel = new StackPanel { Spacing = 4, Margin = new(0, 16, 0, 6) };
+            panel.Children.Add(new SelectableTextBlock { Text = "Maestro flows", FontWeight = FontWeight.SemiBold });
+            if (header.Status is { } status)
+                panel.Children.Add(Colored(status, header.Failed ? "Red" : "Base04"));
+            if (header.ChannelsError is { } channels)
+                panel.Children.Add(Colored($"Couldn't load Maestro default channels, so whether enabled flows are effectively disabled is unknown. {channels}", "Red"));
+            if (header.NoFavorites)
+                panel.Children.Add(Colored("Add a favorite repository to see its Maestro flows.", "Base04"));
+            return panel;
+        }
+
+        private static Control FlowsGroupTitle(FlowsGroup group)
+        {
+            var panel = new StackPanel { Spacing = 2, Margin = new(0, 8, 0, 2) };
+            var title = Colored(group.Repository, "Base06");
+            title.FontWeight = FontWeight.SemiBold;
+            panel.Children.Add(title);
+            if (group.Unnamed)
+                panel.Children.Add(Colored("No subscriptions name this repository.", "Base04"));
+            return panel;
+        }
+
+        private static Control FlowRow(FlowsRow row)
+        {
+            var subscription = row.Flow.Subscription;
+            var text = new StackPanel { Spacing = 2 };
+            text.Children.Add(Colored($"{row.Direction}: {subscription.Source} → {subscription.Target}"
+                + (string.IsNullOrEmpty(subscription.Branch) ? "" : $" ({subscription.Branch})"), "Base06"));
+            var frequency = subscription.FrequencyNone ? "" : $" · frequency: {subscription.Frequency!.Trim()}";
+            text.Children.Add(Colored($"Channel: {subscription.Channel}{frequency} · {row.Flow.State}",
+                row.Flow.DefaultChannel == DefaultChannelState.Unknown && row.Flow.Active ? "Yellow"
+                : row.Flow.Active ? "Green" : "Orange"));
+            var border = new Border { Padding = new(12, 6), BorderThickness = new(0, 0, 0, 1), Child = text };
+            border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("Line"));
+            return border;
         }
 
         private Control Row(ListRow item)

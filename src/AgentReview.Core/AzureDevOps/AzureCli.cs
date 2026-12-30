@@ -53,6 +53,15 @@ internal sealed class AzureCliCommand
     internal static readonly ImmutableArray<string> Arguments =
         ["account", "get-access-token", "--resource", AzureDevOpsResource, "--output", "json"];
 
+    /// <summary>
+    /// The production Maestro app's user scope. The app ID and scope name are from arcade-services'
+    /// ProductConstructionServiceApiOptions; the api:// form is Entra's default application ID URI, not confirmed there.
+    /// </summary>
+    internal const string MaestroScope = "api://54c17f3d-7325-4eca-9db7-f090bfc765a8/Maestro.User";
+
+    internal static readonly ImmutableArray<string> MaestroArguments =
+        ["account", "get-access-token", "--scope", MaestroScope, "--output", "json"];
+
     private readonly bool _throughCmd;
 
     private AzureCliCommand(string path, bool throughCmd)
@@ -111,12 +120,12 @@ internal sealed class AzureCliCommand
     /// starts, so like a shell it doesn't hide a later Azure CLI. Any other start failure, or any run once started, is final.
     /// </summary>
     internal static async Task<AzureCliOutput> RunFirstStartableAsync(IEnumerable<AzureCliCommand> candidates, TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ImmutableArray<string> arguments = default)
     {
         foreach (var command in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (await command.TryRunAsync(timeout, cancellationToken).ConfigureAwait(false) is { } output)
+            if (await command.TryRunAsync(timeout, cancellationToken, arguments).ConfigureAwait(false) is { } output)
                 return output;
             cancellationToken.ThrowIfCancellationRequested();
         }
@@ -151,20 +160,23 @@ internal sealed class AzureCliCommand
             .Select(folder => System.IO.Path.Combine(folder, "Microsoft SDKs", "Azure", "CLI2", "wbin"));
     }
 
-    internal ProcessStartInfo CreateStartInfo()
+    /// <param name="arguments">The fixed command; <see cref="Arguments"/> when not given.</param>
+    internal ProcessStartInfo CreateStartInfo(ImmutableArray<string> arguments = default)
     {
+        if (arguments.IsDefault)
+            arguments = Arguments;
         ProcessStartInfo info;
         if (_throughCmd)
         {
             info = new ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe"))
             {
-                Arguments = $"/d /s /c \"\"{Path}\" {string.Join(' ', Arguments)}\"",
+                Arguments = $"/d /s /c \"\"{Path}\" {string.Join(' ', arguments)}\"",
             };
         }
         else
         {
             info = new ProcessStartInfo(Path);
-            foreach (var argument in Arguments)
+            foreach (var argument in arguments)
                 info.ArgumentList.Add(argument);
         }
 
@@ -190,15 +202,17 @@ internal sealed class AzureCliCommand
     /// best-effort basis. Output is read only until <see cref="s_drainLimit"/> after the command exits or is stopped, since
     /// something it started can keep it open.
     /// </summary>
-    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        await TryRunAsync(timeout, cancellationToken).ConfigureAwait(false) ?? throw new AdoFailureException(AdoFailure.CliMissing);
+    internal async Task<AzureCliOutput> RunAsync(TimeSpan timeout, CancellationToken cancellationToken,
+        ImmutableArray<string> arguments = default) =>
+        await TryRunAsync(timeout, cancellationToken, arguments).ConfigureAwait(false) ?? throw new AdoFailureException(AdoFailure.CliMissing);
 
     private const int PermissionDenied = 13;
 
     /// <summary>Like <see cref="RunAsync"/>, but returns null when Unix refuses to execute the file for this user.</summary>
-    private async Task<AzureCliOutput?> TryRunAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<AzureCliOutput?> TryRunAsync(TimeSpan timeout, CancellationToken cancellationToken,
+        ImmutableArray<string> arguments)
     {
-        using var process = new Process { StartInfo = CreateStartInfo() };
+        using var process = new Process { StartInfo = CreateStartInfo(arguments) };
         try
         {
             process.Start();
@@ -298,14 +312,20 @@ internal sealed class AzureCliCommand
     }
 }
 
-/// <summary>Gets Azure DevOps tokens from the signed-in Azure CLI account. It never signs in on the user's behalf.</summary>
+/// <summary>Gets tokens from the signed-in Azure CLI account. It never signs in on the user's behalf.</summary>
 internal sealed class AzureCliTokenSource(RunAzureCli run) : IAdoTokenSource
 {
     private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(60);
 
-    public AzureCliTokenSource() : this(cancellationToken => AzureCliCommand.RunFirstStartableAsync(
+    /// <summary>Gets Azure DevOps tokens.</summary>
+    public AzureCliTokenSource() : this(AzureCliCommand.Arguments)
+    {
+    }
+
+    /// <param name="arguments">The fixed command, such as <see cref="AzureCliCommand.MaestroArguments"/>.</param>
+    public AzureCliTokenSource(ImmutableArray<string> arguments) : this(cancellationToken => AzureCliCommand.RunFirstStartableAsync(
         AzureCliCommand.Candidates(Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("PATHEXT"),
-            OperatingSystem.IsWindows(), AzureCliCommand.StandardInstallFolders()), s_timeout, cancellationToken))
+            OperatingSystem.IsWindows(), AzureCliCommand.StandardInstallFolders()), s_timeout, cancellationToken, arguments))
     {
     }
 

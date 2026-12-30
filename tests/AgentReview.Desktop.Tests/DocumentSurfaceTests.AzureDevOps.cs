@@ -43,6 +43,15 @@ public sealed partial class DocumentSurfaceTests
 
         public TimeSpan Lifetime { get; set; } = TimeSpan.FromHours(1);
 
+        /// <summary>The account to issue a token for when no step is queued; with none, an unqueued token fails the test.</summary>
+        public Func<string?>? Fallback { get; set; }
+
+        /// <summary>Starts every label, so tokens from different sources can be told apart.</summary>
+        public string Prefix { get; init; } = "";
+
+        /// <summary>The account of the last token issued.</summary>
+        public string? LastAccount { get; private set; }
+
         /// <param name="inline">
         /// Whether releasing the gate runs the acquisition's callers on the releasing thread, up to their first continuation
         /// on another context, before it returns.
@@ -51,14 +60,19 @@ public sealed partial class DocumentSurfaceTests
             bool inline = false)
         {
             var gate = gated ? new TaskCompletionSource(inline ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously) : null;
-            _steps.Enqueue((account, (label ?? account ?? "unknown") + AdoSentinel, gate, error));
+            _steps.Enqueue((account, Prefix + (label ?? account ?? "unknown") + AdoSentinel, gate, error));
             return gate;
         }
 
         public async Task<AccessToken> AcquireAsync(CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _count);
-            Assert.IsTrue(_steps.TryDequeue(out var step), "No token was expected.");
+            if (!_steps.TryDequeue(out var step))
+            {
+                Assert.IsNotNull(Fallback, "No token was expected.");
+                var account = Fallback();
+                step = (account, Prefix + (account ?? "unknown") + AdoSentinel, null, null);
+            }
             _started.Release();
             if (step.Gate is { } gate)
             {
@@ -69,6 +83,7 @@ public sealed partial class DocumentSurfaceTests
             }
             if (step.Error is { } error)
                 throw error;
+            LastAccount = step.Account;
             var claims = step.Account is null ? "{}" : $$"""{"tid":"tenant","oid":"{{step.Account}}"}""";
             var token = $"e30.{Convert.ToBase64String(Encoding.UTF8.GetBytes(claims)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}.{step.Label}";
             return new AccessToken(token, clock.Now + Lifetime, AzureCliTokenSource.IdentityOf(token));
