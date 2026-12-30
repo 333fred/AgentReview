@@ -839,13 +839,16 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
-    /// <summary>Checks the sentinel shows nowhere on the content, its choices and names, or in the saved choices.</summary>
+    /// <summary>The sentinel in mixed case, as Uri lowercases a host it lands in.</summary>
+    private const string MixedSentinel = "SeNtInEl-143-D7b0";
+
+    /// <summary>Checks the sentinel shows nowhere on the content, its choices and names, or in the saved choices, in any case.</summary>
     private static void AssertNoSentinel(InsertionsWindow opened)
     {
         string[] shown = [.. ContentTexts(opened.Window), .. Offered(opened.Window), .. FlowTexts(opened.Window),
             .. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<Control>().Select(AutomationProperties.GetName).OfType<string>()];
-        Assert.IsFalse(shown.Any(text => text.Contains(AdoSentinel, StringComparison.Ordinal)));
-        Assert.IsFalse(File.Exists(opened.Settings) && File.ReadAllText(opened.Settings).Contains(AdoSentinel, StringComparison.Ordinal));
+        Assert.IsFalse(shown.Any(text => text.Contains(AdoSentinel, StringComparison.OrdinalIgnoreCase)));
+        Assert.IsFalse(File.Exists(opened.Settings) && File.ReadAllText(opened.Settings).Contains(AdoSentinel, StringComparison.OrdinalIgnoreCase));
     }
 
     [TestMethod]
@@ -856,6 +859,12 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("https://bot:SECRET@github.com/dotnet/m?x=SECRET", "dotnet/m", "https://github.com/dotnet/m")]
     [DataRow("https://bot:SECRET@dev.azure.com/dnceng/internal/_git/m?y=SECRET", "dnceng/m", "https://dev.azure.com/dnceng/internal/_git/m")]
     [DataRow("https://bot:SECRET@gitlab.example.com/a/b?x=SECRET", "https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b")]
+    // An escaped '@' can't end credentials, so one in a dropped query or fragment, or in the credentials themselves, is kept.
+    [DataRow("https://github.com/dotnet/m?x=a%40SECRET", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://github.com/dotnet/m#a%40SECRET", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://bot%40SECRET:pw@github.com/dotnet/m", "dotnet/m", "https://github.com/dotnet/m")]
+    // A mapping written with credentials joins the subscription written without them.
+    [DataRow("https://github.com/dotnet/m", "dotnet/m", "https://bot:SECRET@github.com/dotnet/m?x=SECRET")]
     // Other hosts, ports and plain names are kept as vs-insertions shows them.
     [DataRow("https://dnceng.visualstudio.com/internal/_git/x", "https://dnceng.visualstudio.com/internal/_git/x", "https://dnceng.visualstudio.com/internal/_git/x")]
     [DataRow("https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b")]
@@ -865,11 +874,11 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("https://github.com/Dotnet/M/", "Dotnet/M", "https://github.com/dotnet/m")]
     public Task RepositoriesAreShownJoinedAndSavedByOneCleanName(string url, string name, string mapping) => s_session.Dispatch(async Task<bool> () =>
     {
-        var repository = url.Replace("SECRET", AdoSentinel, StringComparison.Ordinal);
+        var repository = url.Replace("SECRET", MixedSentinel, StringComparison.Ordinal);
         var ado = new FakeVs
         {
             Subscriptions = JsonList(Sub(repository, "https://github.com/dotnet/roslyn", "C"), Sub("https://github.com/dotnet/roslyn", repository, "D")),
-            DefaultChannels = JsonList(Dc(mapping, "C", enabled: false)),
+            DefaultChannels = JsonList(Dc(mapping.Replace("SECRET", MixedSentinel, StringComparison.Ordinal), "C", enabled: false)),
         };
         ado.Lists[s_inserter] = Roslyns(1);
         var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 2000);
@@ -901,6 +910,15 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("https://SECRET/x@github.com/dotnet/m")]
     [DataRow("https://SECRET/x%40github.com/dotnet/m")]
     [DataRow("https://bot:1234/SECRET%40github.com/dotnet/m")]
+    [DataRow("https://bot:1234/x%40SECRET.example.com/m")]
+    [DataRow("https://bot:1234/x@SECRET.example.com/m")]
+    // A credential holding '#' or '?' leaves its user name parsed as the host, and its '@' in the fragment or query.
+    [DataRow("https://SECRET:1234#pw@github.com/dotnet/m")]
+    [DataRow("https://SECRET:1234?pw@github.com/dotnet/m")]
+    [DataRow("https://SECRET#pw@github.com/dotnet/m")]
+    [DataRow("https://SECRET?pw@github.com/dotnet/m")]
+    [DataRow("https://SECRET.example.com/a/b?x=a@b")]
+    [DataRow("https://bot:pw@SECRET.example.com/a/b?x=a@b")]
     [DataRow("https://bot:SECRET@@github.com/dotnet/m")]
     [DataRow("https://bot@SECRET@github.com/dotnet/m")]
     [DataRow("https://bot:SECRET/x@github.com/dotnet/m")]
@@ -915,7 +933,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("org:repo")]
     public Task AmbiguousOrMalformedRepositoriesFailTheirSectionWithoutShowingThem(string url) => s_session.Dispatch(async Task<bool> () =>
     {
-        var repository = url.Replace("SECRET", AdoSentinel, StringComparison.Ordinal);
+        var repository = url.Replace("SECRET", MixedSentinel, StringComparison.Ordinal);
         string[][] subscriptions = [[Sub(repository, "https://github.com/dotnet/roslyn", "C")], [Sub("https://github.com/dotnet/roslyn", repository, "C")]];
         foreach (var subscription in subscriptions)
         {

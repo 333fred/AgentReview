@@ -94,7 +94,7 @@ internal static class MaestroData
     /// <summary>
     /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it, from a URL with its credentials,
     /// query and fragment dropped, since the name is shown and saved. A value that might hide credentials elsewhere, such
-    /// as an '@' in the path where a malformed credential's remainder lands, fails the read rather than being guessed at.
+    /// as an '@' Uri didn't read as ending them, fails the read rather than being guessed at.
     /// </summary>
     public static string Repo(string repo)
     {
@@ -102,7 +102,12 @@ internal static class MaestroData
             throw Invalid();
         if (repo.Contains("://", StringComparison.Ordinal))
         {
-            if (!Uri.TryCreate(repo, UriKind.Absolute, out var uri)
+            // Only one '@', ending the credentials Uri parsed, is unambiguous: a credential holding '/', '?' or '#' moves
+            // its '@' after the authority, which leaves what came before it parsed as the host.
+            var ats = repo.Count(c => c == '@');
+            if (ats > 1
+                || !Uri.TryCreate(repo, UriKind.Absolute, out var uri)
+                || ats == 1 && uri.UserInfo.Length == 0
                 || uri.HostNameType is not (UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6)
                 || Uri.UnescapeDataString(uri.AbsolutePath).Contains('@'))
                 throw Invalid();
