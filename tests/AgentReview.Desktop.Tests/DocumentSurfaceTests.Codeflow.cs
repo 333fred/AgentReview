@@ -31,6 +31,57 @@ public sealed partial class DocumentSurfaceTests
         public TaskCompletionSource<HttpResponseMessage?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
+    /// <summary>A <c>gh auth token</c> run the test lets finish when it chooses.</summary>
+    private sealed class CodeflowTokenHold
+    {
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    /// <summary>
+    /// The clock a codeflow sign-in checks GitHub's wait with before it asks for a credential. It holds the
+    /// <see cref="HoldCall"/>th such check, counted only from calls made within <c>CodeflowSource.ProbeAsync</c>, on the
+    /// thread making it, until the test releases it; every other call passes through.
+    /// </summary>
+    private sealed class ProbeClock
+    {
+        private readonly ManualResetEventSlim _release = new();
+        private int _calls;
+
+        public int HoldCall { get; init; }
+
+        public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The stack the held call was made on.</summary>
+        public string? HeldStack { get; private set; }
+
+        public void Release() => _release.Set();
+
+        public TimeProvider Over(TimeProvider inner) => new Gated(this, inner);
+
+        private sealed class Gated(ProbeClock owner, TimeProvider inner) : TimeProvider
+        {
+            public override DateTimeOffset GetUtcNow()
+            {
+                var stack = Environment.StackTrace;
+                if (stack.Contains("CodeflowSource.ProbeAsync", StringComparison.Ordinal)
+                    && Interlocked.Increment(ref owner._calls) == owner.HoldCall)
+                {
+                    owner.HeldStack = stack;
+                    owner.Reached.SetResult();
+                    owner._release.Wait();
+                }
+                return inner.GetUtcNow();
+            }
+
+            public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+            public override long TimestampFrequency => inner.TimestampFrequency;
+            public override long GetTimestamp() => inner.GetTimestamp();
+            public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+                inner.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     /// <summary>
     /// api.github.com as codeflow reads it. Requests are keyed <c>user</c>, <c>search:{queries joined by |}</c> and
     /// <c>checks:{node IDs in order}</c>; searches find nothing unless a test gives their pull requests.
@@ -38,6 +89,7 @@ public sealed partial class DocumentSurfaceTests
     private sealed class FakeCodeflow : HttpMessageHandler
     {
         private readonly ConcurrentDictionary<string, ConcurrentQueue<CodeflowHold>> _holds = new();
+        private readonly ConcurrentQueue<CodeflowTokenHold> _tokenHolds = new();
         private int _tokenRuns;
 
         public ConcurrentQueue<string> Requests { get; } = new();
@@ -57,11 +109,23 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>Each pull request's check contexts, as a JSON array, by node ID; others have no checks.</summary>
         public ConcurrentDictionary<string, string> Runs { get; } = new();
 
+        /// <summary>
+        /// Whether GitHub has more check contexts beyond those in <see cref="Runs"/>, by node ID, or null when it answers
+        /// without saying; others have none beyond them.
+        /// </summary>
+        public ConcurrentDictionary<string, bool?> MoreChecks { get; } = new();
+
+        /// <summary>The text of each checks query, in order.</summary>
+        public ConcurrentQueue<string> ChecksQueries { get; } = new();
+
         /// <summary>The favorites whose codeflow reads ended, in order.</summary>
         public ConcurrentQueue<string> Ended { get; } = new();
 
         /// <summary>The account <c>/user</c> answers with when it's answered.</summary>
         public long AccountId { get; set; } = 1;
+
+        /// <summary>The account <c>/user</c> answers with for a token, when it's another than <see cref="AccountId"/>.</summary>
+        public ConcurrentDictionary<string, long> AccountByToken { get; } = new();
 
         public bool SignInFails { get; set; }
 
@@ -82,12 +146,34 @@ public sealed partial class DocumentSurfaceTests
             return hold;
         }
 
-        public CodeflowSource Source(TimeProvider time) => new(new GitHubCredentialSource((_, _, _, _) =>
+        public CodeflowSource Source(TimeProvider time)
+        {
+            Credentials = new GitHubCredentialSource(async (_, _, _, _) =>
             {
                 var run = Interlocked.Increment(ref _tokenRuns);
-                return SignInFails ? Task.FromException<string>(new InvalidOperationException("gh: not logged in"))
-                    : Task.FromResult($"token{run}");
-            }), new GitHubNotificationsClient(new HttpClient(this), time), time);
+                if (_tokenHolds.TryDequeue(out var hold))
+                {
+                    hold.Reached.SetResult();
+                    await hold.Answer.Task.ConfigureAwait(false);
+                }
+                return SignInFails ? throw new InvalidOperationException("gh: not logged in") : $"token{run}";
+            });
+            return new(Credentials, new GitHubNotificationsClient(new HttpClient(this), time), ProbeClock?.Over(time) ?? time);
+        }
+
+        /// <summary>The source of the sign-ins codeflow reads use, once the provider has it.</summary>
+        public GitHubCredentialSource Credentials { get; private set; } = null!;
+
+        /// <summary>The clock codeflow's sign-ins check GitHub's wait with, when a test holds one of those checks.</summary>
+        public ProbeClock? ProbeClock { get; set; }
+
+        /// <summary>Holds the next <c>gh auth token</c> run until the test answers it.</summary>
+        public CodeflowTokenHold HoldToken()
+        {
+            var hold = new CodeflowTokenHold();
+            _tokenHolds.Enqueue(hold);
+            return hold;
+        }
 
         public static HttpResponseMessage User(long id) => Json($$"""{"id":{{id}},"login":"user{{id}}"}""");
 
@@ -136,6 +222,7 @@ public sealed partial class DocumentSurfaceTests
                 }
                 else
                 {
+                    ChecksQueries.Enqueue(query);
                     ids = [.. Regex.Match(query, @"nodes\(ids:\[(.*?)\]\)").Groups[1].Value.Split(',').Select(id => id.Trim('"'))];
                     key = "checks:" + string.Join(",", ids);
                 }
@@ -157,28 +244,17 @@ public sealed partial class DocumentSurfaceTests
             if (Respond?.Invoke(key) is { } answer)
                 return answer;
             if (key == "user")
-                return SignInFails ? new HttpResponseMessage(HttpStatusCode.Unauthorized) : User(AccountId);
+                return SignInFails ? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                    : User(token is not null && AccountByToken.TryGetValue(token, out var account) ? account : AccountId);
             if (key.StartsWith("search:", StringComparison.Ordinal))
                 return Search([.. queries.Select(query => Prs.GetValueOrDefault(query) ?? [])]);
             return Json(new JsonObject
             {
                 ["data"] = new JsonObject
                 {
-                    ["n"] = new JsonArray([.. ids.Select(id => (JsonNode)new JsonObject
-                    {
-                        ["id"] = id,
-                        ["commits"] = new JsonObject
-                        {
-                            ["nodes"] = new JsonArray(new JsonObject
-                            {
-                                ["commit"] = new JsonObject
-                                {
-                                    ["statusCheckRollup"] = Runs.TryGetValue(id, out var runs)
-                                        ? new JsonObject { ["contexts"] = new JsonObject { ["nodes"] = JsonNode.Parse(runs) } } : null,
-                                },
-                            }),
-                        },
-                    })]),
+                    ["n"] = new JsonArray([.. ids.Select(id => Runs.TryGetValue(id, out var runs)
+                        ? ChecksNode(id, runs, MoreChecks.GetValueOrDefault(id, false))
+                        : ChecksNode(id, null))]),
                 },
             }.ToJsonString());
         }
@@ -622,21 +698,30 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
-    /// <summary>A pull request's checks as GitHub answers a node query for it.</summary>
-    private static JsonNode ChecksNode(string id, string runs) => new JsonObject
+    /// <summary>
+    /// A pull request's checks as GitHub answers a node query for it: no rollup without <paramref name="runs"/>, and no page
+    /// information when <paramref name="more"/> is null.
+    /// </summary>
+    private static JsonNode ChecksNode(string id, string? runs, bool? more = false)
     {
-        ["id"] = id,
-        ["commits"] = new JsonObject
+        var contexts = new JsonObject { ["nodes"] = runs is null ? null : JsonNode.Parse(runs) };
+        if (more is { } next)
+            contexts["pageInfo"] = new JsonObject { ["hasNextPage"] = next };
+        return new JsonObject
         {
-            ["nodes"] = new JsonArray(new JsonObject
+            ["id"] = id,
+            ["commits"] = new JsonObject
             {
-                ["commit"] = new JsonObject
+                ["nodes"] = new JsonArray(new JsonObject
                 {
-                    ["statusCheckRollup"] = new JsonObject { ["contexts"] = new JsonObject { ["nodes"] = JsonNode.Parse(runs) } },
-                },
-            }),
-        },
-    };
+                    ["commit"] = new JsonObject
+                    {
+                        ["statusCheckRollup"] = runs is null ? null : new JsonObject { ["contexts"] = contexts },
+                    },
+                }),
+            },
+        };
+    }
 
     /// <summary>A response with what GitHub could answer and the errors it tied to the rest.</summary>
     private static HttpResponseMessage Partial(JsonObject data, params string[] errors) =>
@@ -1605,13 +1690,14 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(checks ? 1 : 0, github.Checks);
             Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
 
-            // Until the page loads again, favorites added share the refused sign-in rather than asking again.
+            // Until the page loads again, favorites added share the refused sign-in rather than asking again, and send nothing.
             AddFavorite(window, "dotnet/razor");
             await CodeflowRead(opened, "dotnet/razor");
             Assert.AreEqual(CodeflowSignIn, GroupOf(window, "dotnet/razor").Codeflow);
             Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+            Assert.AreEqual(0, github.Count(razor));
             var refused = github.Sent.Count(sent => sent.Token == "token1");
-            Assert.AreEqual(checks ? 4 : 3, refused);
+            Assert.AreEqual(checks ? 3 : 2, refused);
 
             var ended = github.Ended.Count;
             switch (how)
@@ -1906,9 +1992,10 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(1, api.Sent.Count(url => url == "https://api.github.com/user"));
             Assert.AreEqual(1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
 
-            // The content shown again while its page refreshes reads what its leaving dropped, so its probe is held until the
-            // refreshed content has replaced it. The refreshed content's own search is held too, so what it shows can't be
-            // mistaken for a result kept from before.
+            // The content shown again while its page refreshes reads what its leaving dropped, and asks for the visit's sign-in,
+            // which is held until the refreshed content has replaced it. The refreshed content shares that sign-in, so it's
+            // answered before the refreshed content can search. Its search is held too, so what it shows can't be mistaken
+            // for a result kept from before.
             var refresh = opened.Tokens.Next("x", gated: true)!;
             var reattached = codeflowFirst ? null : github.Hold("user");
             var search = github.Hold(SearchKey(Incoming("dotnet/roslyn")));
@@ -1918,6 +2005,7 @@ public sealed partial class DocumentSurfaceTests
                 await WaitForSignal(reattached.Reached.Task);
             refresh.SetResult();
             await insertions.CurrentLoad;
+            reattached?.Answer.SetResult(null);
             await WaitForSignal(search.Reached.Task);
             await IdleAsync(window);
             Assert.AreEqual(codeflowFirst ? CodeflowRefreshing : CodeflowLoading, GroupOf(window, "dotnet/roslyn").Codeflow);
@@ -1925,12 +2013,7 @@ public sealed partial class DocumentSurfaceTests
             search.Answer.SetResult(null);
             await CodeflowEnded(opened, ended + 1);
             Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow, "The refreshed content's read finished.");
-            if (reattached is not null)
-            {
-                reattached.Answer.SetResult(null);
-                await CodeflowEnded(opened, ended + 2);
-            }
-            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The new content's probe reported.");
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The visit's probe reported.");
             Assert.AreEqual(epoch, window.AccountEpochForTesting);
             Assert.AreSame(notificationsSnapshot, notifications.Snapshot);
             Assert.AreEqual(notificationsAt, notifications.LoadedAt);
@@ -1938,8 +2021,9 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.DoesNotContain(notificationStates, DiscoveryState.Idle);
             Assert.AreEqual(1, api.Sent.Count(url => url == "https://api.github.com/user"), "Notifications didn't load again.");
             Assert.AreEqual(1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
-            // Each content shown verifies its sign-in once; only shown content searches.
-            Assert.AreEqual(codeflowFirst ? 2 : 3, github.Count("user"));
+            // Each visit verifies its sign-in once, and content replacing what it was asked for shares it; only shown content
+            // searches.
+            Assert.AreEqual(2, github.Count("user"));
             Assert.AreEqual(codeflowFirst ? 2 : 1, github.Searches);
             return true;
         }
@@ -2018,14 +2102,19 @@ public sealed partial class DocumentSurfaceTests
         {
             var window = opened.Window;
             var notifications = Page(window, "Notifications");
+            var signInsEnded = 0;
+            opened.Provider.SignInEndedForTesting = () => signInsEnded++;
             await WaitForSignal(stale.Reached.Task);
             var staleContent = InsertionsContent(window);
-            // Account 1 becomes the one the window knows: from the content replacing the stale one, or from notifications
-            // shown in its place.
+            // Account 1 becomes the one the window knows: from the content replacing the stale one once Settings stops
+            // covering the page, which is the page's next visit, or from notifications shown in its place.
             if (refreshed)
             {
+                ToggleSettings(window, open: true);
+                await IdleAsync(window);
                 opened.Tokens.Next("x");
-                await RefreshInsertions(opened);
+                ToggleSettings(window, open: false);
+                await opened.Page.CurrentLoad;
                 await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
             }
             else
@@ -2038,19 +2127,25 @@ public sealed partial class DocumentSurfaceTests
             var (snapshot, loadedAt) = (shown.Snapshot, shown.LoadedAt);
             var insertionStates = States(opened.Page);
             var notificationStates = States(notifications);
-            var ended = github.Ended.Count;
+            var ended = signInsEnded;
 
             stale.Answer.SetResult(FakeCodeflow.User(2));
-            await CodeflowEnded(opened, ended + 1);
+            await WaitFor(() => signInsEnded == ended + 1, window);
+            await IdleAsync(window);
             Assert.AreEqual(epoch, window.AccountEpochForTesting);
             Assert.AreSame(snapshot, shown.Snapshot);
             Assert.AreEqual(loadedAt, shown.LoadedAt);
             CollectionAssert.DoesNotContain(insertionStates, DiscoveryState.Idle);
             CollectionAssert.DoesNotContain(notificationStates, DiscoveryState.Idle);
             if (refreshed)
+            {
                 Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+                Assert.AreEqual((2, 2, 1), (github.TokenRuns, github.Count("user"), github.Searches));
+            }
             else
+            {
                 Assert.AreEqual(DiscoveryState.Populated, notifications.State);
+            }
             return true;
         }
         finally
@@ -2074,11 +2169,15 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(old.Reached.Task);
             var epoch = window.AccountEpochForTesting;
 
-            // Refreshed content verifies another account, which resets the page while the earlier content's read is held.
+            // Content replacing it once Settings stops covering the page, the page's next visit, verifies another account,
+            // which resets the page while the earlier content's read is held.
             github.AccountId = 2;
             var probe = github.Hold("user");
+            ToggleSettings(window, open: true);
+            await IdleAsync(window);
             opened.Tokens.Next("x");
-            await RefreshInsertions(opened);
+            ToggleSettings(window, open: false);
+            await opened.Page.CurrentLoad;
             await WaitForSignal(probe.Reached.Task);
             var replacement = opened.Tokens.Next("x", gated: true)!;
             probe.Answer.SetResult(null);

@@ -57,6 +57,8 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public bool IsFromEarlierVisit => Snapshot is not null && _snapshotVisit < _visit;
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
     public long Showing { get; private set; }
+    public long Visit => _visit;
+    public long AccountEpoch => accountEpoch();
     public event Action<DiscoveryDestination>? Changed;
     public event Action? LoadEnded;
 

@@ -202,7 +202,7 @@ internal static partial class CodeflowData
 
     public static string ChecksQuery(IEnumerable<string> ids) =>
         "{n:nodes(ids:[" + string.Join(',', ids.Select(id => $"\"{id}\"")) + "]){...on PullRequest{id commits(last:1){nodes{commit{"
-        + "statusCheckRollup{contexts(first:100){nodes{...on CheckRun{status conclusion}}}}}}}}}}";
+        + "statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{...on CheckRun{status conclusion}}}}}}}}}}";
 
     /// <param name="unanswered">Indexes of nodes GitHub tied an error to, which are skipped like nodes it left out.</param>
     public static CodeflowSearch Search(JsonElement search, IReadOnlySet<int> unanswered)
@@ -272,6 +272,7 @@ internal static partial class CodeflowData
                 || !commits.TryGetProperty("nodes", out var commitNodes) || commitNodes.ValueKind != JsonValueKind.Array)
                 throw Unreadable();
             var runs = new List<(string Status, string? Conclusion)>();
+            var more = false;
             foreach (var commit in commitNodes.EnumerateArray())
             {
                 if (commit.ValueKind != JsonValueKind.Object || !commit.TryGetProperty("commit", out var inner) || inner.ValueKind != JsonValueKind.Object
@@ -281,8 +282,11 @@ internal static partial class CodeflowData
                     continue;
                 if (rollup.ValueKind != JsonValueKind.Object || !rollup.TryGetProperty("contexts", out var contexts)
                     || contexts.ValueKind != JsonValueKind.Object || !contexts.TryGetProperty("nodes", out var contextNodes)
-                    || contextNodes.ValueKind != JsonValueKind.Array)
+                    || contextNodes.ValueKind != JsonValueKind.Array
+                    || !contexts.TryGetProperty("pageInfo", out var page) || page.ValueKind != JsonValueKind.Object
+                    || !page.TryGetProperty("hasNextPage", out var next) || next.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                     throw Unreadable();
+                more |= next.GetBoolean();
                 foreach (var context in contextNodes.EnumerateArray())
                 {
                     if (context.ValueKind != JsonValueKind.Object)
@@ -292,7 +296,7 @@ internal static partial class CodeflowData
                         runs.Add((status, Text(context, "conclusion")));
                 }
             }
-            summaries[id] = Summary(pr, runs);
+            summaries[id] = Summary(pr, runs, more);
         }
         return summaries;
     }
@@ -325,22 +329,26 @@ internal static partial class CodeflowData
         return unanswered;
     }
 
-    /// <summary>As CiSummary in vs-insertions: running checks show before failures, which may be waiting on them.</summary>
-    internal static string Summary(CodeflowPr pr, IReadOnlyCollection<(string Status, string? Conclusion)> runs)
+    /// <summary>
+    /// As CiSummary in vs-insertions: running checks show before failures, which may be waiting on them. vs-insertions
+    /// summarizes only the checks one page returns; when GitHub has more, this says so rather than claiming all of them.
+    /// </summary>
+    internal static string Summary(CodeflowPr pr, IReadOnlyCollection<(string Status, string? Conclusion)> runs, bool more = false)
     {
         if (runs.Count == 0)
-            return "No checks";
+            return more ? "No checks read · more checks not read" : "No checks";
         bool Is(string? value, params string[] values) => values.Any(candidate => candidate.Equals(value, StringComparison.OrdinalIgnoreCase));
         var total = runs.Count;
         var passed = runs.Count(run => Is(run.Conclusion, "SUCCESS"));
         var failed = runs.Count(run => Is(run.Conclusion, "FAILURE", "CANCELLED", "TIMED_OUT"));
         var running = runs.Count(run => run.Conclusion is null && Is(run.Status, "IN_PROGRESS"));
         var queued = runs.Count(run => run.Conclusion is null && Is(run.Status, "QUEUED"));
-        return running > 0 && pr.State == CodeflowState.Open ? $"Checks running: {running}/{total}"
+        var summary = running > 0 && pr.State == CodeflowState.Open ? $"Checks running: {running}/{total}"
             : failed > 0 ? $"Checks failed: {failed}/{total}"
             : queued > 0 ? $"Checks queued: {passed}/{total} passed"
-            : passed == total ? total == 1 ? "1 check passed" : $"All {total} checks passed"
+            : passed == total ? more ? $"{total} passed" : total == 1 ? "1 check passed" : $"All {total} checks passed"
             : $"Checks: {passed}/{total} passed";
+        return more ? $"{summary} · more checks not read" : summary;
     }
 
     /// <summary>As GetFrequencyThreshold in vs-insertions: how long a flow at that frequency can go without a pull request.</summary>
@@ -442,14 +450,20 @@ internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubN
 
     public long NextRead() => Interlocked.Increment(ref _reads);
 
-    /// <summary>A new sign-in, and the account it's for, verified with it.</summary>
-    public async Task<(GitHubCredential Credential, GitHubAccount Account)> ProbeAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// The generation for a new sign-in. It's taken when the sign-in is asked for, so a sign-in asked for earlier always has
+    /// a lower one and can never take over a later one's, however the threads that acquire them are scheduled.
+    /// </summary>
+    public long NextGeneration() => Interlocked.Increment(ref _generations);
+
+    /// <summary>A new sign-in for <paramref name="generation"/>, and the account it's for, verified with it.</summary>
+    public async Task<(GitHubCredential Credential, GitHubAccount Account)> ProbeAsync(long generation, CancellationToken cancellationToken)
     {
         var notBefore = Interlocked.Read(ref _probeNotBefore);
         if (_time.GetUtcNow().UtcTicks < notBefore)
             throw new GitHubNotificationsException(NotificationFailureKind.RateLimited, "GitHub asked to wait before more requests.",
                 new DateTimeOffset(notBefore, TimeSpan.Zero));
-        var credential = await credentials.AcquireAsync(Interlocked.Increment(ref _generations), cancellationToken).ConfigureAwait(false);
+        var credential = await credentials.AcquireAsync(generation, cancellationToken).ConfigureAwait(false);
         try
         {
             return (credential, await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false));

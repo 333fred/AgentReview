@@ -63,6 +63,15 @@ public interface IDiscoveryHost
     long Showing { get; }
 
     /// <summary>
+    /// How many times the page has been shown after being away, as when it's chosen again or Settings or an opened item
+    /// stops covering it. Each visit asks again for what can change while the page is away, as a sign-in can.
+    /// </summary>
+    long Visit { get; }
+
+    /// <summary>The window's account epoch now; it advances whenever pages are reset for another account.</summary>
+    long AccountEpoch { get; }
+
+    /// <summary>
     /// Raised on the UI thread once a load that ended while the page is shown has been published. Content still on screen
     /// then was kept, as when the load failed, and can ask again for what it gave up while the page was covered.
     /// </summary>

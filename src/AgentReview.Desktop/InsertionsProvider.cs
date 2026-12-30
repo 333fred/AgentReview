@@ -209,6 +209,111 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <summary>Runs on the UI thread once a favorite's codeflow read has shown, kept or dropped what it read.</summary>
     internal Action<string>? CodeflowEndedForTesting { get; set; }
 
+    /// <summary>
+    /// A GitHub sign-in codeflow reads share, and the account it verified. Each visit to the page gets its own, as
+    /// Notifications does, which is how a sign-in changed outside the app is noticed; within a visit, one that failed or
+    /// that GitHub refused is asked for again only once the page starts another load.
+    /// </summary>
+    private sealed class CodeflowSignIn(IDiscoveryHost host, long visit, long showing, long epoch)
+    {
+        public IDiscoveryHost Host { get; } = host;
+        public long Visit { get; } = visit;
+        public long Showing { get; } = showing;
+        public long Epoch { get; } = epoch;
+        public Task Task { get; set; } = Task.CompletedTask;
+
+        /// <summary>Set once a newer sign-in replaces this one, so reads waiting for it use that one instead.</summary>
+        public TaskCompletionSource Replaced { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Ended { get; set; }
+        public GitHubCredential? Credential { get; set; }
+        public GitHubAccount? Account { get; set; }
+        public string? Error { get; set; }
+        public bool Reported { get; set; }
+
+        /// <summary>The latest load a read GitHub refused this sign-in for started during, if any.</summary>
+        public long? RefusedIn { get; set; }
+
+        public bool Reusable(IDiscoveryHost now) => Host == now && Visit == now.Visit && Epoch == now.AccountEpoch
+            && (!Ended || Account is not null && (RefusedIn is not { } refused || refused == now.Showing)
+                || Account is null && Showing == now.Showing);
+    }
+
+    // Only the UI thread uses these. The sign-in is the newest asked for; older ones still running are never used again.
+    private CodeflowSignIn? _signIn;
+    private InsertionsView? _view;
+    private event Action? SignInChanged;
+
+    /// <summary>The sign-in codeflow reads on <paramref name="host"/> use now, asking for a new one if this one can't be.</summary>
+    private CodeflowSignIn SignIn(IDiscoveryHost host)
+    {
+        if (_signIn is { } current && current.Reusable(host))
+            return current;
+        var previous = _signIn;
+        var signIn = new CodeflowSignIn(host, host.Visit, host.Showing, host.AccountEpoch);
+        _signIn = signIn;
+        // Taken here rather than where the sign-in is acquired, so a sign-in asked for earlier can never replace this one.
+        signIn.Task = ProbeAsync(signIn, _codeflow.NextGeneration());
+        previous?.Replaced.TrySetResult();
+        SignInChanged?.Invoke();
+        return signIn;
+    }
+
+    private async Task ProbeAsync(CodeflowSignIn signIn, long generation)
+    {
+        try
+        {
+            (signIn.Credential, signIn.Account) = await Task.Run(() => _codeflow.ProbeAsync(generation, CancellationToken.None));
+        }
+        catch (GitHubNotificationsException failure)
+        {
+            signIn.Error = CodeflowData.Text(failure);
+        }
+        // Only a newer sign-in cancels this one's acquisition, which should never happen to the newest; if it does, it's a
+        // sign-in that couldn't be used.
+        catch (OperationCanceledException)
+        {
+            signIn.Error = CodeflowData.Text(new GitHubNotificationsException(NotificationFailureKind.Auth, "Sign-in canceled."));
+        }
+        // Anything else could describe a request, so only fixed text is shown.
+        catch (Exception)
+        {
+            signIn.Error = CodeflowData.Text(CodeflowData.Unreadable());
+        }
+        signIn.Ended = true;
+        Report(signIn);
+        SignInChanged?.Invoke();
+        SignInEndedForTesting?.Invoke();
+    }
+
+    /// <summary>Runs on the UI thread once a sign-in has ended and been reported, if it reports.</summary>
+    internal Action? SignInEndedForTesting { get; set; }
+
+    /// <summary>
+    /// Reports the account the sign-in verified to the window, which resets every page when it's another one than earlier
+    /// loads verified. Only the newest sign-in reports, for the visit and account it was asked for during, while content
+    /// that can request is shown.
+    /// </summary>
+    private void Report(CodeflowSignIn signIn)
+    {
+        if (signIn.Reported || signIn.Account is not { } account || _signIn != signIn || _view is not { } view
+            || view.Host != signIn.Host || view.Requestable is null || signIn.Host.Visit != signIn.Visit
+            || signIn.Host.AccountEpoch != signIn.Epoch)
+            return;
+        signIn.Reported = true;
+        signIn.Host.GitHubAccountSeen(account.Key);
+    }
+
+    /// <summary>
+    /// GitHub refused the sign-in a read used. It's marked even when the read is no longer shown, and only while no newer
+    /// sign-in has replaced it.
+    /// </summary>
+    private void Refuse(CodeflowSignIn signIn, long showing)
+    {
+        if (_signIn == signIn)
+            signIn.RefusedIn = Math.Max(signIn.RefusedIn ?? showing, showing);
+    }
+
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
         && failure.Failure is AdoFailure.PermissionDenied or AdoFailure.NetworkFailure or AdoFailure.InvalidResponse;
@@ -250,7 +355,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <param name="Status">What the read is doing or why it failed, or null when the flows shown are its own.</param>
     /// <param name="Failed">Whether <paramref name="Status"/> is a failure rather than progress.</param>
     /// <param name="GitHubError">Why no favorite's codeflow pull requests could be read with the GitHub sign-in.</param>
-    internal sealed record FlowsHeader(string? Status, bool Failed, string? ChannelsError, bool NoFavorites, string? GitHubError = null);
+    /// <param name="GitHubStatus">What the GitHub sign-in is doing while favorites show what they read before.</param>
+    internal sealed record FlowsHeader(string? Status, bool Failed, string? ChannelsError, bool NoFavorites, string? GitHubError = null,
+        string? GitHubStatus = null);
 
     /// <param name="Unnamed">Whether the flows shown name the repository nowhere.</param>
     /// <param name="Codeflow">What reading the repository's codeflow pull requests is doing, or why it failed or wasn't done.</param>
@@ -294,14 +401,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private bool _flowsLoading;
         // Each favorite's codeflow read, by repository; removing a favorite drops its read with it.
         private readonly Dictionary<string, CodeflowFavorite> _codeflow = new(StringComparer.OrdinalIgnoreCase);
-        // The sign-in this content's codeflow reads share while it's shown, and the account it verified.
-        private Task<(GitHubCredential Credential, GitHubAccount Account)?>? _github;
-        // The page's load the sign-in was asked for during, and whether GitHub then refused it, so a failed or refused
-        // sign-in is asked for again only once the page starts another load.
-        private long _githubShowing;
-        private Task<(GitHubCredential Credential, GitHubAccount Account)?>? _refused;
-        private long _probes;
-        private string? _githubError;
         private readonly IDiscoveryWorkspaces? _workspaces;
         private string? _saveError;
         private bool _seeded;
@@ -413,6 +512,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _gate = new(DetailRequests);
             _host.LoadEnded -= LoadEnded;
             _host.LoadEnded += LoadEnded;
+            _provider.SignInChanged -= SignInUpdated;
+            _provider.SignInChanged += SignInUpdated;
+            _provider._view = this;
             Rebuild();
             if (_started)
             {
@@ -437,17 +539,18 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private void Stop()
         {
             _host.LoadEnded -= LoadEnded;
+            _provider.SignInChanged -= SignInUpdated;
+            if (_provider._view == this)
+                _provider._view = null;
             _attached?.Cancel();
             _attached = null;
             // What was loading can be asked for again once the content is back.
             _loading.Clear();
             _loadingMore = false;
             _flowsLoading = false;
-            // Reads under way are read again once the content is shown again, and so is a sign-in that failed.
+            // Reads under way are read again once the content is shown again.
             foreach (var state in _codeflow.Values)
                 Cancel(state);
-            _github = null;
-            _refused = null;
         }
 
         /// <summary>The page kept this content through a load, as when it failed, which shows it again.</summary>
@@ -459,8 +562,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         // Requests start only from content that can be seen, not from a page covered by Settings or an opened item, and not
         // once the content found that its account changed.
-        private CancellationToken? Requestable => _attached is { } attached && Control.IsEffectivelyVisible
+        public CancellationToken? Requestable => _attached is { } attached && Control.IsEffectivelyVisible
             && !_snapshot.AccountChangeSeen ? attached.Token : null;
+
+        public IDiscoveryHost Host => _host;
 
         private void Rebuild()
         {
@@ -507,17 +612,30 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 : _flowsError is { } error ? earlier ? $"Couldn't refresh Maestro flows; showing earlier results. {error}"
                     : $"Couldn't load Maestro flows. {error}"
                 : shown is null ? "Maestro flows not loaded." : null;
-            return new(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty, _githubError);
+            return new(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty, SignInError,
+                SignInPending && _codeflow.Values.Any(state => state.Result is not null)
+                    ? "Checking your GitHub.com sign-in; showing earlier codeflow results." : null);
         }
+
+        /// <summary>The sign-in this visit's codeflow reads use, if one was asked for.</summary>
+        private CodeflowSignIn? VisitSignIn => _provider._signIn is { } signIn && signIn.Host == _host && signIn.Visit == _host.Visit
+            && signIn.Epoch == _host.AccountEpoch ? signIn : null;
+
+        private bool SignInPending => VisitSignIn is { Ended: false };
+
+        /// <summary>Why the visit's sign-in failed, which the section shows once for every favorite it stopped.</summary>
+        private string? SignInError => VisitSignIn?.Error;
 
         private FlowsGroup Group(string repository, bool unnamed)
         {
             var (text, failed) = _codeflow.GetValueOrDefault(repository) switch
             {
                 { Note: { } note } => (note, false),
+                // Shown above every favorite while it's the section's, and by the favorite once it isn't.
+                { Read: null, SignInFailed: true, Error: var error } when error == SignInError => ((string?)null, false),
                 { Read: null, Error: { } error, Result: not null } => ($"Couldn't refresh codeflow PRs; showing earlier results. {error}", true),
                 { Read: null, Error: { } error } => ($"Couldn't load codeflow PRs. {error}", true),
-                { Read: null, SignInFailed: true } or { Final: true } => ((string?)null, false),
+                { Final: true } => (null, false),
                 // Until its read ends, or while it waits to be read again.
                 { Result: not null } => ("Refreshing codeflow PRs; showing earlier results.", false),
                 not null => ("Loading codeflow PRs...", false),
@@ -559,6 +677,14 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
         }
 
+        /// <summary>Favorites the sign-in stopped show why once the section doesn't.</summary>
+        private void SignInUpdated()
+        {
+            UpdateHeader();
+            foreach (var favorite in _codeflow.Keys)
+                UpdateFavorite(favorite);
+        }
+
         /// <summary>
         /// One favorite's codeflow on this content: what it last read, and the read under way, which is the only one that
         /// may change it. It's kept until the favorite is removed, so a favorite always shows a result or why it has none.
@@ -570,7 +696,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// <summary>Whether a read succeeded or found nothing to search for, so this content doesn't read it again.</summary>
             public bool Final { get; set; }
 
-            /// <summary>Whether the last read ended because the content's sign-in failed, which the section shows once.</summary>
+            /// <summary>Whether the last read ended because the visit's sign-in failed, which the section shows once.</summary>
             public bool SignInFailed { get; set; }
 
             /// <summary>
@@ -580,6 +706,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             public long? FailedIn { get; set; }
 
             public CodeflowResult? Result { get; set; }
+
+            /// <summary>Whether the read under way waits for the sign-in, which a new visit then asks for again.</summary>
+            public bool AwaitingSignIn { get; set; }
+
             public string? Error { get; set; }
             public string? Note { get; set; }
         }
@@ -612,20 +742,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         /// <summary>
         /// The content is shown again, or the page kept it through a load: favorites without a final result are read
-        /// again, and a sign-in that failed is asked for again. Reads still under way carry on.
+        /// again. Reads still under way carry on. A new visit checks the sign-in again even when every favorite is final, so
+        /// a sign-in changed to another account outside the app resets the page as on other pages.
         /// </summary>
         private void ShowAgain()
         {
-            if (_github is null || (_github is { IsCompleted: true, Result: null } || _github == _refused) && _githubShowing < _host.Showing)
-            {
-                _github = null;
-                _refused = null;
-                if (_githubError is not null)
-                {
-                    _githubError = null;
-                    UpdateHeader();
-                }
-            }
+            if (Requestable is not null
+                && _codeflow.Values.Any(state => state.Result is not null || state.Read is not null && state.AwaitingSignIn))
+                _provider.SignIn(_host);
+            SignInUpdated();
             StartCodeflow(_favorites);
         }
 
@@ -702,28 +827,50 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 UpdateFavorite(favorite);
                 return;
             }
-            if (_github is null)
+            CodeflowSignIn signIn;
+            state.AwaitingSignIn = true;
+            while (true)
             {
-                _githubShowing = _host.Showing;
-                _github = ProbeAsync(_attached!.Token);
+                signIn = _provider.SignIn(_host);
+                await Task.WhenAny(signIn.Task, signIn.Replaced.Task);
+                if (!Current(favorite, state, read))
+                {
+                    state.AwaitingSignIn = false;
+                    Drop(favorite, state, read);
+                    return;
+                }
+                // A newer visit or load replaced the sign-in while this read waited, or it ended in a way this load
+                // doesn't use, so the read uses the one asked for now instead.
+                if (signIn.Ended && _provider._signIn == signIn && signIn.Reusable(_host))
+                    break;
             }
-            var probe = _github;
-            var github = await probe;
-            if (!Current(favorite, state, read))
-            {
-                Drop(favorite, state, read);
-                return;
-            }
-            if (github is not { } verified)
+            state.AwaitingSignIn = false;
+            if (signIn.Error is { } failed)
             {
                 // Why shows once, above every favorite, as it's the same for all of them.
                 Finish(state);
                 state.SignInFailed = true;
+                state.Error = failed;
                 state.FailedIn = showing;
                 UpdateFavorite(favorite);
                 return;
             }
-            var (credential, account) = verified;
+            if (signIn.RefusedIn is not null)
+            {
+                Finish(state);
+                state.Error = CodeflowData.Text(new GitHubNotificationsException(NotificationFailureKind.Auth, "Sign-in refused."));
+                state.FailedIn = showing;
+                UpdateFavorite(favorite);
+                return;
+            }
+            // Content replacing what the sign-in was asked for reports its account before using it.
+            _provider.Report(signIn);
+            if (!signIn.Reported || !Current(favorite, state, read))
+            {
+                Drop(favorite, state, read);
+                return;
+            }
+            var (credential, account) = (signIn.Credential!, signIn.Account!);
             if (state.Result is null && _snapshot.Codeflow.Get(account.Key, favorite) is { } earlier)
             {
                 state.Result = earlier;
@@ -743,10 +890,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             catch (GitHubNotificationsException failure)
             {
                 error = CodeflowData.Text(failure);
-                // GitHub refused the sign-in this read used, which is asked for again at the page's next load. Marked even
-                // when the read is no longer shown, and only when no newer sign-in has replaced it.
-                if (failure.Kind == NotificationFailureKind.Auth && _github == probe)
-                    _refused = probe;
+                // GitHub refused the sign-in this read used, which is asked for again at the page's next load.
+                if (failure.Kind == NotificationFailureKind.Auth)
+                    _provider.Refuse(signIn, showing);
             }
             // Anything else could describe a request, so only fixed text is shown.
             catch (Exception)
@@ -768,49 +914,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 _snapshot.Codeflow.Keep(account.Key, favorite, result, sequence);
             }
             UpdateFavorite(favorite);
-        }
-
-        /// <summary>
-        /// Gets a sign-in and the account it verifies, and reports that account to the window, which resets every page when
-        /// it's another one than earlier loads verified. Only content that's still shown reports it.
-        /// </summary>
-        /// <returns>Null when the sign-in failed, which the section then shows, or the content stopped being shown.</returns>
-        private async Task<(GitHubCredential Credential, GitHubAccount Account)?> ProbeAsync(CancellationToken token)
-        {
-            var probe = ++_probes;
-            _githubError = null;
-            UpdateHeader();
-            (GitHubCredential Credential, GitHubAccount Account) github = default;
-            var got = false;
-            string? error = null;
-            try
-            {
-                github = await Task.Run(() => _provider._codeflow.ProbeAsync(token), token);
-                got = true;
-            }
-            catch (Exception failure) when (failure is not OperationCanceledException)
-            {
-                error = CodeflowData.Text(failure as GitHubNotificationsException ?? CodeflowData.Unreadable());
-            }
-            // A newer sign-in, for content that replaced this one, cancels this one's.
-            catch (OperationCanceledException)
-            {
-            }
-            if (token.IsCancellationRequested || Requestable is null || !got && error is null)
-            {
-                if (_probes == probe)
-                    _github = null;
-                return null;
-            }
-            if (error is not null)
-            {
-                _githubError = error;
-                UpdateHeader();
-                return null;
-            }
-            _host.GitHubAccountSeen(github.Account!.Key);
-            // Another account resets the page, which takes this content off it.
-            return token.IsCancellationRequested || Requestable is null ? null : github;
         }
 
         /// <summary>As vs-insertions lists them: a flow into the repository is incoming, and one to itself is listed once.</summary>
@@ -1218,6 +1321,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 panel.Children.Add(Colored("Add a favorite repository to see its Maestro flows.", "Base04"));
             if (header.GitHubError is { } github)
                 panel.Children.Add(Colored($"Couldn't load codeflow PRs. {github}", "Red"));
+            if (header.GitHubStatus is { } checking)
+                panel.Children.Add(Colored(checking, "Base04"));
             return panel;
         }
 
