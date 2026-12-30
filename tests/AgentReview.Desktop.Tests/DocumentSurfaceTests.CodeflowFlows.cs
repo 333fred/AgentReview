@@ -49,11 +49,17 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.Contains(FlowsOf(window).Status, failing == "identity" ? MaestroText.UnknownAccount : MaestroText.For(AdoFailure.NetworkFailure));
             AssertEarlierFlowsWithoutCodeflow(window, CodeflowData.FlowsFailedNote, failed: true);
 
-            // A refresh that fails keeps the content, which still says why.
+            // A refresh that fails keeps the content, which still says why without reading its flows again. With the
+            // Maestro token expired, reading them again would have to ask for another, and could find the identity.
             var failed = opened.Page.Snapshot;
+            var (identities, maestroRequests) = (opened.Maestro.Count, ado.MaestroRequests.Count);
+            opened.Clock.Now += TimeSpan.FromHours(2);
             opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
             await RefreshInsertions(opened);
             Assert.AreSame(failed, opened.Page.Snapshot);
+            await IdleAsync(window);
+            Assert.AreEqual(identities, opened.Maestro.Count, "Failed flows wait for a refresh that replaces the content.");
+            Assert.AreEqual(maestroRequests, ado.MaestroRequests.Count);
             AssertEarlierFlowsWithoutCodeflow(window, CodeflowData.FlowsFailedNote, failed: true);
 
             // Content a refresh replaces reads its flows, then codeflow, with the visit's sign-in.
