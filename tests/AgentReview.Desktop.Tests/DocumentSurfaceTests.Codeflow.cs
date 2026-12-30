@@ -1261,11 +1261,14 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ARemovedFavoriteIsReadOnlyOnceAddedBack() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ARemovedFavoriteIsReadOnlyOnceAddedBack(bool addedBackFirst) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new FakeCodeflow();
         github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(2, "from dotnet/arcade")];
-        var old = github.Hold(SearchKey(Incoming("dotnet/roslyn")));
+        var key = SearchKey(Incoming("dotnet/roslyn"));
+        var old = github.Hold(key);
         var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
         try
         {
@@ -1274,12 +1277,30 @@ public sealed partial class DocumentSurfaceTests
             ClickRow(window, "Remove favorite dotnet/roslyn");
             await ShowAgain(opened, leave: false, null);
             Assert.AreEqual(1, github.Searches, "A removed favorite isn't read.");
-            old.Answer.SetResult(ArcadePr(1));
-            await CodeflowEnded(opened, 1);
-            Assert.AreEqual(1, github.Searches);
+            if (addedBackFirst)
+            {
+                var renewed = github.Hold(key);
+                AddFavorite(window, "dotnet/roslyn");
+                await WaitForSignal(renewed.Reached.Task);
+                old.Answer.SetResult(ArcadePr(1));
+                await CodeflowEnded(opened, 1);
+                await IdleAsync(window);
+                Assert.AreEqual(CodeflowLoading, GroupOf(window, "dotnet/roslyn").Codeflow, "The removed favorite's read doesn't answer for it.");
+                Assert.IsNull(CellOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+                Assert.AreEqual(2, github.Searches);
+                renewed.Answer.SetResult(null);
+                await CodeflowEnded(opened, 2);
+            }
+            else
+            {
+                old.Answer.SetResult(ArcadePr(1));
+                await CodeflowEnded(opened, 1);
+                Assert.AreEqual(1, github.Searches);
 
-            AddFavorite(window, "dotnet/roslyn");
-            await CodeflowEnded(opened, 2);
+                AddFavorite(window, "dotnet/roslyn");
+                await CodeflowEnded(opened, 2);
+            }
+            await IdleAsync(window);
             Assert.AreEqual(2, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
             Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
             Assert.AreEqual(2, github.Searches);
@@ -1339,6 +1360,82 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(texts.Any(text => text.StartsWith("No match in the first", StringComparison.Ordinal)));
             Assert.IsFalse(texts.Any(text => text.StartsWith("Possibly stuck", StringComparison.Ordinal)
                 || text.StartsWith("PR open for a long time", StringComparison.Ordinal)));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ASignInCheckUnderWayCarriesOnThroughALoadThatKeepsTheContent() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (ado, github) = ArcadeIntoThree();
+        var probe = github.Hold("user");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(probe.Reached.Task);
+            await FlowsSettled(window);
+            // The page keeps its content through a failed refresh, and says so, while the sign-in is still being checked.
+            await ShowAgain(opened, leave: false, null);
+            Assert.AreEqual(CodeflowLoading, GroupOf(window, "dotnet/roslyn").Codeflow);
+            AddFavorite(window, "dotnet/razor");
+            await IdleAsync(window);
+            probe.Answer.SetResult(null);
+            await CodeflowRead(opened, "dotnet/roslyn", "dotnet/razor");
+            await IdleAsync(window);
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.AreEqual(8, PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor"));
+            Assert.AreEqual(1, github.Count("user"), "The check under way answers for every favorite.");
+            Assert.AreEqual(1, github.TokenRuns);
+            Assert.AreEqual(2, github.Searches);
+            AssertEveryFavoriteShowsItsCodeflow(window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ContentARefreshReplacesReadsEachFavoriteOnceWhileTheReplacedContentsReadsAreHeld() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (ado, github) = ArcadeIntoThree();
+        var roslyn = SearchKey(Incoming("dotnet/roslyn"));
+        var razor = SearchKey(Incoming("dotnet/razor"));
+        var oldRoslyn = github.Hold(roslyn);
+        var oldRazor = github.Hold(razor);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn", "dotnet/razor"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(oldRoslyn.Reached.Task);
+            await WaitForSignal(oldRazor.Reached.Task);
+            var content = InsertionsContent(window);
+
+            // The new content is attached, then the page's load ends: between them, one search for each favorite.
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            Assert.AreEqual(DiscoveryState.Populated, opened.Page.State);
+            Assert.AreNotSame(content, InsertionsContent(window));
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7
+                && PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor") == 8, window);
+            await IdleAsync(window);
+            Assert.AreEqual(2, github.Count(roslyn));
+            Assert.AreEqual(2, github.Count(razor));
+
+            oldRoslyn.Answer.SetResult(ArcadePr(1));
+            oldRazor.Answer.SetResult(null);
+            await CodeflowEnded(opened, 4);
+            await IdleAsync(window);
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The replaced content's reads show nothing.");
+            Assert.AreEqual(8, PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor"));
+            Assert.AreEqual(4, github.Searches);
+            AssertEveryFavoriteShowsItsCodeflow(window);
             return true;
         }
         finally
