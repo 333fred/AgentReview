@@ -92,13 +92,15 @@ internal static class MaestroData
             .DefaultIfEmpty(DefaultChannelState.None).First();
 
     /// <summary>
-    /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it. Credentials in a URL are dropped
-    /// first, since the name is shown and saved.
+    /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it. Everything up to the last '@'
+    /// after the scheme is dropped first, since the name is shown and saved, and credentials may hold '/' or ':' that a URL
+    /// parser would reject or read as the path.
     /// </summary>
     public static string Repo(string repo)
     {
-        if (Uri.TryCreate(repo, UriKind.Absolute, out var uri) && uri.UserInfo.Length != 0)
-            repo = new UriBuilder(uri) { UserName = "", Password = "" }.Uri.AbsoluteUri;
+        var scheme = repo.IndexOf("://", StringComparison.Ordinal) is var at and >= 0 ? at + 3 : 0;
+        if (repo.LastIndexOf('@') is var user && user >= scheme)
+            repo = repo[..scheme] + repo[(user + 1)..];
         const string GitHub = "https://github.com/";
         const string AzureDevOps = "https://dev.azure.com/";
         if (repo.StartsWith(GitHub, StringComparison.OrdinalIgnoreCase))

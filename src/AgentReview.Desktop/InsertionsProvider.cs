@@ -233,7 +233,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <param name="Unnamed">Whether the flows shown name the repository nowhere.</param>
     internal sealed record FlowsGroup(string Repository, bool Unnamed);
 
-    /// <param name="Direction">Incoming, Outgoing, or Self for a repository flowing to itself.</param>
+    /// <param name="Direction">Incoming, including a repository flowing to itself, or Outgoing.</param>
     internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction);
 
     /// <summary>
@@ -433,7 +433,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             var into = flow.Subscription.Target.Equals(repository, StringComparison.OrdinalIgnoreCase);
             var from = flow.Subscription.Source.Equals(repository, StringComparison.OrdinalIgnoreCase);
-            return into && from ? "Self" : into ? "Incoming" : from ? "Outgoing" : "";
+            return into ? "Incoming" : from ? "Outgoing" : "";
         }
 
         /// <summary>

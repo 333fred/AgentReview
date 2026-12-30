@@ -117,7 +117,7 @@ public sealed partial class DocumentSurfaceTests
                 "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|.NET Eng - Latest|enabled",
                 "dotnet/roslyn|Incoming|dotnet/fsharp>dotnet/roslyn|Ch4|frequency: none — effectively disabled",
                 "dotnet/roslyn|Incoming|dotnet/razor>dotnet/roslyn|Ch3|disabled",
-                "dotnet/roslyn|Self|dotnet/roslyn>dotnet/roslyn|Ch6|frequency: none — effectively disabled",
+                "dotnet/roslyn|Incoming|dotnet/roslyn>dotnet/roslyn|Ch6|frequency: none — effectively disabled",
                 "dotnet/roslyn|Incoming|dotnet/winforms>dotnet/roslyn|Ch5|enabled",
                 "dotnet/roslyn|Incoming|dotnet/x>dotnet/roslyn|Ch7|enabled",
                 "dotnet/roslyn|Outgoing|dotnet/roslyn>dnceng/dotnet-sdk|VS Main|enabled",
@@ -128,6 +128,9 @@ public sealed partial class DocumentSurfaceTests
 
             var texts = ContentTexts(opened.Window);
             CollectionAssert.Contains(texts, "Outgoing: dotnet/roslyn → dnceng/dotnet-sdk (main)");
+            // A repository flowing to itself is listed once, as incoming.
+            Assert.AreEqual(1, texts.Count(text => text.EndsWith("dotnet/roslyn → dotnet/roslyn (main)", StringComparison.Ordinal)));
+            CollectionAssert.Contains(texts, "Incoming: dotnet/roslyn → dotnet/roslyn (main)");
             CollectionAssert.Contains(texts, "Outgoing: Dotnet/Roslyn → dotnet/runtime");
             CollectionAssert.Contains(texts, "Channel: VS Main · frequency: everyDay · enabled");
             CollectionAssert.Contains(texts, "Channel: Ch5 · frequency: hourly · enabled");
@@ -828,6 +831,44 @@ public sealed partial class DocumentSurfaceTests
             {
                 await CloseAsync(fresh.Window);
             }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("https://bot:SECRET@dev.azure.com/dnceng/internal/_git/dotnet-m")]
+    [DataRow("https://bot:SECRET/x@github.com/dotnet/m")]
+    [DataRow("https://bot:SECRET@@github.com/dotnet/m")]
+    [DataRow("https://bot@SECRET@github.com/dotnet/m")]
+    [DataRow("https://SECRET@github.com:notaport/dotnet/m")]
+    [DataRow("https://bot:SECRET@[bad/dotnet/m")]
+    [DataRow("bot:SECRET@github.com:dotnet/m")]
+    public Task CredentialsInARepositoryUrlAreNeverShownOrSaved(string url) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var repository = url.Replace("SECRET", AdoSentinel, StringComparison.Ordinal);
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(Sub(repository, "https://github.com/dotnet/roslyn", "C"), Sub("https://github.com/dotnet/roslyn", repository, "D")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 2000);
+        try
+        {
+            await FlowsSettled(opened.Window);
+            Assert.AreEqual(2, FlowTexts(opened.Window).Length);
+            var offered = Offered(opened.Window).Single(choice => choice != "dotnet/roslyn");
+            AddFavorite(opened.Window, offered);
+            await IdleAsync(opened.Window);
+            CollectionAssert.Contains(SavedFavorites(opened), offered);
+
+            string[] shown = [.. ContentTexts(opened.Window), .. Offered(opened.Window), .. FlowTexts(opened.Window), offered,
+                .. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<Control>().Select(AutomationProperties.GetName).OfType<string>()];
+            Assert.IsFalse(shown.Any(text => text.Contains(AdoSentinel, StringComparison.Ordinal)));
+            Assert.IsFalse(File.ReadAllText(opened.Settings).Contains(AdoSentinel, StringComparison.Ordinal));
             return true;
         }
         finally
