@@ -141,14 +141,17 @@ public sealed partial class DocumentSurfaceTests
 
             await WaitFor(() => restarted.Reached.Task.IsCompleted, window, condition: "the content shown again to read its flows");
             Assert.AreEqual(subscriptions + 1, SubscriptionReads());
-            (int users, int searches) = (github.Count("user"), github.Searches);
+            (int users, int searches, int identities) = (github.Count("user"), github.Searches, opened.Maestro.Count);
 
-            // The page keeping the content through another load doesn't read the flows again while they're being read.
+            // The page keeping the content through another load doesn't read the flows again while they're being read. With
+            // the earlier Maestro token expired, a second read would also have to ask for the identity again.
+            opened.Clock.Now += TimeSpan.FromHours(2);
             opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
             await RefreshInsertions(opened);
             Assert.AreSame(content, InsertionsContent(window));
             Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
             await IdleAsync(window);
+            Assert.AreEqual(identities, opened.Maestro.Count, "The Maestro identity isn't asked for again.");
             Assert.AreEqual(subscriptions + 1, SubscriptionReads(), "Flows being read aren't read twice.");
             Assert.AreEqual(CodeflowData.FlowsPendingNote, GroupOf(window, "dotnet/roslyn").Codeflow);
             AssertEveryFavoriteShowsItsCodeflow(window);
@@ -167,6 +170,9 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|C|enabled" }, FlowTexts(window));
             Assert.AreEqual(users, github.Count("user"));
             Assert.AreEqual(searches, github.Searches, "Covered content doesn't search.");
+            // The read's own default channels request asked for a token in place of the expired one.
+            Assert.AreEqual(identities + 1, opened.Maestro.Count);
+            identities = opened.Maestro.Count;
 
             opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
             settings.IsChecked = false;
@@ -176,6 +182,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(content, InsertionsContent(window));
             await WaitFor(() => RowButton(window, "Open codeflow PR dotnet/roslyn#7") is not null, window);
             Assert.AreEqual(subscriptions + 1, SubscriptionReads(), "Flows read while covered aren't read again.");
+            Assert.AreEqual(identities, opened.Maestro.Count);
             Assert.AreEqual(searches + 1, github.Searches);
             AssertEveryFavoriteShowsItsCodeflow(window);
             return true;
