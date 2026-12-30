@@ -92,23 +92,35 @@ internal static class MaestroData
             .DefaultIfEmpty(DefaultChannelState.None).First();
 
     /// <summary>
-    /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it. Everything up to the last '@'
-    /// after the scheme is dropped first, since the name is shown and saved, and credentials may hold '/' or ':' that a URL
-    /// parser would reject or read as the path.
+    /// A repository's short name, as NormalizeRepoName in jjonescz/vs-insertions makes it, from a URL with its credentials,
+    /// query and fragment dropped, since the name is shown and saved. A value that might hide credentials elsewhere, such
+    /// as an '@' in the path where a malformed credential's remainder lands, fails the read rather than being guessed at.
     /// </summary>
     public static string Repo(string repo)
     {
-        var scheme = repo.IndexOf("://", StringComparison.Ordinal) is var at and >= 0 ? at + 3 : 0;
-        if (repo.LastIndexOf('@') is var user && user >= scheme)
-            repo = repo[..scheme] + repo[(user + 1)..];
+        if (repo.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '\\'))
+            throw Invalid();
+        if (repo.Contains("://", StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate(repo, UriKind.Absolute, out var uri)
+                || uri.HostNameType is not (UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6)
+                || Uri.UnescapeDataString(uri.AbsolutePath).Contains('@'))
+                throw Invalid();
+            repo = uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) + uri.AbsolutePath;
+        }
+        else if (repo.IndexOfAny(['@', ':', '?', '#']) >= 0)
+        {
+            throw Invalid();
+        }
         const string GitHub = "https://github.com/";
         const string AzureDevOps = "https://dev.azure.com/";
+        var name = repo;
         if (repo.StartsWith(GitHub, StringComparison.OrdinalIgnoreCase))
-            return repo[GitHub.Length..].TrimEnd('/');
-        if (repo.StartsWith(AzureDevOps, StringComparison.OrdinalIgnoreCase)
+            name = repo[GitHub.Length..].TrimEnd('/');
+        else if (repo.StartsWith(AzureDevOps, StringComparison.OrdinalIgnoreCase)
             && repo[AzureDevOps.Length..].Split('/') is { Length: >= 4 } parts && parts[2] == "_git")
-            return $"{parts[0]}/{parts[3]}";
-        return repo;
+            name = $"{parts[0]}/{parts[3]}";
+        return name.Length != 0 ? name : throw Invalid();
     }
 
     private static string? Text(JsonElement item, string name) =>

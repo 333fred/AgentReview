@@ -839,36 +839,151 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    /// <summary>Checks the sentinel shows nowhere on the content, its choices and names, or in the saved choices.</summary>
+    private static void AssertNoSentinel(InsertionsWindow opened)
+    {
+        string[] shown = [.. ContentTexts(opened.Window), .. Offered(opened.Window), .. FlowTexts(opened.Window),
+            .. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<Control>().Select(AutomationProperties.GetName).OfType<string>()];
+        Assert.IsFalse(shown.Any(text => text.Contains(AdoSentinel, StringComparison.Ordinal)));
+        Assert.IsFalse(File.Exists(opened.Settings) && File.ReadAllText(opened.Settings).Contains(AdoSentinel, StringComparison.Ordinal));
+    }
+
     [TestMethod]
-    [DataRow("https://bot:SECRET@dev.azure.com/dnceng/internal/_git/dotnet-m")]
-    [DataRow("https://bot:SECRET/x@github.com/dotnet/m")]
-    [DataRow("https://bot:SECRET@@github.com/dotnet/m")]
-    [DataRow("https://bot@SECRET@github.com/dotnet/m")]
-    [DataRow("https://SECRET@github.com:notaport/dotnet/m")]
-    [DataRow("https://bot:SECRET@[bad/dotnet/m")]
-    [DataRow("bot:SECRET@github.com:dotnet/m")]
-    public Task CredentialsInARepositoryUrlAreNeverShownOrSaved(string url) => s_session.Dispatch(async Task<bool> () =>
+    // Credentials, queries and fragments are dropped from a URL that is otherwise well-formed.
+    [DataRow("https://bot:SECRET@github.com/dotnet/m", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://github.com/dotnet/m?token=SECRET", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://github.com/dotnet/m#SECRET", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://bot:SECRET@github.com/dotnet/m?x=SECRET", "dotnet/m", "https://github.com/dotnet/m")]
+    [DataRow("https://bot:SECRET@dev.azure.com/dnceng/internal/_git/m?y=SECRET", "dnceng/m", "https://dev.azure.com/dnceng/internal/_git/m")]
+    [DataRow("https://bot:SECRET@gitlab.example.com/a/b?x=SECRET", "https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b")]
+    // Other hosts, ports and plain names are kept as vs-insertions shows them.
+    [DataRow("https://dnceng.visualstudio.com/internal/_git/x", "https://dnceng.visualstudio.com/internal/_git/x", "https://dnceng.visualstudio.com/internal/_git/x")]
+    [DataRow("https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b", "https://gitlab.example.com/a/b")]
+    [DataRow("https://host:8443/a/b", "https://host:8443/a/b", "https://host:8443/a/b")]
+    [DataRow("dotnet-foo", "dotnet-foo", "dotnet-foo")]
+    [DataRow("org/repo", "org/repo", "org/repo")]
+    [DataRow("https://github.com/Dotnet/M/", "Dotnet/M", "https://github.com/dotnet/m")]
+    public Task RepositoriesAreShownJoinedAndSavedByOneCleanName(string url, string name, string mapping) => s_session.Dispatch(async Task<bool> () =>
     {
         var repository = url.Replace("SECRET", AdoSentinel, StringComparison.Ordinal);
         var ado = new FakeVs
         {
             Subscriptions = JsonList(Sub(repository, "https://github.com/dotnet/roslyn", "C"), Sub("https://github.com/dotnet/roslyn", repository, "D")),
+            DefaultChannels = JsonList(Dc(mapping, "C", enabled: false)),
         };
         ado.Lists[s_inserter] = Roslyns(1);
         var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 2000);
         try
         {
             await FlowsSettled(opened.Window);
-            Assert.AreEqual(2, FlowTexts(opened.Window).Length);
-            var offered = Offered(opened.Window).Single(choice => choice != "dotnet/roslyn");
-            AddFavorite(opened.Window, offered);
-            await IdleAsync(opened.Window);
-            CollectionAssert.Contains(SavedFavorites(opened), offered);
+            const string Disabled = "default channel disabled — effectively disabled";
+            CollectionAssert.Contains(FlowTexts(opened.Window), $"dotnet/roslyn|Incoming|{name}>dotnet/roslyn|C|{Disabled}");
+            CollectionAssert.Contains(FlowTexts(opened.Window), $"dotnet/roslyn|Outgoing|dotnet/roslyn>{name}|D|enabled");
+            CollectionAssert.AreEqual(new[] { name }, Offered(opened.Window));
 
-            string[] shown = [.. ContentTexts(opened.Window), .. Offered(opened.Window), .. FlowTexts(opened.Window), offered,
-                .. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<Control>().Select(AutomationProperties.GetName).OfType<string>()];
-            Assert.IsFalse(shown.Any(text => text.Contains(AdoSentinel, StringComparison.Ordinal)));
-            Assert.IsFalse(File.ReadAllText(opened.Settings).Contains(AdoSentinel, StringComparison.Ordinal));
+            // The name chosen is the one saved, and its group joins the same mapping.
+            AddFavorite(opened.Window, name);
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEquivalent(new[] { "dotnet/roslyn", name }, SavedFavorites(opened));
+            CollectionAssert.Contains(FlowTexts(opened.Window), $"{name}|Outgoing|{name}>dotnet/roslyn|C|{Disabled}");
+            AssertNoSentinel(opened);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    // A malformed credential's remainder can land in the path after a host and port, so an '@' there, escaped or not, is refused.
+    [DataRow("https://bot:1234/SECRET@github.com/dotnet/m")]
+    [DataRow("https://SECRET/x@github.com/dotnet/m")]
+    [DataRow("https://SECRET/x%40github.com/dotnet/m")]
+    [DataRow("https://bot:1234/SECRET%40github.com/dotnet/m")]
+    [DataRow("https://bot:SECRET@@github.com/dotnet/m")]
+    [DataRow("https://bot@SECRET@github.com/dotnet/m")]
+    [DataRow("https://bot:SECRET/x@github.com/dotnet/m")]
+    [DataRow("https://SECRET@github.com:notaport/dotnet/m")]
+    [DataRow("https://bot:SECRET@[bad/dotnet/m")]
+    [DataRow("https://github.com\\SECRET@evil/dotnet/m")]
+    [DataRow("https://bot:SECRET@github.com/dotnet/ m")]
+    [DataRow("bot:SECRET@github.com:dotnet/m")]
+    [DataRow("SECRET@host")]
+    [DataRow("user:SECRET")]
+    // A plain name with ':' is refused too, though it may be harmless.
+    [DataRow("org:repo")]
+    public Task AmbiguousOrMalformedRepositoriesFailTheirSectionWithoutShowingThem(string url) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var repository = url.Replace("SECRET", AdoSentinel, StringComparison.Ordinal);
+        string[][] subscriptions = [[Sub(repository, "https://github.com/dotnet/roslyn", "C")], [Sub("https://github.com/dotnet/roslyn", repository, "C")]];
+        foreach (var subscription in subscriptions)
+        {
+            var ado = new FakeVs { Subscriptions = JsonList([.. subscription, Arcade()]) };
+            ado.Lists[s_inserter] = Roslyns(1);
+            var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"));
+            try
+            {
+                await FlowsSettled(opened.Window);
+                Assert.AreEqual($"Couldn't load Maestro flows. {MaestroText.For(AdoFailure.InvalidResponse)}", FlowsOf(opened.Window).Status);
+                Assert.IsEmpty(FlowTexts(opened.Window));
+                CollectionAssert.AreEqual(new[] { 1 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+                AssertNoSentinel(opened);
+                ClickRow(opened.Window, "Remove favorite dotnet/roslyn");
+                await IdleAsync(opened.Window);
+                Assert.IsEmpty(SavedFavorites(opened));
+            }
+            finally
+            {
+                await CloseAsync(opened.Window);
+            }
+        }
+
+        // In the default channels, the subscriptions still show, but whether enabled flows are effectively disabled isn't known.
+        var channels = new FakeVs
+        {
+            Subscriptions = JsonList(Arcade(), Sub("https://github.com/dotnet/razor", "https://github.com/dotnet/roslyn", "D", enabled: false)),
+            DefaultChannels = JsonList(Dc("https://github.com/dotnet/arcade", "C"), Dc(repository, "C", enabled: false)),
+        };
+        channels.Lists[s_inserter] = Roslyns(1);
+        var shown = await OpenInsertions(channels, Favorites("dotnet/roslyn"));
+        try
+        {
+            await FlowsSettled(shown.Window);
+            Assert.IsNull(FlowsOf(shown.Window).Status);
+            Assert.AreEqual(MaestroText.For(AdoFailure.InvalidResponse), FlowsOf(shown.Window).ChannelsError);
+            CollectionAssert.AreEqual(new[]
+            {
+                "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|C|enabled state unknown",
+                "dotnet/roslyn|Incoming|dotnet/razor>dotnet/roslyn|D|disabled",
+            }, FlowTexts(shown.Window));
+            CollectionAssert.AreEqual(new[] { 1 }, ListRows(shown.Window).Select(row => row.Row.Id).ToArray());
+            AssertNoSentinel(shown);
+        }
+        finally
+        {
+            await CloseAsync(shown.Window);
+        }
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AMalformedRepositoryOnRefreshKeepsTheEarlierFlows() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs { Subscriptions = JsonList(Arcade()) };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"));
+        try
+        {
+            await FlowsSettled(opened.Window);
+            ado.Subscriptions = JsonList(Arcade(), Sub($"https://{AdoSentinel}/x@github.com/dotnet/roslyn", "https://github.com/dotnet/roslyn", "C"));
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await FlowsSettled(opened.Window);
+            Assert.AreEqual($"Couldn't refresh Maestro flows; showing earlier results. {MaestroText.For(AdoFailure.InvalidResponse)}",
+                FlowsOf(opened.Window).Status);
+            CollectionAssert.AreEqual(new[] { "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|C|enabled" }, FlowTexts(opened.Window));
+            AssertNoSentinel(opened);
             return true;
         }
         finally
