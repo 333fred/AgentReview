@@ -191,7 +191,7 @@ internal static partial class CodeflowData
         for (var i = 0; i < count; i++)
         {
             query.Append(CultureInfo.InvariantCulture, $"s{i}:search(query:$q{i},type:ISSUE,first:{SearchSize}){{nodes{{...on PullRequest{{")
-                .Append("id number title state merged url createdAt updatedAt closedAt baseRefName repository{databaseId nameWithOwner}}}}}");
+                .Append("id number title state merged url createdAt updatedAt closedAt baseRefName repository{databaseId nameWithOwner}}}}");
         }
         return query.Append('}').ToString();
     }

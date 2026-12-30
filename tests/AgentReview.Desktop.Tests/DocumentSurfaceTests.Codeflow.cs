@@ -41,6 +41,9 @@ public sealed partial class DocumentSurfaceTests
 
         public ConcurrentQueue<string> Requests { get; } = new();
 
+        /// <summary>Queries that weren't valid GraphQL, which GitHub rejects without reading anything.</summary>
+        public ConcurrentQueue<string> Malformed { get; } = new();
+
         /// <summary>Each search query's pull request nodes, as JSON.</summary>
         public ConcurrentDictionary<string, string[]> Prs { get; } = new();
 
@@ -105,6 +108,14 @@ public sealed partial class DocumentSurfaceTests
             {
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(CancellationToken.None));
                 var query = body.RootElement.GetProperty("query").GetString()!;
+                if (GraphQLSyntax.Error(query) is { } malformed)
+                {
+                    Malformed.Enqueue($"{malformed}: {query}");
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($$"""{"errors":[{"message":"Parse error: {{malformed}}"}]}""", Encoding.UTF8, "application/json"),
+                    };
+                }
                 if (query.Contains("search(", StringComparison.Ordinal))
                 {
                     var variables = body.RootElement.GetProperty("variables");
@@ -329,6 +340,41 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(3, texts.Count(text => text.Contains("overdue", StringComparison.Ordinal)), "Closed-only flows without a known cadence aren't overdue.");
             CollectionAssert.Contains(texts, "No match in the first 100 codeflow PRs GitHub returned; there may be one beyond them.");
             Assert.IsTrue(CellOf(opened.Window, "dotnet/big", "dotnet/y", "dotnet/big")!.Truncated);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(3)]
+    public Task CodeflowSendsGitHubQueriesThatParse(int searches) => s_session.Dispatch(async Task<bool> () =>
+    {
+        // Each outgoing batch holds five targets, so the first target past each batch starts another search.
+        string[] targets = [.. Enumerable.Range(1, (searches - 1) * 5).Select(n => $"dotnet/t{n}")];
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList([
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/roslyn", "C"),
+                .. targets.Select(target => Sub("https://github.com/dotnet/roslyn", $"https://github.com/{target}", "C"))]),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(30, "from dotnet/arcade")];
+        github.Runs[CodeflowId("dotnet/roslyn", 30)] = """[{"status":"COMPLETED","conclusion":"SUCCESS"}]""";
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            await CodeflowRead(opened, "dotnet/roslyn");
+            Assert.IsEmpty(github.Malformed, string.Join("\n", github.Malformed));
+            var search = github.Requests.Single(request => request.StartsWith("search:", StringComparison.Ordinal));
+            Assert.AreEqual(searches, search.Split('|').Length);
+            Assert.AreEqual(1, github.Requests.Count(request => request.StartsWith("checks:", StringComparison.Ordinal)));
+            Assert.IsNull(GroupOf(opened.Window, "dotnet/roslyn").Codeflow);
+            CollectionAssert.Contains(ContentTexts(opened.Window), "PR dotnet/roslyn#30 · open · 1 check passed");
             return true;
         }
         finally
