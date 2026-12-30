@@ -677,6 +677,51 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task InsertionsNamingFurtherProductsAreTheirOwnProduct() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        // Title forms from vs-insertions' own parser tests: text after the build names a combined product; text before is a prefix.
+        ado.Lists[s_inserter] = [Pr(1, s_inserter, "Razor 'main/1.3' Insertion into main", hoursAgo: 1),
+            Pr(2, s_inserter, "[d17.10 P2] Razor 'main/20240219.2' and LiveShare Insertion into main", hoursAgo: 2),
+            Pr(3, s_inserter, Roslyn(3), hoursAgo: 3),
+            Pr(4, s_inserter, "[d17.10 P2] Roslyn and Razor 'main/20240212.11' Insertion into main", hoursAgo: 4)];
+        var opened = await OpenInsertions(ado, settings => File.WriteAllText(settings, """{"version":1}"""));
+        try
+        {
+            CollectionAssert.AreEqual(new[] { "Razor", "Razor and LiveShare", "Roslyn" }, Boxes());
+            CollectionAssert.AreEqual(new[] { "Razor", "Razor and LiveShare", "Roslyn", "Razor" },
+                ListRows(opened.Window).Select(row => row.Row.Product).ToArray());
+
+            // Excluding Razor leaves the combined insertion, which is a product of its own.
+            ProductBox(opened.Window, "Razor").IsChecked = false;
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEqual(new[] { 2, 3 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            CollectionAssert.AreEqual(new[] { "Razor" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+
+            ProductBox(opened.Window, "Razor and LiveShare").IsChecked = false;
+            await IdleAsync(opened.Window);
+            CollectionAssert.AreEqual(new[] { 3 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            CollectionAssert.AreEqual(new[] { "Razor", "Razor and LiveShare" }, new InsertionProducts(opened.Settings).Load().Excluded.ToArray());
+
+            // The page loaded again reads the same choices back.
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            CollectionAssert.AreEqual(new[] { "Razor", "Razor and LiveShare", "Roslyn" }, Boxes());
+            Assert.AreEqual(false, ProductBox(opened.Window, "Razor").IsChecked);
+            Assert.AreEqual(false, ProductBox(opened.Window, "Razor and LiveShare").IsChecked);
+            Assert.AreEqual(true, ProductBox(opened.Window, "Roslyn").IsChecked);
+            CollectionAssert.AreEqual(new[] { 3 }, ListRows(opened.Window).Select(row => row.Row.Id).ToArray());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        string[] Boxes() => [.. InsertionsContent(opened.Window)!.GetVisualDescendants().OfType<CheckBox>()
+            .Select(box => AutomationProperties.GetName(box)!)];
+    }, TestContext.CancellationToken);
+    [TestMethod]
     public Task ProductsFirstListedByLoadMoreCanBeChosenToo() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();

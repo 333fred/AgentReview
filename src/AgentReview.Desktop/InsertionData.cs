@@ -52,7 +52,7 @@ internal static partial class InsertionData
             && String(by, "id") is { } id ? id : throw Invalid();
 
     // Adapted from the title grammar of TitleParser in jjonescz/vs-insertions, used with the maintainer's permission.
-    [GeneratedRegex("""(?<repo>\w*|VS Unit Testing|VS Test Platform|VS Code Coverage) '[^']+/[\d.]+' .*Insertion into .*$""",
+    [GeneratedRegex("""(?<repo>\w*|VS Unit Testing|VS Test Platform|VS Code Coverage) '[^']+/[\d.]+' (?<suffix>.*)Insertion into .*$""",
         RegexOptions.None, 250)]
     private static partial Regex InsertionTitle { get; }
 
@@ -65,7 +65,11 @@ internal static partial class InsertionData
         try
         {
             var match = InsertionTitle.Match(title) is { Success: true } insertion ? insertion : PayloadTitle.Match(title);
-            return match.Success && match.Groups["repo"].Value is { Length: > 0 } product ? product : null;
+            if (!match.Success || match.Groups["repo"].Value is not { Length: > 0 } repo)
+                return null;
+            // As in vs-insertions, text before "Insertion into" names further products, as in "Razor and LiveShare".
+            var suffix = match.Groups["suffix"].Value;
+            return (suffix.Length != 0 ? $"{repo} {suffix}" : repo).Trim();
         }
         catch (RegexMatchTimeoutException)
         {
