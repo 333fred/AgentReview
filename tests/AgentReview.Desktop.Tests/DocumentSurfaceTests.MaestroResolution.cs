@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
 using AgentReview.Core.AzureDevOps;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -11,6 +14,9 @@ namespace AgentReview.Desktop.Tests;
 
 public sealed partial class DocumentSurfaceTests
 {
+    /// <summary>How long a test waits on a held load, so a load that never gets there fails the test rather than hangs it.</summary>
+    private static readonly TimeSpan GateBound = TimeSpan.FromSeconds(30);
+
     /// <summary>One load's resolution, held on whichever thread runs it until the test releases it.</summary>
     private sealed class ResolveGate
     {
@@ -50,7 +56,7 @@ public sealed partial class DocumentSurfaceTests
     private static async Task Release(ReviewWindow window, ResolveGate gate)
     {
         gate.Released.Set();
-        await gate.Finished.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        await gate.Finished.Task.WaitAsync(GateBound);
         await IdleAsync(window);
     }
 
@@ -114,7 +120,7 @@ public sealed partial class DocumentSurfaceTests
         var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), resolving: gates);
         try
         {
-            await gate.Reached.Task;
+            await gate.Reached.Task.WaitAsync(GateBound);
             Assert.IsFalse(gate.OnUiThread);
             // The UI thread runs this while resolution is held.
             await IdleAsync(opened.Window);
@@ -146,7 +152,7 @@ public sealed partial class DocumentSurfaceTests
         var fresh = gates.Add();
         try
         {
-            await old.Reached.Task;
+            await old.Reached.Task.WaitAsync(GateBound);
             var content = InsertionsContent(opened.Window)!;
             var store = ShownInsertions(opened.Window)!.Flows;
             SelectDestination(opened.Window, OtherPage);
@@ -160,7 +166,7 @@ public sealed partial class DocumentSurfaceTests
             await opened.Page.CurrentLoad;
             await IdleAsync(opened.Window);
             Assert.AreSame(content, InsertionsContent(opened.Window));
-            await fresh.Reached.Task;
+            await fresh.Reached.Task.WaitAsync(GateBound);
 
             string[] newer = ["dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|New|enabled"];
             if (oldFirst)
@@ -205,7 +211,7 @@ public sealed partial class DocumentSurfaceTests
         var fresh = gates.Add();
         try
         {
-            await old.Reached.Task;
+            await old.Reached.Task.WaitAsync(GateBound);
             var earlier = ShownInsertions(opened.Window)!;
             ado.Subscriptions = JsonList(Arcade("New"));
             opened.Tokens.Next("x");
@@ -214,7 +220,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreNotSame(earlier, later);
             Assert.AreSame(earlier.Flows, later.Flows);
             Assert.IsGreaterThan(earlier.Sequence, later.Sequence);
-            await fresh.Reached.Task;
+            await fresh.Reached.Task.WaitAsync(GateBound);
 
             string[] newer = ["dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|New|enabled"];
             if (oldFirst)
@@ -244,6 +250,76 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(opened.Window);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task AResolutionForAnEarlierAccountNeverShowsForTheNextOne(bool releasedBeforeTheSwitch) => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string earlierChannel = "EarlierAccountChannel";
+        var ado = new FakeVs { Subscriptions = JsonList(Arcade(earlierChannel)) };
+        ado.Lists[s_inserter] = Roslyns(1);
+        ado.Lists[s_otherInserter] = Roslyns(1);
+        var gates = new ResolveGates();
+        var old = gates.Add();
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), resolving: gates);
+        try
+        {
+            await old.Reached.Task.WaitAsync(GateBound);
+            var earlier = ShownInsertions(opened.Window)!.Flows;
+            if (releasedBeforeTheSwitch)
+            {
+                await Release(opened.Window, old);
+                CollectionAssert.AreEqual(new[] { $"dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|{earlierChannel}|enabled" },
+                    FlowTexts(opened.Window));
+            }
+
+            // Azure CLI switched accounts, which the next load finds and reports.
+            opened.Tokens.Next("y");
+            await RefreshInsertions(opened);
+            Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
+            Assert.IsNull(InsertionsContent(opened.Window));
+            if (!releasedBeforeTheSwitch)
+                await Release(opened.Window, old);
+
+            ado.Subscriptions = JsonList(Arcade("New"));
+            var fresh = gates.Add();
+            opened.Tokens.Next("y");
+            await RefreshInsertions(opened);
+            await fresh.Reached.Task.WaitAsync(GateBound);
+            await IdleAsync(opened.Window);
+            var later = ShownInsertions(opened.Window)!;
+            Assert.AreNotSame(earlier, later.Flows);
+            Assert.IsNull(later.Flows.Last);
+            Assert.AreEqual(Loading, FlowsOf(opened.Window).Status);
+            Assert.IsEmpty(FlowTexts(opened.Window));
+            AssertNothingShows(opened.Window, earlierChannel);
+
+            await Release(opened.Window, fresh);
+            await FlowsSettled(opened.Window);
+            CollectionAssert.AreEqual(new[] { "dotnet/roslyn|Incoming|dotnet/arcade>dotnet/roslyn|New|enabled" }, FlowTexts(opened.Window));
+            Assert.AreEqual("New", later.Flows.Last!.Flows.Single().Subscription.Channel);
+            AssertNothingShows(opened.Window, earlierChannel);
+            return true;
+        }
+        finally
+        {
+            old.Released.Set();
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>Checks that no text or automation name on the page includes <paramref name="value"/>.</summary>
+    private static void AssertNothingShows(ReviewWindow window, string value)
+    {
+        foreach (var control in InsertionsContent(window)!.GetVisualDescendants().OfType<Control>())
+        {
+            var text = control switch { TextBlock block => block.Text, _ => null };
+            Assert.IsFalse(text?.Contains(value, StringComparison.OrdinalIgnoreCase) == true, text);
+            var name = AutomationProperties.GetName(control);
+            Assert.IsFalse(name?.Contains(value, StringComparison.OrdinalIgnoreCase) == true, name);
+        }
+    }
 
     /// <summary>Where <paramref name="control"/>'s edges are within <paramref name="ancestor"/>.</summary>
     private static Rect Within(Control control, Visual ancestor) =>
@@ -296,6 +372,144 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    private static string[] ManyRepositories => [.. Enumerable.Range(1, 20).Select(i => $"dotnet/repo{i:00}")];
+
+    private static FakeVs ManyFlows()
+    {
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList([Arcade(), .. ManyRepositories.Select(repository =>
+                Sub("https://github.com/" + repository, "https://github.com/dotnet/roslyn", "C"))]),
+        };
+        ado.Lists[s_inserter] = Roslyns(1, 2);
+        return ado;
+    }
+
+    /// <summary>
+    /// Checks <paramref name="text"/> shows whole in the window and isn't within the favorite controls, which scroll and clip
+    /// what they hold.
+    /// </summary>
+    private static void AssertInView(ReviewWindow window, string text)
+    {
+        var shown = InsertionsContent(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(block => block.Text == text);
+        Assert.IsTrue(shown.IsEffectivelyVisible, text);
+        Assert.IsNull(shown.FindAncestorOfType<ScrollViewer>(), text);
+        var at = Within(shown, window);
+        Assert.IsTrue(at.Top >= 0 && at.Left >= 0 && at.Bottom <= window.Bounds.Height && at.Right <= window.Bounds.Width,
+            $"{text} at {at} in {window.Bounds}");
+    }
+
+    /// <summary>Scrolls the favorite controls as far down as they go.</summary>
+    private static async Task ScrollControlsToEnd(ReviewWindow window)
+    {
+        var controls = Repositories(window).FindAncestorOfType<ScrollViewer>()!;
+        controls.Offset = new Vector(0, controls.Extent.Height);
+        await IdleAsync(window);
+        Assert.IsGreaterThan(0, controls.Offset.Y, "The controls are taller than they can show.");
+    }
+
+    [TestMethod]
+    [DataRow("unreadable")]
+    [DataRow("read-only")]
+    public Task FailuresShowOverManyFavoritesOnTheSmallestWindow(string scenario) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = await OpenInsertions(ManyFlows(), scenario == "unreadable"
+            ? settings => File.WriteAllText(settings, """{"version":1,"excluded":[],"favorites":"dotnet/roslyn"}""")
+            : Favorites(ManyRepositories), width: 780, height: 480);
+        try
+        {
+            await FlowsSettled(opened.Window);
+            var unreadable = $"Couldn't read the product choices in {opened.Settings} when this page loaded.";
+            var failed = $"Couldn't save the product choices to {opened.Settings}.";
+            if (scenario == "read-only")
+            {
+                DenySettingsWrites(opened.Settings);
+            }
+            else
+            {
+                // An unreadable file's favorites aren't known, so these are added on the page, and none can be saved.
+                foreach (var repository in ManyRepositories)
+                    AddFavorite(opened.Window, repository);
+                await IdleAsync(opened.Window);
+                AssertInView(opened.Window, unreadable);
+            }
+
+            AddFavorite(opened.Window, "dotnet/arcade");
+            await IdleAsync(opened.Window);
+            await ScrollControlsToEnd(opened.Window);
+            AssertInView(opened.Window, failed);
+            if (scenario == "unreadable")
+                AssertInView(opened.Window, unreadable);
+            Assert.IsGreaterThanOrEqualTo(120, Results(opened.Window).Bounds.Height);
+
+            ClickRow(opened.Window, "Remove favorite dotnet/repo10");
+            await IdleAsync(opened.Window);
+            await ScrollControlsToEnd(opened.Window);
+            Assert.IsNull(RowButton(opened.Window, "Remove favorite dotnet/repo10"));
+            AssertInView(opened.Window, failed);
+            if (scenario == "unreadable")
+                AssertInView(opened.Window, unreadable);
+            Assert.IsGreaterThanOrEqualTo(120, Results(opened.Window).Bounds.Height);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+            if (scenario == "read-only")
+                AllowSettingsWrites(opened.Settings);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TabReachesEveryFavoriteOnTheSmallestWindow() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = await OpenInsertions(ManyFlows(), Favorites(ManyRepositories), width: 780, height: 480);
+        try
+        {
+            await FlowsSettled(opened.Window);
+            Repositories(opened.Window).Focus(NavigationMethod.Tab);
+            await IdleAsync(opened.Window);
+            var last = RowButton(opened.Window, "Remove favorite dotnet/repo20")!;
+            for (var i = 0; i < 40 && Focused(opened.Window) != last; i++)
+                await Press(opened.Window, PhysicalKey.Tab);
+            AssertFocusedInView(last);
+
+            // Removing a favorite from the middle moves focus to the next one's Remove, which shows too.
+            var middle = RowButton(opened.Window, "Remove favorite dotnet/repo10")!;
+            for (var i = 0; i < 40 && Focused(opened.Window) != middle; i++)
+                await Press(opened.Window, PhysicalKey.Tab, RawInputModifiers.Shift);
+            AssertFocusedInView(middle);
+            await Press(opened.Window, PhysicalKey.Enter);
+            Assert.IsNull(RowButton(opened.Window, "Remove favorite dotnet/repo10"));
+            AssertFocusedInView(RowButton(opened.Window, "Remove favorite dotnet/repo11")!);
+            return true;
+
+            void AssertFocusedInView(Button button)
+            {
+                Assert.AreSame(button, Focused(opened.Window));
+                var favorites = button.FindAncestorOfType<ScrollViewer>();
+                Assert.IsNotNull(favorites);
+                Assert.AreNotSame(Results(opened.Window), favorites);
+                var at = Within(button, favorites);
+                Assert.IsTrue(at.Top >= 0 && at.Bottom <= favorites.Bounds.Height, $"{at} in {favorites.Bounds.Height}");
+                var inWindow = Within(button, opened.Window);
+                Assert.IsTrue(inWindow.Top >= 0 && inWindow.Bottom <= opened.Window.Bounds.Height, $"{inWindow} in {opened.Window.Bounds}");
+                Assert.IsGreaterThanOrEqualTo(120, Results(opened.Window).Bounds.Height);
+            }
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+
+        static async Task Press(ReviewWindow window, PhysicalKey key, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            window.KeyPressQwerty(key, modifiers);
+            window.KeyReleaseQwerty(key, modifiers);
+            await IdleAsync(window);
         }
     }, TestContext.CancellationToken);
 }

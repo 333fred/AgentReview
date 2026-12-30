@@ -264,6 +264,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private SemaphoreSlim _gate = new(DetailRequests);
         private ImmutableArray<string> _choice;
         private ImmutableArray<string> _favorites;
+        private const double MinimumListHeight = 120;
+
         private readonly ComboBox _repositories = new() { MinWidth = 260, PlaceholderText = "Repository" };
         private readonly ObservableCollection<string> _offeredRepositories = [];
         private readonly Button _addFavorite = new() { Content = "Add favorite", IsEnabled = false };
@@ -306,10 +308,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                 Content = list,
             };
+            // Failures stay above the controls, so scrolling through many favorites never hides them.
+            var failures = new StackPanel { Spacing = 4, [DockPanel.DockProperty] = Dock.Top };
+            if (snapshot.Choice.Error is { } error)
+                failures.Children.Add(Colored(error, "Red"));
+            failures.Children.Add(_saveFailure);
             var picker = new StackPanel { Spacing = 6, Margin = new(0, 0, 0, 8) };
             picker.Children.Add(new SelectableTextBlock { Text = "Products", FontWeight = FontWeight.SemiBold });
-            if (snapshot.Choice.Error is { } error)
-                picker.Children.Add(Colored(error, "Red"));
             _all = new Button { Content = "Show all products", Classes = { "ghost" }, Margin = new(0, 0, 12, 0) };
             AutomationProperties.SetName(_all, "Show all products");
             _all.Click += (_, _) => Choose([]);
@@ -327,19 +332,24 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             // Wrapping keeps Add and each Remove on the page however long the repository name is.
             picker.Children.Add(new WrapPanel { Children = { _repositories, _addFavorite } });
             picker.Children.Add(_favoriteList);
-            picker.Children.Add(_saveFailure);
             _choice = snapshot.Choice.Excluded;
             _favorites = snapshot.Choice.Favorites;
-            // However many products and favorites there are, the controls scroll within half the page and leave the rest
-            // to the list.
+            // However many products and favorites there are, the controls scroll within half of what the failures leave, and
+            // never take the room the list needs to show a few rows.
             var controls = new ScrollViewer
             {
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
                 Content = picker,
                 [DockPanel.DockProperty] = Dock.Top,
             };
-            Control = new DockPanel { Tag = snapshot, Children = { controls, scroll } };
-            Control.SizeChanged += (_, e) => controls.MaxHeight = e.NewSize.Height / 2;
+            Control = new DockPanel { Tag = snapshot, Children = { failures, controls, scroll } };
+            void Fit()
+            {
+                var rest = Control.Bounds.Height - failures.Bounds.Height;
+                controls.MaxHeight = Math.Max(0, Math.Min(rest / 2, rest - MinimumListHeight));
+            }
+            Control.SizeChanged += (_, _) => Fit();
+            failures.SizeChanged += (_, _) => Fit();
             Control.AttachedToVisualTree += (_, _) => Attach();
             Control.DetachedFromVisualTree += (_, _) => Stop();
         }
