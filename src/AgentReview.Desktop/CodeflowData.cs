@@ -293,6 +293,8 @@ internal static partial class CodeflowData
     /// <summary>The checks of a pull request GitHub didn't answer for, which may have any.</summary>
     internal const string UnknownChecks = "Checks unavailable";
 
+    internal const int ChecksBatch = 100;
+
     /// <summary>
     /// The nodes of each list GitHub tied an error to, from errors pathed <c>{alias}.{field}[index]…</c> or
     /// <c>{alias}[index]…</c> when <paramref name="field"/> is null. Any other error leaves part of the answer unaccounted
@@ -455,13 +457,18 @@ internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubN
             .ToDictionary(pr => pr.Id, StringComparer.Ordinal);
         if (primaries.Count > 0)
         {
-            string[] ids = [.. primaries.Keys];
-            var checks = await client.GraphQLAsync(credential, account, CodeflowData.ChecksQuery(ids), null, cancellationToken)
-                .ConfigureAwait(false);
-            var missing = CodeflowData.Unanswered(checks, new HashSet<string>(StringComparer.Ordinal) { "n" }, null);
-            if (!checks.Data!.TryGetValue("n", out var nodes))
-                throw CodeflowData.Unreadable();
-            var summaries = CodeflowData.Checks(nodes, ids, primaries, missing.GetValueOrDefault("n") ?? []);
+            var summaries = new Dictionary<string, string>(StringComparer.Ordinal);
+            // GitHub looks up at most 100 node IDs at a time.
+            foreach (var ids in primaries.Keys.Chunk(CodeflowData.ChecksBatch))
+            {
+                var checks = await client.GraphQLAsync(credential, account, CodeflowData.ChecksQuery(ids), null, cancellationToken)
+                    .ConfigureAwait(false);
+                var missing = CodeflowData.Unanswered(checks, new HashSet<string>(StringComparer.Ordinal) { "n" }, null);
+                if (!checks.Data!.TryGetValue("n", out var nodes))
+                    throw CodeflowData.Unreadable();
+                foreach (var (id, summary) in CodeflowData.Checks(nodes, ids, primaries, missing.GetValueOrDefault("n") ?? []))
+                    summaries[id] = summary;
+            }
             if (summaries.Count != primaries.Count)
                 throw CodeflowData.Unreadable();
             for (var i = 0; i < cells.Count; i++)

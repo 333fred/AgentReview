@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -698,6 +699,38 @@ public sealed partial class DocumentSurfaceTests
             Assert.StartsWith("Couldn't load codeflow PRs.", group.Codeflow!);
             Assert.IsNull(CellOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
             Assert.AreEqual(1, ListRows(window).Length, "Insertions still show.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task CodeflowReadsTheChecksOfMoreThanAHundredPullRequestsInBatches() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string[] targets = [.. Enumerable.Range(0, CodeflowData.ChecksBatch + 1).Select(i => $"dotnet/t{i}")];
+        var ado = new FakeVs { Subscriptions = JsonList([.. targets.Select(target => Sub("https://github.com/dotnet/roslyn", $"https://github.com/{target}", "C"))]) };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        github.Respond = key => key.StartsWith("search:", StringComparison.Ordinal)
+            ? FakeCodeflow.Search([.. key["search:".Length..].Split('|').Select(query => Regex.Matches(query, @"repo:(dotnet/t\d+)")
+                .Select(match => CodeflowPr(1, "Update from dotnet/roslyn", repository: match.Groups[1].Value,
+                    repositoryId: 1000 + int.Parse(match.Groups[1].Value["dotnet/t".Length..], CultureInfo.InvariantCulture))).ToArray())])
+            : null;
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 30000, github: github);
+        try
+        {
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var window = opened.Window;
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
+            var batches = github.Requests.Where(request => request.StartsWith("checks:", StringComparison.Ordinal))
+                .Select(request => request["checks:".Length..].Split(',')).ToArray();
+            Assert.IsTrue(batches.All(batch => batch.Length <= CodeflowData.ChecksBatch), string.Join(",", batches.Select(batch => batch.Length)));
+            Assert.AreEqual(targets.Length, batches.SelectMany(batch => batch).Distinct().Count());
+            foreach (var target in targets)
+                Assert.AreEqual("No checks", CellOf(window, "dotnet/roslyn", "dotnet/roslyn", target)!.Checks, target);
             return true;
         }
         finally
