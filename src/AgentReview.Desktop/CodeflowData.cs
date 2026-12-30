@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using AgentReview.Core.Notifications;
 
 namespace AgentReview.Desktop;
@@ -199,16 +200,19 @@ internal static partial class CodeflowData
         "{n:nodes(ids:[" + string.Join(',', ids.Select(id => $"\"{id}\"")) + "]){...on PullRequest{id commits(last:1){nodes{commit{"
         + "statusCheckRollup{contexts(first:100){nodes{...on CheckRun{status conclusion}}}}}}}}}}";
 
-    public static CodeflowSearch Search(JsonElement search)
+    /// <param name="unanswered">Indexes of nodes GitHub tied an error to, which are skipped like nodes it left out.</param>
+    public static CodeflowSearch Search(JsonElement search, IReadOnlySet<int> unanswered)
     {
         if (search.ValueKind != JsonValueKind.Object || !search.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
             throw Unreadable();
         var prs = ImmutableArray.CreateBuilder<CodeflowPr>();
+        var index = 0;
         foreach (var node in nodes.EnumerateArray())
         {
             // GitHub leaves out what the account can't see as null.
-            if (node.ValueKind != JsonValueKind.Null)
+            if (node.ValueKind != JsonValueKind.Null && !unanswered.Contains(index))
                 prs.Add(Pr(node));
+            index++;
         }
         return new(prs.ToImmutable(), nodes.GetArrayLength() >= SearchSize);
     }
@@ -237,15 +241,26 @@ internal static partial class CodeflowData
             ? pr : throw Unreadable();
     }
 
-    /// <summary>Each pull request's checks summary, by node ID.</summary>
-    public static Dictionary<string, string> Checks(JsonElement nodes, IReadOnlyDictionary<string, CodeflowPr> prs)
+    /// <summary>Each pull request's checks summary, by node ID, in the order <paramref name="ids"/> asked for them.</summary>
+    /// <param name="unanswered">Indexes GitHub tied an error to; those, and nulls, have checks no one can tell.</param>
+    public static Dictionary<string, string> Checks(JsonElement nodes, IReadOnlyList<string> ids, IReadOnlyDictionary<string, CodeflowPr> prs,
+        IReadOnlySet<int> unanswered)
     {
-        if (nodes.ValueKind != JsonValueKind.Array)
+        if (nodes.ValueKind != JsonValueKind.Array || nodes.GetArrayLength() != ids.Count)
             throw Unreadable();
         var summaries = new Dictionary<string, string>(StringComparer.Ordinal);
+        var index = 0;
         foreach (var node in nodes.EnumerateArray())
         {
-            if (node.ValueKind != JsonValueKind.Object || Text(node, "id") is not { } id || !prs.TryGetValue(id, out var pr)
+            var asked = ids[index];
+            if (node.ValueKind == JsonValueKind.Null || unanswered.Contains(index))
+            {
+                summaries[asked] = UnknownChecks;
+                index++;
+                continue;
+            }
+            index++;
+            if (node.ValueKind != JsonValueKind.Object || Text(node, "id") is not { } id || id != asked || !prs.TryGetValue(id, out var pr)
                 || !node.TryGetProperty("commits", out var commits) || commits.ValueKind != JsonValueKind.Object
                 || !commits.TryGetProperty("nodes", out var commitNodes) || commitNodes.ValueKind != JsonValueKind.Array)
                 throw Unreadable();
@@ -273,6 +288,32 @@ internal static partial class CodeflowData
             summaries[id] = Summary(pr, runs);
         }
         return summaries;
+    }
+
+    /// <summary>The checks of a pull request GitHub didn't answer for, which may have any.</summary>
+    internal const string UnknownChecks = "Checks unavailable";
+
+    /// <summary>
+    /// The nodes of each list GitHub tied an error to, from errors pathed <c>{alias}.{field}[index]…</c> or
+    /// <c>{alias}[index]…</c> when <paramref name="field"/> is null. Any other error leaves part of the answer unaccounted
+    /// for, so it fails the read.
+    /// </summary>
+    internal static Dictionary<string, HashSet<int>> Unanswered(GraphQLResponse response, IReadOnlySet<string> aliases, string? field)
+    {
+        var unanswered = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        foreach (var error in response.Errors ?? [])
+        {
+            var path = error.Path ?? [];
+            var at = field is null ? 1 : 2;
+            if (path.Length <= at || path[0].GetString() is not { } alias || !aliases.Contains(alias)
+                || field is not null && (path[1].ValueKind != JsonValueKind.String || path[1].GetString() != field)
+                || path[at].ValueKind != JsonValueKind.Number || !path[at].TryGetInt32(out var index) || index < 0)
+                throw Unreadable();
+            if (!unanswered.TryGetValue(alias, out var indexes))
+                unanswered[alias] = indexes = [];
+            indexes.Add(index);
+        }
+        return unanswered;
     }
 
     /// <summary>As CiSummary in vs-insertions: running checks show before failures, which may be waiting on them.</summary>
@@ -403,20 +444,24 @@ internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubN
         var variables = queries.Select((query, i) => ($"q{i}", query)).ToDictionary(pair => pair.Item1, pair => pair.query);
         var response = await client.GraphQLAsync(credential, account, CodeflowData.SearchQuery(queries.Length), variables,
             cancellationToken).ConfigureAwait(false);
-        if (response.Errors is { Length: > 0 })
-            throw CodeflowData.Unreadable();
+        // GitHub answers what it can; only nodes it tied an error to are left out, as vs-insertions skips what it can't read.
+        var unanswered = CodeflowData.Unanswered(response,
+            Enumerable.Range(0, queries.Length).Select(i => $"s{i}").ToHashSet(StringComparer.Ordinal), "nodes");
         CodeflowSearch[] searches = [.. queries.Select((_, i) =>
-            response.Data!.TryGetValue($"s{i}", out var search) ? CodeflowData.Search(search) : throw CodeflowData.Unreadable())];
+            response.Data!.TryGetValue($"s{i}", out var search)
+                ? CodeflowData.Search(search, unanswered.GetValueOrDefault($"s{i}") ?? []) : throw CodeflowData.Unreadable())];
         var cells = CodeflowData.Match(plan, searches);
         var primaries = cells.Select(cell => cell.Cell.Primary).OfType<CodeflowPr>().DistinctBy(pr => pr.Id)
             .ToDictionary(pr => pr.Id, StringComparer.Ordinal);
         if (primaries.Count > 0)
         {
-            var checks = await client.GraphQLAsync(credential, account, CodeflowData.ChecksQuery(primaries.Keys), null, cancellationToken)
+            string[] ids = [.. primaries.Keys];
+            var checks = await client.GraphQLAsync(credential, account, CodeflowData.ChecksQuery(ids), null, cancellationToken)
                 .ConfigureAwait(false);
-            if (checks.Errors is { Length: > 0 } || !checks.Data!.TryGetValue("n", out var nodes))
+            var missing = CodeflowData.Unanswered(checks, new HashSet<string>(StringComparer.Ordinal) { "n" }, null);
+            if (!checks.Data!.TryGetValue("n", out var nodes))
                 throw CodeflowData.Unreadable();
-            var summaries = CodeflowData.Checks(nodes, primaries);
+            var summaries = CodeflowData.Checks(nodes, ids, primaries, missing.GetValueOrDefault("n") ?? []);
             if (summaries.Count != primaries.Count)
                 throw CodeflowData.Unreadable();
             for (var i = 0; i < cells.Count; i++)

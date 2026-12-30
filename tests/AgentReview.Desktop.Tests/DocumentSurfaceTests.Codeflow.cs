@@ -557,6 +557,155 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    /// <summary>A pull request's checks as GitHub answers a node query for it.</summary>
+    private static JsonNode ChecksNode(string id, string runs) => new JsonObject
+    {
+        ["id"] = id,
+        ["commits"] = new JsonObject
+        {
+            ["nodes"] = new JsonArray(new JsonObject
+            {
+                ["commit"] = new JsonObject
+                {
+                    ["statusCheckRollup"] = new JsonObject { ["contexts"] = new JsonObject { ["nodes"] = JsonNode.Parse(runs) } },
+                },
+            }),
+        },
+    };
+
+    /// <summary>A response with what GitHub could answer and the errors it tied to the rest.</summary>
+    private static HttpResponseMessage Partial(JsonObject data, params string[] errors) =>
+        Json($$"""{"data":{{data.ToJsonString()}},"errors":[{{string.Join(",", errors)}}]}""");
+
+    private static FakeVs ArcadeAndRazorIntoRoslyn()
+    {
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/roslyn", "C"),
+                Sub("https://github.com/dotnet/razor", "https://github.com/dotnet/roslyn", "C")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        return ado;
+    }
+
+    [TestMethod]
+    public Task CodeflowShowsWhatGitHubAnsweredBesideErrorsItTiedToTheRest() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        var arcade = CodeflowId("dotnet/roslyn", 30);
+        github.Respond = key =>
+        {
+            if (key == SearchKey(Incoming("dotnet/roslyn")))
+            {
+                return Partial(new JsonObject
+                {
+                    ["s0"] = new JsonObject
+                    {
+                        ["nodes"] = new JsonArray(
+                            null,
+                            JsonNode.Parse(CodeflowPr(30, "from dotnet/arcade")),
+                            // What GitHub could fill in of a pull request whose repository it couldn't.
+                            new JsonObject { ["id"] = CodeflowId("dotnet/roslyn", 99), ["number"] = 99, ["title"] = "from dotnet/arcade", ["repository"] = null },
+                            JsonNode.Parse(CodeflowPr(40, "from dotnet/razor"))),
+                    },
+                },
+                """{"type":"FORBIDDEN","path":["s0","nodes",0],"message":"Resource not accessible by integration"}""",
+                """{"type":"FORBIDDEN","path":["s0","nodes",2,"repository"],"message":"Resource not accessible by integration"}""");
+            }
+            if (key.StartsWith("checks:", StringComparison.Ordinal))
+            {
+                var ids = key["checks:".Length..].Split(',');
+                var missing = Array.IndexOf(ids, arcade);
+                return Partial(new JsonObject
+                {
+                    ["n"] = new JsonArray([.. ids.Select(id => id == arcade ? null
+                        : ChecksNode(id, """[{"status":"COMPLETED","conclusion":"SUCCESS"}]"""))]),
+                },
+                $$"""{"type":"NOT_FOUND","path":["n",{{missing}}],"message":"Could not resolve to a node with the global id of '{{arcade}}'"}""");
+            }
+            return null;
+        };
+        var opened = await OpenInsertions(ArcadeAndRazorIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow, "What GitHub answered isn't a failure.");
+            Assert.AreEqual(30, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.AreEqual(0, CellOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn")!.MoreOpen, "#99 wasn't answered.");
+            Assert.AreEqual(40, PrimaryOf(window, "dotnet/roslyn", "dotnet/razor", "dotnet/roslyn"));
+            var texts = ContentTexts(window);
+            CollectionAssert.Contains(texts, "PR dotnet/roslyn#30 · open · Checks unavailable", string.Join("\n", texts));
+            CollectionAssert.Contains(texts, "PR dotnet/roslyn#40 · open · 1 check passed");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("untied")]
+    [DataRow("search")]
+    [DataRow("alias")]
+    [DataRow("checks")]
+    [DataRow("short")]
+    public Task CodeflowErrorsThatLeaveAnAnswerUnaccountedForFailItsRepository(string failure) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        var pr = JsonNode.Parse(CodeflowPr(30, "from dotnet/arcade"));
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(30, "from dotnet/arcade")];
+        github.Respond = key =>
+        {
+            if (key == SearchKey(Incoming("dotnet/roslyn")))
+            {
+                return failure switch
+                {
+                    // Tied to nothing in the query, so what it lost can't be told.
+                    "untied" => Partial(new JsonObject { ["s0"] = new JsonObject { ["nodes"] = new JsonArray(pr) } },
+                        """{"type":"INTERNAL","message":"Something went wrong"}"""),
+                    // The whole search went unanswered.
+                    "search" => Partial(new JsonObject { ["s0"] = null },
+                        """{"type":"SERVICE_UNAVAILABLE","path":["s0"],"message":"Search timed out"}"""),
+                    "alias" => Partial(new JsonObject { ["s0"] = new JsonObject { ["nodes"] = new JsonArray(pr) } },
+                        """{"type":"NOT_FOUND","path":["s1","nodes",0],"message":"Not found"}"""),
+                    _ => null,
+                };
+            }
+            if (key.StartsWith("checks:", StringComparison.Ordinal))
+            {
+                var id = key["checks:".Length..];
+                return failure switch
+                {
+                    // An error on the list rather than on one of its pull requests.
+                    "checks" => Partial(new JsonObject { ["n"] = new JsonArray(ChecksNode(id, "[]")) },
+                        """{"type":"INTERNAL","path":["n"],"message":"Something went wrong"}"""),
+                    "short" => Json("""{"data":{"n":[]}}"""),
+                    _ => null,
+                };
+            }
+            return null;
+        };
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var group = GroupOf(window, "dotnet/roslyn");
+            Assert.IsTrue(group.CodeflowFailed, group.Codeflow);
+            Assert.StartsWith("Couldn't load codeflow PRs.", group.Codeflow!);
+            Assert.IsNull(CellOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.AreEqual(1, ListRows(window).Length, "Insertions still show.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
     /// <summary>The roslyn favorite with one flow from arcade, whose pull requests the test answers.</summary>
     private static FakeVs ArcadeIntoRoslyn()
     {
@@ -779,20 +928,28 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(1, api.Sent.Count(url => url == FakeNotificationsApi.Page(1)));
 
             // The content shown again while its page refreshes reads what its leaving dropped, so its probe is held until the
-            // refreshed content has replaced it.
+            // refreshed content has replaced it. The refreshed content's own search is held too, so what it shows can't be
+            // mistaken for a result kept from before.
             var refresh = opened.Tokens.Next("x", gated: true)!;
             var reattached = codeflowFirst ? null : github.Hold("user");
+            var search = github.Hold(SearchKey(Incoming("dotnet/roslyn")));
             SelectDestination(window, insertions.Name);
             Assert.AreEqual(DiscoveryState.Refreshing, insertions.State, "Returning refreshes what it showed rather than loading anew.");
             if (reattached is not null)
                 await WaitForSignal(reattached.Reached.Task);
             refresh.SetResult();
             await insertions.CurrentLoad;
-            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            await WaitForSignal(search.Reached.Task);
+            await IdleAsync(window);
+            Assert.AreEqual(codeflowFirst ? CodeflowRefreshing : CodeflowLoading, GroupOf(window, "dotnet/roslyn").Codeflow);
+            var ended = github.Ended.Count;
+            search.Answer.SetResult(null);
+            await CodeflowEnded(opened, ended + 1);
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow, "The refreshed content's read finished.");
             if (reattached is not null)
             {
                 reattached.Answer.SetResult(null);
-                await CodeflowEnded(opened, 3);
+                await CodeflowEnded(opened, ended + 2);
             }
             Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The new content's probe reported.");
             Assert.AreEqual(epoch, window.AccountEpochForTesting);
