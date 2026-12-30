@@ -432,7 +432,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _loading.Clear();
             _loadingMore = false;
             _flowsLoading = false;
-            foreach (var (favorite, state) in _codeflow.Where(entry => !entry.Value.Done).ToArray())
+            // A read the failed sign-in stopped is read again with the next sign-in, which may clear the shared failure.
+            foreach (var (favorite, state) in _codeflow.Where(entry => !entry.Value.Done || entry.Value.SignInFailed).ToArray())
                 Drop(favorite, state, update: false);
             _github = null;
         }
@@ -544,6 +545,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// <summary>Whether the read finished, failed, or found nothing to search for.</summary>
             public bool Done { get; set; }
 
+            /// <summary>Whether the read ended because the content's sign-in failed, which the section shows once.</summary>
+            public bool SignInFailed { get; set; }
+
             public CodeflowResult? Result { get; set; }
             public string? Error { get; set; }
             public string? Note { get; set; }
@@ -634,6 +638,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 // Why shows once, above every favorite, as it's the same for all of them.
                 state.Loading = false;
                 state.Done = true;
+                state.SignInFailed = true;
                 UpdateFavorite(favorite);
                 return;
             }

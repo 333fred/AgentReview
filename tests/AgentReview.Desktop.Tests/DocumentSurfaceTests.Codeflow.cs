@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentReview.Core;
+using AgentReview.Core.AzureDevOps;
 using AgentReview.Core.Notifications;
 using Avalonia.Controls;
 using Avalonia.VisualTree;
@@ -949,6 +950,81 @@ public sealed partial class DocumentSurfaceTests
             probe.Answer.SetResult(null);
             await CodeflowEnded(opened, 1);
             Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task FavoritesASignInFailureStoppedAreReadAgainOnceShownAgain(bool failRefresh) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/roslyn", "C"),
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/razor", "C"),
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/runtime", "C")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow { SignInFails = true };
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        github.Prs[Incoming("dotnet/razor")] = [CodeflowPr(8, "from dotnet/arcade", repository: "dotnet/razor", repositoryId: 12)];
+        github.Prs[Incoming("dotnet/runtime")] = [CodeflowPr(9, "from dotnet/arcade", repository: "dotnet/runtime", repositoryId: 13)];
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github, notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            var insertions = opened.Page;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            Assert.IsNotNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual(1, github.TokenRuns);
+
+            // While the content stays shown, its failed sign-in is the answer for favorites added to it.
+            AddFavorite(window, "dotnet/razor");
+            await CodeflowRead(opened, "dotnet/razor");
+            Assert.AreEqual(1, github.TokenRuns, "The failed sign-in isn't asked for again.");
+            Assert.AreEqual(1, ContentTexts(window).Count(text => text == CodeflowSignIn));
+            Assert.IsNull(PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor"));
+
+            await ShowNotifications(window, Page(window, "Notifications"));
+            github.SignInFails = false;
+            var probe = github.Hold("user");
+            // Held, so the page shows the content it had rather than new content while its sign-in is asked for again.
+            var refresh = opened.Tokens.Next("x", gated: true, error: failRefresh ? new AdoFailureException(AdoFailure.Expired) : null)!;
+            SelectDestination(window, insertions.Name);
+            Assert.AreEqual(DiscoveryState.Refreshing, insertions.State);
+            await WaitForSignal(probe.Reached.Task);
+            Assert.AreEqual(2, github.TokenRuns);
+            AddFavorite(window, "dotnet/runtime");
+            probe.Answer.SetResult(null);
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7
+                && PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor") == 8
+                && PrimaryOf(window, "dotnet/runtime", "dotnet/arcade", "dotnet/runtime") == 9, window);
+            Assert.IsNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual(1, github.Count("user"), "Every favorite shares the one new sign-in.");
+
+            refresh.SetResult();
+            await insertions.CurrentLoad;
+            await IdleAsync(window);
+            if (failRefresh)
+            {
+                // The page keeps the content it had, with what its favorites read.
+                Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+                Assert.AreEqual(8, PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor"));
+            }
+            else
+            {
+                await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7
+                    && PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor") == 8, window);
+            }
+            Assert.IsNull(FlowsOf(window).GitHubError);
             return true;
         }
         finally
