@@ -81,7 +81,7 @@ public sealed partial class DocumentSurfaceTests
                 var run = Interlocked.Increment(ref _tokenRuns);
                 return SignInFails ? Task.FromException<string>(new InvalidOperationException("gh: not logged in"))
                     : Task.FromResult($"token{run}");
-            }), new GitHubNotificationsClient(new HttpClient(this), time));
+            }), new GitHubNotificationsClient(new HttpClient(this), time), time);
 
         public static HttpResponseMessage User(long id) => Json($$"""{"id":{{id}},"login":"user{{id}}"}""");
 
@@ -1138,6 +1138,47 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ARateLimitedSignInIsCheckedAgainOnlyOnceGitHubsWaitEnds(bool leave) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var (ado, github) = ArcadeIntoThree();
+        var limited = true;
+        github.Respond = key => limited && key == "user"
+            ? new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(10)) } } : null;
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github, notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var failure = FlowsOf(window).GitHubError;
+            Assert.StartsWith("GitHub asked to wait before more requests. Try again after", failure);
+            Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+            limited = false;
+
+            // Shown again before GitHub's wait ends, the sign-in isn't checked, and the wait is shown as it was.
+            var ended = github.Ended.Count;
+            await ShowAgain(opened, leave, Page(window, "Notifications"));
+            await CodeflowEnded(opened, ended + 1);
+            Assert.AreEqual(failure, FlowsOf(window).GitHubError);
+            Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+            AssertEveryFavoriteShowsItsCodeflow(window);
+
+            opened.Clock.Now += TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1);
+            await ShowAgain(opened, leave, Page(window, "Notifications"));
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            Assert.IsNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
     [TestMethod]
     [DataRow(false, false)]
     [DataRow(true, false)]

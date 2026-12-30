@@ -432,18 +432,40 @@ internal sealed class CodeflowStore
 /// The GitHub reads of the insertions page. They use a sign-in of their own from the GitHub CLI and a client that only
 /// ever sends it to api.github.com.
 /// </summary>
-internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubNotificationsClient client)
+internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubNotificationsClient client, TimeProvider? time = null)
 {
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
     private long _generations;
     private long _reads;
+    // GitHub's wait for checking a sign-in, in UTC ticks. The client keeps waits by credential, and each check uses a new one.
+    private long _probeNotBefore;
 
     public long NextRead() => Interlocked.Increment(ref _reads);
 
     /// <summary>A new sign-in, and the account it's for, verified with it.</summary>
     public async Task<(GitHubCredential Credential, GitHubAccount Account)> ProbeAsync(CancellationToken cancellationToken)
     {
+        var notBefore = Interlocked.Read(ref _probeNotBefore);
+        if (_time.GetUtcNow().UtcTicks < notBefore)
+            throw new GitHubNotificationsException(NotificationFailureKind.RateLimited, "GitHub asked to wait before more requests.",
+                new DateTimeOffset(notBefore, TimeSpan.Zero));
         var credential = await credentials.AcquireAsync(Interlocked.Increment(ref _generations), cancellationToken).ConfigureAwait(false);
-        return (credential, await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false));
+        try
+        {
+            return (credential, await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false));
+        }
+        catch (GitHubNotificationsException failure) when (failure is { Kind: NotificationFailureKind.RateLimited, NotBefore: { } wait })
+        {
+            var ticks = wait.UtcTicks;
+            for (var seen = Interlocked.Read(ref _probeNotBefore); seen < ticks;)
+            {
+                var previous = Interlocked.CompareExchange(ref _probeNotBefore, ticks, seen);
+                if (previous == seen)
+                    break;
+                seen = previous;
+            }
+            throw;
+        }
     }
 
     public async Task<CodeflowResult> ReadAsync(CodeflowPlan plan, GitHubCredential credential, GitHubAccount account,
