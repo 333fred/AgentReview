@@ -192,8 +192,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     // Written only on the UI thread, after a save succeeds; read by loads before they read the file.
     private SavedChoice _saved = new(0, [], []);
 
-    /// <summary>Runs on the thread that resolves each load's flows, just before it does.</summary>
-    internal Action? ResolvingForTesting { get; set; }
+    /// <summary>
+    /// Runs on the thread that resolves each load's flows, just before it does; what it returns runs once that load has
+    /// shown or dropped them.
+    /// </summary>
+    internal Func<Action?>? ResolvingForTesting { get; set; }
 
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
@@ -609,6 +612,19 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         /// </summary>
         private async Task LoadFlowsAsync(CancellationToken token)
         {
+            Action? finished = null;
+            try
+            {
+                await ReadFlowsAsync(token, done => finished = done);
+            }
+            finally
+            {
+                finished?.Invoke();
+            }
+        }
+
+        private async Task ReadFlowsAsync(CancellationToken token, Action<Action?> resolving)
+        {
             if (_flowsLoading)
                 return;
             _flowsLoading = true;
@@ -641,10 +657,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                         channelsError = MaestroText.For(failure.Failure);
                     }
                     // Resolving grows with both lists, so it stays off the UI thread like the reads.
-                    var resolving = _provider.ResolvingForTesting;
+                    var forTesting = _provider.ResolvingForTesting;
                     flows = await Task.Run(() =>
                     {
-                        resolving?.Invoke();
+                        resolving(forTesting?.Invoke());
                         return MaestroData.Resolve(subscriptions, channels, channelsError);
                     }, token);
                 }

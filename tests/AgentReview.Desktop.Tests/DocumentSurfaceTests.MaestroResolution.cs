@@ -16,7 +16,9 @@ public sealed partial class DocumentSurfaceTests
     {
         public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ManualResetEventSlim Released { get; } = new();
-        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the load has shown or dropped what it resolved.</summary>
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool OnUiThread { get; set; }
     }
 
@@ -32,23 +34,23 @@ public sealed partial class DocumentSurfaceTests
             return gate;
         }
 
-        public void Run()
+        public Action? Run()
         {
             if (!_next.TryDequeue(out var gate))
-                return;
+                return null;
             gate.OnUiThread = Dispatcher.UIThread.CheckAccess();
             gate.Reached.SetResult();
             // Resolving on the UI thread blocks the test here too, so the wait ends and the test fails rather than hangs.
             gate.Released.Wait(TimeSpan.FromSeconds(10));
-            gate.Done.SetResult();
+            return () => gate.Finished.TrySetResult();
         }
     }
 
+    /// <summary>Lets the load resolve and waits until it has shown or dropped the result.</summary>
     private static async Task Release(ReviewWindow window, ResolveGate gate)
     {
         gate.Released.Set();
-        await gate.Done.Task;
-        await DrainAsync();
+        await gate.Finished.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await IdleAsync(window);
     }
 
