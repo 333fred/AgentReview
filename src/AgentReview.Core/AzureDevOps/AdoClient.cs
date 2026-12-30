@@ -82,7 +82,8 @@ internal static class AdoRequestGuard
 }
 
 /// <summary>
-/// The tokens for one load. Nothing is kept between loads, and the load stays with the account its first token was for.
+/// The tokens for one load, including requests made from its results after they're shown. A new load starts a new session,
+/// and every request in a session stays with the account its first token was for.
 /// </summary>
 internal sealed class AdoTokenSession(IAdoTokenSource source, TimeProvider time)
 {
@@ -93,7 +94,7 @@ internal sealed class AdoTokenSession(IAdoTokenSource source, TimeProvider time)
     private AccessToken? _current;
     private bool _started;
 
-    /// <summary>The account the load is for, or null if the first token didn't identify one.</summary>
+    /// <summary>The account the session is for, or null if the first token didn't identify one.</summary>
     public string? IdentityKey { get; private set; }
 
     /// <summary>

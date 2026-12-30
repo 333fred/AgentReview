@@ -49,7 +49,7 @@ public sealed partial class ReviewWindow : Window
     private ReviewWindow(string? checkout, HotlistRulesStore hotlistRules)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
             MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault(),
-            discovery: [NotificationsProvider.Create(TimeProvider.System, hotlistRules), PlaceholderDiscoveryProvider.Insertions],
+            discovery: [NotificationsProvider.Create(TimeProvider.System, hotlistRules), new InsertionsProvider(InsertionProducts.CreateDefault())],
             hotlistRules: hotlistRules)
     {
     }

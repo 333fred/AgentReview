@@ -43,9 +43,14 @@ public sealed partial class DocumentSurfaceTests
 
         public TimeSpan Lifetime { get; set; } = TimeSpan.FromHours(1);
 
-        public TaskCompletionSource? Next(string? account, string? label = null, bool gated = false, Exception? error = null)
+        /// <param name="inline">
+        /// Whether releasing the gate runs the acquisition's callers on the releasing thread, up to their first continuation
+        /// on another context, before it returns.
+        /// </param>
+        public TaskCompletionSource? Next(string? account, string? label = null, bool gated = false, Exception? error = null,
+            bool inline = false)
         {
-            var gate = gated ? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+            var gate = gated ? new TaskCompletionSource(inline ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously) : null;
             _steps.Enqueue((account, (label ?? account ?? "unknown") + AdoSentinel, gate, error));
             return gate;
         }
@@ -56,7 +61,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(_steps.TryDequeue(out var step), "No token was expected.");
             _started.Release();
             if (step.Gate is { } gate)
-                await gate.Task;
+            {
+                if (gate.Task.CreationOptions.HasFlag(TaskCreationOptions.RunContinuationsAsynchronously))
+                    await gate.Task;
+                else
+                    await gate.Task.ConfigureAwait(false);
+            }
             if (step.Error is { } error)
                 throw error;
             var claims = step.Account is null ? "{}" : $$"""{"tid":"tenant","oid":"{{step.Account}}"}""";
@@ -105,7 +115,8 @@ public sealed partial class DocumentSurfaceTests
         public override string Name => AdoPageName;
         public override string Icon => "I";
 
-        protected override async Task<AdoTestSnapshot> LoadAdoAsync(AdoLoad load, CancellationToken cancellationToken)
+        protected override async Task<AdoTestSnapshot> LoadAdoAsync(AdoLoad load, AdoTestSnapshot? previous,
+            CancellationToken cancellationToken)
         {
             var items = (await load.GetAllAsync(AdoUrl, cancellationToken)).EnsureComplete();
             return new(string.Join(",", items.Select(item => item.GetProperty("label").GetString())), load.IdentityKey);
