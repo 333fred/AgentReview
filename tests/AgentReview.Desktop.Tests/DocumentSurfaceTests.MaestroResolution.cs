@@ -65,6 +65,7 @@ public sealed partial class DocumentSurfaceTests
                 Sub("https://github.com/dotnet/a", t, "y"),
                 Sub("https://github.com/dotnet/a", t, "E"),
                 Sub("https://github.com/dotnet/a", t, "D"),
+                Sub("https://github.com/dotnet/a", t, "F"),
                 Sub("https://github.com/dotnet/a", t, "Q"),
                 Sub("https://github.com/dotnet/b", t, "X"),
                 Sub("https://github.com/dotnet/b", t, "Y"),
@@ -78,6 +79,8 @@ public sealed partial class DocumentSurfaceTests
                 Dc("https://github.com/dotnet/a", "E - Validation", enabled: false),
                 Dc("https://github.com/dotnet/a", "D"),
                 Dc("https://github.com/dotnet/a", "d", enabled: false),
+                Dc("https://github.com/dotnet/a", "F", enabled: false),
+                Dc("https://github.com/dotnet/a", "F"),
                 Dc("https://github.com/dotnet/b", "X"),
                 Dc("https://github.com/dotnet/c", "Z - Validation", enabled: false)),
         };
@@ -88,7 +91,7 @@ public sealed partial class DocumentSurfaceTests
             await FlowsSettled(opened.Window);
             CollectionAssert.AreEquivalent(new[]
             {
-                "dotnet/a|X|Enabled", "dotnet/a|y|Enabled", "dotnet/a|E|Enabled", "dotnet/a|D|Enabled", "dotnet/a|Q|None",
+                "dotnet/a|X|Enabled", "dotnet/a|y|Enabled", "dotnet/a|E|Enabled", "dotnet/a|D|Enabled", "dotnet/a|F|Enabled", "dotnet/a|Q|None",
                 "dotnet/b|X|Enabled", "dotnet/b|Y|None", "dotnet/c|Z|Disabled",
             }, ListItems(opened.Window).OfType<FlowsRow>().Select(Resolved).ToArray());
             return true;
