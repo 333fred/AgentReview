@@ -1,0 +1,430 @@
+using System.Collections.Immutable;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using AgentReview.Core;
+using AgentReview.Core.Notifications;
+
+namespace AgentReview.Desktop;
+
+internal enum CodeflowState { Open, Merged, Closed }
+
+/// <param name="Id">GitHub's node ID, only for reading the pull request's checks.</param>
+/// <param name="RepositoryId">The repository's numeric ID on github.com, which identifies it for opening and handoffs.</param>
+/// <param name="Repository">The repository's <c>owner/name</c> when it was read, for matching and display.</param>
+internal sealed record CodeflowPr(string Id, int Number, string Title, CodeflowState State, Uri Url, DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt, DateTimeOffset? ClosedAt, string? BaseBranch, long RepositoryId, string Repository)
+{
+    public GitHubItemTarget Target => new("github.com", RepositoryId, Number, WorkspaceItemKind.PullRequest, Title, Repository, Url);
+}
+
+/// <summary>One search's pull requests, and whether it returned a full page, so more may exist than it read.</summary>
+internal sealed record CodeflowSearch(ImmutableArray<CodeflowPr> Prs, bool Full);
+
+/// <summary>What one subscription shows: its latest codeflow pull request, as vs-insertions picks it.</summary>
+/// <param name="MoreOpen">How many other open pull requests match.</param>
+/// <param name="OldestOpen">When the oldest matching open pull request was opened, which the stuck warning is about.</param>
+/// <param name="LastActivity">When any matching pull request was last updated, which an overdue flow is measured from.</param>
+/// <param name="Truncated">Whether nothing matched among a full page of results, so a match may be beyond them.</param>
+internal sealed record CodeflowCell(CodeflowPr? Primary, int MoreOpen, DateTimeOffset? OldestOpen, DateTimeOffset? LastActivity,
+    bool Truncated, string? Checks);
+
+/// <summary>One favorite's read, by subscription.</summary>
+internal sealed class CodeflowResult
+{
+    private readonly Dictionary<MaestroSubscription, CodeflowCell> _cells = [];
+
+    public CodeflowResult(IEnumerable<(MaestroSubscription Subscription, CodeflowCell Cell)> cells)
+    {
+        // Equal subscriptions match the same pull requests, so either's cell is theirs.
+        foreach (var (subscription, cell) in cells)
+            _cells.TryAdd(subscription, cell);
+    }
+
+    public CodeflowCell? For(MaestroSubscription subscription) => _cells.GetValueOrDefault(subscription);
+}
+
+/// <summary>What a favorite's read searches for, worked out from the flows that name it.</summary>
+/// <param name="Incoming">The favorite's <c>owner/name</c> on github.com, when every flow naming it agrees that it's there.</param>
+/// <param name="Targets">The github.com targets of its outgoing flows, searched in batches.</param>
+/// <param name="Note">Why nothing is searched for, when that isn't just for lack of GitHub flows.</param>
+internal sealed record CodeflowPlan(string Favorite, string? Incoming, ImmutableArray<ImmutableArray<string>> Targets,
+    ImmutableArray<MaestroFlow> Flows, string? Note)
+{
+    public bool Searches => Note is null && (Incoming is not null || !Targets.IsEmpty);
+
+    /// <summary>The searches, incoming first, as vs-insertions writes them.</summary>
+    public ImmutableArray<string> Queries =>
+    [
+        .. Incoming is { } incoming ? [$"repo:{incoming} is:pr author:app/dotnet-maestro"] : Array.Empty<string>(),
+        .. Targets.Select(batch => $"{string.Join(' ', batch.Select(target => $"repo:{target}"))} is:pr author:app/dotnet-maestro \"{Favorite}\""),
+    ];
+}
+
+/// <summary>
+/// Codeflow pull requests read as jjonescz/vs-insertions reads them: Maestro's pull requests into a repository and from
+/// it into its github.com targets, matched to subscriptions by source name, target repository and branch.
+/// </summary>
+internal static partial class CodeflowData
+{
+    internal const int SearchSize = 100;
+    private const int TargetBatch = 5;
+    internal static readonly TimeSpan DefaultOpenThreshold = TimeSpan.FromDays(7);
+
+    internal const string ConflictingNote = "Flows name this repository at more than one location, so its codeflow PRs aren't looked up.";
+    internal const string UnsearchableNote = "This repository's name can't be searched on GitHub, so its codeflow PRs aren't looked up.";
+
+    /// <summary>The repository's <c>owner/name</c> when the address is a repository on github.com, or null.</summary>
+    public static string? GitHub(Uri? url) =>
+        url is { Scheme: "https" } && url.IdnHost.Equals("github.com", StringComparison.OrdinalIgnoreCase) && url.IsDefaultPort
+            && url.AbsolutePath.Trim('/') is var path && SafeName().IsMatch(path) ? path : null;
+
+    /// <summary>The address when it's a repository in Azure DevOps, in either of the forms it gives repositories.</summary>
+    public static Uri? AzureDevOps(Uri? url)
+    {
+        if (url is not { Scheme: "https" } || !url.IsDefaultPort || url.UserInfo.Length != 0)
+            return null;
+        var segments = url.AbsolutePath.Trim('/').Split('/');
+        var host = url.IdnHost.ToLowerInvariant();
+        var repository = host == "dev.azure.com" ? segments is [_, _, "_git", _]
+            : host.EndsWith(".visualstudio.com", StringComparison.Ordinal) && segments is [_, "_git", _] or ["DefaultCollection", _, "_git", _];
+        return repository && segments.All(segment => segment.Length != 0) ? url : null;
+    }
+
+    public static CodeflowPlan Plan(string favorite, MaestroFlows flows)
+    {
+        bool Named(string name) => name.Equals(favorite, StringComparison.OrdinalIgnoreCase);
+        ImmutableArray<MaestroFlow> mine = [.. flows.Flows.Where(flow => Named(flow.Subscription.Source) || Named(flow.Subscription.Target))];
+        var locations = mine.SelectMany(flow => new[]
+            {
+                Named(flow.Subscription.Source) ? GitHub(flow.Subscription.SourceUrl) ?? "" : null,
+                Named(flow.Subscription.Target) ? GitHub(flow.Subscription.TargetUrl) ?? "" : null,
+            }).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        string[] targets = [.. mine.Where(flow => Named(flow.Subscription.Source) && !Named(flow.Subscription.Target))
+            .Select(flow => GitHub(flow.Subscription.TargetUrl)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)];
+        // An empty location is one not on github.com, so a name it shares with a github.com repository is ambiguous.
+        var incoming = locations is [{ Length: > 0 } only] ? only : null;
+        string? note = null;
+        if (locations.Length > 1)
+            note = ConflictingNote;
+        else if ((incoming is not null || targets.Length > 0) && !SafeName().IsMatch(favorite))
+            note = UnsearchableNote;
+        return new(favorite, note is null ? incoming : null,
+            note is null ? [.. targets.Chunk(TargetBatch).Select(batch => batch.ToImmutableArray())] : [], mine, note);
+    }
+
+    /// <summary>
+    /// As MatchesTargetBranch in vs-insertions: a pull request's branch is its base branch, or the one its title starts
+    /// with in brackets, and matches when either side names none.
+    /// </summary>
+    public static bool MatchesBranch(CodeflowPr pr, string? expected)
+    {
+        if (expected is null)
+            return true;
+        var branch = pr.BaseBranch ?? TitleBranch(pr.Title);
+        return branch is null || branch.Equals(expected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TitleBranch(string title)
+    {
+        if (!title.StartsWith('['))
+            return null;
+        var end = title.IndexOf(']');
+        return end > 1 ? title[1..end] : null;
+    }
+
+    /// <summary>Each flow's cell from the plan's searches, in the order <see cref="CodeflowPlan.Queries"/> lists them.</summary>
+    public static List<(MaestroSubscription Subscription, CodeflowCell Cell)> Match(CodeflowPlan plan, IReadOnlyList<CodeflowSearch> searches)
+    {
+        var cells = new List<(MaestroSubscription, CodeflowCell)>();
+        var batches = plan.Incoming is null ? 0 : 1;
+        foreach (var flow in plan.Flows)
+        {
+            var subscription = flow.Subscription;
+            CodeflowSearch search;
+            IEnumerable<CodeflowPr> candidates;
+            if (subscription.Target.Equals(plan.Favorite, StringComparison.OrdinalIgnoreCase))
+            {
+                if (plan.Incoming is not { } incoming)
+                    continue;
+                search = searches[0];
+                candidates = search.Prs.Where(pr => pr.Repository.Equals(incoming, StringComparison.OrdinalIgnoreCase)
+                    && pr.Title.Contains(subscription.Source, StringComparison.OrdinalIgnoreCase));
+            }
+            else if (GitHub(subscription.TargetUrl) is { } target
+                && plan.Targets.FindIndex(batch => batch.Contains(target, StringComparer.OrdinalIgnoreCase)) is >= 0 and var at)
+            {
+                search = searches[batches + at];
+                candidates = search.Prs.Where(pr => pr.Repository.Equals(target, StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                continue;
+            }
+            CodeflowPr[] matched = [.. candidates.Where(pr => MatchesBranch(pr, subscription.Branch))];
+            CodeflowPr[] open = [.. matched.Where(pr => pr.State == CodeflowState.Open).OrderByDescending(pr => pr.Number)];
+            // Numbers aren't comparable across repositories, so the closed one shown is the one closed last.
+            var primary = open.FirstOrDefault() ?? matched.Where(pr => pr.State != CodeflowState.Open)
+                .OrderByDescending(pr => pr.ClosedAt).ThenByDescending(pr => pr.Number).FirstOrDefault();
+            cells.Add((subscription, new(primary, Math.Max(0, open.Length - 1), open.Length == 0 ? null : open.Min(pr => pr.CreatedAt),
+                matched.Length == 0 ? null : matched.Max(pr => pr.UpdatedAt), primary is null && search.Full, null)));
+        }
+        return cells;
+    }
+
+    private static int FindIndex(this ImmutableArray<ImmutableArray<string>> batches, Func<ImmutableArray<string>, bool> match)
+    {
+        for (var i = 0; i < batches.Length; i++)
+        {
+            if (match(batches[i]))
+                return i;
+        }
+        return -1;
+    }
+
+    public static string SearchQuery(int count)
+    {
+        var query = new StringBuilder("query(");
+        query.AppendJoin(',', Enumerable.Range(0, count).Select(i => $"$q{i}:String!")).Append("){");
+        for (var i = 0; i < count; i++)
+        {
+            query.Append(CultureInfo.InvariantCulture, $"s{i}:search(query:$q{i},type:ISSUE,first:{SearchSize}){{nodes{{...on PullRequest{{")
+                .Append("id number title state merged url createdAt updatedAt closedAt baseRefName repository{databaseId nameWithOwner}}}}}");
+        }
+        return query.Append('}').ToString();
+    }
+
+    public static string ChecksQuery(IEnumerable<string> ids) =>
+        "{n:nodes(ids:[" + string.Join(',', ids.Select(id => $"\"{id}\"")) + "]){...on PullRequest{id commits(last:1){nodes{commit{"
+        + "statusCheckRollup{contexts(first:100){nodes{...on CheckRun{status conclusion}}}}}}}}}}";
+
+    public static CodeflowSearch Search(JsonElement search)
+    {
+        if (search.ValueKind != JsonValueKind.Object || !search.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            throw Unreadable();
+        var prs = ImmutableArray.CreateBuilder<CodeflowPr>();
+        foreach (var node in nodes.EnumerateArray())
+        {
+            // GitHub leaves out what the account can't see as null.
+            if (node.ValueKind != JsonValueKind.Null)
+                prs.Add(Pr(node));
+        }
+        return new(prs.ToImmutable(), nodes.GetArrayLength() >= SearchSize);
+    }
+
+    private static CodeflowPr Pr(JsonElement node)
+    {
+        if (node.ValueKind != JsonValueKind.Object
+            || Text(node, "id") is not { } id || !NodeId().IsMatch(id)
+            || !node.TryGetProperty("number", out var numberValue) || !numberValue.TryGetInt32(out var number) || number <= 0
+            || Text(node, "title") is not { } title
+            || Text(node, "state") switch { "OPEN" => CodeflowState.Open, "MERGED" => CodeflowState.Merged, "CLOSED" => CodeflowState.Closed, _ => (CodeflowState?)null } is not { } state
+            || Text(node, "url") is not { } address || !Uri.TryCreate(address, UriKind.Absolute, out var url)
+            || Time(node, "createdAt") is not { } created || Time(node, "updatedAt") is not { } updated
+            || !node.TryGetProperty("repository", out var repository) || repository.ValueKind != JsonValueKind.Object
+            || !repository.TryGetProperty("databaseId", out var idValue) || !idValue.TryGetInt64(out var repositoryId)
+            || Text(repository, "nameWithOwner") is not { } name)
+            throw Unreadable();
+        var closed = Time(node, "closedAt");
+        if (state != CodeflowState.Open && closed is null)
+            throw Unreadable();
+        string? branch = null;
+        if (node.TryGetProperty("baseRefName", out var baseRef) && baseRef.ValueKind != JsonValueKind.Null)
+            branch = baseRef.ValueKind == JsonValueKind.String ? baseRef.GetString() : throw Unreadable();
+        var pr = new CodeflowPr(id, number, title, state, url, created, updated, closed, branch, repositoryId, name);
+        return GitHubItemTarget.TryCreate("github.com", repositoryId, number, WorkspaceItemKind.PullRequest, title, name, url, out _, out _)
+            ? pr : throw Unreadable();
+    }
+
+    /// <summary>Each pull request's checks summary, by node ID.</summary>
+    public static Dictionary<string, string> Checks(JsonElement nodes, IReadOnlyDictionary<string, CodeflowPr> prs)
+    {
+        if (nodes.ValueKind != JsonValueKind.Array)
+            throw Unreadable();
+        var summaries = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var node in nodes.EnumerateArray())
+        {
+            if (node.ValueKind != JsonValueKind.Object || Text(node, "id") is not { } id || !prs.TryGetValue(id, out var pr)
+                || !node.TryGetProperty("commits", out var commits) || commits.ValueKind != JsonValueKind.Object
+                || !commits.TryGetProperty("nodes", out var commitNodes) || commitNodes.ValueKind != JsonValueKind.Array)
+                throw Unreadable();
+            var runs = new List<(string Status, string? Conclusion)>();
+            foreach (var commit in commitNodes.EnumerateArray())
+            {
+                if (commit.ValueKind != JsonValueKind.Object || !commit.TryGetProperty("commit", out var inner) || inner.ValueKind != JsonValueKind.Object
+                    || !inner.TryGetProperty("statusCheckRollup", out var rollup))
+                    throw Unreadable();
+                if (rollup.ValueKind == JsonValueKind.Null)
+                    continue;
+                if (rollup.ValueKind != JsonValueKind.Object || !rollup.TryGetProperty("contexts", out var contexts)
+                    || contexts.ValueKind != JsonValueKind.Object || !contexts.TryGetProperty("nodes", out var contextNodes)
+                    || contextNodes.ValueKind != JsonValueKind.Array)
+                    throw Unreadable();
+                foreach (var context in contextNodes.EnumerateArray())
+                {
+                    if (context.ValueKind != JsonValueKind.Object)
+                        throw Unreadable();
+                    // Statuses that aren't check runs come back empty, and vs-insertions counts only check runs.
+                    if (Text(context, "status") is { } status)
+                        runs.Add((status, Text(context, "conclusion")));
+                }
+            }
+            summaries[id] = Summary(pr, runs);
+        }
+        return summaries;
+    }
+
+    /// <summary>As CiSummary in vs-insertions: running checks show before failures, which may be waiting on them.</summary>
+    internal static string Summary(CodeflowPr pr, IReadOnlyCollection<(string Status, string? Conclusion)> runs)
+    {
+        if (runs.Count == 0)
+            return "No checks";
+        bool Is(string? value, params string[] values) => values.Any(candidate => candidate.Equals(value, StringComparison.OrdinalIgnoreCase));
+        var total = runs.Count;
+        var passed = runs.Count(run => Is(run.Conclusion, "SUCCESS"));
+        var failed = runs.Count(run => Is(run.Conclusion, "FAILURE", "CANCELLED", "TIMED_OUT"));
+        var running = runs.Count(run => run.Conclusion is null && Is(run.Status, "IN_PROGRESS"));
+        var queued = runs.Count(run => run.Conclusion is null && Is(run.Status, "QUEUED"));
+        return running > 0 && pr.State == CodeflowState.Open ? $"Checks running: {running}/{total}"
+            : failed > 0 ? $"Checks failed: {failed}/{total}"
+            : queued > 0 ? $"Checks queued: {passed}/{total} passed"
+            : passed == total ? $"All {total} checks passed"
+            : $"Checks: {passed}/{total} passed";
+    }
+
+    /// <summary>As GetFrequencyThreshold in vs-insertions: how long a flow at that frequency can go without a pull request.</summary>
+    public static TimeSpan? Threshold(string? frequency) => frequency?.Trim().ToLowerInvariant() switch
+    {
+        "everybuild" => TimeSpan.FromDays(2),
+        "everyday" or "twicedaily" => TimeSpan.FromDays(3),
+        "everyweek" => TimeSpan.FromDays(10),
+        "everytwoweeks" => TimeSpan.FromDays(21),
+        "everymonth" => TimeSpan.FromDays(45),
+        _ => null,
+    };
+
+    /// <summary>
+    /// As IsStuck in vs-insertions: the oldest open pull request is older than the flow's threshold, or seven days when
+    /// it has none, or an active flow's pull requests were last updated longer ago than its threshold. Nothing matched
+    /// means nothing to measure from.
+    /// </summary>
+    public static string? Stuck(MaestroFlow flow, CodeflowCell cell, DateTimeOffset now)
+    {
+        var threshold = flow.Active ? Threshold(flow.Subscription.Frequency) : null;
+        var frequency = flow.Subscription.Frequency is { } given ? $" (frequency: {given.Trim()})" : "";
+        if (cell.OldestOpen is { } opened)
+        {
+            var limit = threshold ?? DefaultOpenThreshold;
+            var elapsed = now - opened;
+            return elapsed > limit ? $"PR open for a long time — {Overdue(elapsed - limit)}{frequency}" : null;
+        }
+        if (threshold is not { } expected || cell.LastActivity is not { } last)
+            return null;
+        var since = now - last;
+        return since > expected ? $"Possibly stuck — {Overdue(since - expected)}{frequency}" : null;
+    }
+
+    private static string Overdue(TimeSpan overdue) => overdue.TotalDays >= 1 ? $"{(int)overdue.TotalDays}d overdue"
+        : overdue.TotalHours >= 1 ? $"{(int)overdue.TotalHours}h overdue" : "overdue";
+
+    /// <summary>The only text the page shows about a GitHub failure. None of it comes from GitHub or the GitHub CLI.</summary>
+    public static string Text(GitHubNotificationsException failure) => failure.Kind switch
+    {
+        NotificationFailureKind.Auth => "Couldn't use your GitHub.com sign-in. Run \"gh auth login\" in a terminal outside AgentReview, then refresh.",
+        NotificationFailureKind.Permission => "GitHub didn't allow reading codeflow pull requests.",
+        NotificationFailureKind.RateLimited when failure.NotBefore is { } notBefore && notBefore < DateTimeOffset.MaxValue.AddDays(-1) =>
+            $"GitHub asked to wait before more requests. Try again after {notBefore.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}.",
+        NotificationFailureKind.RateLimited => "GitHub asked to wait before more requests.",
+        NotificationFailureKind.Network => "Couldn't reach GitHub. Check your connection, then refresh.",
+        _ => "GitHub returned something AgentReview couldn't read.",
+    };
+
+    private static string? Text(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static DateTimeOffset? Time(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.TryGetDateTimeOffset(out var time)
+            ? time : null;
+
+    internal static GitHubNotificationsException Unreadable() =>
+        new(NotificationFailureKind.Inconsistent, "GitHub returned an unexpected codeflow response.");
+
+    [GeneratedRegex(@"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\z")]
+    private static partial Regex SafeName();
+
+    [GeneratedRegex(@"^[A-Za-z0-9_=-]+\z")]
+    private static partial Regex NodeId();
+}
+
+/// <summary>
+/// The codeflow results one GitHub.com account's pages last read for each favorite, with the read that found them. Only
+/// the content on screen writes it, on the UI thread.
+/// </summary>
+internal sealed class CodeflowStore
+{
+    private readonly Dictionary<string, Dictionary<string, (long Sequence, CodeflowResult Result)>> _byAccount = new(StringComparer.Ordinal);
+
+    public CodeflowResult? Get(string account, string favorite) =>
+        _byAccount.TryGetValue(account, out var kept) && kept.TryGetValue(favorite, out var entry) ? entry.Result : null;
+
+    public void Keep(string account, string favorite, CodeflowResult result, long sequence)
+    {
+        if (!_byAccount.TryGetValue(account, out var kept))
+            _byAccount[account] = kept = new(StringComparer.OrdinalIgnoreCase);
+        if (kept.TryGetValue(favorite, out var entry) && entry.Sequence > sequence)
+            return;
+        kept[favorite] = (sequence, result);
+    }
+}
+
+/// <summary>
+/// The GitHub reads of the insertions page. They use a sign-in of their own from the GitHub CLI and a client that only
+/// ever sends it to api.github.com.
+/// </summary>
+internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubNotificationsClient client)
+{
+    private long _generations;
+    private long _reads;
+
+    public long NextRead() => Interlocked.Increment(ref _reads);
+
+    /// <summary>A new sign-in, and the account it's for, verified with it.</summary>
+    public async Task<(GitHubCredential Credential, GitHubAccount Account)> ProbeAsync(CancellationToken cancellationToken)
+    {
+        var credential = await credentials.AcquireAsync(Interlocked.Increment(ref _generations), cancellationToken).ConfigureAwait(false);
+        return (credential, await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async Task<CodeflowResult> ReadAsync(CodeflowPlan plan, GitHubCredential credential, GitHubAccount account,
+        CancellationToken cancellationToken)
+    {
+        var queries = plan.Queries;
+        var variables = queries.Select((query, i) => ($"q{i}", query)).ToDictionary(pair => pair.Item1, pair => pair.query);
+        var response = await client.GraphQLAsync(credential, account, CodeflowData.SearchQuery(queries.Length), variables,
+            cancellationToken).ConfigureAwait(false);
+        if (response.Errors is { Length: > 0 })
+            throw CodeflowData.Unreadable();
+        CodeflowSearch[] searches = [.. queries.Select((_, i) =>
+            response.Data!.TryGetValue($"s{i}", out var search) ? CodeflowData.Search(search) : throw CodeflowData.Unreadable())];
+        var cells = CodeflowData.Match(plan, searches);
+        var primaries = cells.Select(cell => cell.Cell.Primary).OfType<CodeflowPr>().DistinctBy(pr => pr.Id)
+            .ToDictionary(pr => pr.Id, StringComparer.Ordinal);
+        if (primaries.Count > 0)
+        {
+            var checks = await client.GraphQLAsync(credential, account, CodeflowData.ChecksQuery(primaries.Keys), null, cancellationToken)
+                .ConfigureAwait(false);
+            if (checks.Errors is { Length: > 0 } || !checks.Data!.TryGetValue("n", out var nodes))
+                throw CodeflowData.Unreadable();
+            var summaries = CodeflowData.Checks(nodes, primaries);
+            if (summaries.Count != primaries.Count)
+                throw CodeflowData.Unreadable();
+            for (var i = 0; i < cells.Count; i++)
+            {
+                if (cells[i].Cell.Primary is { } primary)
+                    cells[i] = (cells[i].Subscription, cells[i].Cell with { Checks = summaries[primary.Id] });
+            }
+        }
+        return new(cells);
+    }
+}

@@ -154,6 +154,12 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
 
     Task<TargetOpenResult> IDiscoveryOpener.OpenAsync(GitHubItemTarget target) => opener.OpenAsync(target);
 
+    public void GitHubAccountSeen(string accountKey)
+    {
+        if (State != DiscoveryState.Closed)
+            accountSeen(accountKey);
+    }
+
     Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
         opener.OpenInBrowserAsync(host, webUrl, label);
 

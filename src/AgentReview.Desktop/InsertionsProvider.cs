@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Text.Json;
 using AgentReview.Core.AzureDevOps;
+using AgentReview.Core.Notifications;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -57,7 +58,7 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
 {
     public InsertionsSnapshot(string identityKey, InsertionRowsStore shown, ImmutableArray<InsertionCursor> cursors,
         string? error, InsertionProductChoice choice, long choiceVersion, InsertionChecksStore checks, AdoLoad load,
-        MaestroLoad maestro, MaestroStore flows, long sequence)
+        MaestroLoad maestro, MaestroStore flows, CodeflowStore codeflow, long sequence)
         : base(identityKey)
     {
         Shown = shown;
@@ -69,6 +70,7 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
         Load = load;
         Maestro = maestro;
         Flows = flows;
+        Codeflow = codeflow;
         Sequence = sequence;
     }
 
@@ -100,6 +102,9 @@ internal sealed record InsertionsSnapshot : AdoSnapshot
     /// <summary>The flows the account's pages last read, shown while this page's own read is pending or failed.</summary>
     public MaestroStore Flows { get; }
 
+    /// <summary>The codeflow pull requests the pages last read, by GitHub.com account, shown while a read is pending or failed.</summary>
+    public CodeflowStore Codeflow { get; }
+
     /// <summary>The order the provider's loads started in, so an older page never replaces a newer page's flows.</summary>
     public long Sequence { get; }
 
@@ -127,6 +132,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
     private readonly InsertionProducts _products;
     private readonly IAdoTokenSource _maestroTokens;
+    private readonly CodeflowSource _codeflow;
     private readonly TimeProvider _time;
     private long _loads;
 
@@ -134,15 +140,17 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     {
         _products = products;
         _maestroTokens = new AzureCliTokenSource(AzureCliCommand.MaestroArguments);
+        _codeflow = new(new GitHubCredentialSource(), new GitHubNotificationsClient());
         _time = TimeProvider.System;
     }
 
     internal InsertionsProvider(InsertionProducts products, IAdoTokenSource tokens, IAdoTokenSource maestroTokens, HttpClient http,
-        TimeProvider time)
+        TimeProvider time, CodeflowSource codeflow)
         : base(tokens, http, time)
     {
         _products = products;
         _maestroTokens = maestroTokens;
+        _codeflow = codeflow;
         _time = time;
     }
 
@@ -183,7 +191,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         // The base never passes a snapshot of another account, so rows, checks and flows never carry from one to another.
         return new(load.IdentityKey, shown, cursors, error, choice, choiceVersion, previous?.Checks ?? new(), load,
-            new MaestroLoad(_maestroTokens, Http, _time), previous?.Flows ?? new(), sequence);
+            new MaestroLoad(_maestroTokens, Http, _time), previous?.Flows ?? new(), previous?.Codeflow ?? new(), sequence);
     }
 
     /// <summary>The last choice this app saved, numbered so content can tell it from an older read of the file.</summary>
@@ -197,6 +205,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// shown or dropped them.
     /// </summary>
     internal Func<Action?>? ResolvingForTesting { get; set; }
+
+    /// <summary>Runs on the UI thread once a favorite's codeflow read has shown, kept or dropped what it read.</summary>
+    internal Action<string>? CodeflowEndedForTesting { get; set; }
 
     /// <summary>Failures that leave the rest of the page to show. Sign-in failures and account changes end the whole load.</summary>
     private static bool Local(AdoFailureException failure) => !failure.EndsLoad
@@ -234,13 +245,16 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
     /// <param name="Status">What the read is doing or why it failed, or null when the flows shown are its own.</param>
     /// <param name="Failed">Whether <paramref name="Status"/> is a failure rather than progress.</param>
-    internal sealed record FlowsHeader(string? Status, bool Failed, string? ChannelsError, bool NoFavorites);
+    /// <param name="GitHubError">Why no favorite's codeflow pull requests could be read with the GitHub sign-in.</param>
+    internal sealed record FlowsHeader(string? Status, bool Failed, string? ChannelsError, bool NoFavorites, string? GitHubError = null);
 
     /// <param name="Unnamed">Whether the flows shown name the repository nowhere.</param>
-    internal sealed record FlowsGroup(string Repository, bool Unnamed);
+    /// <param name="Codeflow">What reading the repository's codeflow pull requests is doing, or why it failed or wasn't done.</param>
+    internal sealed record FlowsGroup(string Repository, bool Unnamed, string? Codeflow = null, bool CodeflowFailed = false);
 
     /// <param name="Direction">Incoming, including a repository flowing to itself, or Outgoing.</param>
-    internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction);
+    /// <param name="Codeflow">The flow's codeflow pull request as last read, when it was looked up.</param>
+    internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction, CodeflowCell? Codeflow = null);
 
     /// <summary>
     /// One snapshot's content. It requests checks and older pull requests only while it's on screen as the page's current
@@ -274,6 +288,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private MaestroFlows? _flows;
         private string? _flowsError;
         private bool _flowsLoading;
+        // Each favorite's codeflow read, by repository; removing a favorite drops its read with it.
+        private readonly Dictionary<string, CodeflowFavorite> _codeflow = new(StringComparer.OrdinalIgnoreCase);
+        // The sign-in this content's codeflow reads share while it's shown, and the account it verified.
+        private Task<(GitHubCredential Credential, GitHubAccount Account)?>? _github;
+        private long _probes;
+        private string? _githubError;
+        private readonly IDiscoveryWorkspaces? _workspaces;
         private string? _saveError;
         private bool _seeded;
         private bool _rendering;
@@ -287,6 +308,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _snapshot = snapshot;
             _host = host;
             _opener = host as IDiscoveryOpener;
+            _workspaces = host as IDiscoveryWorkspaces;
             _cursors = [.. snapshot.Cursors];
             var list = new ItemsControl
             {
@@ -384,9 +406,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             Rebuild();
             if (_started)
             {
-                // Flows a detached page didn't finish reading are read again once it's shown.
+                // Flows a detached page didn't finish reading are read again once it's shown, and so are codeflow PRs.
                 if (_flows is null && _flowsError is null && Requestable is { } token)
                     _ = LoadFlowsAsync(token);
+                StartCodeflow(_favorites);
                 return;
             }
             _started = true;
@@ -409,6 +432,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _loading.Clear();
             _loadingMore = false;
             _flowsLoading = false;
+            foreach (var (favorite, state) in _codeflow.Where(entry => !entry.Value.Done).ToArray())
+                Drop(favorite, state, update: false);
+            _github = null;
         }
 
         // Requests start only from content that can be seen, not from a page covered by Settings or an opened item, and not
@@ -437,24 +463,263 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private void AddFlows()
         {
             var shown = ShownFlows;
-            var earlier = _flows is null && shown is not null;
-            var status = _flowsLoading ? earlier ? "Refreshing Maestro flows; showing earlier results." : "Loading Maestro flows..."
-                : _flowsError is { } error ? earlier ? $"Couldn't refresh Maestro flows; showing earlier results. {error}"
-                    : $"Couldn't load Maestro flows. {error}"
-                : shown is null ? "Maestro flows not loaded." : null;
-            _items.Add(new FlowsHeader(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty));
+            _items.Add(FlowsHeaderItem());
             foreach (var repository in _favorites.Order(StringComparer.OrdinalIgnoreCase))
             {
                 FlowsRow[] rows = [.. (shown?.Flows ?? []).Select(flow => new FlowsRow(repository, flow, Direction(flow, repository)))
                     .Where(row => row.Direction.Length != 0)
                     .OrderBy(row => row.Direction == "Outgoing")
                     .ThenBy(row => row.Direction == "Outgoing" ? row.Flow.Subscription.Target : row.Flow.Subscription.Source, StringComparer.OrdinalIgnoreCase)
-                    .ThenBy(row => row.Flow.Subscription.Channel, StringComparer.OrdinalIgnoreCase)];
-                _items.Add(new FlowsGroup(repository, shown is not null && rows.Length == 0));
+                    .ThenBy(row => row.Flow.Subscription.Channel, StringComparer.OrdinalIgnoreCase)
+                    .Select(row => row with { Codeflow = Cell(repository, row.Flow) })];
+                _items.Add(Group(repository, shown is not null && rows.Length == 0));
                 foreach (var row in rows)
                     _items.Add(row);
             }
             RenderFavorites();
+        }
+
+        private FlowsHeader FlowsHeaderItem()
+        {
+            var shown = ShownFlows;
+            var earlier = _flows is null && shown is not null;
+            var status = _flowsLoading ? earlier ? "Refreshing Maestro flows; showing earlier results." : "Loading Maestro flows..."
+                : _flowsError is { } error ? earlier ? $"Couldn't refresh Maestro flows; showing earlier results. {error}"
+                    : $"Couldn't load Maestro flows. {error}"
+                : shown is null ? "Maestro flows not loaded." : null;
+            return new(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty, _githubError);
+        }
+
+        private FlowsGroup Group(string repository, bool unnamed)
+        {
+            var (text, failed) = _codeflow.GetValueOrDefault(repository) switch
+            {
+                { Note: { } note } => (note, false),
+                { Loading: true, Result: not null } => ("Refreshing codeflow PRs; showing earlier results.", false),
+                { Loading: true } => ("Loading codeflow PRs...", false),
+                { Error: { } error, Result: not null } => ($"Couldn't refresh codeflow PRs; showing earlier results. {error}", true),
+                { Error: { } error } => ($"Couldn't load codeflow PRs. {error}", true),
+                _ => ((string?)null, false),
+            };
+            return new(repository, unnamed, text, failed);
+        }
+
+        private CodeflowCell? Cell(string repository, MaestroFlow flow) =>
+            _codeflow.GetValueOrDefault(repository)?.Result?.For(flow.Subscription);
+
+        /// <summary>Replaces only the favorite's group and rows, so the rest of the list keeps its focus and scroll.</summary>
+        private void UpdateFavorite(string favorite)
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                switch (_items[i])
+                {
+                    case FlowsGroup group when group.Repository.Equals(favorite, StringComparison.OrdinalIgnoreCase):
+                        if (Group(group.Repository, group.Unnamed) is var updated && updated != group)
+                            _items[i] = updated;
+                        break;
+                    case FlowsRow row when row.Repository.Equals(favorite, StringComparison.OrdinalIgnoreCase):
+                        if (Cell(row.Repository, row.Flow) is var cell && cell != row.Codeflow)
+                            _items[i] = row with { Codeflow = cell };
+                        break;
+                }
+            }
+        }
+
+        private void UpdateHeader()
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                if (_items[i] is FlowsHeader header && FlowsHeaderItem() is var updated && updated != header)
+                    _items[i] = updated;
+            }
+        }
+
+        /// <summary>One favorite's codeflow read, while it's this content's.</summary>
+        private sealed class CodeflowFavorite(CancellationTokenSource cancel)
+        {
+            public CancellationTokenSource Cancel { get; } = cancel;
+            public bool Loading { get; set; }
+
+            /// <summary>Whether the read finished, failed, or found nothing to search for.</summary>
+            public bool Done { get; set; }
+
+            public CodeflowResult? Result { get; set; }
+            public string? Error { get; set; }
+            public string? Note { get; set; }
+        }
+
+        /// <summary>Starts reading the codeflow pull requests of favorites this content isn't reading yet.</summary>
+        private void StartCodeflow(IEnumerable<string> favorites)
+        {
+            if (_flows is not { } flows || Requestable is not { } token)
+                return;
+            foreach (var favorite in favorites)
+            {
+                if (_codeflow.ContainsKey(favorite))
+                    continue;
+                var state = new CodeflowFavorite(CancellationTokenSource.CreateLinkedTokenSource(token));
+                _codeflow[favorite] = state;
+                _ = ReadCodeflowAsync(favorite, state, flows);
+            }
+        }
+
+        /// <summary>
+        /// Whether the read is still the favorite's on content that can be seen. A read that isn't is dropped rather than
+        /// shown or kept, and the page reads again once it's shown.
+        /// </summary>
+        private bool Current(string favorite, CodeflowFavorite state) => !state.Cancel.IsCancellationRequested
+            && _codeflow.TryGetValue(favorite, out var current) && current == state && Requestable is not null;
+
+        private void Drop(string favorite, CodeflowFavorite state, bool update = true)
+        {
+            if (!_codeflow.TryGetValue(favorite, out var current) || current != state)
+                return;
+            _codeflow.Remove(favorite);
+            state.Cancel.Cancel();
+            state.Cancel.Dispose();
+            if (update)
+                UpdateFavorite(favorite);
+        }
+
+        private async Task ReadCodeflowAsync(string favorite, CodeflowFavorite state, MaestroFlows flows)
+        {
+            try
+            {
+                await ReadCodeflowCoreAsync(favorite, state, flows);
+            }
+            finally
+            {
+                _provider.CodeflowEndedForTesting?.Invoke(favorite);
+            }
+        }
+
+        private async Task ReadCodeflowCoreAsync(string favorite, CodeflowFavorite state, MaestroFlows flows)
+        {
+            var token = state.Cancel.Token;
+            var sequence = _provider._codeflow.NextRead();
+            CodeflowPlan plan;
+            try
+            {
+                // Planning grows with the flows, so it stays off the UI thread like reading them.
+                plan = await Task.Run(() => CodeflowData.Plan(favorite, flows), token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            if (!Current(favorite, state))
+            {
+                Drop(favorite, state);
+                return;
+            }
+            if (!plan.Searches)
+            {
+                state.Note = plan.Note;
+                state.Done = true;
+                UpdateFavorite(favorite);
+                return;
+            }
+            state.Loading = true;
+            UpdateFavorite(favorite);
+
+            var github = await (_github ??= ProbeAsync(_attached!.Token));
+            if (!Current(favorite, state))
+            {
+                Drop(favorite, state);
+                return;
+            }
+            if (github is not { } verified)
+            {
+                // Why shows once, above every favorite, as it's the same for all of them.
+                state.Loading = false;
+                state.Done = true;
+                UpdateFavorite(favorite);
+                return;
+            }
+            var (credential, account) = verified;
+            if (state.Result is null && _snapshot.Codeflow.Get(account.Key, favorite) is { } earlier)
+            {
+                state.Result = earlier;
+                UpdateFavorite(favorite);
+            }
+
+            CodeflowResult? result = null;
+            string? error = null;
+            try
+            {
+                result = await Task.Run(() => _provider._codeflow.ReadAsync(plan, credential, account, token), token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (GitHubNotificationsException failure)
+            {
+                error = CodeflowData.Text(failure);
+            }
+            // Anything else could describe a request, so only fixed text is shown.
+            catch (Exception)
+            {
+                error = CodeflowData.Text(CodeflowData.Unreadable());
+            }
+            if (!Current(favorite, state))
+            {
+                Drop(favorite, state);
+                return;
+            }
+            state.Loading = false;
+            state.Done = true;
+            state.Error = error;
+            if (result is not null)
+            {
+                state.Result = result;
+                _snapshot.Codeflow.Keep(account.Key, favorite, result, sequence);
+            }
+            UpdateFavorite(favorite);
+        }
+
+        /// <summary>
+        /// Gets a sign-in and the account it verifies, and reports that account to the window, which resets every page when
+        /// it's another one than earlier loads verified. Only content that's still shown reports it.
+        /// </summary>
+        /// <returns>Null when the sign-in failed, which the section then shows, or the content stopped being shown.</returns>
+        private async Task<(GitHubCredential Credential, GitHubAccount Account)?> ProbeAsync(CancellationToken token)
+        {
+            var probe = ++_probes;
+            _githubError = null;
+            UpdateHeader();
+            (GitHubCredential Credential, GitHubAccount Account) github = default;
+            var got = false;
+            string? error = null;
+            try
+            {
+                github = await Task.Run(() => _provider._codeflow.ProbeAsync(token), token);
+                got = true;
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException)
+            {
+                error = CodeflowData.Text(failure as GitHubNotificationsException ?? CodeflowData.Unreadable());
+            }
+            // A newer sign-in, for content that replaced this one, cancels this one's.
+            catch (OperationCanceledException)
+            {
+            }
+            if (token.IsCancellationRequested || Requestable is null || !got && error is null)
+            {
+                if (_probes == probe)
+                    _github = null;
+                return null;
+            }
+            if (error is not null)
+            {
+                _githubError = error;
+                UpdateHeader();
+                return null;
+            }
+            _host.GitHubAccountSeen(github.Account!.Key);
+            // Another account resets the page, which takes this content off it.
+            return token.IsCancellationRequested || Requestable is null ? null : github;
         }
 
         /// <summary>As vs-insertions lists them: a flow into the repository is incoming, and one to itself is listed once.</summary>
@@ -544,6 +809,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _favorites = _favorites.Add(repository);
             Save();
             Rebuild();
+            StartCodeflow([repository]);
             // The chosen repository leaves the choices and Add can't keep focus, so focus goes back to the choices.
             _repositories.Focus(NavigationMethod.Tab);
         }
@@ -554,6 +820,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             var at = ordered.FindIndex(favorite => favorite.Equals(repository, StringComparison.OrdinalIgnoreCase));
             var next = at + 1 < ordered.Count ? ordered[at + 1] : at > 0 ? ordered[at - 1] : null;
             _favorites = [.. _favorites.Where(favorite => !favorite.Equals(repository, StringComparison.OrdinalIgnoreCase))];
+            // A read still under way for it is dropped, so adding it back reads again.
+            if (_codeflow.TryGetValue(repository, out var reading))
+                Drop(repository, reading, update: false);
             Save();
             Rebuild();
             // Focus moves to a neighboring favorite's Remove, as its own button is gone, or to the choices after the last.
@@ -702,6 +971,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             if (flows is not null)
                 _snapshot.Flows.Keep(flows, _snapshot.Sequence);
             Rebuild();
+            StartCodeflow(_favorites);
         }
 
         private void Update(InsertionRow row)
@@ -855,6 +1125,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 panel.Children.Add(Colored($"Couldn't load Maestro default channels, so whether enabled flows are effectively disabled is unknown. {channels}", "Red"));
             if (header.NoFavorites)
                 panel.Children.Add(Colored("Add a favorite repository to see its Maestro flows.", "Base04"));
+            if (header.GitHubError is { } github)
+                panel.Children.Add(Colored($"Couldn't load codeflow PRs. {github}", "Red"));
             return panel;
         }
 
@@ -866,10 +1138,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             panel.Children.Add(title);
             if (group.Unnamed)
                 panel.Children.Add(Colored("No subscriptions name this repository.", "Base04"));
+            if (group.Codeflow is { } codeflow)
+                panel.Children.Add(Colored(codeflow, group.CodeflowFailed ? "Red" : "Base04"));
             return panel;
         }
 
-        private static Control FlowRow(FlowsRow row)
+        private Control FlowRow(FlowsRow row)
         {
             var subscription = row.Flow.Subscription;
             var text = new StackPanel { Spacing = 2 };
@@ -879,9 +1153,77 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             text.Children.Add(Colored($"Channel: {subscription.Channel}{frequency} · {row.Flow.State}",
                 row.Flow.DefaultChannel == DefaultChannelState.Unknown && row.Flow.Active ? "Yellow"
                 : row.Flow.Active ? "Green" : "Orange"));
-            var border = new Border { Padding = new(12, 6), BorderThickness = new(0, 0, 0, 1), Child = text };
+            var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
+            if (row.Codeflow is { } cell)
+                Codeflow(row.Flow, cell, text, side);
+            if (_opener is { } opener && CodeflowData.AzureDevOps(subscription.TargetUrl) is { } azureDevOps)
+            {
+                var browse = new Button { Content = "Open in browser", Classes = { "ghost" }, FontSize = 12 };
+                AutomationProperties.SetName(browse, $"Open {subscription.Target} in the browser");
+                browse.Click += async (_, _) => await opener.OpenInBrowserAsync(azureDevOps.IdnHost, azureDevOps, $"repository {subscription.Target}");
+                side.Children.Add(browse);
+            }
+            var grid = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, side } };
+            var border = new Border { Padding = new(12, 6), BorderThickness = new(0, 0, 0, 1), Child = grid };
             border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("Line"));
             return border;
+        }
+
+        /// <summary>The flow's codeflow pull request, as vs-insertions shows it, with what can be done with it.</summary>
+        private void Codeflow(MaestroFlow flow, CodeflowCell cell, StackPanel text, StackPanel side)
+        {
+            var now = _provider._time.GetUtcNow();
+            if (cell.Primary is not { } pr)
+            {
+                text.Children.Add(Colored(cell.Truncated ? $"No match in the latest {CodeflowData.SearchSize} codeflow PRs."
+                    : "No codeflow PR found.", "Base04"));
+            }
+            else
+            {
+                var state = pr.State.ToString().ToLowerInvariant();
+                var more = cell.MoreOpen > 0 ? $" · +{cell.MoreOpen} more open" : "";
+                text.Children.Add(Colored($"PR {pr.Repository}#{pr.Number} · {state}{more} · {cell.Checks}", "Base06"));
+                text.Children.Add(Colored(pr.Title, "Base04"));
+                text.Children.Add(Colored($"PR activity: opened {ReviewWindow.Ago(now - pr.CreatedAt)} · updated {ReviewWindow.Ago(now - pr.UpdatedAt)}", "Base04"));
+                var name = $"codeflow PR {pr.Repository}#{pr.Number}";
+                var target = pr.Target;
+                if (_opener is { } opener)
+                {
+                    var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12 };
+                    AutomationProperties.SetName(open, $"Open {name}");
+                    open.Click += async (_, _) => await opener.OpenAsync(target);
+                    side.Children.Add(open);
+                }
+                if (_workspaces is { } workspaces)
+                {
+                    var add = new Button { Content = "Add to workspace", Classes = { "ghost" }, FontSize = 12 };
+                    AutomationProperties.SetName(add, $"Add {name} to a workspace");
+                    // Listed when clicked, so the choice is among the workspaces there are then. The menu is filled before
+                    // it's shown, since one filled while opening shows no items.
+                    add.Click += (_, _) =>
+                    {
+                        var menu = new MenuFlyout();
+                        foreach (var (id, workspace) in workspaces.Workspaces)
+                        {
+                            // A text header, so underscores in the name aren't taken as access keys.
+                            var choice = new MenuItem { Header = new TextBlock { Text = workspace } };
+                            AutomationProperties.SetName(choice, $"Add to {workspace}");
+                            choice.Click += async (_, _) => await workspaces.AddAsync(id, target);
+                            menu.Items.Add(choice);
+                        }
+                        if (menu.Items.Count == 0)
+                            menu.Items.Add(new MenuItem { Header = "No workspaces yet", IsEnabled = false });
+                        menu.ShowAt(add);
+                    };
+                    side.Children.Add(add);
+                    var create = new Button { Content = "New workspace", Classes = { "ghost" }, FontSize = 12 };
+                    AutomationProperties.SetName(create, $"Create a workspace from {name}");
+                    create.Click += async (_, _) => await workspaces.CreateWorkspaceAsync(target);
+                    side.Children.Add(create);
+                }
+            }
+            if (CodeflowData.Stuck(flow, cell, now) is { } warning)
+                text.Children.Add(Colored(warning, "Yellow"));
         }
 
         private Control Row(ListRow item)

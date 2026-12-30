@@ -7,7 +7,10 @@ namespace AgentReview.Desktop;
 /// <param name="Source">The normalized source repository.</param>
 /// <param name="Target">The normalized target repository.</param>
 /// <param name="Frequency">The update frequency as Maestro gave it, or null when it gave none.</param>
-internal sealed record MaestroSubscription(string Source, string Target, string? Branch, string Channel, bool Enabled, string? Frequency)
+/// <param name="SourceUrl">The source repository's address without credentials, query or fragment, when Maestro gave a URL.</param>
+/// <param name="TargetUrl">The target repository's address, in the same form.</param>
+internal sealed record MaestroSubscription(string Source, string Target, string? Branch, string Channel, bool Enabled, string? Frequency,
+    Uri? SourceUrl = null, Uri? TargetUrl = null)
 {
     /// <summary>As in vs-insertions, a missing or blank frequency is none: Maestro never opens update pull requests.</summary>
     public bool FrequencyNone => string.IsNullOrWhiteSpace(Frequency) || Frequency.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
@@ -63,7 +66,9 @@ internal static class MaestroData
         if (item.TryGetProperty("policy", out var policy) && policy.ValueKind != JsonValueKind.Null
             && (policy.ValueKind != JsonValueKind.Object || !Optional(policy, "updateFrequency", out frequency)))
             throw Invalid();
-        return new(Repo(source), Repo(target), branch, name, enabled, frequency);
+        var (sourceName, sourceUrl) = Location(source);
+        var (targetName, targetUrl) = Location(target);
+        return new(sourceName, targetName, branch, name, enabled, frequency, sourceUrl, targetUrl);
     }
 
     public static MaestroDefaultChannel DefaultChannel(JsonElement item) =>
@@ -112,8 +117,15 @@ internal static class MaestroData
     /// query and fragment dropped, since the name is shown and saved. A value that might hide credentials elsewhere, such
     /// as an '@' Uri didn't read as ending them, fails the read rather than being guessed at.
     /// </summary>
-    public static string Repo(string repo)
+    public static string Repo(string repo) => Location(repo).Name;
+
+    /// <summary>
+    /// The repository's short name, with the address it was read from when that was a URL, both from the same checks so
+    /// the address never carries anything the name dropped.
+    /// </summary>
+    public static (string Name, Uri? Url) Location(string repo)
     {
+        Uri? url = null;
         if (repo.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '\\'))
             throw Invalid();
         if (repo.Contains("://", StringComparison.Ordinal))
@@ -128,6 +140,7 @@ internal static class MaestroData
                 || Uri.UnescapeDataString(uri.AbsolutePath).Contains('@'))
                 throw Invalid();
             repo = uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) + uri.AbsolutePath;
+            url = new Uri(repo);
         }
         else if (repo.IndexOfAny(['@', ':', '?', '#']) >= 0)
         {
@@ -141,7 +154,7 @@ internal static class MaestroData
         else if (repo.StartsWith(AzureDevOps, StringComparison.OrdinalIgnoreCase)
             && repo[AzureDevOps.Length..].Split('/') is { Length: >= 4 } parts && parts[2] == "_git")
             name = $"{parts[0]}/{parts[3]}";
-        return name.Length != 0 ? name : throw Invalid();
+        return name.Length != 0 ? (name, url) : throw Invalid();
     }
 
     private static string? Text(JsonElement item, string name) =>

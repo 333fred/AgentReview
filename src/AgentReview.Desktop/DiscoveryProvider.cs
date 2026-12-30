@@ -49,6 +49,12 @@ public interface IDiscoveryHost
 {
     /// <summary>Requests a refresh on the UI thread. Requests while the page is hidden or closed are ignored.</summary>
     void Refresh();
+
+    /// <summary>
+    /// Reports, on the UI thread, the GitHub.com account content on screen verified its sign-in as, by
+    /// <c>GitHubAccount.Key</c>. One different from the account earlier loads verified resets every page.
+    /// </summary>
+    void GitHubAccountSeen(string accountKey);
 }
 
 /// <summary>
