@@ -289,7 +289,7 @@ internal static partial class CodeflowData
         return running > 0 && pr.State == CodeflowState.Open ? $"Checks running: {running}/{total}"
             : failed > 0 ? $"Checks failed: {failed}/{total}"
             : queued > 0 ? $"Checks queued: {passed}/{total} passed"
-            : passed == total ? $"All {total} checks passed"
+            : passed == total ? total == 1 ? "1 check passed" : $"All {total} checks passed"
             : $"Checks: {passed}/{total} passed";
     }
 
