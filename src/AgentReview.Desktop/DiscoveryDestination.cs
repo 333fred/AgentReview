@@ -56,6 +56,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     /// <summary>Whether the snapshot was loaded before the page was last shown, and nothing has replaced it since.</summary>
     public bool IsFromEarlierVisit => Snapshot is not null && _snapshotVisit < _visit;
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
+    public long Showing { get; private set; }
     public event Action<DiscoveryDestination>? Changed;
     public event Action? LoadEnded;
 
@@ -78,6 +79,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (!_shown)
             return;
         StopPolling();
+        Showing++;
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
         CurrentLoad = RunAsync(lease, new DiscoveryContext(accountEpoch(), Snapshot, _visit));

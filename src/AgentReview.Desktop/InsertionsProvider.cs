@@ -296,6 +296,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private readonly Dictionary<string, CodeflowFavorite> _codeflow = new(StringComparer.OrdinalIgnoreCase);
         // The sign-in this content's codeflow reads share while it's shown, and the account it verified.
         private Task<(GitHubCredential Credential, GitHubAccount Account)?>? _github;
+        // The page's load the sign-in was asked for during, and whether GitHub then refused it, so a failed or refused
+        // sign-in is asked for again only once the page starts another load.
+        private long _githubShowing;
+        private Task<(GitHubCredential Credential, GitHubAccount Account)?>? _refused;
         private long _probes;
         private string? _githubError;
         private readonly IDiscoveryWorkspaces? _workspaces;
@@ -443,6 +447,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             foreach (var state in _codeflow.Values)
                 Cancel(state);
             _github = null;
+            _refused = null;
         }
 
         /// <summary>The page kept this content through a load, as when it failed, which shows it again.</summary>
@@ -568,14 +573,22 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// <summary>Whether the last read ended because the content's sign-in failed, which the section shows once.</summary>
             public bool SignInFailed { get; set; }
 
+            /// <summary>
+            /// The page's load during which the read that failed started, or null when the last read didn't fail, as when
+            /// it was dropped. A failure isn't read again until the page starts a later load.
+            /// </summary>
+            public long? FailedIn { get; set; }
+
             public CodeflowResult? Result { get; set; }
             public string? Error { get; set; }
             public string? Note { get; set; }
         }
 
         /// <summary>
-        /// Starts reading favorites that have no read under way and no final result: ones never read, and ones whose last
-        /// read failed or was dropped. Callers start them once per showing, so a failure isn't asked again until then.
+        /// Starts reading favorites that have no read under way and no final result: ones never read, ones whose last read
+        /// was dropped, and ones whose last read failed during an earlier load of the page. Every caller goes through this,
+        /// so a failure is asked again once per load the page starts, however many times the content is shown during it.
+        /// Flows load at most once for content, before any of its favorites is read, so their loading can't retry one.
         /// </summary>
         private void StartCodeflow(IEnumerable<string> favorites)
         {
@@ -585,14 +598,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             {
                 if (!_codeflow.TryGetValue(favorite, out var state))
                     _codeflow[favorite] = state = new();
-                else if (state.Read is not null || state.Final)
+                else if (state.Read is not null || state.Final || state.FailedIn >= _host.Showing)
                     continue;
                 var read = CancellationTokenSource.CreateLinkedTokenSource(token);
                 state.Read = read;
                 state.Error = null;
                 state.SignInFailed = false;
+                state.FailedIn = null;
                 UpdateFavorite(favorite);
-                _ = ReadCodeflowAsync(favorite, state, read, flows);
+                _ = ReadCodeflowAsync(favorite, state, read, flows, _host.Showing);
             }
         }
 
@@ -602,9 +616,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         /// </summary>
         private void ShowAgain()
         {
-            if (_github is null or { IsCompleted: true, Result: null })
+            if (_github is null || (_github is { IsCompleted: true, Result: null } || _github == _refused) && _githubShowing < _host.Showing)
             {
                 _github = null;
+                _refused = null;
                 if (_githubError is not null)
                 {
                     _githubError = null;
@@ -646,11 +661,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             state.Read = null;
         }
 
-        private async Task ReadCodeflowAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows)
+        private async Task ReadCodeflowAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows,
+            long showing)
         {
             try
             {
-                await ReadCodeflowCoreAsync(favorite, state, read, flows);
+                await ReadCodeflowCoreAsync(favorite, state, read, flows, showing);
             }
             finally
             {
@@ -658,7 +674,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
         }
 
-        private async Task ReadCodeflowCoreAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows)
+        private async Task ReadCodeflowCoreAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows,
+            long showing)
         {
             var token = read.Token;
             var sequence = _provider._codeflow.NextRead();
@@ -685,7 +702,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 UpdateFavorite(favorite);
                 return;
             }
-            var github = await (_github ??= ProbeAsync(_attached!.Token));
+            if (_github is null)
+            {
+                _githubShowing = _host.Showing;
+                _github = ProbeAsync(_attached!.Token);
+            }
+            var probe = _github;
+            var github = await probe;
             if (!Current(favorite, state, read))
             {
                 Drop(favorite, state, read);
@@ -696,6 +719,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 // Why shows once, above every favorite, as it's the same for all of them.
                 Finish(state);
                 state.SignInFailed = true;
+                state.FailedIn = showing;
                 UpdateFavorite(favorite);
                 return;
             }
@@ -719,6 +743,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             catch (GitHubNotificationsException failure)
             {
                 error = CodeflowData.Text(failure);
+                // GitHub refused the sign-in this read used, which is asked for again at the page's next load. Marked even
+                // when the read is no longer shown, and only when no newer sign-in has replaced it.
+                if (failure.Kind == NotificationFailureKind.Auth && _github == probe)
+                    _refused = probe;
             }
             // Anything else could describe a request, so only fixed text is shown.
             catch (Exception)
@@ -733,6 +761,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             Finish(state);
             state.Final = error is null;
             state.Error = error;
+            state.FailedIn = error is null ? null : showing;
             if (result is not null)
             {
                 state.Result = result;

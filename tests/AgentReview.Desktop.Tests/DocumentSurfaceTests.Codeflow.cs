@@ -42,6 +42,12 @@ public sealed partial class DocumentSurfaceTests
 
         public ConcurrentQueue<string> Requests { get; } = new();
 
+        /// <summary>Each request's key with the token it was sent with, in order.</summary>
+        public ConcurrentQueue<(string Key, string? Token)> Sent { get; } = new();
+
+        /// <summary>Tokens GitHub no longer accepts; a request sent with one is answered 401.</summary>
+        public ConcurrentDictionary<string, bool> Revoked { get; } = new();
+
         /// <summary>Queries that weren't valid GraphQL, which GitHub rejects without reading anything.</summary>
         public ConcurrentQueue<string> Malformed { get; } = new();
 
@@ -95,6 +101,9 @@ public sealed partial class DocumentSurfaceTests
         public static HttpResponseMessage RateLimited() =>
             Json("""{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}""");
 
+        public static HttpResponseMessage Unauthorized() =>
+            new(HttpStatusCode.Unauthorized) { Content = new StringContent("""{"message":"Bad credentials"}""", Encoding.UTF8, "application/json") };
+
         public static HttpResponseMessage Forbidden() =>
             new(HttpStatusCode.Forbidden) { Content = new StringContent("""{"message":"Resource not accessible"}""", Encoding.UTF8, "application/json") };
 
@@ -131,6 +140,10 @@ public sealed partial class DocumentSurfaceTests
                     key = "checks:" + string.Join(",", ids);
                 }
             }
+            var token = request.Headers.Authorization?.Parameter;
+            // Whether GitHub accepts the token is decided as the request arrives, even when its answer is held.
+            var revoked = token is not null && Revoked.ContainsKey(token);
+            Sent.Enqueue((key, token));
             Requests.Enqueue(key);
             if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
             {
@@ -139,6 +152,8 @@ public sealed partial class DocumentSurfaceTests
                 if (await hold.Answer.Task.ConfigureAwait(false) is { } held)
                     return held;
             }
+            if (revoked)
+                return Unauthorized();
             if (Respond?.Invoke(key) is { } answer)
                 return answer;
             if (key == "user")
@@ -1245,6 +1260,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(2, github.Count(roslyn), "One read of the failed favorite once shown again.");
             Assert.AreEqual(1, github.Count(razor));
             Assert.AreEqual((3, 2), Requests(), "Checks only for what each read found.");
+            if (!leave)
+                Assert.AreEqual(1, github.TokenRuns, "Only GitHub refusing the sign-in asks for it again.");
             AssertEveryFavoriteShowsItsCodeflow(window);
 
             // Favorites that read successfully aren't read again by content that's kept.
@@ -1435,6 +1452,300 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"), "The replaced content's reads show nothing.");
             Assert.AreEqual(8, PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor"));
             Assert.AreEqual(4, github.Searches);
+            AssertEveryFavoriteShowsItsCodeflow(window);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false, true, false)]
+    [DataRow(false, false, false)]
+    [DataRow(true, true, false)]
+    [DataRow(true, false, false)]
+    [DataRow(false, false, true)]
+    [DataRow(true, false, true)]
+    public Task AFailureIsReadAgainOnlyAtTheNextLoadNotWhenItsReturnEnds(bool signIn, bool gitHubFirst, bool cover) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow();
+        var key = signIn ? "user" : SearchKey(Incoming("dotnet/roslyn"));
+        github.Respond = request => request == key ? signIn ? FakeCodeflow.Unauthorized() : FakeCodeflow.Forbidden() : null;
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            string? Shown() => signIn ? FlowsOf(window).GitHubError : GroupOf(window, "dotnet/roslyn").Codeflow;
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var failure = Shown();
+            Assert.IsNotNull(failure);
+            Assert.AreEqual(1, github.Count(key));
+            var ended = github.Ended.Count;
+
+            // Shown again while the page's load keeps its content; GitHub fails before that load ends, or after.
+            var held = gitHubFirst ? null : github.Hold(key);
+            var refresh = opened.Tokens.Next("x", gated: true, error: new AdoFailureException(AdoFailure.Expired))!;
+            if (cover)
+            {
+                ToggleSettings(window, open: true);
+                await IdleAsync(window);
+                ToggleSettings(window, open: false);
+            }
+            else
+            {
+                await ShowNotifications(window, Page(window, "Notifications"));
+                SelectDestination(window, opened.Page.Name);
+            }
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryState.Refreshing, opened.Page.State);
+            if (gitHubFirst)
+            {
+                await CodeflowEnded(opened, ended + 1);
+                Assert.AreEqual(2, github.Count(key));
+                Assert.AreEqual(failure, Shown());
+            }
+            else if (!cover)
+            {
+                await WaitForSignal(held!.Reached.Task);
+            }
+            else
+            {
+                Assert.AreEqual(1, github.Count(key), "Content that was covered, not left, is read again once the page's load ends.");
+            }
+            refresh.SetResult();
+            await opened.Page.CurrentLoad;
+            await IdleAsync(window);
+            if (cover)
+                await WaitForSignal(held!.Reached.Task);
+            held?.Answer.SetResult(null);
+            await CodeflowEnded(opened, ended + 1);
+            await IdleAsync(window);
+            Assert.AreEqual(DiscoveryState.Stale, opened.Page.State);
+            Assert.AreEqual(2, github.Count(key), "One read again for the return, however its page's load ends.");
+            Assert.AreEqual(failure, Shown());
+            AssertEveryFavoriteShowsItsCodeflow(window);
+
+            // The page's next load reads it once more.
+            await ShowAgain(opened, leave: false, null);
+            await CodeflowEnded(opened, ended + 2);
+            await IdleAsync(window);
+            Assert.AreEqual(3, github.Count(key));
+            Assert.AreEqual(failure, Shown());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AReadThatFailsAfterThePageStartsAnotherLoadIsReadAgainWhenThatLoadEnds() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        var key = SearchKey(Incoming("dotnet/roslyn"));
+        var first = github.Hold(key);
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(first.Reached.Task);
+            var refresh = opened.Tokens.Next("x", gated: true, error: new AdoFailureException(AdoFailure.Expired))!;
+            ClickNamed(window, "DiscoveryRefresh");
+            await IdleAsync(window);
+            first.Answer.SetResult(FakeCodeflow.Forbidden());
+            await CodeflowEnded(opened, 1);
+            Assert.AreEqual(CodeflowForbidden, GroupOf(window, "dotnet/roslyn").Codeflow);
+
+            // It started during the page's earlier load, so the load under way when it failed reads it again.
+            github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+            refresh.SetResult();
+            await opened.Page.CurrentLoad;
+            await CodeflowEnded(opened, 2);
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.AreEqual(2, github.Count(key));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false, "refresh")]
+    [DataRow(false, "cover")]
+    [DataRow(false, "leave")]
+    [DataRow(true, "refresh")]
+    [DataRow(true, "cover")]
+    public Task ASignInGitHubRefusesIsCheckedAgainAtThePagesNextLoad(bool checks, string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var (ado, github) = ArcadeIntoThree();
+        var roslyn = SearchKey(Incoming("dotnet/roslyn"));
+        var razor = SearchKey(Incoming("dotnet/razor"));
+        // Token1 is verified, then revoked before the search, or between the search and its checks.
+        var verified = github.Hold(checks ? roslyn : "user");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github, notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(verified.Reached.Task);
+            github.Revoked["token1"] = true;
+            verified.Answer.SetResult(null);
+            await CodeflowRead(opened, "dotnet/roslyn");
+            Assert.AreEqual(CodeflowSignIn, GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.AreEqual(checks ? 1 : 0, github.Checks);
+            Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+
+            // Until the page loads again, favorites added share the refused sign-in rather than asking again.
+            AddFavorite(window, "dotnet/razor");
+            await CodeflowRead(opened, "dotnet/razor");
+            Assert.AreEqual(CodeflowSignIn, GroupOf(window, "dotnet/razor").Codeflow);
+            Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+            var refused = github.Sent.Count(sent => sent.Token == "token1");
+            Assert.AreEqual(checks ? 4 : 3, refused);
+
+            var ended = github.Ended.Count;
+            switch (how)
+            {
+                case "refresh":
+                    await ShowAgain(opened, leave: false, null);
+                    break;
+                case "leave":
+                    await ShowAgain(opened, leave: true, Page(window, "Notifications"));
+                    break;
+                default:
+                    ToggleSettings(window, open: true);
+                    await IdleAsync(window);
+                    opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
+                    ToggleSettings(window, open: false);
+                    await opened.Page.CurrentLoad;
+                    break;
+            }
+            await CodeflowEnded(opened, ended + 2);
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7
+                && PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor") == 8, window);
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.IsNull(GroupOf(window, "dotnet/razor").Codeflow);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")), "One new sign-in, shared.");
+            Assert.AreEqual(refused, github.Sent.Count(sent => sent.Token == "token1"), "Nothing more is sent with the refused token.");
+            var renewed = github.Sent.SkipWhile(sent => sent.Token != "token2").ToArray();
+            Assert.IsTrue(renewed.All(sent => sent.Token == "token2"), string.Join(", ", github.Sent));
+            Assert.AreEqual(1, renewed.Count(sent => sent.Key == roslyn));
+            Assert.AreEqual(1, renewed.Count(sent => sent.Key == razor));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("settings")]
+    [DataRow("item")]
+    public Task ASignInRefusedWhileThePageIsCoveredIsCheckedAgainOnReturn(string cover) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        var key = SearchKey(Incoming("dotnet/roslyn"));
+        var search = github.Hold(key);
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            catalog: cover == "item" ? WorkspaceCatalog.Empty.AddWorkspace(workspace) : null);
+        try
+        {
+            var window = opened.Window;
+            if (cover == "item")
+            {
+                SelectDestination(window, opened.Page.Name);
+                await opened.Page.CurrentLoad;
+            }
+            await WaitForSignal(search.Reached.Task);
+            if (cover == "item")
+                SelectWorkspace(window, workspace.Id);
+            else
+                ToggleSettings(window, open: true);
+            await IdleAsync(window);
+
+            // GitHub refuses token1 while the page is covered, so what the read found isn't shown, and the user signs in again.
+            github.Revoked["token1"] = true;
+            search.Answer.SetResult(FakeCodeflow.Unauthorized());
+            await CodeflowEnded(opened, 1);
+            Assert.AreEqual((1, 1), (github.TokenRuns, github.Count("user")));
+
+            var refresh = opened.Tokens.Next("x", gated: true, error: new AdoFailureException(AdoFailure.Expired))!;
+            if (cover == "item")
+                SelectDestination(window, opened.Page.Name);
+            else
+                ToggleSettings(window, open: false);
+            await IdleAsync(window);
+            refresh.SetResult();
+            await opened.Page.CurrentLoad;
+            await CodeflowEnded(opened, 2);
+            await IdleAsync(window);
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")));
+            CollectionAssert.AreEqual(new (string, string?)[] { ("user", "token1"), (key, "token1"), ("user", "token2"), (key, "token2"), },
+                github.Sent.Where(sent => !sent.Key.StartsWith("checks:", StringComparison.Ordinal)).ToArray());
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ARefusalOnlyMakesTheSignInItsReadUsedBeAskedForAgain() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (ado, github) = ArcadeIntoThree();
+        var roslyn = SearchKey(Incoming("dotnet/roslyn"));
+        var razor = SearchKey(Incoming("dotnet/razor"));
+        var roslynHeld = github.Hold(roslyn);
+        var razorHeld = github.Hold(razor);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn", "dotnet/razor"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(roslynHeld.Reached.Task);
+            await WaitForSignal(razorHeld.Reached.Task);
+            github.Revoked["token1"] = true;
+            razorHeld.Answer.SetResult(FakeCodeflow.Unauthorized());
+            await CodeflowRead(opened, "dotnet/razor");
+            Assert.AreEqual(CodeflowSignIn, GroupOf(window, "dotnet/razor").Codeflow);
+
+            // The page's next load asks for a new sign-in for razor; roslyn's read with the refused one is still under way.
+            await ShowAgain(opened, leave: false, null);
+            await WaitFor(() => PrimaryOf(window, "dotnet/razor", "dotnet/arcade", "dotnet/razor") == 8, window);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")));
+            Assert.AreEqual(1, github.Count(roslyn));
+
+            // GitHub refusing the earlier sign-in for roslyn leaves the newer one alone.
+            var ended = github.Ended.Count;
+            roslynHeld.Answer.SetResult(FakeCodeflow.Unauthorized());
+            await CodeflowEnded(opened, ended + 1);
+            Assert.AreEqual(CodeflowSignIn, GroupOf(window, "dotnet/roslyn").Codeflow);
+            AddFavorite(window, "dotnet/runtime");
+            await WaitFor(() => PrimaryOf(window, "dotnet/runtime", "dotnet/arcade", "dotnet/runtime") == 9, window);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")));
+
+            ended = github.Ended.Count;
+            await ShowAgain(opened, leave: false, null);
+            await CodeflowEnded(opened, ended + 1);
+            await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
+            Assert.AreEqual((2, 2), (github.TokenRuns, github.Count("user")), "Roslyn reads again with the newer sign-in.");
+            Assert.AreEqual((roslyn, "token2"), github.Sent.Last(sent => sent.Key == roslyn));
+            Assert.AreEqual(2, github.Count(roslyn));
             AssertEveryFavoriteShowsItsCodeflow(window);
             return true;
         }

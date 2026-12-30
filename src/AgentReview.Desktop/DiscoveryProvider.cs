@@ -57,6 +57,12 @@ public interface IDiscoveryHost
     void GitHubAccountSeen(string accountKey);
 
     /// <summary>
+    /// How many loads the page has started, counted as each starts, so content can tell one load from the next rather
+    /// than each time it's shown.
+    /// </summary>
+    long Showing { get; }
+
+    /// <summary>
     /// Raised on the UI thread once a load that ended while the page is shown has been published. Content still on screen
     /// then was kept, as when the load failed, and can ask again for what it gave up while the page was covered.
     /// </summary>
