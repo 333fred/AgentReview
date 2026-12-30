@@ -128,12 +128,16 @@ internal static partial class InsertionData
             var thread = comments.LastOrDefault(thread => thread.Any(comment => Matches(start, Content(comment))));
             if (thread is null)
                 continue;
-            var report = thread.LastOrDefault(comment =>
-                Nested(comment, "author", "displayName")?.StartsWith("VSEng", StringComparison.Ordinal) == true);
-            parts.Add($"{name}: {(report.ValueKind == JsonValueKind.Undefined ? "running" : Outcome(Content(report)))}");
+            // As in vs-insertions, the latest report with a result it understands, so a later note doesn't hide one.
+            var reports = thread.Where(comment =>
+                    Nested(comment, "author", "displayName")?.StartsWith("VSEng", StringComparison.Ordinal) == true)
+                .Select(comment => Outcome(Content(comment))).ToArray();
+            parts.Add($"{name}: {(reports.Length == 0 ? "running" : reports.LastOrDefault(outcome => outcome != UnknownResult) ?? reports[^1])}");
         }
         return parts.Count == 0 ? "No DDRIT or Speedometer runs found." : string.Join(" · ", parts);
     }
+
+    private const string UnknownResult = "unknown result";
 
     private static string Outcome(string text)
     {
@@ -147,7 +151,7 @@ internal static partial class InsertionData
             return Plural(found, "regression");
         if (text.Contains("no baseline", StringComparison.OrdinalIgnoreCase))
             return "missing baseline";
-        return text.Contains("infrastructure issue", StringComparison.OrdinalIgnoreCase) ? "infrastructure issue" : "unknown result";
+        return text.Contains("infrastructure issue", StringComparison.OrdinalIgnoreCase) ? "infrastructure issue" : UnknownResult;
     }
 
     private static string Plural(int count, string noun) => count == 1 ? $"1 {noun}" : $"{count} {noun}s";

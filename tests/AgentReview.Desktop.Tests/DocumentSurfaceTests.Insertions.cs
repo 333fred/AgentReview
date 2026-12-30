@@ -834,6 +834,30 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("2 regressions found|Rerun requested", "DDRIT: 2 regressions", DisplayName = "A later note keeps the result")]
+    [DataRow("2 regressions found|The test run passed", "DDRIT: passed", DisplayName = "A later result replaces it")]
+    [DataRow("Rerun requested", "DDRIT: unknown result", DisplayName = "No result")]
+    public Task AValidationRunShowsItsLatestReportWithAResult(string reports, string expected) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs();
+        ado.Lists[s_inserter] = [Pr(1, s_inserter, Roslyn(1))];
+        var comments = string.Join(",", ["""{"content":"We've started VS64 Perf DDRITs","author":{"displayName":"Bot"}}""",
+            .. reports.Split('|').Select(report => $$$"""{"content":"{{{report}}}","author":{"displayName":"VSEng Perf"}}""")]);
+        ado.Respond = key => key == "threads:1" ? Json($$$"""{"value":[{"comments":[{{{comments}}}]}]}""") : null;
+        var opened = await OpenInsertions(ado);
+        try
+        {
+            await WaitFor(() => Settled(ListRowOf(opened.Window, 1)), opened.Window);
+            Assert.AreEqual(expected, ListRowOf(opened.Window, 1).Details!.Checks!.Validation);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task AValidationSummaryNamesOnlyTheRunsItLooksFor() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
