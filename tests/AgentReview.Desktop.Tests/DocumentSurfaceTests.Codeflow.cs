@@ -29,6 +29,9 @@ public sealed partial class DocumentSurfaceTests
     {
         public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<HttpResponseMessage?> Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Set once the held request's caller gives it up.</summary>
+        public TaskCompletionSource Canceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     /// <summary>A <c>gh auth token</c> run the test lets finish when it chooses.</summary>
@@ -36,6 +39,9 @@ public sealed partial class DocumentSurfaceTests
     {
         public TaskCompletionSource Reached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Set once the run has finished, after it's answered.</summary>
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     /// <summary>
@@ -155,6 +161,7 @@ public sealed partial class DocumentSurfaceTests
                 {
                     hold.Reached.SetResult();
                     await hold.Answer.Task.ConfigureAwait(false);
+                    hold.Finished.SetResult();
                 }
                 return SignInFails ? throw new InvalidOperationException("gh: not logged in") : $"token{run}";
             });
@@ -234,6 +241,7 @@ public sealed partial class DocumentSurfaceTests
             Requests.Enqueue(key);
             if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
             {
+                using var canceled = cancellationToken.Register(() => hold.Canceled.TrySetResult());
                 hold.Reached.SetResult();
                 // A held request finishes when answered even if its read was given up, as a real one may.
                 if (await hold.Answer.Task.ConfigureAwait(false) is { } held)

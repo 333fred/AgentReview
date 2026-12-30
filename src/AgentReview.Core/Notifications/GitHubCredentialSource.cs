@@ -63,6 +63,8 @@ public sealed class GitHubCredentialSource(RunCommand run)
         lock (_lock)
         {
             _acquireCalls++;
+            // A caller that's already gone never starts or takes over an acquisition.
+            cancellationToken.ThrowIfCancellationRequested();
             if (_latest is { } latest && latest.Generation > generation)
                 throw new OperationCanceledException("A newer GitHub credential was requested.");
             if (_latest is { } current && (current.Generation == generation && !current.Token.IsFaulted || !current.Started))

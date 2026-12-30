@@ -222,6 +222,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         public long Epoch { get; } = epoch;
         public Task Task { get; set; } = Task.CompletedTask;
 
+        /// <summary>
+        /// Ends the sign-in's requests once its visit ends or a newer sign-in replaces it. Only the UI thread releases it,
+        /// once, when either happens or the sign-in ends.
+        /// </summary>
+        public CancellationTokenSource? Source { get; set; } = CancellationTokenSource.CreateLinkedTokenSource(host.VisitLifetime);
+
+        /// <summary>The token of <see cref="Source"/>, which stays usable once it's released.</summary>
+        public CancellationToken Lifetime { get; set; }
+
         /// <summary>Set once a newer sign-in replaces this one, so reads waiting for it use that one instead.</summary>
         public TaskCompletionSource Replaced { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -247,30 +256,50 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <summary>The sign-in codeflow reads on <paramref name="host"/> use now, asking for a new one if this one can't be.</summary>
     private CodeflowSignIn SignIn(IDiscoveryHost host)
     {
-        if (_signIn is { } current && current.Reusable(host))
+        if (_signIn is { } current && (current.Reusable(host) || host.VisitLifetime.IsCancellationRequested))
             return current;
         var previous = _signIn;
         var signIn = new CodeflowSignIn(host, host.Visit, host.Showing, host.AccountEpoch);
+        signIn.Lifetime = signIn.Source!.Token;
         _signIn = signIn;
         // Taken here rather than where the sign-in is acquired, so a sign-in asked for earlier can never replace this one.
         signIn.Task = ProbeAsync(signIn, _codeflow.NextGeneration());
-        previous?.Replaced.TrySetResult();
+        if (previous is not null)
+        {
+            previous.Replaced.TrySetResult();
+            Release(previous);
+        }
         SignInChanged?.Invoke();
         return signIn;
+    }
+
+    /// <summary>Ends what's left of the sign-in's requests; only the UI thread does, and only once.</summary>
+    private static void Release(CodeflowSignIn signIn)
+    {
+        if (signIn.Source is not { } source)
+            return;
+        signIn.Source = null;
+        source.Cancel();
+        source.Dispose();
     }
 
     private async Task ProbeAsync(CodeflowSignIn signIn, long generation)
     {
         try
         {
-            (signIn.Credential, signIn.Account) = await Task.Run(() => _codeflow.ProbeAsync(generation, CancellationToken.None));
+            var lifetime = signIn.Lifetime;
+            (signIn.Credential, signIn.Account) = await Task.Run(() => _codeflow.ProbeAsync(generation, lifetime));
+        }
+        // Its visit ended or a newer sign-in replaced it, so nothing is left that it could show for.
+        catch (OperationCanceledException) when (signIn.Lifetime.IsCancellationRequested)
+        {
         }
         catch (GitHubNotificationsException failure)
         {
             signIn.Error = CodeflowData.Text(failure);
         }
-        // Only a newer sign-in cancels this one's acquisition, which should never happen to the newest; if it does, it's a
-        // sign-in that couldn't be used.
+        // Otherwise only a newer sign-in's acquisition cancels this one's, which should never happen to the newest; if it
+        // does, it's a sign-in that couldn't be used.
         catch (OperationCanceledException)
         {
             signIn.Error = CodeflowData.Text(new GitHubNotificationsException(NotificationFailureKind.Auth, "Sign-in canceled."));
@@ -280,6 +309,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             signIn.Error = CodeflowData.Text(CodeflowData.Unreadable());
         }
+        Release(signIn);
         signIn.Ended = true;
         Report(signIn);
         SignInChanged?.Invoke();

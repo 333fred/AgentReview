@@ -40,6 +40,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     private bool _shown;
     private ITimer? _poll;
     private long _visit;
+    private CancellationTokenSource? _visitLifetime;
     private long _snapshotVisit;
     private DiscoverySnapshot? _contentSnapshot;
     private Control? _content;
@@ -58,6 +59,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
     public long Showing { get; private set; }
     public long Visit => _visit;
+    public CancellationToken VisitLifetime => _visitLifetime?.Token ?? new CancellationToken(canceled: true);
     public long AccountEpoch => accountEpoch();
     public event Action<DiscoveryDestination>? Changed;
     public event Action? LoadEnded;
@@ -70,7 +72,11 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (State == DiscoveryState.Closed)
             return;
         if (!_shown)
+        {
             _visit++;
+            EndVisit();
+            _visitLifetime = CancellationTokenSource.CreateLinkedTokenSource(windowLifetime);
+        }
         _shown = true;
         if (!_load.IsRunning)
             Refresh();
@@ -92,6 +98,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public void Leave()
     {
         _shown = false;
+        EndVisit();
         StopPolling();
         if (!_load.IsRunning)
             return;
@@ -105,6 +112,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     {
         if (State == DiscoveryState.Closed)
             return;
+        EndVisit();
         _load.Invalidate();
         StopPolling();
         Snapshot = _contentSnapshot = null;
@@ -118,10 +126,20 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public void Close()
     {
         _shown = false;
+        EndVisit();
         State = DiscoveryState.Closed;
         Snapshot = null;
         _load.Invalidate();
         StopPolling();
+    }
+
+    private void EndVisit()
+    {
+        if (_visitLifetime is not { } lifetime)
+            return;
+        _visitLifetime = null;
+        lifetime.Cancel();
+        lifetime.Dispose();
     }
 
     private async Task RunAsync(LatestOnly.Lease lease, DiscoveryContext context)

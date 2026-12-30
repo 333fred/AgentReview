@@ -464,6 +464,7 @@ internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubN
             throw new GitHubNotificationsException(NotificationFailureKind.RateLimited, "GitHub asked to wait before more requests.",
                 new DateTimeOffset(notBefore, TimeSpan.Zero));
         var credential = await credentials.AcquireAsync(generation, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             return (credential, await client.GetAccountAsync(credential, cancellationToken).ConfigureAwait(false));

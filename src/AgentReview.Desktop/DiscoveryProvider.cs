@@ -68,6 +68,12 @@ public interface IDiscoveryHost
     /// </summary>
     long Visit { get; }
 
+    /// <summary>
+    /// Canceled once the current visit ends, as when the page is left, covered or closed, or pages are reset for another
+    /// account. It's already canceled while the page isn't shown.
+    /// </summary>
+    CancellationToken VisitLifetime { get; }
+
     /// <summary>The window's account epoch now; it advances whenever pages are reset for another account.</summary>
     long AccountEpoch { get; }
 

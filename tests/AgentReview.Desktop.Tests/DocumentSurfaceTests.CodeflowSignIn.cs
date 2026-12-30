@@ -244,6 +244,7 @@ public sealed partial class DocumentSurfaceTests
             opened.Tokens.Next("x", error: new AdoFailureException(AdoFailure.Expired));
             ToggleSettings(window, open: false);
             await opened.Page.CurrentLoad;
+            await WaitForSignal(stale.Canceled.Task);
 
             // The return asks again without waiting for the earlier check, which may never answer.
             await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
@@ -284,9 +285,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreNotSame(replaced, InsertionsContent(window));
             await IdleAsync(window);
             Assert.AreEqual(1, github.Count("user"));
+            Assert.IsFalse(probe.Canceled.Task.IsCompleted, "Content replaced in the same visit keeps its check.");
             probe.Answer.SetResult(null);
             await WaitFor(() => PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn") == 7, window);
             Assert.AreEqual((1, 1, 1), (github.TokenRuns, github.Count("user"), github.Searches));
+            Assert.IsFalse(probe.Canceled.Task.IsCompleted);
             return true;
         }
         finally
@@ -421,6 +424,136 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ASignInWaitingForGhEndsWhenThePageIsLeftOrClosedAndNeverAsksGitHub(bool close) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        // Were the sign-in to report, it would be another account than Notifications', which would reset every page.
+        github.AccountByToken["token1"] = 2;
+        var token = github.HoldToken();
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            notifications: api.Provider(Time));
+        var closed = false;
+        try
+        {
+            var window = opened.Window;
+            var signInsEnded = 0;
+            opened.Provider.SignInEndedForTesting = () => signInsEnded++;
+            await WaitForSignal(token.Reached.Task);
+            var epoch = window.AccountEpochForTesting;
+            if (close)
+            {
+                var gone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                window.Closed += (_, _) => gone.TrySetResult();
+                window.Close();
+                await WaitForSignal(gone.Task);
+                closed = true;
+            }
+            else
+            {
+                await ShowNotifications(window, Page(window, "Notifications"));
+            }
+
+            // The sign-in stops waiting for gh, which is shared and keeps running.
+            await WaitFor(() => signInsEnded == 1);
+            Assert.IsFalse(token.Finished.Task.IsCompleted);
+            Assert.AreEqual((1, 0), (github.TokenRuns, github.Count("user")));
+
+            token.Answer.SetResult();
+            await WaitForSignal(token.Finished.Task);
+            await IdleAsync(window);
+            Assert.AreEqual((1, 0, 1), (github.TokenRuns, github.Count("user"), signInsEnded));
+            Assert.AreEqual(epoch, window.AccountEpochForTesting, "The sign-in reports nothing.");
+            return true;
+        }
+        finally
+        {
+            token.Answer.TrySetResult();
+            if (!closed)
+                await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ASignInCheckingItsAccountWhenThePageIsLeftIsCanceled() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        github.AccountByToken["token1"] = 2;
+        var probe = github.Hold("user");
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            var signInsEnded = 0;
+            opened.Provider.SignInEndedForTesting = () => signInsEnded++;
+            await WaitForSignal(probe.Reached.Task);
+            var epoch = window.AccountEpochForTesting;
+            await ShowNotifications(window, Page(window, "Notifications"));
+
+            await WaitForSignal(probe.Canceled.Task);
+            probe.Answer.SetResult(null);
+            await WaitFor(() => signInsEnded == 1, window);
+            await IdleAsync(window);
+            Assert.AreEqual(epoch, window.AccountEpochForTesting, "The sign-in reports nothing.");
+            Assert.AreEqual((1, 1, 0), (github.TokenRuns, github.Count("user"), github.Searches));
+            return true;
+        }
+        finally
+        {
+            probe.Answer.TrySetResult(null);
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ASignInHeldBeforeAskingForACredentialWhenThePageIsLeftNeverRunsGh() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow { ProbeClock = new ProbeClock { HoldCall = 1 } };
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        github.AccountByToken["token1"] = 2;
+        var clock = github.ProbeClock;
+        var opened = await OpenInsertions(ArcadeIntoRoslyn(), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            var credentials = github.Credentials;
+            var signInsEnded = 0;
+            opened.Provider.SignInEndedForTesting = () => signInsEnded++;
+            await WaitForSignal(clock.Reached.Task);
+            StringAssert.Contains(clock.HeldStack, "CodeflowSource.ProbeAsync");
+            Assert.AreEqual(0L, credentials.AcquireCallsForTesting);
+            var epoch = window.AccountEpochForTesting;
+            await ShowNotifications(window, Page(window, "Notifications"));
+
+            clock.Release();
+            await WaitFor(() => signInsEnded == 1, window);
+            await IdleAsync(window);
+            // It asked, and was turned away before anything was registered or run.
+            Assert.AreEqual(1L, credentials.AcquireCallsForTesting);
+            Assert.IsNull(credentials.LatestGenerationForTesting);
+            Assert.AreEqual((0, 0), (github.TokenRuns, github.Count("user")));
+            Assert.AreEqual(epoch, window.AccountEpochForTesting);
+            return true;
+        }
+        finally
+        {
+            clock.Release();
             await CloseAsync(opened.Window);
         }
     }, TestContext.CancellationToken);
