@@ -1175,7 +1175,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             var now = _provider._time.GetUtcNow();
             if (cell.Primary is not { } pr)
             {
-                text.Children.Add(Colored(cell.Truncated ? $"No match in the latest {CodeflowData.SearchSize} codeflow PRs."
+                text.Children.Add(Colored(cell.Truncated ? $"No match in the first {CodeflowData.SearchSize} codeflow PRs GitHub returned; there may be one beyond them."
                     : "No codeflow PR found.", "Base04"));
             }
             else

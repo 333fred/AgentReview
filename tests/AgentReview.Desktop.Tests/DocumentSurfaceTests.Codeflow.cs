@@ -327,7 +327,7 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.Contains(texts, "PR dotnet/roslyn#14 · merged · Checks queued: 1/2 passed");
             CollectionAssert.Contains(texts, "Possibly stuck — 2d overdue (frequency: everyWeek)");
             Assert.AreEqual(3, texts.Count(text => text.Contains("overdue", StringComparison.Ordinal)), "Closed-only flows without a known cadence aren't overdue.");
-            CollectionAssert.Contains(texts, "No match in the latest 100 codeflow PRs.");
+            CollectionAssert.Contains(texts, "No match in the first 100 codeflow PRs GitHub returned; there may be one beyond them.");
             Assert.IsTrue(CellOf(opened.Window, "dotnet/big", "dotnet/y", "dotnet/big")!.Truncated);
             return true;
         }
