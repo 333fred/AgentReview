@@ -21,15 +21,17 @@ internal sealed record CodeflowPr(string Id, int Number, string Title, CodeflowS
 }
 
 /// <summary>One search's pull requests, and whether it returned a full page, so more may exist than it read.</summary>
-internal sealed record CodeflowSearch(ImmutableArray<CodeflowPr> Prs, bool Full);
+/// <param name="Skipped">Whether GitHub tied an error to any of the search's nodes, so one it read may have matched.</param>
+internal sealed record CodeflowSearch(ImmutableArray<CodeflowPr> Prs, bool Full, bool Skipped = false);
 
 /// <summary>What one subscription shows: its latest codeflow pull request, as vs-insertions picks it.</summary>
 /// <param name="MoreOpen">How many other open pull requests match.</param>
 /// <param name="OldestOpen">When the oldest matching open pull request was opened, which the stuck warning is about.</param>
 /// <param name="LastActivity">When any matching pull request was last updated, which an overdue flow is measured from.</param>
 /// <param name="Truncated">Whether nothing matched among a full page of results, so a match may be beyond them.</param>
+/// <param name="Incomplete">Whether nothing matched in a search GitHub couldn't return every result of.</param>
 internal sealed record CodeflowCell(CodeflowPr? Primary, int MoreOpen, DateTimeOffset? OldestOpen, DateTimeOffset? LastActivity,
-    bool Truncated, string? Checks);
+    bool Truncated, string? Checks, bool Incomplete = false);
 
 /// <summary>One favorite's read, by subscription.</summary>
 internal sealed class CodeflowResult
@@ -74,6 +76,7 @@ internal static partial class CodeflowData
     internal static readonly TimeSpan DefaultOpenThreshold = TimeSpan.FromDays(7);
 
     internal const string ConflictingNote = "Flows name this repository at more than one location, so its codeflow PRs aren't looked up.";
+    internal const string IncompleteNote = "No match in the codeflow PRs GitHub returned; GitHub couldn't return some of them.";
     internal const string UnsearchableNote = "This repository's name can't be searched on GitHub, so its codeflow PRs aren't looked up.";
 
     /// <summary>The repository's <c>owner/name</c> when the address is a repository on github.com, or null.</summary>
@@ -169,7 +172,8 @@ internal static partial class CodeflowData
             var primary = open.FirstOrDefault() ?? matched.Where(pr => pr.State != CodeflowState.Open)
                 .OrderByDescending(pr => pr.ClosedAt).ThenByDescending(pr => pr.Number).FirstOrDefault();
             cells.Add((subscription, new(primary, Math.Max(0, open.Length - 1), open.Length == 0 ? null : open.Min(pr => pr.CreatedAt),
-                matched.Length == 0 ? null : matched.Max(pr => pr.UpdatedAt), primary is null && search.Full, null)));
+                matched.Length == 0 ? null : matched.Max(pr => pr.UpdatedAt), primary is null && search.Full, null,
+                primary is null && search.Skipped)));
         }
         return cells;
     }
@@ -207,14 +211,17 @@ internal static partial class CodeflowData
             throw Unreadable();
         var prs = ImmutableArray.CreateBuilder<CodeflowPr>();
         var index = 0;
+        var skipped = false;
         foreach (var node in nodes.EnumerateArray())
         {
+            if (unanswered.Contains(index))
+                skipped = true;
             // GitHub leaves out what the account can't see as null.
-            if (node.ValueKind != JsonValueKind.Null && !unanswered.Contains(index))
+            else if (node.ValueKind != JsonValueKind.Null)
                 prs.Add(Pr(node));
             index++;
         }
-        return new(prs.ToImmutable(), nodes.GetArrayLength() >= SearchSize);
+        return new(prs.ToImmutable(), nodes.GetArrayLength() >= SearchSize, skipped);
     }
 
     private static CodeflowPr Pr(JsonElement node)

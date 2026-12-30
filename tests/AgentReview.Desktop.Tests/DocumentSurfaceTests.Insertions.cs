@@ -160,6 +160,7 @@ public sealed partial class DocumentSurfaceTests
         string Settings, ConcurrentQueue<Uri> Launched, AdoTokens Maestro)
     {
         public FakeCodeflow GitHub { get; init; } = null!;
+        public InsertionsProvider Provider { get; init; } = null!;
         public string Database { get; init; } = "";
     }
 
@@ -210,7 +211,7 @@ public sealed partial class DocumentSurfaceTests
         var page = Page(window, provider.Name);
         await page.CurrentLoad;
         await IdleAsync(window);
-        return new(window, tokens, ado, clock, page, settings, launched, maestro) { GitHub = github, Database = database };
+        return new(window, tokens, ado, clock, page, settings, launched, maestro) { GitHub = github, Database = database, Provider = provider };
     }
 
     private static async Task RefreshInsertions(InsertionsWindow opened)
