@@ -277,10 +277,11 @@ public sealed partial class DocumentSurfaceTests
             // Azure CLI switched accounts, which the next load finds and reports.
             opened.Tokens.Next("y");
             await RefreshInsertions(opened);
-            Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
-            Assert.IsNull(InsertionsContent(opened.Window));
+            // Whichever order, the earlier account's load has finished before anything is checked.
             if (!releasedBeforeTheSwitch)
                 await Release(opened.Window, old);
+            Assert.AreEqual(Couldnt(AzureDevOpsText.AccountChanged), DiscoveryFailure(opened.Window));
+            Assert.IsNull(InsertionsContent(opened.Window));
 
             ado.Subscriptions = JsonList(Arcade("New"));
             var fresh = gates.Add();
