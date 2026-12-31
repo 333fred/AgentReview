@@ -1,0 +1,888 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json.Nodes;
+using AgentReview.Core;
+using AgentReview.Core.AzureDevOps;
+using Avalonia.Controls;
+using Avalonia.VisualTree;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using AutomatedItem = AgentReview.Desktop.InsertionsProvider.AutomatedItem;
+using FlowsRow = AgentReview.Desktop.InsertionsProvider.FlowsRow;
+using ManifestItem = AgentReview.Desktop.InsertionsProvider.ManifestItem;
+
+namespace AgentReview.Desktop.Tests;
+
+public sealed partial class DocumentSurfaceTests
+{
+    private const string DotnetDotnet = "https://github.com/dotnet/dotnet";
+
+    /// <summary>The searches vs-insertions makes for a repository's automated pull requests, written out as it writes them.</summary>
+    private static string[] JanQueries(string repository) =>
+    [
+        $"repo:{repository} is:pr in:title \"Localized file check-in by OneLocBuild Task:\"",
+        $"repo:{repository} is:pr author:app/github-actions \"[automated] Merge branch\"",
+        $"repo:{repository} is:pr author:app/github-actions in:title \"Update FBA sources\"",
+        $"repo:{repository} is:pr author:app/dependabot",
+    ];
+
+    private static string AutomatedKey(string repository) => "automated:" + string.Join("|", JanQueries(repository));
+
+    private static void Automated(FakeCodeflow github, int number, string title, string author = "app/github-actions", string body = "",
+        string state = "OPEN", string baseRef = "main", string repository = "dotnet/roslyn", long repositoryId = 11) =>
+        github.Pool.Enqueue((repository, author, title, body, CodeflowPr(number, title, state, repository, repositoryId, baseRef: baseRef)));
+
+    private static string Commit(char digit) => new(digit, 40);
+
+    /// <summary>dotnet/dotnet's manifest as GitHub's contents API returns it, base64 in lines as GitHub wraps it.</summary>
+    private static string ManifestContents(params (string Uri, string Sha)[] entries)
+    {
+        var manifest = new JsonObject
+        {
+            ["repositories"] = new JsonArray([.. entries.Select(entry => (JsonNode)new JsonObject
+            {
+                ["path"] = "src/x",
+                ["remoteUri"] = entry.Uri,
+                ["commitSha"] = entry.Sha,
+            })]),
+        }.ToJsonString();
+        var encoded = string.Join("\n", Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest)).Chunk(60).Select(line => new string(line)));
+        return new JsonObject { ["type"] = "file", ["encoding"] = "base64", ["size"] = manifest.Length, ["content"] = encoded }.ToJsonString();
+    }
+
+    private static AutomatedItem AutomatedOf(ReviewWindow window, string favorite) =>
+        ListItems(window).OfType<AutomatedItem>().Single(item => item.Repository == favorite);
+
+    private static ManifestItem ManifestOf(ReviewWindow window, string favorite) =>
+        ListItems(window).OfType<ManifestItem>().Single(item => item.Repository == favorite);
+
+    /// <summary>Each automated row as kind, group, number and checks.</summary>
+    private static string[] AutomatedRows(ReviewWindow window, string favorite) =>
+        [.. AutomatedOf(window, favorite).Result?.Rows.Select(row => $"{AutomatedData.Label(row.Kind)}|{row.Group}|{row.Pr.Number}|{row.Checks}") ?? []];
+
+    private static string[] ManifestTexts(ReviewWindow window, string favorite) =>
+        [.. ManifestOf(window, favorite).Result?.Branches.Select(branch => $"{branch.State}|{branch.Text}|{branch.Compare}") ?? []];
+
+    private static async Task AutomatedRead(InsertionsWindow opened, params string[] favorites)
+    {
+        await WaitFor(() => favorites.All(opened.GitHub.AutomatedEnded.Contains), opened.Window);
+        await IdleAsync(opened.Window);
+    }
+
+    private static async Task ManifestRead(InsertionsWindow opened, params string[] favorites)
+    {
+        await WaitFor(() => favorites.All(opened.GitHub.ManifestEnded.Contains), opened.Window);
+        await IdleAsync(opened.Window);
+    }
+
+    private static string[] ManifestRequests(FakeCodeflow github) =>
+        [.. github.AutomatedRequests.Where(request => request.StartsWith("manifest:", StringComparison.Ordinal) || request.StartsWith("heads:", StringComparison.Ordinal))];
+
+    private static string[] AutomatedChecks(FakeCodeflow github) =>
+        [.. github.AutomatedRequests.Where(request => request.StartsWith("checks:", StringComparison.Ordinal))];
+
+    /// <summary>roslyn flowing into dotnet/dotnet's <paramref name="branches"/>, each on its own channel mapped to main.</summary>
+    private static FakeVs RoslynIntoDotnet(params string[] branches)
+    {
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList([.. branches.Select((branch, i) => Sub("https://github.com/dotnet/roslyn", DotnetDotnet, $"C{i}", branch: branch))]),
+            DefaultChannels = JsonList([.. branches.Select((_, i) => Dc("https://github.com/dotnet/roslyn", $"C{i}"))]),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        return ado;
+    }
+
+    private static string[] ButtonNames(ReviewWindow window, string containing) =>
+        [.. InsertionsContent(window)!.GetVisualDescendants().OfType<Button>()
+            .Select(button => Avalonia.Automation.AutomationProperties.GetName(button))
+            .Where(name => name?.Contains(containing, StringComparison.Ordinal) == true).Select(name => name!).Order(StringComparer.Ordinal)];
+
+    [TestMethod]
+    public Task AutomatedPullRequestsAreTheOpenOnesVsInsertionsSearchesFindByKind() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: Build definition ID 1", author: "app/dotnet-bot");
+        // GitHub's search matches the phrase anywhere in the title, so this is one too.
+        Automated(github, 2, "[release/x] Localized file check-in by OneLocBuild Task: 2", author: "app/dotnet-bot", baseRef: "release/x");
+        Automated(github, 3, "Update translations", author: "user", body: "Localized file check-in by OneLocBuild Task:");
+        Automated(github, 4, "[automated] Merge branch 'release/9.0' => 'main'");
+        Automated(github, 17, "[automated] Merge branch 'release/9.0' => 'main'");
+        Automated(github, 18, "[automated] Merge branch 'Release/9.0' => 'Main'");
+        Automated(github, 5, "[automated] Merge branch 'main'", baseRef: "release/x");
+        // Merge searches have no in:title, so the body matches; a title naming no branches groups by target.
+        Automated(github, 6, "Weekly sync", body: "[automated] Merge branch 'a' => 'b'");
+        Automated(github, 7, "[automated] Merge branch 'a' => 'b'", author: "app/other");
+        Automated(github, 8, "Update FBA sources");
+        Automated(github, 9, "Sync", body: "Update FBA sources");
+        Automated(github, 10, "Update FBA sources", author: "user");
+        // Both a merge and an FBA update, so it's listed as each.
+        Automated(github, 11, "Update FBA sources: [automated] Merge branch 'fba' => 'main'");
+        Automated(github, 12, "Bump System.Text.Json from 8.0.0 to 8.0.5", author: "app/dependabot");
+        Automated(github, 13, "Bump Newtonsoft.Json from 13.0.1 to 13.0.3", author: "app/dependabot");
+        Automated(github, 14, "Bump System.Text.Json from 8.0.0 to 8.0.5", author: "app/dependabot", baseRef: "release/x");
+        Automated(github, 15, "Bump X from 1 to 2", author: "app/dependabot", state: "CLOSED");
+        Automated(github, 16, "Localized file check-in by OneLocBuild Task: 16", repository: "dotnet/razor", repositoryId: 12);
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 6000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            Assert.AreEqual(AutomatedKey("dotnet/roslyn"), github.AutomatedRequests.First(request => request.StartsWith("automated:", StringComparison.Ordinal)));
+            Assert.AreEqual(1, github.AutomatedRequests.Count(request => request.StartsWith("automated:", StringComparison.Ordinal)));
+            Assert.IsEmpty(github.Malformed, string.Join("\n", github.Malformed));
+            CollectionAssert.AreEqual(new[]
+            {
+                "localization|main|1|No checks",
+                "localization|release/x|2|No checks",
+                "merge|fba => main|11|No checks",
+                "merge|main|6|No checks",
+                "merge|main => release/x|5|No checks",
+                "merge|Release/9.0 => Main|18|No checks",
+                "merge|release/9.0 => main|17|No checks",
+                "merge|release/9.0 => main|4|No checks",
+                "FBA|main|11|No checks",
+                "FBA|main|8|No checks",
+                "Dependabot|main · Newtonsoft.Json|13|No checks",
+                "Dependabot|main · System.Text.Json|12|No checks",
+                "Dependabot|release/x · System.Text.Json|14|No checks",
+            }, AutomatedRows(window, "dotnet/roslyn"), string.Join("\n", AutomatedRows(window, "dotnet/roslyn")));
+            var texts = ContentTexts(window);
+            Assert.AreEqual(1, texts.Count(text => text.Equals("Merge: release/9.0 => main", StringComparison.OrdinalIgnoreCase)),
+                "Groups differing only in case are one.");
+            CollectionAssert.Contains(texts, "Dependabot: main · System.Text.Json");
+            Assert.AreEqual(2, texts.Count(text => text == "PR dotnet/roslyn#11 · open · No checks"));
+            CollectionAssert.IsSubsetOf(new[] { "Open FBA PR dotnet/roslyn#11", "Open merge PR dotnet/roslyn#11" }, ButtonNames(window, "PR dotnet/roslyn#11"));
+            Assert.IsNull(AutomatedOf(window, "dotnet/roslyn").Status);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// 101 Dependabot updates, of which the search returns 100, a localization one and one both a merge and an FBA
+    /// update: 102 pull requests to read the checks of.
+    /// </summary>
+    private static void ManyAutomated(FakeCodeflow github)
+    {
+        for (var i = 0; i <= CodeflowData.SearchSize; i++)
+            Automated(github, 100 + i, $"Bump Dependency{i} from 1 to 2", author: "app/dependabot");
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
+        Automated(github, 11, "Update FBA sources: [automated] Merge branch 'fba' => 'main'");
+    }
+
+    [TestMethod]
+    public Task AutomatedPullRequestsShowEachOnesChecksReadOnceInBatches() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        ManyAutomated(github);
+        github.Runs[CodeflowId("dotnet/roslyn", 11)] = """[{"status":"COMPLETED","conclusion":"SUCCESS"}]""";
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 30000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            var result = AutomatedOf(window, "dotnet/roslyn").Result!;
+            Assert.AreEqual(CodeflowData.SearchSize + 3, result.Rows.Length);
+            CollectionAssert.AreEqual(new[] { "Only the first 100 Dependabot PRs GitHub found were read; there may be more open ones." }, result.Notes.ToArray());
+            var batches = AutomatedChecks(github).Select(request => request["checks:".Length..].Split(',')).ToArray();
+            Assert.AreEqual(2, batches.Length);
+            Assert.IsTrue(batches.All(batch => batch.Length <= CodeflowData.ChecksBatch), string.Join(",", batches.Select(batch => batch.Length)));
+            var asked = batches.SelectMany(batch => batch).ToArray();
+            Assert.AreEqual(asked.Length, asked.Distinct().Count(), "Each pull request's checks are read once.");
+            CollectionAssert.AreEquivalent(result.Rows.Select(row => row.Pr.Id).Distinct().ToArray(), asked);
+            foreach (var row in result.Rows)
+                Assert.AreEqual(row.Pr.Number == 11 ? "1 check passed" : "No checks", row.Checks, $"{row.Kind} #{row.Pr.Number}");
+            Assert.AreEqual(2, result.Rows.Count(row => row.Pr.Number == 11));
+            Assert.IsNull(result.ChecksError);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(1, "500")]
+    [DataRow(2, "500")]
+    [DataRow(2, "unreadable")]
+    [DataRow(2, "mismatch")]
+    [DataRow(1, "rate")]
+    public Task AutomatedChecksThatFailKeepTheRowsAndWhatWasRead(int failing, string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = ArcadeIntoRoslyn();
+        var github = new FakeCodeflow();
+        ManyAutomated(github);
+        var batch = 0;
+        github.Respond = key =>
+        {
+            if (!key.StartsWith("checks:", StringComparison.Ordinal) || !github.Pool.Any(pr => pr.Node.Contains(key["checks:".Length..].Split(',')[0], StringComparison.Ordinal)))
+                return null;
+            // Codeflow's reads end first, so a wait GitHub asks for can't reach them.
+            SpinWait.SpinUntil(() => github.Ended.Contains("dotnet/roslyn"), TimeSpan.FromSeconds(30));
+            if (Interlocked.Increment(ref batch) != failing)
+                return null;
+            var first = key["checks:".Length..].Split(',')[0];
+            return how switch
+            {
+                "500" => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("{}", Encoding.UTF8, "application/json") },
+                "unreadable" => Json("""{"data":{"n":[]}}"""),
+                "mismatch" => Json(new JsonObject { ["data"] = new JsonObject { ["n"] = new JsonArray([.. key["checks:".Length..].Split(',').Select(id => ChecksNode(id == first ? "PR_other" : id, null))]) } }.ToJsonString()),
+                _ => FakeCodeflow.RateLimited(),
+            };
+        };
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 30000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var item = AutomatedOf(window, "dotnet/roslyn");
+            Assert.IsNull(item.Status, "The rows are what was read; only their checks failed.");
+            Assert.AreEqual(CodeflowData.SearchSize + 3, item.Result!.Rows.Length);
+            Assert.StartsWith(how switch
+            {
+                "500" => "Couldn't reach GitHub. Check your connection, then refresh.",
+                "rate" => "GitHub asked to wait before more requests.",
+                _ => "GitHub returned something AgentReview couldn't read.",
+            }, item.Result.ChecksError!);
+            CollectionAssert.Contains(ContentTexts(window), $"Couldn't load checks for some automated PRs. {item.Result.ChecksError}");
+            var batches = AutomatedChecks(github).Select(request => request["checks:".Length..].Split(',')).ToArray();
+            Assert.HasCount(failing, batches, "Nothing is read after a batch fails.");
+            var read = failing == 1 ? [] : batches[0].ToHashSet();
+            foreach (var row in item.Result.Rows)
+                Assert.AreEqual(read.Contains(row.Pr.Id) ? "No checks" : CodeflowData.UnknownChecks, row.Checks, $"#{row.Pr.Number}");
+            Assert.IsNull(GroupOf(window, "dotnet/roslyn").Codeflow);
+            Assert.AreEqual(1, ListRows(window).Length);
+            CollectionAssert.AreEqual(new[] { "Unknown|dotnet/dotnet: unknown. No subscription flows this repository into dotnet/dotnet.|" }, ManifestTexts(window, "dotnet/roslyn"));
+
+            if (how == "rate")
+            {
+                // GitHub's wait holds for the account's later reads too.
+                AddFavorite(window, "dotnet/arcade");
+                await AutomatedRead(opened, "dotnet/arcade");
+                Assert.AreEqual(0, github.AutomatedRequests.Count(request => request == AutomatedKey("dotnet/arcade")));
+                Assert.StartsWith("Couldn't load automated PRs. GitHub asked to wait before more requests.", AutomatedOf(window, "dotnet/arcade").Status!);
+                Assert.IsTrue(AutomatedOf(window, "dotnet/arcade").Failed);
+                Assert.AreEqual(CodeflowData.SearchSize + 3, AutomatedOf(window, "dotnet/roslyn").Result!.Rows.Length, "What was read stays.");
+            }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AutomatedPullRequestsOpenAndGoToWorkspacesThroughTheWindow() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var ado = new FakeVs { Subscriptions = JsonList(Sub("https://github.com/dotnet/arcade", "https://github.com/else/renamed", "C")) };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        Automated(github, 42, "Localized file check-in by OneLocBuild Task: 42", repository: "else/renamed", repositoryId: 901);
+        var gh = new TargetGitHub();
+        var opened = await OpenInsertions(ado, Favorites("else/renamed"), height: 3000, github: github, reviews: gh.Service(),
+            catalog: new WorkspaceCatalog([], [dest]));
+        try
+        {
+            var window = opened.Window;
+            const string Name = "localization PR else/renamed#42";
+            SelectDestination(window, opened.Page.Name);
+            await opened.Page.CurrentLoad;
+            await WaitFor(() => RowButton(window, $"Open {Name}") is not null, window);
+
+            ClickRow(window, $"Open {Name}");
+            await WaitFor(() => TargetViewShown(window), window);
+            var lookups = gh.Commands.Select(command => command.Split('|')[1]).Where(command => command.StartsWith("gh api", StringComparison.Ordinal)).ToArray();
+            Assert.AreEqual("gh api --hostname github.com repositories/901", lookups[0]);
+            Assert.IsEmpty(opened.Launched);
+            opened.Tokens.Next("x");
+            ClickShownDestination(window);
+            await WaitFor(() => !TargetViewShown(window) && RowButton(window, $"Add {Name} to a workspace") is not null, window);
+
+            CollectionAssert.AreEqual(new[] { "Dest" }, await AddFromRowAsync(window, Name, "Dest"));
+            await WaitFor(() => Saved(opened.Database).Workspaces.Single().Items.Any(item => item.Number == 42), window);
+            var repository = Saved(opened.Database).Repositories.Single();
+            Assert.AreEqual(901L, repository.GitHubId);
+
+            ClickRow(window, $"Create a workspace from {Name}");
+            await WaitFor(() => Saved(opened.Database).Workspaces.Length == 2, window);
+            var created = Saved(opened.Database).Workspaces.Single(workspace => workspace.Id != dest.Id);
+            CollectionAssert.Contains(created.Items.Select(item => (item.Kind, item.RepositoryId, item.Number)).ToArray(),
+                (WorkspaceItemKind.PullRequest, (Guid?)repository.Id, (int?)42));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SourceManifestComparesEachDotnetBranchWithItsMappedSourceBranch() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "release/10.0")),
+            DefaultChannels = JsonList(
+                Dc("https://github.com/dotnet/roslyn", "C"),
+                Dc("https://github.com/dotnet/roslyn", "C2", branch: "release/9.0.1xx")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(
+            ("https://github.com/dotnet/roslyn", "not-a-commit"),
+            ("https://x-access-token:SECRET@github.com/dotnet/roslyn", Commit('d')),
+            ("https://github.com/DotNet/Roslyn", Commit('A')),
+            ("https://github.com/dotnet/roslyn", Commit('e')));
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/roslyn", Commit('c')));
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/roslyn:release/9.0.1xx"] = Commit('b');
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await ManifestRead(opened, "dotnet/roslyn");
+            CollectionAssert.AreEquivalent(new[]
+            {
+                "manifest:?ref=main",
+                "manifest:?ref=release%2F10.0",
+                "heads:dotnet/roslyn:refs/heads/main,release/9.0.1xx",
+            }, ManifestRequests(github));
+            var compare = $"https://github.com/dotnet/roslyn/compare/{Commit('c')}...{Commit('b')}";
+            CollectionAssert.AreEqual(new[]
+            {
+                "Current|dotnet/dotnet main: up to date with refs/heads/main (aaaaaaa).|",
+                $"Behind|dotnet/dotnet release/10.0: has ccccccc; release/9.0.1xx is at bbbbbbb.|{compare}",
+            }, ManifestTexts(window, "dotnet/roslyn"));
+            Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Status);
+            Assert.IsFalse(ContentTexts(window).Any(text => text.Contains("SECRET", StringComparison.Ordinal)));
+            CollectionAssert.AreEqual(new[] { "Compare dotnet/roslyn with dotnet/dotnet release/10.0" }, ButtonNames(window, "Compare "));
+
+            ClickRow(window, "Compare dotnet/roslyn with dotnet/dotnet release/10.0");
+            await WaitFor(() => !opened.Launched.IsEmpty, window);
+            CollectionAssert.AreEqual(new[] { new Uri(compare) }, opened.Launched.ToArray());
+            Assert.IsNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual(1, ListRows(window).Length);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SourceManifestSaysWhyFreshnessIsUnknownAndStillListsAutomatedPullRequests() => s_session.Dispatch(async Task<bool> () =>
+    {
+        static string Into(string repository, string? branch = "main") => Sub($"https://github.com/{repository}", DotnetDotnet, "C", branch: branch);
+        static string Mapped(string repository, bool enabled = true, string? branch = "refs/heads/main") =>
+            Dc($"https://github.com/{repository}", "C", enabled, branch);
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub("https://github.com/dotnet/a", "https://github.com/dotnet/x", "C"),
+                Into("dotnet/b"), Into("dotnet/c"), Into("dotnet/d"), Into("dotnet/e"), Into("dotnet/f"), Into("dotnet/g", branch: null)),
+            DefaultChannels = JsonList(
+                Mapped("dotnet/b", enabled: false), Mapped("dotnet/c", branch: null), Mapped("dotnet/d"), Mapped("dotnet/e"),
+                Mapped("dotnet/f"), Mapped("dotnet/g")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/e", Commit('1')), ("https://github.com/dotnet/f", Commit('2')));
+        github.MissingRepositories["dotnet/f"] = true;
+        Automated(github, 3, "Localized file check-in by OneLocBuild Task: 3", repository: "dotnet/b", repositoryId: 52);
+        github.Runs[CodeflowId("dotnet/b", 3)] = """[{"status":"COMPLETED","conclusion":"SUCCESS"}]""";
+        string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e", "dotnet/f", "dotnet/g"];
+        var opened = await OpenInsertions(ado, Favorites(favorites), height: 8000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await ManifestRead(opened, favorites);
+            await AutomatedRead(opened, favorites);
+            Assert.AreEqual("Unknown|dotnet/dotnet: unknown. No subscription flows this repository into dotnet/dotnet.|", ManifestTexts(window, "dotnet/a").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/b").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/c").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its source manifest has no entry for dotnet/d.|", ManifestTexts(window, "dotnet/d").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no branch refs/heads/main in dotnet/e.|", ManifestTexts(window, "dotnet/e").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/f.|", ManifestTexts(window, "dotnet/f").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet: unknown. Its subscription into dotnet/dotnet names no branch.|", ManifestTexts(window, "dotnet/g").Single());
+            foreach (var favorite in favorites)
+                Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
+            CollectionAssert.AreEquivalent(new[]
+            {
+                "manifest:?ref=main", "manifest:?ref=main", "manifest:?ref=main",
+                "heads:dotnet/e:refs/heads/main", "heads:dotnet/f:refs/heads/main",
+            }, ManifestRequests(github), "Nothing is read for a favorite with nothing to compare.");
+            CollectionAssert.AreEqual(new[] { "localization|main|3|1 check passed" }, AutomatedRows(window, "dotnet/b"),
+                "Automated PRs don't need a manifest to compare.");
+            // A default channel naming no branch is still the enabled one the flow's state comes from.
+            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal))
+                .ToDictionary(flow => flow.Split('|')[0], flow => flow.Split('|')[^1]);
+            Assert.AreEqual(states["dotnet/d"], states["dotnet/c"]);
+            Assert.AreNotEqual(states["dotnet/b"], states["dotnet/c"]);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SourceManifestReadsTheSourceBranchOfTheDefaultChannelVsInsertionsChooses() => s_session.Dispatch(async Task<bool> () =>
+    {
+        static string Into(string repository) => Sub($"https://github.com/{repository}", DotnetDotnet, "C", branch: "main");
+        static string Mapped(string repository, string channel, string? branch, bool enabled = true) =>
+            Dc($"https://github.com/{repository}", channel, enabled, branch);
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(Into("dotnet/r1"), Into("dotnet/r2"), Into("dotnet/r3"), Into("dotnet/r4"), Into("dotnet/r5"), Into("dotnet/r6"), Into("dotnet/r7")),
+            DefaultChannels = JsonList(
+                // An enabled validation channel comes before a disabled exact one.
+                Mapped("dotnet/r1", "C", "exact", enabled: false), Mapped("dotnet/r1", "c - validation", "validation"),
+                // Among enabled ones, the exact channel comes first.
+                Mapped("dotnet/r2", "C - Validation", "validation"), Mapped("dotnet/r2", "C", "exact"),
+                // Among equals, the first listed.
+                Mapped("dotnet/r3", "C", "first"), Mapped("dotnet/r3", "C", "second"),
+                // The source branch needn't be the one dotnet/dotnet's manifest is read at.
+                Mapped("dotnet/r4", "C", "release/src"),
+                Mapped("dotnet/r5", "C", null),
+                Mapped("dotnet/r6", "C", "exact", enabled: false),
+                Mapped("dotnet/r7", "C", "exact")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        string[] favorites = ["dotnet/r1", "dotnet/r2", "dotnet/r3", "dotnet/r4", "dotnet/r5", "dotnet/r6", "dotnet/r7"];
+        github.Manifests["main"] = ManifestContents([.. favorites.Select(favorite => ($"https://github.com/{favorite}", Commit('a')))]);
+        (string Favorite, string Branch)[] chosen = [("dotnet/r1", "validation"), ("dotnet/r2", "exact"), ("dotnet/r3", "first"), ("dotnet/r4", "release/src"), ("dotnet/r7", "exact")];
+        foreach (var (favorite, branch) in chosen)
+            github.Heads[$"{favorite}:{branch}"] = Commit('a');
+        Automated(github, 5, "Localized file check-in by OneLocBuild Task: 5", repository: "dotnet/r5", repositoryId: 55);
+        var opened = await OpenInsertions(ado, Favorites(favorites), height: 8000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await ManifestRead(opened, favorites);
+            await AutomatedRead(opened, "dotnet/r5");
+            foreach (var (favorite, branch) in chosen)
+            {
+                Assert.AreEqual($"Current|dotnet/dotnet main: up to date with {branch} (aaaaaaa).|", ManifestTexts(window, favorite).Single(), favorite);
+                CollectionAssert.Contains(ManifestRequests(github), $"heads:{favorite}:{branch}");
+            }
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r5").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/r6").Single());
+            Assert.AreEqual(chosen.Length, ManifestRequests(github).Count(request => request == "manifest:?ref=main"), "Only favorites with a source branch read the manifest.");
+            Assert.IsFalse(ManifestRequests(github).Any(request => request.StartsWith("heads:dotnet/r5", StringComparison.Ordinal) || request.StartsWith("heads:dotnet/r6", StringComparison.Ordinal)));
+            CollectionAssert.AreEqual(new[] { "localization|main|5|No checks" }, AutomatedRows(window, "dotnet/r5"));
+            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal))
+                .ToDictionary(flow => flow.Split('|')[0], flow => flow.Split('|')[^1]);
+            Assert.AreEqual(states["dotnet/r7"], states["dotnet/r5"], "A default channel without a branch leaves the flow's state as it was.");
+            Assert.AreEqual(states["dotnet/r7"], states["dotnet/r1"]);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("404")]
+    [DataRow("401")]
+    [DataRow("403")]
+    [DataRow("rate")]
+    [DataRow("none")]
+    public Task AManifestThatCantBeReadFailsOnlyItsBranch(string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = RoslynIntoDotnet("main", "release/10.0");
+        ado.Subscriptions = JsonList(Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/roslyn", "C"),
+            Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C0", branch: "main"),
+            Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C1", branch: "release/10.0"));
+        var github = new FakeCodeflow();
+        github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/roslyn", Commit('a')));
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        var held = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            await AutomatedRead(opened, "dotnet/roslyn");
+            await CodeflowRead(opened, "dotnet/roslyn");
+            var automated = AutomatedOf(window, "dotnet/roslyn");
+            held.Answer.SetResult(how switch
+            {
+                "404" => new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("""{"message":"Not Found"}""", Encoding.UTF8, "application/json") },
+                "401" => FakeCodeflow.Unauthorized(),
+                "403" => FakeCodeflow.Forbidden(),
+                "rate" => RetryAfter(),
+                _ => Json("""{"type":"file","encoding":"none","size":2000000,"content":""}"""),
+            });
+            await ManifestRead(opened, "dotnet/roslyn");
+            var manifest = ManifestOf(window, "dotnet/roslyn");
+            const string Current = "Current|dotnet/dotnet release/10.0: up to date with refs/heads/main (aaaaaaa).|";
+            switch (how)
+            {
+                case "401":
+                    Assert.IsTrue(manifest.Failed);
+                    Assert.AreEqual($"Couldn't load source-manifest freshness. Couldn't use your GitHub.com sign-in. Run \"gh auth login\" in a terminal outside AgentReview, then refresh.", manifest.Status);
+                    Assert.IsEmpty(ManifestTexts(window, "dotnet/roslyn"));
+                    break;
+                case "rate":
+                    Assert.IsNull(manifest.Status);
+                    Assert.IsTrue(manifest.Result!.Branches.All(branch => branch.State == ManifestState.Failed
+                        && branch.Text.Contains("couldn't check. GitHub asked to wait before more requests.", StringComparison.Ordinal)), string.Join("\n", ManifestTexts(window, "dotnet/roslyn")));
+                    Assert.HasCount(2, manifest.Result.Branches);
+                    break;
+                default:
+                    Assert.IsNull(manifest.Status);
+                    CollectionAssert.AreEqual(new[]
+                    {
+                        "Failed|dotnet/dotnet main: couldn't check. " + how switch
+                        {
+                            "404" => AutomatedSource.ManifestNotFound,
+                            "403" => "GitHub didn't allow reading dotnet/dotnet's source manifest.",
+                            _ => AutomatedSource.ManifestTooLarge,
+                        } + "|",
+                        Current,
+                    }, ManifestTexts(window, "dotnet/roslyn"));
+                    break;
+            }
+            CollectionAssert.AreEqual(how is "401" or "rate" ? new[] { "manifest:?ref=main" }
+                : new[] { "manifest:?ref=main", "manifest:?ref=release%2F10.0", "heads:dotnet/roslyn:refs/heads/main" },
+                ManifestRequests(github), "Nothing is asked for once GitHub refuses the sign-in or asks to wait.");
+            Assert.AreSame(automated, AutomatedOf(window, "dotnet/roslyn"), "Automated PRs already read are untouched.");
+            Assert.AreEqual(7, PrimaryOf(window, "dotnet/roslyn", "dotnet/arcade", "dotnet/roslyn"));
+            Assert.AreEqual(1, ListRows(window).Length);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    private static HttpResponseMessage RetryAfter()
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        response.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromMinutes(5));
+        return response;
+    }
+
+    [TestMethod]
+    public Task OnlyFavoritesFlowsPlaceOnGitHubHaveAutomatedPullRequestsOrManifestsRead() => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string AdoWpf = "https://dev.azure.com/dnceng/internal/_git/dotnet-wpf";
+        const string AdoSdk = "https://dev.azure.com/dnceng/internal/_git/dotnet-sdk";
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub(AdoWpf, "https://github.com/dotnet/roslyn", "C"),
+                Sub("https://github.com/dotnet/arcade", "https://github.com/dnceng/dotnet-wpf", "C"),
+                Sub("https://github.com/dotnet/roslyn", AdoSdk, "C"),
+                Sub(AdoSdk, DotnetDotnet, "C")),
+            DefaultChannels = JsonList(Dc(AdoSdk, "C")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
+        string[] favorites = ["dotnet/roslyn", "dnceng/dotnet-wpf", "dnceng/dotnet-sdk", "dotnet/bare"];
+        var opened = await OpenInsertions(ado, Favorites(favorites), height: 6000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            await ManifestRead(opened, "dotnet/roslyn");
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { AutomatedKey("dotnet/roslyn") },
+                github.AutomatedRequests.Where(request => request.StartsWith("automated:", StringComparison.Ordinal)).ToArray());
+            Assert.IsEmpty(ManifestRequests(github));
+            CollectionAssert.AreEqual(new[] { "localization|main|1|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+            (string Favorite, string Where)[] skipped =
+            [
+                ("dnceng/dotnet-wpf", "Flows name this repository at more than one location"),
+                ("dnceng/dotnet-sdk", "This repository is in Azure DevOps"),
+                ("dotnet/bare", "Flows don't say where this repository is"),
+            ];
+            foreach (var (favorite, where) in skipped)
+            {
+                Assert.AreEqual($"{where}, so its automated PRs aren't looked up.", AutomatedOf(window, favorite).Status, favorite);
+                Assert.IsNull(AutomatedOf(window, favorite).Result);
+                Assert.AreEqual($"{where}, so its source-manifest freshness isn't checked.", ManifestOf(window, favorite).Status, favorite);
+                Assert.IsNull(ManifestOf(window, favorite).Result);
+            }
+            Assert.IsEmpty(ButtonNames(window, "PR dnceng/"));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AutomatedPullRequestsAndManifestsWaitForFlowsThatLoad() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = RoslynIntoDotnet("main");
+        var failing = true;
+        ado.Respond = key => failing && key == "maestro:subscriptions" ? Status(HttpStatusCode.InternalServerError) : null;
+        var github = new FakeCodeflow();
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/roslyn", Commit('a')));
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await FlowsSettled(window);
+            await IdleAsync(window);
+            void AssertFlowsFailed(bool earlier)
+            {
+                Assert.AreEqual(earlier ? "Automated PRs weren't read because Maestro flows couldn't be loaded." : null, AutomatedOf(window, "dotnet/roslyn").Status);
+                Assert.AreEqual(earlier, AutomatedOf(window, "dotnet/roslyn").Failed);
+                Assert.IsNull(AutomatedOf(window, "dotnet/roslyn").Result);
+                Assert.AreEqual(earlier ? "Source-manifest freshness wasn't read because Maestro flows couldn't be loaded." : null, ManifestOf(window, "dotnet/roslyn").Status);
+                Assert.AreEqual(earlier, ManifestOf(window, "dotnet/roslyn").Failed);
+                Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Result);
+                // Without earlier flows, the section's failure is the only one shown.
+                Assert.StartsWith("Couldn't", FlowsOf(window).Status!);
+                Assert.AreEqual(1, ListRows(window).Length, "Insertions still show.");
+            }
+            AssertFlowsFailed(earlier: false);
+            Assert.IsEmpty(github.AutomatedRequests);
+
+            failing = false;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await AutomatedRead(opened, "dotnet/roslyn");
+            await ManifestRead(opened, "dotnet/roslyn");
+            CollectionAssert.AreEqual(new[] { "localization|main|1|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+            var requests = github.AutomatedRequests.Count;
+
+            // Earlier flows shown beside a failure aren't read from.
+            failing = true;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await FlowsSettled(window);
+            await IdleAsync(window);
+            AssertFlowsFailed(earlier: true);
+            Assert.AreEqual(requests, github.AutomatedRequests.Count);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    private static HttpResponseMessage LocalizationPr(int number) =>
+        FakeCodeflow.Search([CodeflowPr(number, $"Localized file check-in by OneLocBuild Task: {number}")], [], [], []);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task AutomatedPullRequestsOfReplacedContentAreNeverShownOrKept(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        var old = github.Hold(AutomatedKey("dotnet/roslyn"));
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            var replacement = github.Hold(AutomatedKey("dotnet/roslyn"));
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitForSignal(replacement.Reached.Task);
+            if (oldFirst)
+            {
+                old.Answer.SetResult(LocalizationPr(1));
+                await WaitFor(() => github.AutomatedEnded.Count >= 1, window);
+                await IdleAsync(window);
+                Assert.AreEqual("Loading automated PRs...", AutomatedOf(window, "dotnet/roslyn").Status);
+                Assert.IsNull(AutomatedOf(window, "dotnet/roslyn").Result);
+                replacement.Answer.SetResult(LocalizationPr(2));
+            }
+            else
+            {
+                replacement.Answer.SetResult(LocalizationPr(2));
+                await WaitFor(() => github.AutomatedEnded.Count >= 1, window);
+                await IdleAsync(window);
+                CollectionAssert.AreEqual(new[] { "localization|main|2|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+                old.Answer.SetResult(LocalizationPr(1));
+            }
+            await WaitFor(() => github.AutomatedEnded.Count >= 2, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "localization|main|2|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+            Assert.IsNull(AutomatedOf(window, "dotnet/roslyn").Status);
+
+            var next = github.Hold(AutomatedKey("dotnet/roslyn"));
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitForSignal(next.Reached.Task);
+            await IdleAsync(window);
+            Assert.AreEqual("Refreshing automated PRs; showing earlier results.", AutomatedOf(window, "dotnet/roslyn").Status);
+            CollectionAssert.AreEqual(new[] { "localization|main|2|No checks" }, AutomatedRows(window, "dotnet/roslyn"), "The newer read is the one kept.");
+            next.Answer.SetResult(null);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ManifestsOfReplacedContentAreNeverShownOrKept(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        var old = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            var replacement = github.Hold("manifest:?ref=main");
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitForSignal(replacement.Reached.Task);
+            var stale = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('b'))));
+            var fresh = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('a'))));
+            if (oldFirst)
+            {
+                old.Answer.SetResult(stale);
+                await WaitFor(() => github.ManifestEnded.Count >= 1, window);
+                await IdleAsync(window);
+                Assert.AreEqual("Loading source-manifest freshness...", ManifestOf(window, "dotnet/roslyn").Status);
+                Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Result);
+                replacement.Answer.SetResult(fresh);
+            }
+            else
+            {
+                replacement.Answer.SetResult(fresh);
+                await WaitFor(() => github.ManifestEnded.Count >= 1, window);
+                await IdleAsync(window);
+                Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+                old.Answer.SetResult(stale);
+            }
+            await WaitFor(() => github.ManifestEnded.Count >= 2, window);
+            await IdleAsync(window);
+            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+            Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Status);
+
+            var next = github.Hold("manifest:?ref=main");
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitForSignal(next.Reached.Task);
+            await IdleAsync(window);
+            Assert.AreEqual("Refreshing source-manifest freshness; showing earlier results.", ManifestOf(window, "dotnet/roslyn").Status);
+            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State, "The newer read is the one kept.");
+            next.Answer.SetResult(null);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AutomatedPullRequestsReadForAnEarlierAccountNeverShowForTheNextOne() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        Automated(github, 2, "Localized file check-in by OneLocBuild Task: 2", author: "app/dotnet-bot");
+        var old = github.Hold(AutomatedKey("dotnet/roslyn"));
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            var epoch = window.AccountEpochForTesting;
+            github.AccountId = 2;
+            var probe = github.Hold("user");
+            ToggleSettings(window, open: true);
+            await IdleAsync(window);
+            opened.Tokens.Next("x");
+            ToggleSettings(window, open: false);
+            await opened.Page.CurrentLoad;
+            await WaitForSignal(probe.Reached.Task);
+            var replacement = opened.Tokens.Next("x", gated: true)!;
+            probe.Answer.SetResult(null);
+            await WaitFor(() => window.AccountEpochForTesting == epoch + 1, window);
+            replacement.SetResult();
+            await opened.Page.CurrentLoad;
+            await WaitFor(() => InsertionsContent(window) is not null
+                && ListItems(window).OfType<AutomatedItem>().Any(item => item.Result?.Rows is [{ Pr.Number: 2 }]), window);
+            await IdleAsync(window);
+
+            // Reads the reset dropped have ended by now; only the earlier account's held one remains.
+            var ended = github.AutomatedEnded.Count;
+            old.Answer.SetResult(LocalizationPr(1));
+            await WaitFor(() => github.AutomatedEnded.Count > ended, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "localization|main|2|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+
+            var next = github.Hold(AutomatedKey("dotnet/roslyn"));
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitForSignal(next.Reached.Task);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "localization|main|2|No checks" }, AutomatedRows(window, "dotnet/roslyn"),
+                "The earlier account's late answer isn't kept for this one.");
+            next.Answer.SetResult(null);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AutomatedPullRequestsAndManifestsStayWhenThePageIsShownAgainAndItsSignInIsChecked() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow();
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/roslyn", Commit('a')));
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github,
+            notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            await ManifestRead(opened, "dotnet/roslyn");
+            var requests = github.AutomatedRequests.Count;
+            Assert.AreEqual(1, github.TokenRuns);
+
+            await ShowAgain(opened, leave: true, Page(window, "Notifications"));
+            await WaitFor(() => github.TokenRuns == 2, window);
+            await IdleAsync(window);
+            CollectionAssert.AreEqual(new[] { "localization|main|1|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
+            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+            Assert.AreEqual(requests, github.AutomatedRequests.Count, "What was read is kept, not read again.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+}

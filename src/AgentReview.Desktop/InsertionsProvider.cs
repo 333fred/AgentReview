@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Text.Json;
+using AgentReview.Core;
 using AgentReview.Core.AzureDevOps;
 using AgentReview.Core.Notifications;
 using Avalonia.Automation;
@@ -209,6 +210,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <summary>Runs on the UI thread once a favorite's codeflow read has shown, kept or dropped what it read.</summary>
     internal Action<string>? CodeflowEndedForTesting { get; set; }
 
+    /// <summary>Runs on the UI thread once a favorite's automated pull request read has shown, kept or dropped what it read.</summary>
+    internal Action<string>? AutomatedEndedForTesting { get; set; }
+
+    /// <summary>Runs on the UI thread once a favorite's source-manifest read has shown, kept or dropped what it read.</summary>
+    internal Action<string>? ManifestEndedForTesting { get; set; }
+
     /// <summary>
     /// A GitHub sign-in codeflow reads share, and the account it verified. Each visit to the page gets its own, as
     /// Notifications does, which is how a sign-in changed outside the app is noticed; within a visit, one that failed or
@@ -397,6 +404,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <param name="Codeflow">The flow's codeflow pull request as last read, when it was looked up.</param>
     internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction, CodeflowCell? Codeflow = null);
 
+    /// <param name="Status">What reading the favorite's automated pull requests is doing, or why it failed or wasn't done.</param>
+    internal sealed record AutomatedItem(string Repository, string? Status, bool Failed, AutomatedResult? Result);
+
+    /// <param name="Status">What reading the favorite's source-manifest freshness is doing, or why it failed or wasn't done.</param>
+    internal sealed record ManifestItem(string Repository, string? Status, bool Failed, ManifestResult? Result);
+
     /// <summary>
     /// One snapshot's content. It requests checks and older pull requests only while it's on screen as the page's current
     /// content, and drops results it asked for before it was replaced or removed.
@@ -429,8 +442,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private MaestroFlows? _flows;
         private string? _flowsError;
         private bool _flowsLoading;
-        // Each favorite's codeflow read, by repository; removing a favorite drops its read with it.
-        private readonly Dictionary<string, CodeflowFavorite> _codeflow = new(StringComparer.OrdinalIgnoreCase);
+        // Each favorite's GitHub reads, by part and repository; removing a favorite drops its reads with it.
+        private readonly Part _codeflow;
+        private readonly Part _automated;
+        private readonly Part _manifest;
+        private readonly Part[] _parts;
         private readonly IDiscoveryWorkspaces? _workspaces;
         private string? _saveError;
         private bool _seeded;
@@ -447,6 +463,44 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _opener = host as IDiscoveryOpener;
             _workspaces = host as IDiscoveryWorkspaces;
             _cursors = [.. snapshot.Cursors];
+            var client = provider._codeflow.Client;
+            _codeflow = new("codeflow", "codeflow PRs", "codeflow pull requests", CodeflowData.FlowsPendingNote, CodeflowData.FlowsFailedNote,
+                () => provider.CodeflowEndedForTesting)
+            {
+                Plan = (favorite, flows) => CodeflowData.Plan(favorite, flows) is var plan && plan.Searches ? new(null, plan) : new(plan.Note, null),
+                Read = async (work, credential, account, token) =>
+                    await provider._codeflow.ReadAsync((CodeflowPlan)work, credential, account, token).ConfigureAwait(false),
+            };
+            _automated = new("automated", "automated PRs", "automated pull requests", "Automated PRs are read once Maestro flows load.",
+                "Automated PRs weren't read because Maestro flows couldn't be loaded.", () => provider.AutomatedEndedForTesting)
+            {
+                Plan = (favorite, flows) => CodeflowData.Locate(favorite, flows) switch
+                {
+                    (_, { } repository) => new(null, repository),
+                    var (location, _) => new(LocationNote(location, "its automated PRs aren't looked up"), null),
+                },
+                Read = async (work, credential, account, token) =>
+                    await AutomatedSource.ReadAsync(client, (string)work, credential, account, token).ConfigureAwait(false),
+            };
+            _manifest = new("manifest", "source-manifest freshness", "dotnet/dotnet's source manifest",
+                "Source-manifest freshness is read once Maestro flows load.",
+                "Source-manifest freshness wasn't read because Maestro flows couldn't be loaded.", () => provider.ManifestEndedForTesting)
+            {
+                Plan = (favorite, flows) =>
+                {
+                    var (location, repository) = CodeflowData.Locate(favorite, flows);
+                    if (repository is null)
+                        return new(LocationNote(location, "its source-manifest freshness isn't checked"), null);
+                    var targets = AutomatedData.Targets(favorite, flows);
+                    // With nothing to compare, nothing is read.
+                    return targets.All(target => target.Unknown is not null)
+                        ? new(null, null, new ManifestResult([.. targets.Select(target => AutomatedData.Unknown(target.Branch, target.Unknown!))]))
+                        : new(null, new ManifestPlan(repository, targets));
+                },
+                Read = async (work, credential, account, token) =>
+                    await AutomatedSource.ReadManifestAsync(client, (ManifestPlan)work, credential, account, token).ConfigureAwait(false),
+            };
+            _parts = [_codeflow, _automated, _manifest];
             var list = new ItemsControl
             {
                 ItemsSource = _items,
@@ -459,6 +513,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     FlowsHeader header => FlowsTitle(header),
                     FlowsGroup group => FlowsGroupTitle(group),
                     FlowsRow row => FlowRow(row),
+                    AutomatedItem automated => Automated(automated),
+                    ManifestItem manifest => Manifest(manifest),
                     _ => new Panel(),
                 }),
             };
@@ -576,8 +632,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _loadingMore = false;
             _flowsLoading = false;
             // Reads under way are read again once the content is shown again.
-            foreach (var state in _codeflow.Values)
-                Cancel(state);
+            foreach (var part in _parts)
+            {
+                foreach (var state in part.States.Values)
+                    Cancel(state);
+            }
         }
 
         /// <summary>The page kept this content through a load, as when it failed, which shows it again.</summary>
@@ -627,6 +686,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 _items.Add(Group(repository, shown is not null && rows.Length == 0));
                 foreach (var row in rows)
                     _items.Add(row);
+                _items.Add(AutomatedOf(repository));
+                _items.Add(ManifestOf(repository));
             }
             RenderFavorites();
         }
@@ -640,7 +701,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     : $"Couldn't load Maestro flows. {error}"
                 : shown is null ? "Maestro flows not loaded." : null;
             return new(status, _flowsError is not null, shown?.ChannelsError, _favorites.IsEmpty, SignInError,
-                SignInPending && _codeflow.Values.Any(state => state.Result is not null)
+                SignInPending && _codeflow.States.Values.Any(state => state.Result is not null)
                     ? "Checking your GitHub.com sign-in; showing earlier codeflow results." : null);
         }
 
@@ -655,44 +716,69 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
         private FlowsGroup Group(string repository, bool unnamed)
         {
-            var (text, failed) = _codeflow.GetValueOrDefault(repository) switch
-            {
-                { Note: { } note } => (note, false),
-                // Shown above every favorite while it's the section's, and by the favorite once it isn't.
-                { Read: null, SignInFailed: true, Error: var error } when error == SignInError => ((string?)null, false),
-                { Read: null, Error: { } error, Result: not null } => ($"Couldn't refresh codeflow PRs; showing earlier results. {error}", true),
-                { Read: null, Error: { } error } => ($"Couldn't load codeflow PRs. {error}", true),
-                { Final: true } => (null, false),
-                // Until its read ends, or while it waits to be read again.
-                { Result: not null } => ("Refreshing codeflow PRs; showing earlier results.", false),
-                not null => ("Loading codeflow PRs...", false),
-                // Favorites are read once the page has flows. Without any, the section says so; with the account's earlier
-                // ones shown, each favorite does, since nothing is read for them.
-                null when unnamed || _flows is null && ShownFlows is null => (null, false),
-                null when _flows is null && _flowsError is not null => (CodeflowData.FlowsFailedNote, true),
-                null when _flows is null => (CodeflowData.FlowsPendingNote, false),
-                null => ("Loading codeflow PRs...", false),
-            };
+            var (text, failed) = Status(_codeflow, repository, unnamed);
             return new(repository, unnamed, text, failed);
         }
 
+        private AutomatedItem AutomatedOf(string repository)
+        {
+            var (text, failed) = Status(_automated, repository, false);
+            return new(repository, text, failed, _automated.States.GetValueOrDefault(repository)?.Result as AutomatedResult);
+        }
+
+        private ManifestItem ManifestOf(string repository)
+        {
+            var (text, failed) = Status(_manifest, repository, false);
+            return new(repository, text, failed, _manifest.States.GetValueOrDefault(repository)?.Result as ManifestResult);
+        }
+
+        /// <summary>What the favorite's read of the part is doing, or why it failed or wasn't done.</summary>
+        private (string? Text, bool Failed) Status(Part part, string repository, bool unnamed) =>
+            part.States.GetValueOrDefault(repository) switch
+            {
+                { Note: { } note } => (note, false),
+                // Codeflow's are shown above every favorite while they're the section's, and by the favorite once they aren't.
+                { Read: null, SignInFailed: true, Error: var error } when part == _codeflow && error == SignInError => ((string?)null, false),
+                { Read: null, Error: { } error, Result: not null } => ($"Couldn't refresh {part.Label}; showing earlier results. {error}", true),
+                { Read: null, Error: { } error } => ($"Couldn't load {part.Label}. {error}", true),
+                { Final: true } => (null, false),
+                // Until its read ends, or while it waits to be read again.
+                { Result: not null } => ($"Refreshing {part.Label}; showing earlier results.", false),
+                not null => ($"Loading {part.Label}...", false),
+                // Favorites are read once the page has flows. Without any, the section says so; with the account's earlier
+                // ones shown, each favorite does, since nothing is read for them.
+                null when unnamed && part == _codeflow || _flows is null && ShownFlows is null => (null, false),
+                null when _flows is null && _flowsError is not null => (part.FailedNote, true),
+                null when _flows is null => (part.PendingNote, false),
+                null => ($"Loading {part.Label}...", false),
+            };
+
         private CodeflowCell? Cell(string repository, MaestroFlow flow) =>
-            _codeflow.GetValueOrDefault(repository)?.Result?.For(flow.Subscription);
+            (_codeflow.States.GetValueOrDefault(repository)?.Result as CodeflowResult)?.For(flow.Subscription);
 
         /// <summary>Replaces only the favorite's group and rows, so the rest of the list keeps its focus and scroll.</summary>
         private void UpdateFavorite(string favorite)
         {
+            bool Mine(string repository) => repository.Equals(favorite, StringComparison.OrdinalIgnoreCase);
             for (var i = 0; i < _items.Count; i++)
             {
                 switch (_items[i])
                 {
-                    case FlowsGroup group when group.Repository.Equals(favorite, StringComparison.OrdinalIgnoreCase):
+                    case FlowsGroup group when Mine(group.Repository):
                         if (Group(group.Repository, group.Unnamed) is var updated && updated != group)
                             _items[i] = updated;
                         break;
-                    case FlowsRow row when row.Repository.Equals(favorite, StringComparison.OrdinalIgnoreCase):
+                    case FlowsRow row when Mine(row.Repository):
                         if (Cell(row.Repository, row.Flow) is var cell && cell != row.Codeflow)
                             _items[i] = row with { Codeflow = cell };
+                        break;
+                    case AutomatedItem automated when Mine(automated.Repository):
+                        if (AutomatedOf(automated.Repository) is var now && now != automated)
+                            _items[i] = now;
+                        break;
+                    case ManifestItem manifest when Mine(manifest.Repository):
+                        if (ManifestOf(manifest.Repository) is var current && current != manifest)
+                            _items[i] = current;
                         break;
                 }
             }
@@ -711,15 +797,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private void SignInUpdated()
         {
             UpdateHeader();
-            foreach (var favorite in _codeflow.Keys)
+            foreach (var favorite in _parts.SelectMany(part => part.States.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray())
                 UpdateFavorite(favorite);
         }
 
         /// <summary>
-        /// One favorite's codeflow on this content: what it last read, and the read under way, which is the only one that
-        /// may change it. It's kept until the favorite is removed, so a favorite always shows a result or why it has none.
+        /// One favorite's read of a part on this content: what it last read, and the read under way, which is the only one
+        /// that may change it. It's kept until the favorite is removed, so a favorite always shows a result or why it has none.
         /// </summary>
-        private sealed class CodeflowFavorite
+        private sealed class FavoriteRead
         {
             public CancellationTokenSource? Read { get; set; }
 
@@ -735,7 +821,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// </summary>
             public long? FailedIn { get; set; }
 
-            public CodeflowResult? Result { get; set; }
+            public object? Result { get; set; }
+
+            /// <summary>Whether <see cref="Result"/> needed nothing read, so no sign-in confirmed it.</summary>
+            public bool Unsigned { get; set; }
 
             /// <summary>Whether the read under way waits for the sign-in, which a new visit then asks for again.</summary>
             public bool AwaitingSignIn { get; set; }
@@ -743,6 +832,43 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             public string? Error { get; set; }
             public string? Note { get; set; }
         }
+
+        /// <param name="Note">Why nothing is read, shown instead of a result.</param>
+        /// <param name="Work">What to read with the sign-in, or null when nothing is.</param>
+        /// <param name="Done">The result when it needs nothing read.</param>
+        private sealed record PartPlan(string? Note, object? Work, object? Done = null);
+
+        /// <summary>
+        /// One kind of GitHub read every favorite gets once the content has flows. Parts share the sign-in but nothing
+        /// else, so one failing or waiting never holds back another.
+        /// </summary>
+        private sealed class Part(string key, string label, string reading, string pendingNote, string failedNote, Func<Action<string>?> ended)
+        {
+            /// <summary>What the account's results are kept under.</summary>
+            public string Key => key;
+
+            public string Label => label;
+
+            /// <summary>What GitHub is asked for, as a permission failure names it.</summary>
+            public string Reading => reading;
+            public string PendingNote => pendingNote;
+            public string FailedNote => failedNote;
+            public Action<string>? Ended => ended();
+            public Dictionary<string, FavoriteRead> States { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+            /// <summary>Works out what to read; it grows with the flows, so it runs off the UI thread.</summary>
+            public required Func<string, MaestroFlows, PartPlan> Plan { get; init; }
+
+            public required Func<object, GitHubCredential, GitHubAccount, CancellationToken, Task<object>> Read { get; init; }
+        }
+
+        private static string LocationNote(RepositoryLocation location, string skipped) => location switch
+        {
+            RepositoryLocation.Conflicting => $"Flows name this repository at more than one location, so {skipped}.",
+            RepositoryLocation.AzureDevOps => $"This repository is in Azure DevOps, so {skipped}.",
+            RepositoryLocation.Elsewhere => $"This repository isn't on github.com, so {skipped}.",
+            _ => $"Flows don't say where this repository is, so {skipped}.",
+        };
 
         /// <summary>
         /// Starts reading favorites that have no read under way and no final result: ones never read, ones whose last read
@@ -754,19 +880,22 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             if (_flows is not { } flows || Requestable is not { } token)
                 return;
-            foreach (var favorite in favorites)
+            foreach (var part in _parts)
             {
-                if (!_codeflow.TryGetValue(favorite, out var state))
-                    _codeflow[favorite] = state = new();
-                else if (state.Read is not null || state.Final || state.FailedIn >= _host.Showing)
-                    continue;
-                var read = CancellationTokenSource.CreateLinkedTokenSource(token);
-                state.Read = read;
-                state.Error = null;
-                state.SignInFailed = false;
-                state.FailedIn = null;
-                UpdateFavorite(favorite);
-                _ = ReadCodeflowAsync(favorite, state, read, flows, _host.Showing);
+                foreach (var favorite in favorites)
+                {
+                    if (!part.States.TryGetValue(favorite, out var state))
+                        part.States[favorite] = state = new();
+                    else if (state.Read is not null || state.Final || state.FailedIn >= _host.Showing)
+                        continue;
+                    var read = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    state.Read = read;
+                    state.Error = null;
+                    state.SignInFailed = false;
+                    state.FailedIn = null;
+                    UpdateFavorite(favorite);
+                    _ = ReadPartAsync(part, favorite, state, read, flows, _host.Showing);
+                }
             }
         }
 
@@ -781,8 +910,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             // when it's attached under an opened item that then closes. Flows that failed wait for a refresh.
             if (_flows is null && _flowsError is null && Requestable is { } token)
                 _ = LoadFlowsAsync(token);
-            if (Requestable is not null
-                && _codeflow.Values.Any(state => state.Result is not null || state.Read is not null && state.AwaitingSignIn))
+            if (Requestable is not null && _parts.Any(part => part.States.Values.Any(state => state.Result is not null && !state.Unsigned
+                    || state.Read is not null && state.AwaitingSignIn)))
                 _provider.SignIn(_host);
             SignInUpdated();
             StartCodeflow(_favorites);
@@ -792,20 +921,20 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         /// Whether the read is still the favorite's on content that can be seen. A read that isn't is dropped rather than
         /// shown; content shown again, or kept through the page's next load, reads it again.
         /// </summary>
-        private bool Current(string favorite, CodeflowFavorite state, CancellationTokenSource read) => !read.IsCancellationRequested
-            && state.Read == read && _codeflow.TryGetValue(favorite, out var current) && current == state && Requestable is not null;
+        private bool Current(Part part, string favorite, FavoriteRead state, CancellationTokenSource read) => !read.IsCancellationRequested
+            && state.Read == read && part.States.TryGetValue(favorite, out var current) && current == state && Requestable is not null;
 
         /// <summary>Ends the read, keeping what the favorite showed before it so it shows that it's read again.</summary>
-        private void Drop(string favorite, CodeflowFavorite state, CancellationTokenSource read)
+        private void Drop(Part part, string favorite, FavoriteRead state, CancellationTokenSource read)
         {
             if (state.Read != read)
                 return;
             Cancel(state);
-            if (_codeflow.TryGetValue(favorite, out var current) && current == state)
+            if (part.States.TryGetValue(favorite, out var current) && current == state)
                 UpdateFavorite(favorite);
         }
 
-        private static void Cancel(CodeflowFavorite state)
+        private static void Cancel(FavoriteRead state)
         {
             if (state.Read is not { } read)
                 return;
@@ -814,49 +943,53 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             read.Dispose();
         }
 
-        private static void Finish(CodeflowFavorite state)
+        private static void Finish(FavoriteRead state)
         {
             state.Read?.Dispose();
             state.Read = null;
         }
 
-        private async Task ReadCodeflowAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows,
+        private async Task ReadPartAsync(Part part, string favorite, FavoriteRead state, CancellationTokenSource read, MaestroFlows flows,
             long showing)
         {
             try
             {
-                await ReadCodeflowCoreAsync(favorite, state, read, flows, showing);
+                await ReadPartCoreAsync(part, favorite, state, read, flows, showing);
             }
             finally
             {
-                _provider.CodeflowEndedForTesting?.Invoke(favorite);
+                part.Ended?.Invoke(favorite);
             }
         }
 
-        private async Task ReadCodeflowCoreAsync(string favorite, CodeflowFavorite state, CancellationTokenSource read, MaestroFlows flows,
-            long showing)
+        private async Task ReadPartCoreAsync(Part part, string favorite, FavoriteRead state, CancellationTokenSource read,
+            MaestroFlows flows, long showing)
         {
             var token = read.Token;
             var sequence = _provider._codeflow.NextRead();
-            CodeflowPlan plan;
+            PartPlan plan;
             try
             {
-                // Planning grows with the flows, so it stays off the UI thread like reading them.
-                plan = await Task.Run(() => CodeflowData.Plan(favorite, flows), token);
+                plan = await Task.Run(() => part.Plan(favorite, flows), token);
             }
             catch (OperationCanceledException)
             {
                 return;
             }
-            if (!Current(favorite, state, read))
+            if (!Current(part, favorite, state, read))
             {
-                Drop(favorite, state, read);
+                Drop(part, favorite, state, read);
                 return;
             }
-            if (!plan.Searches)
+            if (plan.Work is not { } work)
             {
                 Finish(state);
                 state.Note = plan.Note;
+                if (plan.Done is not null)
+                {
+                    state.Result = plan.Done;
+                    state.Unsigned = true;
+                }
                 state.Final = true;
                 UpdateFavorite(favorite);
                 return;
@@ -867,10 +1000,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             {
                 signIn = _provider.SignIn(_host);
                 await Task.WhenAny(signIn.Task, signIn.Replaced.Task);
-                if (!Current(favorite, state, read))
+                if (!Current(part, favorite, state, read))
                 {
                     state.AwaitingSignIn = false;
-                    Drop(favorite, state, read);
+                    Drop(part, favorite, state, read);
                     return;
                 }
                 // A newer visit or load replaced the sign-in while this read waited, or it ended in a way this load
@@ -899,23 +1032,23 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             // Content replacing what the sign-in was asked for reports its account before using it.
             _provider.Report(signIn);
-            if (!signIn.Reported || !Current(favorite, state, read))
+            if (!signIn.Reported || !Current(part, favorite, state, read))
             {
-                Drop(favorite, state, read);
+                Drop(part, favorite, state, read);
                 return;
             }
             var (credential, account) = (signIn.Credential!, signIn.Account!);
-            if (state.Result is null && _snapshot.Codeflow.Get(account.Key, favorite) is { } earlier)
+            if (state.Result is null && _snapshot.Codeflow.Get(part.Key, account.Key, favorite) is { } earlier)
             {
                 state.Result = earlier;
                 UpdateFavorite(favorite);
             }
 
-            CodeflowResult? result = null;
+            object? result = null;
             string? error = null;
             try
             {
-                result = await Task.Run(() => _provider._codeflow.ReadAsync(plan, credential, account, token), token);
+                result = await Task.Run(() => part.Read(work, credential, account, token), token);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -923,7 +1056,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             catch (GitHubNotificationsException failure)
             {
-                error = CodeflowData.Text(failure);
+                error = CodeflowData.Text(failure, part.Reading);
                 // GitHub refused the sign-in this read used, which is asked for again at the page's next load.
                 if (failure.Kind == NotificationFailureKind.Auth)
                     _provider.Refuse(signIn, showing);
@@ -933,9 +1066,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             {
                 error = CodeflowData.Text(CodeflowData.Unreadable());
             }
-            if (!Current(favorite, state, read))
+            if (!Current(part, favorite, state, read))
             {
-                Drop(favorite, state, read);
+                Drop(part, favorite, state, read);
                 return;
             }
             Finish(state);
@@ -945,11 +1078,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             if (result is not null)
             {
                 state.Result = result;
-                _snapshot.Codeflow.Keep(account.Key, favorite, result, sequence);
+                _snapshot.Codeflow.Keep(part.Key, account.Key, favorite, result, sequence);
             }
             UpdateFavorite(favorite);
         }
-
         /// <summary>As vs-insertions lists them: a flow into the repository is incoming, and one to itself is listed once.</summary>
         private static string Direction(MaestroFlow flow, string repository)
         {
@@ -1048,9 +1180,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             var at = ordered.FindIndex(favorite => favorite.Equals(repository, StringComparison.OrdinalIgnoreCase));
             var next = at + 1 < ordered.Count ? ordered[at + 1] : at > 0 ? ordered[at - 1] : null;
             _favorites = [.. _favorites.Where(favorite => !favorite.Equals(repository, StringComparison.OrdinalIgnoreCase))];
-            // A read still under way for it is dropped, and adding it back reads it again from the start.
-            if (_codeflow.Remove(repository, out var reading))
-                Cancel(reading);
+            // Reads still under way for it are dropped, and adding it back reads it again from the start.
+            foreach (var part in _parts)
+            {
+                if (part.States.Remove(repository, out var reading))
+                    Cancel(reading);
+            }
             Save();
             Rebuild();
             // Focus moves to a neighboring favorite's Remove, as its own button is gone, or to the choices after the last.
@@ -1417,45 +1552,114 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 text.Children.Add(Colored($"PR {pr.Repository}#{pr.Number} · {state}{more} · {cell.Checks}", "Base06"));
                 text.Children.Add(Colored(pr.Title, "Base04"));
                 text.Children.Add(Colored($"PR activity: opened {ReviewWindow.Ago(now - pr.CreatedAt)} · updated {ReviewWindow.Ago(now - pr.UpdatedAt)}", "Base04"));
-                var name = $"codeflow PR {pr.Repository}#{pr.Number}";
-                var target = pr.Target;
-                if (_opener is { } opener)
-                {
-                    var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12 };
-                    AutomationProperties.SetName(open, $"Open {name}");
-                    open.Click += async (_, _) => await opener.OpenAsync(target);
-                    side.Children.Add(open);
-                }
-                if (_workspaces is { } workspaces)
-                {
-                    var add = new Button { Content = "Add to workspace", Classes = { "ghost" }, FontSize = 12 };
-                    AutomationProperties.SetName(add, $"Add {name} to a workspace");
-                    // Listed when clicked, so the choice is among the workspaces there are then. The menu is filled before
-                    // it's shown, since one filled while opening shows no items.
-                    add.Click += (_, _) =>
-                    {
-                        var menu = new MenuFlyout();
-                        foreach (var (id, workspace) in workspaces.Workspaces)
-                        {
-                            // A text header, so underscores in the name aren't taken as access keys.
-                            var choice = new MenuItem { Header = new TextBlock { Text = workspace } };
-                            AutomationProperties.SetName(choice, $"Add to {workspace}");
-                            choice.Click += async (_, _) => await workspaces.AddAsync(id, target);
-                            menu.Items.Add(choice);
-                        }
-                        if (menu.Items.Count == 0)
-                            menu.Items.Add(new MenuItem { Header = "No workspaces yet", IsEnabled = false });
-                        menu.ShowAt(add);
-                    };
-                    side.Children.Add(add);
-                    var create = new Button { Content = "New workspace", Classes = { "ghost" }, FontSize = 12 };
-                    AutomationProperties.SetName(create, $"Create a workspace from {name}");
-                    create.Click += async (_, _) => await workspaces.CreateWorkspaceAsync(target);
-                    side.Children.Add(create);
-                }
+                PrActions($"codeflow PR {pr.Repository}#{pr.Number}", pr.Target, side);
             }
             if (CodeflowData.Stuck(flow, cell, now) is { } warning)
                 text.Children.Add(Colored(warning, "Yellow"));
+        }
+
+        /// <summary>The favorite's open automated pull requests, by kind and group, as vs-insertions lists them.</summary>
+        private Control Automated(AutomatedItem item)
+        {
+            var panel = new StackPanel { Spacing = 2, Margin = new(12, 6, 0, 2) };
+            var title = Colored("Automated PRs", "Base06");
+            title.FontWeight = FontWeight.SemiBold;
+            panel.Children.Add(title);
+            if (item.Status is { } status)
+                panel.Children.Add(Colored(status, item.Failed ? "Red" : "Base04"));
+            if (item.Result is not { } result)
+                return panel;
+            if (result.ChecksError is { } checks)
+                panel.Children.Add(Colored($"Couldn't load checks for some automated PRs. {checks}", "Red"));
+            foreach (var note in result.Notes)
+                panel.Children.Add(Colored(note, "Yellow"));
+            if (result.Rows.IsEmpty)
+                panel.Children.Add(Colored("No open automated PRs.", "Base04"));
+            foreach (var group in result.Rows.GroupBy(row => (row.Kind, Group: row.Group.ToUpperInvariant())))
+            {
+                var first = group.First();
+                panel.Children.Add(Colored($"{AutomatedData.Heading(first.Kind)}: {first.Group}", "Base05"));
+                foreach (var row in group)
+                {
+                    var text = new StackPanel { Spacing = 2 };
+                    text.Children.Add(Colored($"PR {row.Pr.Repository}#{row.Pr.Number} · open · {row.Checks}", "Base06"));
+                    text.Children.Add(Colored(row.Pr.Title, "Base04"));
+                    var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
+                    PrActions($"{AutomatedData.Label(row.Kind)} PR {row.Pr.Repository}#{row.Pr.Number}", row.Pr.Target, side);
+                    panel.Children.Add(new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Margin = new(0, 2), Children = { text, side } });
+                }
+            }
+            return panel;
+        }
+
+        /// <summary>Whether dotnet/dotnet's source manifest has the favorite's current commit, for each branch it flows into.</summary>
+        private Control Manifest(ManifestItem item)
+        {
+            var panel = new StackPanel { Spacing = 2, Margin = new(12, 6, 0, 8) };
+            var title = Colored("Source manifest", "Base06");
+            title.FontWeight = FontWeight.SemiBold;
+            panel.Children.Add(title);
+            if (item.Status is { } status)
+                panel.Children.Add(Colored(status, item.Failed ? "Red" : "Base04"));
+            foreach (var branch in item.Result?.Branches ?? [])
+            {
+                var text = Colored(branch.Text, branch.State switch
+                {
+                    ManifestState.Current => "Green",
+                    ManifestState.Behind => "Orange",
+                    ManifestState.Failed => "Red",
+                    _ => "Yellow",
+                });
+                if (branch.Compare is not { } compare)
+                {
+                    panel.Children.Add(text);
+                    continue;
+                }
+                var open = new Button { Content = "Compare", Classes = { "ghost" }, FontSize = 12, IsEnabled = _opener is not null, [Grid.ColumnProperty] = 1 };
+                AutomationProperties.SetName(open, $"Compare {item.Repository} with dotnet/dotnet {branch.Branch}");
+                open.Click += async (_, _) => await _opener!.OpenInBrowserAsync("github.com", compare, $"comparison of {item.Repository}");
+                panel.Children.Add(new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, open } });
+            }
+            return panel;
+        }
+
+        /// <summary>What can be done with a pull request a favorite shows, as with any discovered item.</summary>
+        private void PrActions(string name, GitHubItemTarget target, StackPanel side)
+        {
+            if (_opener is { } opener)
+            {
+                var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12 };
+                AutomationProperties.SetName(open, $"Open {name}");
+                open.Click += async (_, _) => await opener.OpenAsync(target);
+                side.Children.Add(open);
+            }
+            if (_workspaces is { } workspaces)
+            {
+                var add = new Button { Content = "Add to workspace", Classes = { "ghost" }, FontSize = 12 };
+                AutomationProperties.SetName(add, $"Add {name} to a workspace");
+                // Listed when clicked, so the choice is among the workspaces there are then. The menu is filled before
+                // it's shown, since one filled while opening shows no items.
+                add.Click += (_, _) =>
+                {
+                    var menu = new MenuFlyout();
+                    foreach (var (id, workspace) in workspaces.Workspaces)
+                    {
+                        // A text header, so underscores in the name aren't taken as access keys.
+                        var choice = new MenuItem { Header = new TextBlock { Text = workspace } };
+                        AutomationProperties.SetName(choice, $"Add to {workspace}");
+                        choice.Click += async (_, _) => await workspaces.AddAsync(id, target);
+                        menu.Items.Add(choice);
+                    }
+                    if (menu.Items.Count == 0)
+                        menu.Items.Add(new MenuItem { Header = "No workspaces yet", IsEnabled = false });
+                    menu.ShowAt(add);
+                };
+                side.Children.Add(add);
+                var create = new Button { Content = "New workspace", Classes = { "ghost" }, FontSize = 12 };
+                AutomationProperties.SetName(create, $"Create a workspace from {name}");
+                create.Click += async (_, _) => await workspaces.CreateWorkspaceAsync(target);
+                side.Children.Add(create);
+            }
         }
 
         private Control Row(ListRow item)

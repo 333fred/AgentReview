@@ -190,6 +190,8 @@ public sealed partial class DocumentSurfaceTests
         {
             ResolvingForTesting = resolving is null ? null : resolving.Run,
             CodeflowEndedForTesting = github.Ended.Enqueue,
+            AutomatedEndedForTesting = github.AutomatedEnded.Enqueue,
+            ManifestEndedForTesting = github.ManifestEnded.Enqueue,
         };
         IDiscoveryProvider[] providers = [provider, .. otherPage ? [new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")]
             : Array.Empty<IDiscoveryProvider>(), .. notifications is null ? [] : new[] { notifications }];
