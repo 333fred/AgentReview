@@ -399,7 +399,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var shown = InsertionsContent(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(block => block.Text == text);
         Assert.IsTrue(shown.IsEffectivelyVisible, text);
-        Assert.IsNull(shown.FindAncestorOfType<ScrollViewer>(), text);
+        Assert.IsNull(shown.GetVisualAncestors().OfType<ScrollViewer>().FirstOrDefault(scroll => scroll.Name != "DiscoveryScroll"), text);
         var at = Within(shown, window);
         Assert.IsTrue(at.Top >= 0 && at.Left >= 0 && at.Bottom <= window.Bounds.Height && at.Right <= window.Bounds.Width,
             $"{text} at {at} in {window.Bounds}");

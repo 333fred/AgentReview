@@ -75,6 +75,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 {
     internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
 
+    /// <summary>
+    /// The room under the filter that the hotlist and the inbox keep however short the window: what they have below the
+    /// unfiltered filter at the window's minimum size, so the page scrolls there before either list loses a row.
+    /// </summary>
+    private const double MinimumListsHeight = 175;
+
     /// <summary>The page the app ships, signed in as gh is on this computer.</summary>
     internal static NotificationsProvider Create(TimeProvider time, HotlistRulesStore rules)
     {
@@ -386,6 +392,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             ShowItems();
         };
         var page = new Grid { RowDefinitions = new("Auto,Auto,*"), Children = { filter } };
+        // The window scrolls the page rather than squeezing the lists below this, so a taller filter or expanded rules
+        // don't leave them too short to read.
+        filter.SizeChanged += (_, _) => page.MinHeight = filter.Bounds.Height + filter.Margin.Bottom + MinimumListsHeight;
         shown[Grid.RowProperty] = 2;
         page.Children.Add(shown);
         if (snapshot.Hotlist is { } part && hotlist is { } sources)

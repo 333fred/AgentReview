@@ -1,8 +1,13 @@
 using System.Text.Json;
 using AgentReview.Core;
 using AgentReview.Core.Hotlist;
+using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AgentReview.Desktop;
 
@@ -59,7 +64,67 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
                     _target?.Destination == destination ? $"Back to {destination.Name}" : destination.Name);
         };
         DiscoveryRail.ItemsSource = _discoveryPages;
+        DiscoveryScroll.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == ScrollViewer.ViewportProperty)
+                FitDiscoveryContent();
+        };
+        foreach (var docked in DiscoveryLayout.Children.Where(child => child != DiscoveryContent))
+        {
+            docked.SizeChanged += (_, _) => FitDiscoveryContent();
+            docked.PropertyChanged += (_, args) =>
+            {
+                if (args.Property == IsVisibleProperty)
+                    FitDiscoveryContent();
+            };
+        }
+        DiscoveryScroll.AddHandler(RequestBringIntoViewEvent, BringNestedIntoView, RoutingStrategies.Bubble, handledEventsToo: true);
         Closed += (_, _) => CloseDiscovery();
+    }
+
+    /// <summary>
+    /// Scrolls the page to what a list or the rules scrolled to, which they don't pass on once they've handled the request.
+    /// </summary>
+    /// <remarks>
+    /// A request the page's own presenter handles is left to it. The page moves once the inner scroller has arranged at its
+    /// new offset, so the target's position includes it; by then, a target that left the page, or a page that was switched
+    /// away from, is ignored.
+    /// </remarks>
+    private void BringNestedIntoView(object? sender, RequestBringIntoViewEventArgs args)
+    {
+        if (args.TargetObject is not { } target || DiscoveryScroll.Presenter is not ScrollContentPresenter outer
+            || target.GetVisualAncestors().OfType<ScrollContentPresenter>().FirstOrDefault() is not { } inner || inner == outer)
+            return;
+
+        var rect = args.TargetRect;
+        var page = _discovery;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (page == _discovery && DiscoveryScroll.IsVisualAncestorOf(target) && outer.Extent.Height > outer.Viewport.Height)
+                outer.BringDescendantIntoView(target, rect);
+        }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>
+    /// Gives the page's content the height its header and the rules leave in the page's viewport, but never less than the
+    /// content's own minimum; past that, the page scrolls.
+    /// </summary>
+    /// <remarks>
+    /// The height is always finite, so the content's lists stay bounded and scroll on their own. It comes from the viewport
+    /// and the docked parts, which the content's height doesn't affect, so it can't feed back on itself.
+    /// </remarks>
+    private void FitDiscoveryContent()
+    {
+        var docked = DiscoveryLayout.Children.Where(child => child != DiscoveryContent && child.IsVisible)
+            .Sum(child => child.Bounds.Height + child.Margin.Top + child.Margin.Bottom);
+        var room = Math.Floor(DiscoveryScroll.Viewport.Height - docked - DiscoveryContent.Margin.Top - DiscoveryContent.Margin.Bottom);
+        DiscoveryContent.Height = Math.Max(Math.Max(0, room), (DiscoveryContent.Content as Control)?.MinHeight ?? 0);
+    }
+
+    private void DiscoveryContentMinHeightChanged(object? sender, AvaloniaPropertyChangedEventArgs args)
+    {
+        if (args.Property == MinHeightProperty)
+            FitDiscoveryContent();
     }
 
     /// <summary>Ends every page's lifetime once shutdown can no longer be abandoned.</summary>
@@ -156,7 +221,15 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
             DiscoveryState.Stale => $"Couldn't refresh {page.Name}. {page.Error}",
             _ => $"Couldn't load {page.Name}. {page.Error}",
         };
-        DiscoveryContent.Content = page.Content;
+        if (DiscoveryContent.Content != page.Content)
+        {
+            if (DiscoveryContent.Content is Control earlier)
+                earlier.PropertyChanged -= DiscoveryContentMinHeightChanged;
+            DiscoveryContent.Content = page.Content;
+            if (page.Content is Control content)
+                content.PropertyChanged += DiscoveryContentMinHeightChanged;
+            FitDiscoveryContent();
+        }
 
         // The editor belongs to the window rather than the page's content, which each load can replace.
         var notifications = page.Kind == "notifications";
