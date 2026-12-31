@@ -225,7 +225,7 @@ public sealed partial class DocumentSurfaceTests
         var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "W", [])]));
         var store = HotlistRulesIn(database, others: 2);
         var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
-            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: store), PlaceholderDiscoveryProvider.Insertions],
+            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: store), new TallDiscoveryProvider()],
             hotlistRules: store) { Width = 1000, Height = 900, LaunchTargetUri = _ => Task.FromResult(true) };
         window.Show();
         try
@@ -242,6 +242,7 @@ public sealed partial class DocumentSurfaceTests
             field.CaretIndex = 3;
             await IdleAsync(window);
             var at = outer.Offset.Y;
+            Assert.IsTrue(at > 0, "The page is scrolled to the field.");
 
             // The last rule set's Remove is asked for, then taken out of the page before the page would move to it.
             var last = editor.Drafts[^1];
@@ -255,18 +256,32 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(field, FocusedIn(window));
             Assert.AreEqual(3, field.CaretIndex);
 
-            // A request on the notifications page doesn't move the page that replaces it, or take the focus back.
-            rules.Offset = default;
-            HotlistNamed<Button>(editor, editor.Drafts[^2], "Remove rule set").BringIntoView();
-            SelectDestination(window, "Insertions and flows");
+            // A request on the notifications page doesn't move the page that replaces it, though that one scrolls, or take the
+            // focus back.
+            SelectDestination(window, TallDiscoveryProvider.PageName);
+            await Page(window, TallDiscoveryProvider.PageName).CurrentLoad;
             await IdleAsync(window);
-            AssertPageDoesntScroll(window, "on the page switched to");
+            Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, "The page switched to scrolls.");
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, $"The page switched to starts at its top, not at {at} where the last was left.");
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            field.Focus(NavigationMethod.Tab);
+            await IdleAsync(window);
+            rules.Offset = default;
+            outer.Offset = default;
+            await IdleAsync(window);
+            Assert.AreSame(field, FocusedIn(window));
+            HotlistNamed<Button>(editor, editor.Drafts[^2], "Remove rule set").BringIntoView();
+            SelectDestination(window, TallDiscoveryProvider.PageName);
+            await IdleAsync(window);
+            Pump();
+            await IdleAsync(window);
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, "The page switched to stays at its top.");
             Assert.IsFalse(field.IsEffectivelyVisible);
             Assert.AreNotSame(field, window.FocusManager!.GetFocusedElement(), "The old page's field doesn't take the focus back.");
 
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
-            Assert.AreEqual(3, field.CaretIndex);
             Assert.AreEqual("org/team", field.Text);
             return true;
         }
@@ -294,12 +309,72 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(FullyShown(window, inbox), "The inbox starts above the page's viewport.");
 
             inbox.BringIntoView();
+            var landed = outer.Offset.Y;
+            Assert.IsTrue(landed < outer.Extent.Height - outer.Viewport.Height - 1, "The page moves to the inbox at once.");
+            // Scrolling on before the request would have settled isn't undone by the request coming round a second time.
+            outer.Offset = new(0, outer.Extent.Height);
+            var end = outer.Offset.Y;
             await IdleAsync(window);
             Pump();
             await IdleAsync(window);
-            AssertFullyShown(window, inbox, "inbox");
-            // Scrolled only as far as it takes, not a second time on top.
-            Assert.AreEqual(InWindow(outer, window).Top, InWindow(inbox, window).Top, 1, "The inbox lands at the page's top edge.");
+            Assert.AreEqual(end, outer.Offset.Y, 0.5, "The page's own request moves it only once.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task AReloadLeavesThePageWhereItWas(bool saving) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueLongHotlist(api, 40);
+        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
+        try
+        {
+            await MeasureCollapsedAtMinimum(window, page);
+            var outer = PageScrollOf(window);
+            var editor = window.HotlistEditorForTesting!;
+            if (saving)
+            {
+                await ExpandHotlistRules(window);
+                await TabTo(window, HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team"));
+                window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
+                window.KeyTextInput("x");
+                await IdleAsync(window);
+                await TabTo(window, editor.SaveButton);
+            }
+            else
+            {
+                // With the rules collapsed, a query error is what makes the page scroll.
+                await TypeQuery(window, "is:saved");
+                outer.Offset = new(0, outer.Extent.Height);
+                await IdleAsync(window);
+            }
+            var at = outer.Offset.Y;
+            Assert.IsTrue(at > 0, "The page is scrolled before the reload.");
+            var filter = FilterOf(window);
+
+            // A different hotlist, so the reload builds new content.
+            QueueLongHotlist(api, saving ? 40 : 41);
+            if (saving)
+                window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            else
+                page.Refresh();
+            await Settle(window, page);
+            Pump();
+            await IdleAsync(window);
+            Assert.AreNotSame(filter, FilterOf(window), "The reload replaced the page's content.");
+            Assert.AreEqual(at, outer.Offset.Y, 1, "The reload leaves the page where it was.");
+            if (saving)
+            {
+                Assert.AreEqual("Saved.", editor.Status.Text);
+                AssertFullyShown(window, editor.SaveButton, "Save button after saving");
+            }
             return true;
         }
         finally
@@ -544,4 +619,18 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
-}
+
+    /// <summary>A page whose content needs more height than a short window has, so the page scrolls.</summary>
+    private sealed class TallDiscoveryProvider : DiscoveryProvider<PlaceholderSnapshot>
+    {
+        internal const string PageName = "Tall";
+
+        public override string Kind => "tall";
+        public override string Name => PageName;
+        public override string Icon => "T";
+
+        public override Task<DiscoveryResult> LoadAsync(DiscoveryContext context, CancellationToken cancellationToken) =>
+            Task.FromResult<DiscoveryResult>(new DiscoveryResult.Loaded(new PlaceholderSnapshot("")));
+
+        protected override Control CreateContent(PlaceholderSnapshot snapshot, IDiscoveryHost host) => new Border { MinHeight = 1000 };
+    }}

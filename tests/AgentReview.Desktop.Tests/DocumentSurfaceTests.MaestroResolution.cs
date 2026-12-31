@@ -392,17 +392,20 @@ public sealed partial class DocumentSurfaceTests
     }
 
     /// <summary>
-    /// Checks <paramref name="text"/> shows whole in the window and isn't within the favorite controls, which scroll and clip
-    /// what they hold.
+    /// Checks <paramref name="text"/> shows whole in the window and the page's viewport, and isn't within the favorite
+    /// controls, which scroll and clip what they hold.
     /// </summary>
     private static void AssertInView(ReviewWindow window, string text)
     {
         var shown = InsertionsContent(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(block => block.Text == text);
         Assert.IsTrue(shown.IsEffectivelyVisible, text);
-        Assert.IsNull(shown.GetVisualAncestors().OfType<ScrollViewer>().FirstOrDefault(scroll => scroll.Name != "DiscoveryScroll"), text);
+        var page = window.FindControl<ScrollViewer>("DiscoveryScroll")!;
+        Assert.AreSame(page, shown.FindAncestorOfType<ScrollViewer>(), text);
         var at = Within(shown, window);
         Assert.IsTrue(at.Top >= 0 && at.Left >= 0 && at.Bottom <= window.Bounds.Height && at.Right <= window.Bounds.Width,
             $"{text} at {at} in {window.Bounds}");
+        var viewport = Within(page, window);
+        Assert.IsTrue(at.Top >= viewport.Top && at.Bottom <= viewport.Bottom, $"{text} at {at} in the page's viewport at {viewport}");
     }
 
     /// <summary>Scrolls the favorite controls as far down as they go.</summary>

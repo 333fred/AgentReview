@@ -143,6 +143,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         if (_discovery == page)
             return;
         _discovery = page;
+        // Every page shares the page's scroll position, so each starts at its top rather than where the last one was left.
+        DiscoveryScroll.Offset = default;
         RunDiscovery();
     }
 

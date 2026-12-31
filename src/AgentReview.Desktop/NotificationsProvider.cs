@@ -104,6 +104,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private readonly Dictionary<HandoffKey, NotificationHandoff> _handoffs = [];
     // The query typed on the page, for the account change it was typed in. Only the UI thread uses it.
     private (long AccountEpoch, string Text) _query = (-1, "");
+    // The page's last minimum, so content built for a reload starts at it instead of letting the window's scroll position
+    // collapse before its filter has been laid out. Only the UI thread uses it.
+    private double _pageMinHeight;
 
     /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
     private event Action? HandoffsChanged;
@@ -391,10 +394,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             itemsControl.ItemsSource = items = new(Matching(snapshot.Items));
             ShowItems();
         };
-        var page = new Grid { RowDefinitions = new("Auto,Auto,*"), Children = { filter } };
+        var page = new Grid { RowDefinitions = new("Auto,Auto,*"), MinHeight = _pageMinHeight, Children = { filter } };
         // The window scrolls the page rather than squeezing the lists below this, so a taller filter or expanded rules
         // don't leave them too short to read.
-        filter.SizeChanged += (_, _) => page.MinHeight = filter.Bounds.Height + filter.Margin.Bottom + MinimumListsHeight;
+        filter.SizeChanged += (_, _) => page.MinHeight = _pageMinHeight = filter.Bounds.Height + filter.Margin.Bottom + MinimumListsHeight;
         shown[Grid.RowProperty] = 2;
         page.Children.Add(shown);
         if (snapshot.Hotlist is { } part && hotlist is { } sources)
