@@ -28,6 +28,27 @@ public sealed class GitHubCredentialSource(RunCommand run)
 
     private readonly Lock _lock = new();
     private Acquisition? _latest;
+    private long _acquireCalls;
+
+    /// <summary>The generation of the newest acquisition registered.</summary>
+    internal long? LatestGenerationForTesting
+    {
+        get
+        {
+            lock (_lock)
+                return _latest?.Generation;
+        }
+    }
+
+    /// <summary>How many acquisitions were asked for, counted before each is registered or rejected.</summary>
+    internal long AcquireCallsForTesting
+    {
+        get
+        {
+            lock (_lock)
+                return _acquireCalls;
+        }
+    }
 
     public GitHubCredentialSource() : this((directory, executable, arguments, cancellationToken) => CommandRunner.RunAsync(
         directory, executable, arguments, onErrorLine: null, useStoredGitHubCredentials: false, cancellationToken))
@@ -41,6 +62,9 @@ public sealed class GitHubCredentialSource(RunCommand run)
         Acquisition acquisition;
         lock (_lock)
         {
+            _acquireCalls++;
+            // A caller that's already gone never starts or takes over an acquisition.
+            cancellationToken.ThrowIfCancellationRequested();
             if (_latest is { } latest && latest.Generation > generation)
                 throw new OperationCanceledException("A newer GitHub credential was requested.");
             if (_latest is { } current && (current.Generation == generation && !current.Token.IsFaulted || !current.Started))

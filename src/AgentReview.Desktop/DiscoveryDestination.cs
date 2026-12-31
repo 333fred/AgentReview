@@ -40,6 +40,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     private bool _shown;
     private ITimer? _poll;
     private long _visit;
+    private CancellationTokenSource? _visitLifetime;
     private long _snapshotVisit;
     private DiscoverySnapshot? _contentSnapshot;
     private Control? _content;
@@ -56,7 +57,12 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     /// <summary>Whether the snapshot was loaded before the page was last shown, and nothing has replaced it since.</summary>
     public bool IsFromEarlierVisit => Snapshot is not null && _snapshotVisit < _visit;
     public Task CurrentLoad { get; private set; } = Task.CompletedTask;
+    public long Showing { get; private set; }
+    public long Visit => _visit;
+    public CancellationToken VisitLifetime => _visitLifetime?.Token ?? new CancellationToken(canceled: true);
+    public long AccountEpoch => accountEpoch();
     public event Action<DiscoveryDestination>? Changed;
+    public event Action? LoadEnded;
 
     /// <summary>The provider's content for the current snapshot, or null when it's empty.</summary>
     public Control? Content => ReferenceEquals(Snapshot, _contentSnapshot) ? _content : null;
@@ -66,7 +72,11 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (State == DiscoveryState.Closed)
             return;
         if (!_shown)
+        {
             _visit++;
+            EndVisit();
+            _visitLifetime = CancellationTokenSource.CreateLinkedTokenSource(windowLifetime);
+        }
         _shown = true;
         if (!_load.IsRunning)
             Refresh();
@@ -77,6 +87,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (!_shown)
             return;
         StopPolling();
+        Showing++;
         var lease = _load.Begin(windowLifetime);
         State = Snapshot is null ? DiscoveryState.Loading : DiscoveryState.Refreshing;
         CurrentLoad = RunAsync(lease, new DiscoveryContext(accountEpoch(), Snapshot, _visit));
@@ -87,6 +98,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public void Leave()
     {
         _shown = false;
+        EndVisit();
         StopPolling();
         if (!_load.IsRunning)
             return;
@@ -100,6 +112,7 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     {
         if (State == DiscoveryState.Closed)
             return;
+        EndVisit();
         _load.Invalidate();
         StopPolling();
         Snapshot = _contentSnapshot = null;
@@ -113,10 +126,20 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     public void Close()
     {
         _shown = false;
+        EndVisit();
         State = DiscoveryState.Closed;
         Snapshot = null;
         _load.Invalidate();
         StopPolling();
+    }
+
+    private void EndVisit()
+    {
+        if (_visitLifetime is not { } lifetime)
+            return;
+        _visitLifetime = null;
+        lifetime.Cancel();
+        lifetime.Dispose();
     }
 
     private async Task RunAsync(LatestOnly.Lease lease, DiscoveryContext context)
@@ -153,6 +176,12 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
     }
 
     Task<TargetOpenResult> IDiscoveryOpener.OpenAsync(GitHubItemTarget target) => opener.OpenAsync(target);
+
+    public void GitHubAccountSeen(string accountKey)
+    {
+        if (State != DiscoveryState.Closed)
+            accountSeen(accountKey);
+    }
 
     Task<TargetOpenResult> IDiscoveryOpener.OpenInBrowserAsync(string host, Uri? webUrl, string label) =>
         opener.OpenInBrowserAsync(host, webUrl, label);
@@ -216,6 +245,9 @@ internal sealed class DiscoveryDestination(IDiscoveryProvider provider, Func<lon
         if (_shown && result?.NextPoll is { } next)
             PollAt(next);
         Changed?.Invoke(this);
+        // After Changed, so content the load replaced is already off screen.
+        if (_shown)
+            LoadEnded?.Invoke();
     }
 
     /// <summary>Loads again at <paramref name="at"/>, unless the page is refreshed, left, or reset first.</summary>

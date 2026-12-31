@@ -38,6 +38,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
 
     internal IReadOnlyList<DiscoveryDestination> DiscoveryPagesForTesting => _discoveryPages;
 
+    internal long AccountEpochForTesting => _accountEpoch;
+
     private void InitializeDiscovery(IEnumerable<IDiscoveryProvider> providers)
     {
         _discoveryPages = [.. providers.Select(provider =>

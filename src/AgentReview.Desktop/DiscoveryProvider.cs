@@ -49,6 +49,39 @@ public interface IDiscoveryHost
 {
     /// <summary>Requests a refresh on the UI thread. Requests while the page is hidden or closed are ignored.</summary>
     void Refresh();
+
+    /// <summary>
+    /// Reports, on the UI thread, the GitHub.com account content on screen verified its sign-in as, by
+    /// <c>GitHubAccount.Key</c>. One different from the account earlier loads verified resets every page.
+    /// </summary>
+    void GitHubAccountSeen(string accountKey);
+
+    /// <summary>
+    /// How many loads the page has started, counted as each starts, so content can tell one load from the next rather
+    /// than each time it's shown.
+    /// </summary>
+    long Showing { get; }
+
+    /// <summary>
+    /// How many times the page has been shown after being away, as when it's chosen again or Settings or an opened item
+    /// stops covering it. Each visit asks again for what can change while the page is away, as a sign-in can.
+    /// </summary>
+    long Visit { get; }
+
+    /// <summary>
+    /// Canceled once the current visit ends, as when the page is left, covered or closed, or pages are reset for another
+    /// account. It's already canceled while the page isn't shown.
+    /// </summary>
+    CancellationToken VisitLifetime { get; }
+
+    /// <summary>The window's account epoch now; it advances whenever pages are reset for another account.</summary>
+    long AccountEpoch { get; }
+
+    /// <summary>
+    /// Raised on the UI thread once a load that ended while the page is shown has been published. Content still on screen
+    /// then was kept, as when the load failed, and can ask again for what it gave up while the page was covered.
+    /// </summary>
+    event Action? LoadEnded;
 }
 
 /// <summary>

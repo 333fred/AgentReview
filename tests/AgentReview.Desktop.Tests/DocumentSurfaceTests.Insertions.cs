@@ -157,15 +157,23 @@ public sealed partial class DocumentSurfaceTests
     private static string ListKey(string creator, int skip) => $"list:{creator}:all:{skip}";
 
     private sealed record InsertionsWindow(ReviewWindow Window, AdoTokens Tokens, FakeVs Ado, AdoClock Clock, DiscoveryDestination Page,
-        string Settings, ConcurrentQueue<Uri> Launched, AdoTokens Maestro);
+        string Settings, ConcurrentQueue<Uri> Launched, AdoTokens Maestro)
+    {
+        public FakeCodeflow GitHub { get; init; } = null!;
+        public InsertionsProvider Provider { get; init; } = null!;
+        public string Database { get; init; } = "";
+    }
 
     /// <param name="otherPage">Adds a second page to switch to, after the insertions page.</param>
     /// <param name="prepareMaestro">
     /// Queues Maestro tokens; once they run out, each is for the account Azure DevOps last gave a token for.
     /// </param>
+    /// <param name="github">GitHub as codeflow reads it; by default it finds no pull requests.</param>
+    /// <param name="notifications">A notifications page to add after the insertions page.</param>
     private async Task<InsertionsWindow> OpenInsertions(FakeVs ado, Action<string>? prepareSettings = null, double height = 900,
         Action<AdoTokens>? prepareTokens = null, bool otherPage = false, Action<AdoTokens>? prepareMaestro = null,
-        double width = 1000, ResolveGates? resolving = null)
+        double width = 1000, ResolveGates? resolving = null, FakeCodeflow? github = null, ReviewService? reviews = null,
+        WorkspaceCatalog? catalog = null, IDiscoveryProvider? notifications = null)
     {
         var clock = new AdoClock();
         var tokens = new AdoTokens(clock);
@@ -173,17 +181,20 @@ public sealed partial class DocumentSurfaceTests
         prepareTokens?.Invoke(tokens);
         var maestro = new AdoTokens(clock) { Prefix = "maestro-", Fallback = () => tokens.LastAccount };
         prepareMaestro?.Invoke(maestro);
-        var database = SeedCatalog(WorkspaceCatalog.Empty);
+        var database = SeedCatalog(catalog ?? WorkspaceCatalog.Empty);
         // A directory of its own, so a test can deny writes to it.
         var settings = Path.Combine(Directory.CreateDirectory(Path.ChangeExtension(database, ".insertions")).FullName, "insertion-products.json");
         prepareSettings?.Invoke(settings);
-        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, maestro, new HttpClient(ado), clock)
+        github ??= new FakeCodeflow();
+        var provider = new InsertionsProvider(new InsertionProducts(settings), tokens, maestro, new HttpClient(ado), clock, github.Source(clock))
         {
             ResolvingForTesting = resolving is null ? null : resolving.Run,
+            CodeflowEndedForTesting = github.Ended.Enqueue,
         };
-        IDiscoveryProvider[] providers = otherPage ? [provider, new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")] : [provider];
+        IDiscoveryProvider[] providers = [provider, .. otherPage ? [new PlaceholderDiscoveryProvider("other", OtherPage, "O", "Other.")]
+            : Array.Empty<IDiscoveryProvider>(), .. notifications is null ? [] : new[] { notifications }];
         var launched = new ConcurrentQueue<Uri>();
-        var window = new ReviewWindow(null, new ReviewService(), new WorkspaceCatalogStore(database),
+        var window = new ReviewWindow(null, reviews ?? new ReviewService(), new WorkspaceCatalogStore(database),
             reviewState: new ReviewStateStore(Path.ChangeExtension(database, ".review-state.db")),
             sessions: Sessions, watchers: Watches.Service, time: Time, discovery: providers)
         {
@@ -200,7 +211,7 @@ public sealed partial class DocumentSurfaceTests
         var page = Page(window, provider.Name);
         await page.CurrentLoad;
         await IdleAsync(window);
-        return new(window, tokens, ado, clock, page, settings, launched, maestro);
+        return new(window, tokens, ado, clock, page, settings, launched, maestro) { GitHub = github, Database = database, Provider = provider };
     }
 
     private static async Task RefreshInsertions(InsertionsWindow opened)

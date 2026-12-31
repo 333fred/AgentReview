@@ -898,4 +898,176 @@ public sealed partial class DocumentSurfaceTests
             await CloseDiscoveryWindow(opened);
         }
     }, TestContext.CancellationToken);
+
+    /// <summary>Records each page's <see cref="DiscoveryDestination.Changed"/> and <see cref="DiscoveryDestination.LoadEnded"/>.</summary>
+    private sealed class LoadEndedLog
+    {
+        public List<string> Events { get; } = [];
+        public List<(DiscoveryState State, string? Error, object? Shown)> AtEnd { get; } = [];
+
+        public LoadEndedLog(ReviewWindow window, params DiscoveryDestination[] pages)
+        {
+            foreach (var page in pages)
+            {
+                page.Changed += changed => Events.Add($"changed:{changed.Name}:{changed.State}");
+                page.LoadEnded += () =>
+                {
+                    Events.Add($"ended:{page.Name}");
+                    AtEnd.Add((page.State, page.Error, ShownSnapshot(window)));
+                };
+            }
+        }
+
+        public void AssertNone(string because)
+        {
+            Assert.IsFalse(Events.Any(entry => entry.StartsWith("ended:", StringComparison.Ordinal)), $"{because}: {string.Join(", ", Events)}");
+            Events.Clear();
+            AtEnd.Clear();
+        }
+
+        /// <summary>Exactly one load ended, on <paramref name="name"/>, raised after the page published it.</summary>
+        public (DiscoveryState State, string? Error, object? Shown) AssertOnce(string name)
+        {
+            var events = string.Join(", ", Events);
+            CollectionAssert.AreEqual(new[] { $"ended:{name}" }, Events.Where(entry => entry.StartsWith("ended:", StringComparison.Ordinal)).ToArray(), events);
+            Assert.AreEqual($"ended:{name}", Events[^1], events);
+            Assert.IsTrue(Events.Count >= 2 && Events[^2].StartsWith($"changed:{name}:", StringComparison.Ordinal)
+                && !Events[^2].EndsWith(":Loading", StringComparison.Ordinal) && !Events[^2].EndsWith(":Refreshing", StringComparison.Ordinal),
+                $"The published change comes first: {events}");
+            var atEnd = AtEnd.Single();
+            Events.Clear();
+            AtEnd.Clear();
+            return atEnd;
+        }
+    }
+
+    [TestMethod]
+    [DataRow("new")]
+    [DataRow("reused")]
+    [DataRow("render failure")]
+    [DataRow("failed")]
+    [DataRow("failed discarding")]
+    [DataRow("no result")]
+    public Task EachPublishedLoadEndsOnceOnItsOwnPageAfterItShows(string outcome) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        var hosts = new List<IDiscoveryHost>();
+        provider.WhileCreating = hosts.Add;
+        opened.Insertions.WhileCreating = hosts.Add;
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var log = new LoadEndedLog(window, page, Page(window, "Insertions and flows"));
+            var (first, firstHandled) = (await provider.NextAsync(), page.CurrentLoad);
+            var current = new GatedSnapshot("Current", 1);
+            first.Release(current);
+            await firstHandled;
+            Assert.AreSame(current, log.AssertOnce(page.Name).Shown);
+
+            var (load, handled) = await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
+            var replacement = new GatedSnapshot("Replacement", 1);
+            _ = outcome switch
+            {
+                "new" => load.Gate.TrySetResult(new DiscoveryResult.Loaded(replacement)),
+                "reused" => load.Gate.TrySetResult(new DiscoveryResult.Loaded(current)),
+                "render failure" => load.Gate.TrySetResult(new DiscoveryResult.Loaded(new GatedSnapshot("Unrenderable", 1))),
+                "failed" => load.Gate.TrySetResult(new DiscoveryResult.Failed("boom")),
+                "failed discarding" => load.Gate.TrySetResult(new DiscoveryResult.Failed("boom", DiscardSnapshot: true)),
+                _ => load.Gate.TrySetResult(null!),
+            };
+            await handled;
+            var (state, error, shown) = log.AssertOnce(page.Name);
+            Assert.AreEqual(page.State, state, "The page had settled when its load ended.");
+            Assert.AreEqual(page.Error, error);
+            // What content the page shows when the load ends is already what it published.
+            Assert.AreSame(outcome switch
+            {
+                "new" => replacement,
+                "failed discarding" => null,
+                _ => current,
+            }, shown);
+            if (outcome is "new" or "reused")
+                Assert.IsNull(error);
+            else
+                Assert.IsNotNull(error);
+            Assert.IsTrue(hosts.All(host => ReferenceEquals(host, page)), "Content is given its own page as its host.");
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("superseded")]
+    [DataRow("left")]
+    [DataRow("covered")]
+    [DataRow("account reset")]
+    public Task ALoadThatIsntPublishedEndsNothingAndTheNextShowingEndsOnce(string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var opened = OpenDiscoveryWindow();
+        var (window, provider) = (opened.Window, opened.Notifications);
+        try
+        {
+            await IdleAsync(window);
+            var page = Page(window, "Notifications");
+            var insertions = Page(window, "Insertions and flows");
+            await Populate(provider, page, () => { }, "Current");
+            page.GitHubAccountSeen("a");
+            var log = new LoadEndedLog(window, page, insertions);
+
+            var (old, oldHandled) = await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
+            LoadCall next;
+            Task nextHandled;
+            switch (how)
+            {
+                case "superseded":
+                    (next, nextHandled) = await StartLoad(provider, page, () => ClickNamed(window, "DiscoveryRefresh"));
+                    break;
+                case "left":
+                    var (other, otherHandled) = await StartLoad(opened.Insertions, insertions, () => SelectDestination(window, insertions.Name));
+                    other.Release(new GatedSnapshot("Insertions", 1));
+                    await otherHandled;
+                    log.AssertOnce(insertions.Name);
+                    (next, nextHandled) = (null!, null!);
+                    break;
+                case "covered":
+                    ToggleSettings(window, open: true);
+                    (next, nextHandled) = (null!, null!);
+                    break;
+                default:
+                    // Another account resets every page, then shows this one again with a load of its own.
+                    (next, nextHandled) = await StartLoad(provider, page, () => page.GitHubAccountSeen("b"));
+                    break;
+            }
+
+            old.Release(new GatedSnapshot("Old", 1));
+            await oldHandled;
+            await IdleAsync(window);
+            log.AssertNone($"A {how} load");
+
+            if (next is null)
+            {
+                (next, nextHandled) = await StartLoad(provider, page, () =>
+                {
+                    if (how == "covered")
+                        ToggleSettings(window, open: false);
+                    else
+                        SelectDestination(window, page.Name);
+                });
+            }
+            var shown = new GatedSnapshot("Next", 1);
+            next.Release(shown);
+            await nextHandled;
+            Assert.AreSame(shown, log.AssertOnce(page.Name).Shown);
+            return true;
+        }
+        finally
+        {
+            await CloseDiscoveryWindow(opened);
+        }
+    }, TestContext.CancellationToken);
 }
