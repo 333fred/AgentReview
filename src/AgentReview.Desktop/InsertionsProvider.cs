@@ -1017,6 +1017,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             StartCodeflow([favorite]);
         }
 
+        /// <summary>
+        /// Whether a part's read still answers for the current load: one that isn't shared always does, and a shared one only
+        /// while its share is still the content's, as a newer load or sign-in replaces it.
+        /// </summary>
+        private bool Shared(Part part, object work) => part.Share is null || work is (ManifestPlan, ManifestShare share) && share == _manifests;
+
         private async Task ReadPartAsync(Part part, string favorite, FavoriteRead state, CancellationTokenSource read, MaestroFlows flows,
             long showing)
         {
@@ -1134,8 +1140,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             catch (GitHubNotificationsException failure)
             {
                 error = CodeflowData.Text(failure, part.Reading);
-                // GitHub refused the sign-in this read used, which is asked for again at the page's next load.
-                if (failure.Kind == NotificationFailureKind.Auth)
+                // GitHub refused the sign-in this read used, which is asked for again at the page's next load. A shared read
+                // a newer one replaced isn't this load's answer, so it refuses nothing.
+                if (failure.Kind == NotificationFailureKind.Auth && Shared(part, work))
                     _provider.Refuse(signIn, showing);
             }
             // Anything else could describe a request, so only fixed text is shown.
@@ -1148,7 +1155,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 Drop(part, favorite, state, read);
                 return;
             }
-            if (result is null && error is null)
+            if (result is null && error is null || !Shared(part, work))
             {
                 Replaced(part, favorite, state, read);
                 return;
