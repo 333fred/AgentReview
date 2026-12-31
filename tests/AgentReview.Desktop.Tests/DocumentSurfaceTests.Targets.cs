@@ -945,19 +945,22 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("shown", true)]
-    [DataRow("shown", false)]
-    [DataRow("read fails", true)]
-    [DataRow("read fails", false)]
-    public Task ASideFileReadForAnEarlierTargetLeavesTheNextOneAlone(string read, bool nextLoadFails) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("shown", "fails after the read")]
+    [DataRow("shown", "loads after the read")]
+    [DataRow("shown", "loads before the read")]
+    [DataRow("read fails", "fails after the read")]
+    [DataRow("read fails", "loads after the read")]
+    [DataRow("read fails", "loads before the read")]
+    public Task ASideFileReadForAnEarlierTargetLeavesTheNextOneAlone(string read, string next) => s_session.Dispatch(async Task<bool> () =>
     {
+        var nextLoadFails = next == "fails after the read";
         var root = Directory.CreateTempSubdirectory("target-side-earlier-").FullName;
         File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
-        var next = (Waiting: Signal(), Release: Signal());
+        var nextLoad = (Waiting: Signal(), Release: Signal());
         var sideRead = (Waiting: Signal(), Release: Signal());
         try
         {
@@ -992,9 +995,9 @@ public sealed partial class DocumentSurfaceTests
             window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
             await WaitFor(() => ShownDestination(window) == "Notifications", window);
 
-            github.ItemLoads.Enqueue((next.Waiting, next.Release, nextLoadFails ? LeakyFailure("other") : null));
+            github.ItemLoads.Enqueue((nextLoad.Waiting, nextLoad.Release, nextLoadFails ? LeakyFailure("other") : null));
             var opening = window.OpenGitHubTargetAsync(Target(7));
-            await WaitForSignal(next.Waiting.Task);
+            await WaitForSignal(nextLoad.Waiting.Task);
             var status = window.FindControl<TextBlock>("Status")!;
             var dock = window.FindControl<DockHost>("Dock")!;
             bool HasEditor() => dock.Panes.Any(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
@@ -1006,16 +1009,30 @@ public sealed partial class DocumentSurfaceTests
                 sideRead.Release.SetResult();
                 await WaitForSignal(side);
                 Assert.IsFalse(HasEditor(), "A read for the earlier target doesn't show in the next one.");
-                next.Release.SetResult();
+                nextLoad.Release.SetResult();
                 result = await WaitForSignal(opening);
                 await IdleAsync(window);
                 Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, "The earlier target's read doesn't claim the next one.");
                 Assert.IsFalse(TargetViewShown(window));
             }
+            else if (next == "loads after the read")
+            {
+                // The earlier target's read finishes while the next target's first load is pending, which then shows how it ends.
+                var loading = status.Text;
+                sideRead.Release.SetResult();
+                await WaitForSignal(side);
+                Assert.AreEqual(loading, status.Text);
+                nextLoad.Release.SetResult();
+                result = await WaitForSignal(opening);
+                await IdleAsync(window);
+                Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+                Assert.AreEqual("#7 Item 7", window.FindControl<TextBlock>("IssueTitle")!.Text);
+                StringAssert.StartsWith(status.Text, "Issue #7", "The earlier target's read doesn't take the next one's status.");
+            }
             else
             {
                 // The next target loads, then the earlier target's read finishes.
-                next.Release.SetResult();
+                nextLoad.Release.SetResult();
                 result = await WaitForSignal(opening);
                 Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
                 await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Item 7", window);
@@ -1035,13 +1052,185 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            next.Release.TrySetResult();
+            nextLoad.Release.TrySetResult();
             sideRead.Release.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(root, recursive: true);
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    [DataRow(9, "shown", "loads first", "none")]
+    [DataRow(9, "shown", "loads last", "none")]
+    [DataRow(9, "read fails", "loads first", "none")]
+    [DataRow(9, "read fails", "loads last", "none")]
+    [DataRow(9, "shown", "fails first", "none")]
+    [DataRow(9, "read fails", "fails last", "none")]
+    [DataRow(42, "shown", "loads first", "none")]
+    [DataRow(42, "shown", "loads last", "none")]
+    [DataRow(42, "read fails", "loads first", "none")]
+    [DataRow(42, "read fails", "loads last", "none")]
+    [DataRow(42, "shown", "fails last", "none")]
+    [DataRow(42, "read fails", "fails first", "none")]
+    [DataRow(9, "shown", "loads first", "side")]
+    [DataRow(9, "read fails", "loads last", "side")]
+    [DataRow(9, "shown", "loads last", "document")]
+    [DataRow(9, "read fails", "loads first", "document")]
+    [DataRow(9, "shown", "loads first", "item change")]
+    [DataRow(9, "read fails", "loads last", "item change")]
+    [DataRow(42, "shown", "loads last", "side")]
+    [DataRow(42, "read fails", "loads first", "document")]
+    [DataRow(42, "shown", "loads first", "item change")]
+    [DataRow(9, "shown", "loads first", "side before")]
+    [DataRow(9, "read fails", "loads last", "side before")]
+    [DataRow(42, "shown", "loads last", "side before")]
+    public Task AFileDroppedBeforeItShowsGivesTheStatusBack(int number, string read, string load, string newer) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-dropped-").FullName;
+        foreach (var name in new[] { "Checkout.cs", "Other.cs" })
+            File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
+        var github = new TargetGitHub { Worktree = number == 42 ? root : null };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var mainId = Guid.NewGuid();
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(mainId, "Main", [])));
+        var fails = load.StartsWith("fails", StringComparison.Ordinal);
+        var first = (Waiting: Signal(), Release: Signal(), Failure: fails ? LeakyFailure("other") : null);
+        var heldRead = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Other.cs\0");
+            github.ItemLoads.Enqueue(first);
+            var opening = window.OpenGitHubTargetAsync(Target(number));
+            await WaitForSignal(first.Waiting.Task);
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => status.Text?.StartsWith("Loading ", StringComparison.Ordinal) == true, window);
+            var loadingStatus = status.Text;
+
+            // Only the file chosen to be dropped waits to be read.
+            var reads = 0;
+            var heldIndex = newer == "side before" ? 2 : 1;
+            window.BeforeGoToRead = async () =>
+            {
+                if (Interlocked.Increment(ref reads) != heldIndex)
+                    return;
+                heldRead.Waiting.TrySetResult();
+                await heldRead.Release.Task;
+            };
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
+
+            string? newerStatus = null;
+            if (newer == "side before")
+            {
+                // A file shown first takes the status from the load, so the dropped read has nothing to give back.
+                await WaitForSignal(await Choose("Other.cs", "<C-CR>"));
+                await WaitFor(() => status.Text == Path.Combine(root, "Other.cs"), window);
+                newerStatus = status.Text;
+            }
+            if (read == "read fails")
+                File.Delete(Path.Combine(root, "Checkout.cs"));
+            var dropped = await Choose("Checkout.cs", "<C-CR>");
+            await WaitForSignal(heldRead.Waiting.Task);
+
+            switch (newer)
+            {
+                case "side":
+                    await WaitForSignal(await Choose("Other.cs", "<C-CR>"));
+                    await WaitFor(() => status.Text == Path.Combine(root, "Other.cs"), window);
+                    newerStatus = status.Text;
+                    break;
+                case "document":
+                    await WaitForSignal(await Choose("Other.cs", "<CR>"));
+                    await WaitFor(() => status.Text == Path.Combine(root, "Other.cs"), window);
+                    newerStatus = status.Text;
+                    break;
+                case "item change":
+                    var added = await WaitForSignal(window.AddDiscoveryItemAsync(mainId, Target(11, 903, hint: "else/third"),
+                        TestContext.CancellationToken));
+                    Assert.AreEqual(DiscoveryHandoffOutcome.Added, added.Outcome, added.Message);
+                    await WaitFor(() => status.Text == added.Message, window);
+                    newerStatus = status.Text;
+                    break;
+            }
+
+            // Settings covers the view, so the file the editor was to show is dropped once it's read.
+            var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.IsTrue(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+
+            TargetOpenResult? result = null;
+            async Task FinishLoad()
+            {
+                first.Release.SetResult();
+                result = await WaitForSignal(opening);
+            }
+            async Task FinishRead()
+            {
+                heldRead.Release.SetResult();
+                await WaitForSignal(dropped);
+            }
+
+            if (load.EndsWith("first", StringComparison.Ordinal))
+            {
+                var held = status.Text;
+                await FinishLoad();
+                if (!fails)
+                    Assert.AreEqual(held, status.Text, "The dropped read still holds the status.");
+                await FinishRead();
+            }
+            else
+            {
+                await FinishRead();
+                Assert.AreEqual(newerStatus ?? loadingStatus, status.Text, "The read gives the status back to the load.");
+                await FinishLoad();
+            }
+            await IdleAsync(window);
+
+            Assert.AreEqual(newer is "side" or "side before" ? 1 : 0, dock.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)),
+                "The dropped file never shows.");
+            if (fails && newer is "none" or "item change")
+            {
+                Assert.AreEqual(TargetOpenOutcome.Failed, result!.Outcome, "The dropped read doesn't claim the view.");
+                Assert.AreEqual($"Couldn't load else/renamed#{number} from github.com.", DiscoveryStatusOf(window));
+            }
+            else
+            {
+                Assert.AreEqual(newer is "side" or "side before" or "document" ? TargetOpenOutcome.Superseded : TargetOpenOutcome.Opened,
+                    result!.Outcome, result.Message);
+                Assert.IsTrue(TargetViewShown(window));
+                Assert.IsNull(DiscoveryStatusOf(window));
+                if (newerStatus is not null)
+                    Assert.AreEqual(newerStatus, status.Text, "The choice made since keeps the status.");
+                else if (number == 9)
+                    StringAssert.StartsWith(status.Text, "Issue #9 ·", "The load shows how it ended.");
+                else
+                    StringAssert.StartsWith(status.Text, "Local checkout ", "The load shows how it ended.");
+            }
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            heldRead.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
     [TestMethod]
     public Task AnOlderSideFileShownAfterANewerOneFailsStillOwnsTheView() => s_session.Dispatch(async Task<bool> () =>
     {

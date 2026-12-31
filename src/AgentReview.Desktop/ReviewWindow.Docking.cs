@@ -202,17 +202,23 @@ public sealed partial class ReviewWindow
         UpdateDocumentPane(activate: false);
         if (ShownItem is { } item)
             SelectItemTab(item);
-        if (issue && _shownIssueStatus is { } status)
+        RestoreShownItemStatus(_issueStatusRestorable ? _issueStatusAuthority : null,
+            _reviewStatusRestorable ? _reviewStatusAuthority : null,
+            ReviewVisible && _shownReview is { StateReadRestorable: true } reviewWithState ? reviewWithState.StateReadStatus : null);
+    }
+
+    /// <summary>Gives the status back to the shown item's loads and shows what they last reported.</summary>
+    private void RestoreShownItemStatus(StatusAuthority? issueAuthority, StatusAuthority? reviewAuthority, StatusAuthority? stateReadAuthority)
+    {
+        if (_showingIssue && _shownIssueStatus is { } status)
         {
-            RestoreStatusAuthority(_issueStatusRestorable ? _issueStatusAuthority : null, restoreStatusVersion: true);
+            RestoreStatusAuthority(issueAuthority, restoreStatusVersion: true);
             if (_itemChangeStatusText != Status.Text)
                 Status.Text = status;
         }
         else if (DocumentShown)
         {
-            RestoreStatusAuthority(_reviewStatusRestorable ? _reviewStatusAuthority : null,
-                ReviewVisible && _shownReview is { StateReadRestorable: true } reviewWithState ? reviewWithState.StateReadStatus : null,
-                restoreStatusVersion: true);
+            RestoreStatusAuthority(reviewAuthority, stateReadAuthority, restoreStatusVersion: true);
             if (_itemChangeStatusText != Status.Text)
             {
                 if (_shownReview is not { } review || !ShowReviewStateError(review, requireCurrentAuthority: false))

@@ -109,7 +109,10 @@ public sealed partial class ReviewWindow
             if (BeforeGoToRead is { } beforeRead)
                 await beforeRead();
             var loaded = await LoadGoToBlockAsync(file, _goToLifetime.Token);
-            return isCurrent() ? loaded : null;
+            if (isCurrent())
+                return loaded;
+            ReturnStatus(choice);
+            return null;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {
@@ -117,14 +120,20 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (isCurrent() && HoldsStatus(choice))
+            if (!isCurrent())
+                ReturnStatus(choice);
+            else if (HoldsStatus(choice))
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
             return null;
         }
     }
 
-    /// <summary>A file read for an editor, as the status authority it started with in a target view.</summary>
-    private readonly record struct EditorChoice(LatestOnly.Stamp? Status);
+    /// <summary>
+    /// A file read for an editor, as the status authority it started with in a target view and the shown item's
+    /// authorities it took the status from.
+    /// </summary>
+    private readonly record struct EditorChoice(LatestOnly.Stamp? Status, StatusAuthority? Issue = null,
+        StatusAuthority? Review = null, StatusAuthority? StateRead = null);
 
     /// <summary>
     /// In a target view, a file chosen for an editor takes the status from loads that started before it, such as the
@@ -134,11 +143,30 @@ public sealed partial class ReviewWindow
     {
         if (_target is null)
             return new(null);
+        var issue = _issueStatusRestorable && _issueStatusAuthority is { IsCurrent: true } issueStatus ? issueStatus : null;
+        var review = _reviewStatusRestorable && _reviewStatusAuthority.IsCurrent ? _reviewStatusAuthority : null;
+        var stateRead = _shownReview is { StateReadRestorable: true, StateReadStatus: { IsCurrent: true } read } ? read : null;
         InvalidateStatusNavigation();
-        return new(_statusNavigation.Capture());
+        return new(_statusNavigation.Capture(), issue, review, stateRead);
     }
 
     private static bool HoldsStatus(EditorChoice choice) => choice.Status?.IsCurrent != false;
+
+    /// <summary>
+    /// Gives the status back to the shown item's loads that a read dropped before showing took it from, unless anything
+    /// took it since, so they show where they got to and go on to show how they end.
+    /// </summary>
+    private void ReturnStatus(EditorChoice choice)
+    {
+        if (choice.Status is not { IsCurrent: true })
+            return;
+        var issue = ReferenceEquals(choice.Issue, _issueStatusAuthority) ? choice.Issue : null;
+        var review = ReferenceEquals(choice.Review, _reviewStatusAuthority) ? choice.Review : null;
+        var stateRead = ReferenceEquals(choice.StateRead, _shownReview?.StateReadStatus) ? choice.StateRead : null;
+        if (_showingIssue && _shownIssueStatus is not null ? issue is null : review is null && stateRead is null)
+            return;
+        RestoreShownItemStatus(issue, review, stateRead);
+    }
 
     private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
     {
