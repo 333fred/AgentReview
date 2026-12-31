@@ -244,15 +244,17 @@ public sealed partial class DocumentSurfaceTests
             var at = outer.Offset.Y;
             Assert.IsTrue(at > 0, "The page is scrolled to the field.");
 
-            // The last rule set's Remove is asked for, then taken out of the page before the page would move to it.
+            // The last rule set's Remove is asked for, then moved out of the page, though still in the window, before the page
+            // would move to it.
             var last = editor.Drafts[^1];
             var remove = HotlistNamed<Button>(editor, last, "Remove rule set");
             rules.Offset = default;
             await IdleAsync(window);
             remove.BringIntoView();
             ((Panel)remove.GetVisualParent()!).Children.Remove(remove);
+            window.FindControl<Grid>("ReviewPage")!.Children.Add(remove);
             await IdleAsync(window);
-            Assert.AreEqual(at, outer.Offset.Y, 0.5, "A request for a removed control doesn't move the page.");
+            Assert.AreEqual(at, outer.Offset.Y, 0.5, "A request for a control that left the page doesn't move the page.");
             Assert.AreSame(field, FocusedIn(window));
             Assert.AreEqual(3, field.CaretIndex);
 
