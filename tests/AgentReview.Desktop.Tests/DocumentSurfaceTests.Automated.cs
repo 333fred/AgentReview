@@ -1065,7 +1065,7 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     public Task ManifestEntriesNameRepositoriesAsVsInsertionsReadsThemAndEachBranchIsReadOncePerLoad() => s_session.Dispatch(async Task<bool> () =>
     {
-        string[] main = ["dotnet/roslyn", "dotnet/e", "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/k", "dotnet/m", "dotnet/n", "dotnet/p"];
+        string[] main = ["dotnet/roslyn", "dotnet/e", "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/k", "dotnet/m", "dotnet/n", "dotnet/p", "dotnet/s.git"];
         var ado = IntoDotnet([.. main.Append("dotnet/late").Select(repository => (repository, "main")), ("dotnet/z", "release/10.0")]);
         var github = new FakeCodeflow();
         github.Manifests["main"] = ManifestContents(
@@ -1083,9 +1083,11 @@ public sealed partial class DocumentSurfaceTests
             ("https://example.com/dotnet/m.git", Commit('a')),
             ("https://github.com/dotnet/n/.git", Commit('a')),
             ("https://github.com/dotnet%2Fp", Commit('a')),
+            // Maestro names this favorite with .git, which its entry needn't have.
+            ("https://github.com/dotnet/S", Commit('a')),
             ("https://github.com/dotnet/late", Commit('a')));
         github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/z", Commit('a')));
-        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late", "dotnet/z" })
+        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late", "dotnet/z", "dotnet/s.git" })
             github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
         github.Heads["dotnet/e:refs/heads/main"] = Commit('1');
         var held = github.Hold("manifest:?ref=main");
@@ -1100,7 +1102,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             held.Answer.SetResult(null);
             await ManifestsShown(opened, [.. first, "dotnet/late"]);
-            foreach (var current in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late" })
+            foreach (var current in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late", "dotnet/s.git" })
                 Assert.AreEqual(CurrentText("main"), ManifestTexts(window, current).Single(), current);
             Assert.AreEqual(CurrentText("main", '1'), ManifestTexts(window, "dotnet/e").Single(), "The first entry for a repository is the one read.");
             Assert.AreEqual(CurrentText("release/10.0"), ManifestTexts(window, "dotnet/z").Single());

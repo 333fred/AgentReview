@@ -277,11 +277,14 @@ internal static partial class AutomatedData
     /// The repository a manifest entry's address names, as vs-insertions reads it: the first two segments of its path, less
     /// one trailing <c>.git</c>. Only github.com addresses whose name is safe to search count.
     /// </summary>
-    private static string? Repository(Uri uri)
+    private static string? Repository(Uri uri) =>
+        uri is { Scheme: "https" } && uri.IdnHost.Equals("github.com", StringComparison.OrdinalIgnoreCase) && uri.IsDefaultPort
+            ? Repository(uri.AbsolutePath) : null;
+
+    /// <summary>The repository a path names as vs-insertions reads it, so a favorite and an entry naming it match.</summary>
+    internal static string? Repository(string path)
     {
-        if (uri is not { Scheme: "https" } || !uri.IdnHost.Equals("github.com", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort)
-            return null;
-        var path = uri.AbsolutePath.Trim('/');
+        path = path.Trim('/');
         if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
             path = path[..^4];
         var segments = path.Split('/');
@@ -437,6 +440,7 @@ internal static class AutomatedSource
         // flow into it.
         var repeated = new bool[plan.Targets.Length];
         var commits = new Dictionary<string, (string? Commit, string? Failure)>(StringComparer.Ordinal);
+        var entry = AutomatedData.Repository(plan.Repository) ?? plan.Repository;
         for (var i = 0; i < plan.Targets.Length; i++)
         {
             var target = plan.Targets[i];
@@ -460,7 +464,7 @@ internal static class AutomatedSource
                 {
                     return null;
                 }
-                commits[branch] = read = (file.Entries?.GetValueOrDefault(plan.Repository), file.Failure);
+                commits[branch] = read = (file.Entries?.GetValueOrDefault(entry), file.Failure);
             }
             if (read.Failure is not null || read.Commit is null)
             {
