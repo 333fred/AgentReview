@@ -16,7 +16,8 @@ internal sealed record MaestroSubscription(string Source, string Target, string?
     public bool FrequencyNone => string.IsNullOrWhiteSpace(Frequency) || Frequency.Trim().Equals("none", StringComparison.OrdinalIgnoreCase);
 }
 
-internal sealed record MaestroDefaultChannel(string Repository, string Channel, bool Enabled);
+/// <param name="Branch">The branch the mapping publishes from, as Maestro gave it, or null when it gave none usable.</param>
+internal sealed record MaestroDefaultChannel(string Repository, string Channel, bool Enabled, string? Branch = null);
 
 /// <summary>The default channel a subscription's source publishes through, as far as the read could tell.</summary>
 internal enum DefaultChannelState { None, Enabled, Disabled, Unknown }
@@ -38,7 +39,9 @@ internal sealed record MaestroFlow(MaestroSubscription Subscription, DefaultChan
 
 /// <summary>One read's subscriptions, resolved against the default channels read with them, never against earlier ones.</summary>
 /// <param name="ChannelsError">Why the default channels couldn't be read, leaving enabled subscriptions' state unknown.</param>
-internal sealed record MaestroFlows(ImmutableArray<MaestroFlow> Flows, string? ChannelsError)
+/// <param name="Channels">The default channels read with the subscriptions, in Maestro's order, or default when they couldn't be.</param>
+internal sealed record MaestroFlows(ImmutableArray<MaestroFlow> Flows, string? ChannelsError,
+    ImmutableArray<MaestroDefaultChannel> Channels = default)
 {
     /// <summary>Every repository the subscriptions name, sorted, as vs-insertions offers them.</summary>
     public ImmutableArray<string> Repositories { get; } = [.. Flows
@@ -75,7 +78,7 @@ internal static class MaestroData
         item.ValueKind == JsonValueKind.Object && Text(item, "repository") is { } repository
             && item.TryGetProperty("channel", out var channel) && channel.ValueKind == JsonValueKind.Object
             && Text(channel, "name") is { } name && Flag(item, "enabled") is { } enabled
-            ? new(Repo(repository), name, enabled) : throw Invalid();
+            ? new(Repo(repository), name, enabled, Text(item, "branch")) : throw Invalid();
 
     /// <param name="channels">The default channels, or default when they couldn't be read.</param>
     public static MaestroFlows Resolve(ImmutableArray<MaestroSubscription> subscriptions, ImmutableArray<MaestroDefaultChannel> channels,
@@ -92,8 +95,22 @@ internal static class MaestroData
             }
         }
         return new([.. subscriptions.Select(subscription => new MaestroFlow(subscription,
-            anyEnabled is null ? DefaultChannelState.Unknown : Resolve(subscription, anyEnabled)))], channelsError);
+            anyEnabled is null ? DefaultChannelState.Unknown : Resolve(subscription, anyEnabled)))], channelsError, channels);
     }
+
+    /// <summary>
+    /// The mapping ResolveDefaultChannel in jjonescz/vs-insertions picks for the subscription's source: its channel or
+    /// validation channel, enabled before disabled, then the exact channel, then the first listed. vs-insertions lists
+    /// mappings in its configuration's file order, which Maestro's API doesn't promise to keep, so equally ranked mappings
+    /// may be picked differently.
+    /// </summary>
+    public static MaestroDefaultChannel? Mapping(MaestroSubscription subscription, ImmutableArray<MaestroDefaultChannel> channels) =>
+        channels.Where(channel => channel.Repository.Equals(subscription.Source, StringComparison.OrdinalIgnoreCase)
+                && (channel.Channel.Equals(subscription.Channel, StringComparison.OrdinalIgnoreCase)
+                    || channel.Channel.Equals(subscription.Channel + " - Validation", StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(channel => !channel.Enabled)
+            .ThenBy(channel => !channel.Channel.Equals(subscription.Channel, StringComparison.OrdinalIgnoreCase))
+            .FirstOrDefault();
 
     /// <summary>
     /// Adapted from ResolveDefaultChannel in jjonescz/vs-insertions: the source repository's default channel for the

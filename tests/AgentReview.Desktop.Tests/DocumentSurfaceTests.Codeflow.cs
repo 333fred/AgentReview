@@ -100,7 +100,7 @@ public sealed partial class DocumentSurfaceTests
 
         public ConcurrentQueue<string> Requests { get; } = new();
 
-        /// <summary>Each request's key with the token it was sent with, in order.</summary>
+        /// <summary>Each request's key with the token it was sent with, in order, apart from <see cref="AutomatedRequests"/>.</summary>
         public ConcurrentQueue<(string Key, string? Token)> Sent { get; } = new();
 
         /// <summary>Tokens GitHub no longer accepts; a request sent with one is answered 401.</summary>
@@ -126,6 +126,83 @@ public sealed partial class DocumentSurfaceTests
 
         /// <summary>The favorites whose codeflow reads ended, in order.</summary>
         public ConcurrentQueue<string> Ended { get; } = new();
+
+        /// <summary>The favorites whose automated pull request and source-manifest reads ended, in order.</summary>
+        public ConcurrentQueue<string> AutomatedEnded { get; } = new();
+
+        public ConcurrentQueue<string> ManifestEnded { get; } = new();
+
+        /// <summary>
+        /// Requests for automated pull requests, source manifests and source heads, kept apart so codeflow's counts don't
+        /// depend on them. Keys are <c>automated:{queries joined by |}</c>, <c>manifest:{query string}</c> and
+        /// <c>heads:{owner/name}:{refs joined by ,}</c>.
+        /// </summary>
+        public ConcurrentQueue<string> AutomatedRequests { get; } = new();
+
+        /// <summary>Pull requests the automated searches find among, as GitHub's search qualifiers select them.</summary>
+        public ConcurrentQueue<(string Repository, string Author, string Title, string Body, string Node)> Pool { get; } = new();
+
+        /// <summary>dotnet/dotnet's contents response for the manifest at each ref; other refs answer 404.</summary>
+        public ConcurrentDictionary<string, string> Manifests { get; } = new();
+
+        /// <summary>Each <c>owner/name:ref</c>'s head commit; other refs aren't found.</summary>
+        public ConcurrentDictionary<string, string> Heads { get; } = new();
+
+        public ConcurrentDictionary<string, bool> MissingRepositories { get; } = new();
+
+        /// <summary>
+        /// Repositories GitHub answers null for, with an error at <c>repository</c> of each type, or with no type when null;
+        /// <see cref="MissingRepositories"/> answer one <c>NOT_FOUND</c>.
+        /// </summary>
+        public ConcurrentDictionary<string, string?[]> RepositoryErrors { get; } = new();
+
+        /// <summary>Repositories GitHub answers null for without saying why: <c>absent</c>, <c>null</c> or <c>empty</c> errors.</summary>
+        public ConcurrentDictionary<string, string> UnexplainedRepositories { get; } = new();
+
+        /// <summary>
+        /// What GitHub's search returns for a query of <c>repo:</c>, <c>is:pr</c>, <c>author:</c> and phrases, each
+        /// matched in the title, or the title or body without <c>in:title</c>. Anything else isn't a query the page sends.
+        /// </summary>
+        private string[] Find(string query, bool body)
+        {
+            var tokens = Regex.Matches(query, "\"[^\"]*\"|\\S+").Select(match => match.Value).ToArray();
+            string? repository = null;
+            string? author = null;
+            var inTitle = false;
+            var phrases = new List<string>();
+            foreach (var token in tokens)
+            {
+                if (token.StartsWith("repo:", StringComparison.Ordinal))
+                    repository = token[5..];
+                else if (token.StartsWith("author:", StringComparison.Ordinal))
+                    author = token[7..];
+                else if (token == "in:title")
+                    inTitle = true;
+                else if (token.StartsWith('"'))
+                    phrases.Add(token.Trim('"'));
+                else if (token != "is:pr")
+                    Malformed.Enqueue($"Unexpected qualifier {token}: {query}");
+            }
+            if (repository is null)
+                Malformed.Enqueue($"No repository: {query}");
+            return [.. Pool.Where(pr => pr.Repository.Equals(repository, StringComparison.OrdinalIgnoreCase)
+                    && (author is null || pr.Author == author)
+                    && phrases.All(phrase => pr.Title.Contains(phrase, StringComparison.OrdinalIgnoreCase)
+                        || !inTitle && pr.Body.Contains(phrase, StringComparison.OrdinalIgnoreCase)))
+                .Select(pr => body ? WithBody(pr.Node, pr.Body) : pr.Node)
+                .Take(CodeflowData.SearchSize)];
+        }
+
+        private static string WithBody(string node, string body)
+        {
+            var parsed = JsonNode.Parse(node)!.AsObject();
+            parsed["body"] = body;
+            return parsed.ToJsonString();
+        }
+
+        /// <summary>The searches of a query that read their pull requests' descriptions.</summary>
+        private static HashSet<int> Bodied(string query) =>
+            [.. Regex.Matches(query, @"s(\d+):search\([^)]*\)\{nodes\{\.\.\.on PullRequest\{body ").Select(match => int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture))];
 
         /// <summary>The account <c>/user</c> answers with when it's answered.</summary>
         public long AccountId { get; set; } = 1;
@@ -205,9 +282,17 @@ public sealed partial class DocumentSurfaceTests
             string key;
             string[] queries = [];
             string[] ids = [];
+            string[] refs = [];
+            HashSet<int> bodied = [];
+            var automated = false;
             if (request.RequestUri!.AbsoluteUri == "https://api.github.com/user")
             {
                 key = "user";
+            }
+            else if (request.RequestUri.AbsolutePath == "/repos/dotnet/dotnet/contents/src/source-manifest.json")
+            {
+                automated = true;
+                key = "manifest:" + request.RequestUri.Query;
             }
             else
             {
@@ -225,20 +310,31 @@ public sealed partial class DocumentSurfaceTests
                 {
                     var variables = body.RootElement.GetProperty("variables");
                     queries = [.. Enumerable.Range(0, variables.EnumerateObject().Count()).Select(i => variables.GetProperty($"q{i}").GetString()!)];
-                    key = "search:" + string.Join("|", queries);
+                    automated = !queries.Any(query => query.Contains("author:app/dotnet-maestro", StringComparison.Ordinal));
+                    bodied = Bodied(query);
+                    key = (automated ? "automated:" : "search:") + string.Join("|", queries);
+                }
+                else if (query.Contains("repository(owner:", StringComparison.Ordinal))
+                {
+                    automated = true;
+                    var variables = body.RootElement.GetProperty("variables");
+                    refs = [.. variables.EnumerateObject().Where(variable => variable.Name.StartsWith('r')).Select(variable => variable.Value.GetString()!)];
+                    key = $"heads:{variables.GetProperty("o").GetString()}/{variables.GetProperty("n").GetString()}:{string.Join(",", refs)}";
                 }
                 else
                 {
                     ChecksQueries.Enqueue(query);
                     ids = [.. Regex.Match(query, @"nodes\(ids:\[(.*?)\]\)").Groups[1].Value.Split(',').Select(id => id.Trim('"'))];
                     key = "checks:" + string.Join(",", ids);
+                    automated = ids.All(id => Pool.Any(pr => pr.Node.Contains($"\"id\":\"{id}\"", StringComparison.Ordinal)));
                 }
             }
             var token = request.Headers.Authorization?.Parameter;
             // Whether GitHub accepts the token is decided as the request arrives, even when its answer is held.
             var revoked = token is not null && Revoked.ContainsKey(token);
-            Sent.Enqueue((key, token));
-            Requests.Enqueue(key);
+            if (!automated)
+                Sent.Enqueue((key, token));
+            (automated ? AutomatedRequests : Requests).Enqueue(key);
             if (_holds.TryGetValue(key, out var holds) && holds.TryDequeue(out var hold))
             {
                 using var canceled = cancellationToken.Register(() => hold.Canceled.TrySetResult());
@@ -256,6 +352,40 @@ public sealed partial class DocumentSurfaceTests
                     : User(token is not null && AccountByToken.TryGetValue(token, out var account) ? account : AccountId);
             if (key.StartsWith("search:", StringComparison.Ordinal))
                 return Search([.. queries.Select(query => Prs.GetValueOrDefault(query) ?? [])]);
+            if (key.StartsWith("automated:", StringComparison.Ordinal))
+                return Search([.. queries.Select((query, i) => Find(query, bodied.Contains(i)))]);
+            if (key.StartsWith("manifest:", StringComparison.Ordinal))
+            {
+                var at = Uri.UnescapeDataString(request.RequestUri.Query["?ref=".Length..]);
+                return Manifests.TryGetValue(at, out var manifest) ? Json(manifest)
+                    : new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("""{"message":"Not Found"}""", Encoding.UTF8, "application/json") };
+            }
+            if (key.StartsWith("heads:", StringComparison.Ordinal))
+            {
+                var repository = key["heads:".Length..key.LastIndexOf(':')];
+                string?[]? errors = RepositoryErrors.TryGetValue(repository, out var types) ? types
+                    : MissingRepositories.ContainsKey(repository) ? ["NOT_FOUND"] : null;
+                var unexplained = UnexplainedRepositories.GetValueOrDefault(repository);
+                var heads = new JsonObject
+                {
+                    ["data"] = new JsonObject
+                    {
+                        ["repository"] = errors is not null || unexplained is not null ? null : new JsonObject(refs.Select((head, i) =>
+                            KeyValuePair.Create<string, JsonNode?>($"h{i}", Heads.TryGetValue($"{repository}:{head}", out var sha)
+                                ? new JsonObject { ["target"] = new JsonObject { ["oid"] = sha } } : null))),
+                    },
+                    ["errors"] = unexplained == "empty" ? new JsonArray() : errors is null ? null : new JsonArray([.. errors.Select(type =>
+                    {
+                        var error = new JsonObject { ["path"] = new JsonArray("repository"), ["message"] = "server text " + repository };
+                        if (type is not null)
+                            error["type"] = type;
+                        return (JsonNode)error;
+                    })]),
+                };
+                if (unexplained == "absent")
+                    heads.Remove("errors");
+                return Json(heads.ToJsonString());
+            }
             return Json(new JsonObject
             {
                 ["data"] = new JsonObject

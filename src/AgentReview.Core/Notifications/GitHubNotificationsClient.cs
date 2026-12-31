@@ -159,6 +159,29 @@ public sealed partial class GitHubNotificationsClient(HttpClient http, TimeProvi
         return result;
     }
 
+    /// <summary>
+    /// dotnet/dotnet's source manifest at <paramref name="branch"/> as GitHub's contents API returns it, or null when GitHub
+    /// answers 404, which it does for a missing branch or file and for a repository the account can't see alike.
+    /// </summary>
+    internal async Task<JsonDocument?> GetSourceManifestAsync(GitHubCredential credential, GitHubAccount account, string branch,
+        CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(HttpMethod.Get,
+            $"{Api}/repos/dotnet/dotnet/contents/src/source-manifest.json?ref={Uri.EscapeDataString(branch)}", credential, account, null,
+            status => status is HttpStatusCode.OK or HttpStatusCode.NotFound, cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            return null;
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            return await JsonDocument.ParseAsync(stream, default, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            throw Unexpected();
+        }
+    }
+
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, GitHubCredential credential,
         GitHubAccount? account, NotificationPage? validators, Func<HttpStatusCode, bool> succeeded, CancellationToken cancellationToken,
         HttpContent? content = null)

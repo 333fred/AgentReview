@@ -40,11 +40,11 @@ public sealed partial class DocumentSurfaceTests
         return item.ToJsonString();
     }
 
-    private static string Dc(string repository, string channel, bool enabled = true) => new JsonObject
+    private static string Dc(string repository, string channel, bool enabled = true, string? branch = "refs/heads/main") => new JsonObject
     {
         ["id"] = 1,
         ["repository"] = repository,
-        ["branch"] = "refs/heads/main",
+        ["branch"] = branch,
         ["channel"] = new JsonObject { ["id"] = 2, ["name"] = channel },
         ["enabled"] = enabled,
     }.ToJsonString();

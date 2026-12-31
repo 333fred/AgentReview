@@ -11,6 +11,20 @@ namespace AgentReview.Desktop;
 
 internal enum CodeflowState { Open, Merged, Closed }
 
+/// <summary>Where Maestro's flows place a repository.</summary>
+internal enum RepositoryLocation
+{
+    GitHub,
+    Conflicting,
+    AzureDevOps,
+
+    /// <summary>On a host that's neither github.com nor Azure DevOps.</summary>
+    Elsewhere,
+
+    /// <summary>No flow gives an address for it, only its name, or none names it.</summary>
+    Unknown,
+}
+
 /// <param name="Id">GitHub's node ID, only for reading the pull request's checks.</param>
 /// <param name="RepositoryId">The repository's numeric ID on github.com, which identifies it for opening and handoffs.</param>
 /// <param name="Repository">The repository's <c>owner/name</c> when it was read, for matching and display.</param>
@@ -102,22 +116,40 @@ internal static partial class CodeflowData
     {
         bool Named(string name) => name.Equals(favorite, StringComparison.OrdinalIgnoreCase);
         ImmutableArray<MaestroFlow> mine = [.. flows.Flows.Where(flow => Named(flow.Subscription.Source) || Named(flow.Subscription.Target))];
-        var locations = mine.SelectMany(flow => new[]
-            {
-                Named(flow.Subscription.Source) ? GitHub(flow.Subscription.SourceUrl) ?? "" : null,
-                Named(flow.Subscription.Target) ? GitHub(flow.Subscription.TargetUrl) ?? "" : null,
-            }).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         string[] targets = [.. mine.Where(flow => Named(flow.Subscription.Source) && !Named(flow.Subscription.Target))
             .Select(flow => GitHub(flow.Subscription.TargetUrl)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)];
-        // An empty location is one not on github.com, so a name it shares with a github.com repository is ambiguous.
-        var incoming = locations is [{ Length: > 0 } only] ? only : null;
+        var (located, incoming) = Locate(favorite, flows);
         string? note = null;
-        if (locations.Length > 1)
+        if (located == RepositoryLocation.Conflicting)
             note = ConflictingNote;
         else if ((incoming is not null || targets.Length > 0) && !SafeName().IsMatch(favorite))
             note = UnsearchableNote;
         return new(favorite, note is null ? incoming : null,
             note is null ? [.. targets.Chunk(TargetBatch).Select(batch => batch.ToImmutableArray())] : [], mine, note);
+    }
+
+    /// <summary>
+    /// Where the flows naming the favorite place it, and its <c>owner/name</c> when that's on github.com. A location not on
+    /// github.com, a bare name included, shares the name with any github.com one, so together they conflict.
+    /// </summary>
+    public static (RepositoryLocation Location, string? GitHub) Locate(string favorite, MaestroFlows flows)
+    {
+        bool Named(string name) => name.Equals(favorite, StringComparison.OrdinalIgnoreCase);
+        Uri?[] urls = [.. flows.Flows.SelectMany(flow => new[]
+            {
+                (Named(flow.Subscription.Source), flow.Subscription.SourceUrl),
+                (Named(flow.Subscription.Target), flow.Subscription.TargetUrl),
+            }).Where(side => side.Item1).Select(side => side.Item2)];
+        string[] names = [.. urls.Select(url => GitHub(url) ?? "").Distinct(StringComparer.OrdinalIgnoreCase)];
+        return names switch
+        {
+            [] => (RepositoryLocation.Unknown, null),
+            [{ Length: > 0 } only] => (RepositoryLocation.GitHub, only),
+            [_] when urls.All(url => url is null) => (RepositoryLocation.Unknown, null),
+            [_] when urls.All(url => url is null || AzureDevOps(url) is not null) => (RepositoryLocation.AzureDevOps, null),
+            [_] => (RepositoryLocation.Elsewhere, null),
+            _ => (RepositoryLocation.Conflicting, null),
+        };
     }
 
     /// <summary>
@@ -190,16 +222,33 @@ internal static partial class CodeflowData
         return -1;
     }
 
-    public static string SearchQuery(int count)
+    /// <param name="withBody">The search whose pull requests' descriptions are read too, if any.</param>
+    public static string SearchQuery(int count, int withBody = -1)
     {
         var query = new StringBuilder("query(");
         query.AppendJoin(',', Enumerable.Range(0, count).Select(i => $"$q{i}:String!")).Append("){");
         for (var i = 0; i < count; i++)
         {
             query.Append(CultureInfo.InvariantCulture, $"s{i}:search(query:$q{i},type:ISSUE,first:{SearchSize}){{nodes{{...on PullRequest{{")
+                .Append(i == withBody ? "body " : "")
                 .Append("id number title state merged url createdAt updatedAt closedAt baseRefName repository{databaseId nameWithOwner}}}}");
         }
         return query.Append('}').ToString();
+    }
+
+    /// <summary>The descriptions a search read, by node ID; a pull request without one has none.</summary>
+    public static Dictionary<string, string> Bodies(JsonElement search)
+    {
+        var bodies = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (search.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind == JsonValueKind.Object && Text(node, "id") is { } id && Text(node, "body") is { } body)
+                    bodies.TryAdd(id, body);
+            }
+        }
+        return bodies;
     }
 
     public static string ChecksQuery(IEnumerable<string> ids) =>
@@ -389,10 +438,11 @@ internal static partial class CodeflowData
         : overdue.TotalHours >= 1 ? $"{(int)overdue.TotalHours}h overdue" : "overdue";
 
     /// <summary>The only text the page shows about a GitHub failure. None of it comes from GitHub or the GitHub CLI.</summary>
-    public static string Text(GitHubNotificationsException failure) => failure.Kind switch
+    /// <param name="reading">What GitHub was asked for, as a permission failure names it.</param>
+    public static string Text(GitHubNotificationsException failure, string reading = "codeflow pull requests") => failure.Kind switch
     {
         NotificationFailureKind.Auth => "Couldn't use your GitHub.com sign-in. Run \"gh auth login\" in a terminal outside AgentReview, then refresh.",
-        NotificationFailureKind.Permission => "GitHub didn't allow reading codeflow pull requests.",
+        NotificationFailureKind.Permission => $"GitHub didn't allow reading {reading}.",
         NotificationFailureKind.RateLimited when failure.NotBefore is { } notBefore && notBefore < DateTimeOffset.MaxValue.AddDays(-1) =>
             $"GitHub asked to wait before more requests. Try again after {notBefore.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)}.",
         NotificationFailureKind.RateLimited => "GitHub asked to wait before more requests.",
@@ -411,27 +461,28 @@ internal static partial class CodeflowData
         new(NotificationFailureKind.Inconsistent, "GitHub returned an unexpected codeflow response.");
 
     [GeneratedRegex(@"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\z")]
-    private static partial Regex SafeName();
+    internal static partial Regex SafeName();
 
     [GeneratedRegex(@"^[A-Za-z0-9_=-]+\z")]
     private static partial Regex NodeId();
 }
 
 /// <summary>
-/// The codeflow results one GitHub.com account's pages last read for each favorite, with the read that found them. Only
+/// What one GitHub.com account's pages last read for each favorite, by what was read, with the read that found it. Only
 /// the content on screen writes it, on the UI thread.
 /// </summary>
 internal sealed class CodeflowStore
 {
-    private readonly Dictionary<string, Dictionary<string, (long Sequence, CodeflowResult Result)>> _byAccount = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, (long Sequence, object Result)>> _byAccount = new(StringComparer.Ordinal);
 
-    public CodeflowResult? Get(string account, string favorite) =>
-        _byAccount.TryGetValue(account, out var kept) && kept.TryGetValue(favorite, out var entry) ? entry.Result : null;
+    public object? Get(string part, string account, string favorite) =>
+        _byAccount.TryGetValue(part + "\n" + account, out var kept) && kept.TryGetValue(favorite, out var entry) ? entry.Result : null;
 
-    public void Keep(string account, string favorite, CodeflowResult result, long sequence)
+    public void Keep(string part, string account, string favorite, object result, long sequence)
     {
-        if (!_byAccount.TryGetValue(account, out var kept))
-            _byAccount[account] = kept = new(StringComparer.OrdinalIgnoreCase);
+        var key = part + "\n" + account;
+        if (!_byAccount.TryGetValue(key, out var kept))
+            _byAccount[key] = kept = new(StringComparer.OrdinalIgnoreCase);
         if (kept.TryGetValue(favorite, out var entry) && entry.Sequence > sequence)
             return;
         kept[favorite] = (sequence, result);
@@ -449,6 +500,9 @@ internal sealed class CodeflowSource(GitHubCredentialSource credentials, GitHubN
     private long _reads;
     // GitHub's wait for checking a sign-in, in UTC ticks. The client keeps waits by credential, and each check uses a new one.
     private long _probeNotBefore;
+
+    /// <summary>The client every read of the page goes through, so they share GitHub's waits.</summary>
+    public GitHubNotificationsClient Client => client;
 
     public long NextRead() => Interlocked.Increment(ref _reads);
 
