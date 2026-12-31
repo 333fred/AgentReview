@@ -28,9 +28,7 @@ internal enum ManifestState { Unknown, Failed, Current, Behind }
 
 /// <param name="Branch">The dotnet/dotnet branch whose manifest was read, or null when no subscription names one.</param>
 /// <param name="Source">The favorite's branch compared with it, when the row is about one.</param>
-/// <param name="Repository">The repository compared, named as the comparison names it.</param>
-internal sealed record ManifestBranch(string? Branch, ManifestState State, string Text, Uri? Compare = null, string? Source = null,
-    string? Repository = null);
+internal sealed record ManifestBranch(string? Branch, ManifestState State, string Text, Uri? Compare = null, string? Source = null);
 
 internal sealed record ManifestResult(ImmutableArray<ManifestBranch> Branches);
 
@@ -355,7 +353,7 @@ internal static partial class AutomatedData
         return manifest.Equals(source, StringComparison.OrdinalIgnoreCase)
             ? new(branch, ManifestState.Current, $"{at}: up to date with {head} ({Short(source)}).", Source: head)
             : new(branch, ManifestState.Behind, $"{at}: has {Short(manifest)}; {head} is at {Short(source)}.",
-                new Uri($"https://github.com/{repository}/compare/{manifest}...{source}"), head, repository);
+                new Uri($"https://github.com/{repository}/compare/{manifest}...{source}"), head);
     }
 
     public static ManifestBranch Unknown(string? branch, string reason, string? channel = null, string? source = null) =>
@@ -442,6 +440,7 @@ internal static class AutomatedSource
         // flow into it.
         var repeated = new bool[plan.Targets.Length];
         var commits = new Dictionary<string, (string? Commit, string? Failure)>(StringComparer.Ordinal);
+        var entry = AutomatedData.Repository(plan.Repository) ?? plan.Repository;
         for (var i = 0; i < plan.Targets.Length; i++)
         {
             var target = plan.Targets[i];
@@ -465,7 +464,7 @@ internal static class AutomatedSource
                 {
                     return null;
                 }
-                commits[branch] = read = (file.Entries?.GetValueOrDefault(plan.Repository), file.Failure);
+                commits[branch] = read = (file.Entries?.GetValueOrDefault(entry), file.Failure);
             }
             if (read.Failure is not null || read.Commit is null)
             {

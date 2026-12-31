@@ -723,15 +723,13 @@ public sealed partial class DocumentSurfaceTests
                 Sub("https://github.com/dotnet/arcade", "https://github.com/dnceng/dotnet-wpf", "C"),
                 Sub("https://github.com/dotnet/roslyn", AdoSdk, "C"),
                 Sub(AdoSdk, DotnetDotnet, "C"),
-                Sub("https://git.example.com/dotnet/other", "https://github.com/dotnet/arcade", "C"),
-                // Without its .git, nothing of this name is left to search.
-                Sub("https://github.com/dotnet/.git", "https://github.com/dotnet/arcade", "C")),
+                Sub("https://git.example.com/dotnet/other", "https://github.com/dotnet/arcade", "C")),
             DefaultChannels = JsonList(Dc(AdoSdk, "C")),
         };
         ado.Lists[s_inserter] = Roslyns(1);
         var github = new FakeCodeflow();
         Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
-        string[] favorites = ["dotnet/roslyn", "dnceng/dotnet-wpf", "dnceng/dotnet-sdk", "dotnet/bare", "https://git.example.com/dotnet/other", "dotnet/.git"];
+        string[] favorites = ["dotnet/roslyn", "dnceng/dotnet-wpf", "dnceng/dotnet-sdk", "dotnet/bare", "https://git.example.com/dotnet/other"];
         var opened = await OpenInsertions(ado, Favorites(favorites), height: 6000, github: github);
         try
         {
@@ -749,7 +747,6 @@ public sealed partial class DocumentSurfaceTests
                 ("dnceng/dotnet-sdk", "This repository is in Azure DevOps"),
                 ("dotnet/bare", "Flows don't say where this repository is"),
                 ("https://git.example.com/dotnet/other", "This repository isn't on github.com"),
-                ("dotnet/.git", "This repository's name can't be searched on GitHub"),
             ];
             foreach (var (favorite, where) in skipped)
             {
@@ -1072,6 +1069,8 @@ public sealed partial class DocumentSurfaceTests
         var ado = IntoDotnet([.. main.Append("dotnet/late").Select(repository => (repository, "main")), ("dotnet/z", "release/10.0")]);
         var github = new FakeCodeflow();
         github.Manifests["main"] = ManifestContents(
+            // Naming no repository, this is skipped rather than failing the manifest every favorite on main reads.
+            ("https://github.com/dotnet", Commit('a')),
             ("https://github.com/dotnet/roslyn.GIT/", Commit('a')),
             ("https://github.com/dotnet/e.git", Commit('1')),
             ("https://github.com/dotnet/e", Commit('2')),
@@ -1090,11 +1089,10 @@ public sealed partial class DocumentSurfaceTests
             ("https://github.com/dotnet/S", Commit('a')),
             ("https://github.com/dotnet/late", Commit('a')));
         github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/z", Commit('a')));
-        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late", "dotnet/z" })
+        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late", "dotnet/z", "dotnet/s.git" })
             github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
-        // Heads, searches and comparisons name the repository as the manifest does, not as Maestro wrote it.
-        github.Heads["dotnet/s:refs/heads/main"] = Commit('b');
         github.Heads["dotnet/e:refs/heads/main"] = Commit('1');
+        github.Heads["dotnet/k:refs/heads/main"] = Commit('b');
         var held = github.Hold("manifest:?ref=main");
         string[] first = [.. main, "dotnet/z"];
         var opened = await OpenInsertions(ado, Favorites(first), height: 8000, github: github);
@@ -1107,15 +1105,10 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             held.Answer.SetResult(null);
             await ManifestsShown(opened, [.. first, "dotnet/late"]);
-            foreach (var current in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late" })
+            foreach (var current in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late", "dotnet/s.git" })
                 Assert.AreEqual(CurrentText("main"), ManifestTexts(window, current).Single(), current);
-            Assert.AreEqual($"Behind|dotnet/dotnet main: has aaaaaaa; main is at bbbbbbb.|https://github.com/dotnet/s/compare/{Commit('a')}...{Commit('b')}",
-                ManifestTexts(window, "dotnet/s.git").Single());
-            CollectionAssert.Contains(ButtonNames(window, "Compare dotnet/s "), "Compare dotnet/s main with dotnet/dotnet main");
-            await AutomatedRead(opened, "dotnet/s.git");
-            CollectionAssert.Contains(github.AutomatedRequests, AutomatedKey("dotnet/s"));
-            Assert.IsFalse(github.AutomatedRequests.Any(request => request.Contains("s.git", StringComparison.OrdinalIgnoreCase)),
-                string.Join(", ", github.AutomatedRequests));
+            Assert.AreEqual($"Behind|dotnet/dotnet main: has aaaaaaa; main is at bbbbbbb.|https://github.com/dotnet/k/compare/{Commit('a')}...{Commit('b')}",
+                ManifestTexts(window, "dotnet/k").Single());
             Assert.AreEqual(CurrentText("main", '1'), ManifestTexts(window, "dotnet/e").Single(), "The first entry for a repository is the one read.");
             Assert.AreEqual(CurrentText("release/10.0"), ManifestTexts(window, "dotnet/z").Single());
             foreach (var missing in new[] { "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/m", "dotnet/p" })

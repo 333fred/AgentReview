@@ -481,10 +481,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _automated = new("automated", "automated PRs", "automated pull requests", "Automated PRs are read once Maestro flows load.",
                 "Automated PRs weren't read because Maestro flows couldn't be loaded.", () => provider.AutomatedEndedForTesting)
             {
-                Plan = (favorite, flows) => Located(favorite, flows, "its automated PRs aren't looked up") switch
+                Plan = (favorite, flows) => CodeflowData.Locate(favorite, flows) switch
                 {
-                    ({ } repository, _) => new(null, repository),
-                    (_, var note) => new(note, null),
+                    (_, { } repository) => new(null, repository),
+                    var (location, _) => new(LocationNote(location, "its automated PRs aren't looked up"), null),
                 },
                 Read = async (work, credential, account, token) =>
                     await AutomatedSource.ReadAsync(client, (string)work, credential, account, token).ConfigureAwait(false),
@@ -495,9 +495,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             {
                 Plan = (favorite, flows) =>
                 {
-                    var (repository, note) = Located(favorite, flows, "its source-manifest freshness isn't checked");
+                    var (location, repository) = CodeflowData.Locate(favorite, flows);
                     if (repository is null)
-                        return new(note, null);
+                        return new(LocationNote(location, "its source-manifest freshness isn't checked"), null);
                     var targets = AutomatedData.Targets(favorite, flows);
                     // With nothing to compare, nothing is read.
                     return targets.All(target => target.Unknown is not null)
@@ -908,18 +908,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// </summary>
             public Func<object, CodeflowSignIn, long, object?>? Share { get; init; }
         }
-
-        /// <summary>
-        /// The favorite's github.com repository named as vs-insertions reads it, so searches, heads, manifest entries and
-        /// comparisons all use one name, or why it has none.
-        /// </summary>
-        private static (string? Repository, string? Note) Located(string favorite, MaestroFlows flows, string skipped) =>
-            CodeflowData.Locate(favorite, flows) switch
-            {
-                (_, { } located) when AutomatedData.Repository(located) is { } repository => (repository, null),
-                (_, not null) => (null, $"This repository's name can't be searched on GitHub, so {skipped}."),
-                var (location, _) => (null, LocationNote(location, skipped)),
-            };
 
         private static string LocationNote(RepositoryLocation location, string skipped) => location switch
         {
@@ -1716,9 +1704,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     continue;
                 }
                 var open = new Button { Content = "Compare", Classes = { "ghost" }, FontSize = 12, IsEnabled = _opener is not null, [Grid.ColumnProperty] = 1 };
-                var compared = branch.Repository ?? item.Repository;
-                AutomationProperties.SetName(open, $"Compare {compared} {branch.Source} with dotnet/dotnet {branch.Branch}");
-                open.Click += async (_, _) => await _opener!.OpenInBrowserAsync("github.com", compare, $"comparison of {compared}");
+                AutomationProperties.SetName(open, $"Compare {item.Repository} {branch.Source} with dotnet/dotnet {branch.Branch}");
+                open.Click += async (_, _) => await _opener!.OpenInBrowserAsync("github.com", compare, $"comparison of {item.Repository}");
                 panel.Children.Add(new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, open } });
             }
             return panel;
