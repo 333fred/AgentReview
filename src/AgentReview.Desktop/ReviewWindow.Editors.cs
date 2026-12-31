@@ -77,13 +77,14 @@ public sealed partial class ReviewWindow
 
         var from = CurrentPane();
         var visit = _editorVisits;
+        var navigation = _targetNavigation;
         if (await LoadEditorBlockAsync(file, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
             return;
         // The pane it was opened from may have closed while the file loaded.
         var anchor = (Dock.Layout.IsClosed(from) ? null : Dock.Layout.GroupOf(from))?.Id
             ?? Dock.Layout.GroupOf(Panes.Document)?.Id ?? Dock.Layout.Groups.First().Id;
         var view = CreateEditor(file);
-        Show(view, file, block, notice, line);
+        Show(view, file, block, notice, line, navigation);
         Dock.Commit(Dock.Layout.Add(view.Pane, anchor, side));
         Dispatcher.UIThread.Post(() => Dock.FocusPane(view.Pane), DispatcherPriority.Loaded);
     }
@@ -92,9 +93,10 @@ public sealed partial class ReviewWindow
     private async Task ShowInEditorAsync(EditorView view, GoToFile file, int? line)
     {
         var request = ++view.Requests;
+        var navigation = _targetNavigation;
         if (await LoadEditorBlockAsync(file, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
             return;
-        Show(view, file, block, notice, line);
+        Show(view, file, block, notice, line, navigation);
         Dock.FocusPane(view.Pane);
     }
 
@@ -120,18 +122,23 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line)
+    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, long navigation)
     {
         // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it or
-        // the status, as when a file opens in the document there.
-        ClaimTargetNavigation();
-        if (_target is not null)
-            InvalidateStatusNavigation();
+        // the status, as when a file opens in the document there. A choice made in the view while it read owns both.
+        var owns = _targetNavigation == navigation;
+        if (owns)
+        {
+            ClaimTargetNavigation();
+            if (_target is not null)
+                InvalidateStatusNavigation();
+        }
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
         UpdateEditorTitle(view);
-        Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
+        if (owns || _target is null)
+            Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
         if (line is { } row && block is CodeBlock code)
             CenterSoon(code, row, view.Surface);
     }

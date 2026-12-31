@@ -650,6 +650,84 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("read finishes first")]
+    [DataRow("reopen fails first")]
+    public Task AChoiceMadeWhileASideFileReadsKeepsTheStatus(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-newer-").FullName;
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var read = (Waiting: Signal(), Release: Signal());
+        var reopen = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)LeakyFailure("other"));
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            var opened = await window.OpenGitHubTargetAsync(Target());
+            Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+            await IdleAsync(window);
+
+            window.BeforeGoToRead = async () =>
+            {
+                read.Waiting.TrySetResult();
+                await read.Release.Task;
+            };
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
+            KeyInput.Send(palette.Query, "<C-CR>");
+            var goTo = window.GoToOpenTask!;
+            await WaitForSignal(read.Waiting.Task);
+
+            // Reopening the item is a newer choice in the view, made while the file still reads.
+            github.ItemLoads.Enqueue(reopen);
+            var tabs = window.FindControl<ListBox>("ItemTabs")!;
+            tabs.SelectedIndex = 0;
+            KeyInput.Send(tabs, "<CR>");
+            await WaitForSignal(reopen.Waiting.Task);
+
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            const string failure = "Couldn't load else/renamed#9 from github.com.";
+            if (order == "read finishes first")
+            {
+                read.Release.SetResult();
+                await WaitForSignal(goTo);
+                await WaitFor(() => dock.Panes.Any(pane => pane.StartsWith("editor-", StringComparison.Ordinal)), window);
+                reopen.Release.SetResult();
+                await WaitFor(() => status.Text == failure, window);
+            }
+            else
+            {
+                reopen.Release.SetResult();
+                await WaitFor(() => status.Text == failure, window);
+                read.Release.SetResult();
+                await WaitForSignal(goTo);
+                await IdleAsync(window);
+                Assert.IsNotNull(dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+            }
+
+            await IdleAsync(window);
+            Assert.AreEqual(failure, status.Text, "The file that finished reading doesn't speak over the newer choice.");
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            read.Release.TrySetResult();
+            reopen.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown")]
     [DataRow("read fails")]
     public Task AFileSplitFromATargetsDiffOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
