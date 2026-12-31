@@ -2,6 +2,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
+using AgentReview.Core;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Editor;
 using AgentReview.Desktop.Input;
@@ -77,7 +78,7 @@ public sealed partial class ReviewWindow
 
         var from = CurrentPane();
         var visit = _editorVisits;
-        var choice = BeginTargetChoice();
+        var choice = BeginEditorChoice();
         if (await LoadEditorBlockAsync(file, choice, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
             return;
         // The pane it was opened from may have closed while the file loaded.
@@ -93,7 +94,7 @@ public sealed partial class ReviewWindow
     private async Task ShowInEditorAsync(EditorView view, GoToFile file, int? line)
     {
         var request = ++view.Requests;
-        var choice = BeginTargetChoice();
+        var choice = BeginEditorChoice();
         if (await LoadEditorBlockAsync(file, choice, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
             return;
         Show(view, file, block, notice, line, choice);
@@ -101,7 +102,7 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Reads a file for an editor, or null when it couldn't be read or the editor it was for no longer wants it.</summary>
-    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, long choice, Func<bool> isCurrent)
+    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, EditorChoice choice, Func<bool> isCurrent)
     {
         try
         {
@@ -116,7 +117,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (isCurrent() && SpeaksFor(choice))
+            if (isCurrent() && HoldsStatus(choice))
             {
                 // As when it shows, a choice in a target view takes the status from loads that started before it.
                 if (_target is not null)
@@ -127,27 +128,37 @@ public sealed partial class ReviewWindow
         }
     }
 
+    /// <summary>A file read for an editor, as the choice it started as and the status authority it started with.</summary>
+    private readonly record struct EditorChoice(long Number, LatestOnly.Stamp Status);
+
+    private EditorChoice BeginEditorChoice() => new(BeginTargetChoice(), _statusNavigation.Capture());
+
     /// <summary>
     /// Whether a file read that started as <paramref name="choice"/> still speaks for the window: always outside a target
     /// view, and in one only while no newer choice was made there.
     /// </summary>
-    private bool SpeaksFor(long choice) => _target is null || _targetChoices == choice;
+    private bool SpeaksFor(EditorChoice choice) => _target is null || _targetChoices == choice.Number;
 
-    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, long choice)
+    /// <summary>
+    /// Whether the read may also take the status. In a target view, choices that don't open files or items, such as
+    /// choosing iterations, take the status without counting as choices, so a read started before them leaves it.
+    /// </summary>
+    private bool HoldsStatus(EditorChoice choice) => _target is null || SpeaksFor(choice) && choice.Status.IsCurrent;
+
+    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
     {
-        var speaks = SpeaksFor(choice);
+        var holdsStatus = HoldsStatus(choice);
         // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it or
         // the status, as when a file opens in the document there.
-        if (_target is not null && speaks)
-        {
+        if (_target is not null && SpeaksFor(choice))
             ClaimTargetNavigationAfterRead();
+        if (_target is not null && holdsStatus)
             InvalidateStatusNavigation();
-        }
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
         UpdateEditorTitle(view);
-        if (speaks)
+        if (holdsStatus)
             Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
         if (line is { } row && block is CodeBlock code)
             CenterSoon(code, row, view.Surface);

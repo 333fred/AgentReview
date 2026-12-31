@@ -877,6 +877,74 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ASideFileReadDoesntTakeTheStatusFromANewerIterationChoice(bool readFails) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-iteration-").FullName;
+        File.WriteAllText(Path.Combine(root, "Side.cs"), "class Side {}\n");
+        var github = new TargetGitHub { Worktree = root };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var read = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Side.cs\0");
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+
+            window.BeforeGoToRead = async () =>
+            {
+                read.Waiting.TrySetResult();
+                await read.Release.Task;
+            };
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Side.cs", window);
+            if (readFails)
+                File.Delete(Path.Combine(root, "Side.cs"));
+            KeyInput.Send(palette.Query, "<C-CR>");
+            var goTo = window.GoToOpenTask!;
+            await WaitForSignal(read.Waiting.Task);
+
+            // Choosing an iteration is newer than the read, and its load finishes before the read does.
+            var first = MovingPullRequest.IterationButtons(window)[0];
+            first.IsChecked = true;
+            first.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            var loading = window.FindControl<ProgressBar>("Loading")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            await WaitFor(() => MovingPullRequest.Files(window).Contains("a1.txt") && !loading.IsIndeterminate
+                && status.Text?.Contains("Iteration 1", StringComparison.Ordinal) == true, window);
+            var iteration = status.Text;
+
+            read.Release.SetResult();
+            await WaitForSignal(goTo);
+            await IdleAsync(window);
+
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var pane = dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
+            if (readFails)
+                Assert.IsNull(pane);
+            else
+                Assert.AreEqual("Side.cs", dock.TitleOf(pane!), "The file still opens in its editor.");
+            Assert.AreEqual(iteration, status.Text, "The iteration chosen since keeps the status.");
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            read.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown")]
     [DataRow("read fails")]
     public Task AFileSplitFromATargetsDiffOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
