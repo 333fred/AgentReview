@@ -1400,13 +1400,14 @@ public sealed partial class DocumentSurfaceTests
     [TestMethod]
     public Task AHeadsLookupGitHubRefusesFailsOnlyItsFavoriteAndOnlyNotFoundMeansNoRepository() => s_session.Dispatch(async Task<bool> () =>
     {
-        string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e"];
+        string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e", "dotnet/f"];
         var github = new FakeCodeflow();
         github.Manifests["main"] = ManifestContents([.. favorites.Select(favorite => ($"https://github.com/{favorite}", Commit('a')))]);
         github.RepositoryErrors["dotnet/a"] = ["NOT_FOUND"];
         github.RepositoryErrors["dotnet/b"] = ["FORBIDDEN"];
         github.RepositoryErrors["dotnet/c"] = [null];
         github.RepositoryErrors["dotnet/d"] = ["NOT_FOUND", "FORBIDDEN"];
+        github.RepositoryErrors["dotnet/f"] = ["INSUFFICIENT_SCOPES"];
         github.Heads["dotnet/e:refs/heads/main"] = Commit('a');
         Automated(github, 4, "Localized file check-in by OneLocBuild Task: 4", repository: "dotnet/b", repositoryId: 54);
         var held = github.Hold("manifest:?ref=main");
@@ -1420,7 +1421,8 @@ public sealed partial class DocumentSurfaceTests
             await ManifestRead(opened, favorites);
             await AutomatedRead(opened, favorites);
             Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/a to read main from.|", ManifestTexts(window, "dotnet/a").Single());
-            Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub didn't allow reading the source repository.|", ManifestTexts(window, "dotnet/b").Single());
+            foreach (var refused in new[] { "dotnet/b", "dotnet/f" })
+                Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub didn't allow reading the source repository.|", ManifestTexts(window, refused).Single(), refused);
             foreach (var unreadable in new[] { "dotnet/c", "dotnet/d" })
                 Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub returned something AgentReview couldn't read.|",
                     ManifestTexts(window, unreadable).Single(), unreadable);
