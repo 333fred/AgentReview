@@ -134,23 +134,18 @@ public sealed partial class ReviewWindow
     private EditorChoice BeginEditorChoice() => new(BeginTargetChoice(), _statusNavigation.Capture());
 
     /// <summary>
-    /// Whether a file read that started as <paramref name="choice"/> still speaks for the window: always outside a target
-    /// view, and in one only while no newer choice was made there.
+    /// Whether a file read that started as <paramref name="choice"/> may take the status: always outside a target view,
+    /// and in one only while no newer choice was made there. Choices that don't open files or items, such as choosing
+    /// iterations, take the status without counting as choices, so a read started before them leaves it too.
     /// </summary>
-    private bool SpeaksFor(EditorChoice choice) => _target is null || _targetChoices == choice.Number;
-
-    /// <summary>
-    /// Whether the read may also take the status. In a target view, choices that don't open files or items, such as
-    /// choosing iterations, take the status without counting as choices, so a read started before them leaves it.
-    /// </summary>
-    private bool HoldsStatus(EditorChoice choice) => _target is null || SpeaksFor(choice) && choice.Status.IsCurrent;
+    private bool HoldsStatus(EditorChoice choice) => _target is null || _targetChoices == choice.Number && choice.Status.IsCurrent;
 
     private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
     {
         var holdsStatus = HoldsStatus(choice);
-        // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it or
-        // the status, as when a file opens in the document there.
-        if (_target is not null && SpeaksFor(choice))
+        // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it, as
+        // when a file opens in the document there, whichever choices were made while it read.
+        if (_target is not null)
             ClaimTargetNavigationAfterRead();
         if (_target is not null && holdsStatus)
             InvalidateStatusNavigation();

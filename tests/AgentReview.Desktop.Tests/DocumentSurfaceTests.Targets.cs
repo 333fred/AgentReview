@@ -945,6 +945,85 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task AnOlderSideFileShownAfterANewerOneFailsStillOwnsTheView() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-older-").FullName;
+        File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var issue = (Waiting: Signal(), Release: Signal());
+        var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            // Checkout.cs is listed but not on disk, so choosing it fails its read.
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            github.Overrides["--json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+                HeldOnce(issue.Waiting, issue.Release, "", LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(issue.Waiting.Task);
+            await IdleAsync(window);
+
+            var started = 0;
+            window.BeforeGoToRead = async () =>
+            {
+                var read = reads[Interlocked.Increment(ref started) - 1];
+                read.Waiting.TrySetResult();
+                await read.Release.Task;
+            };
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, "<C-CR>");
+                return window.GoToOpenTask!;
+            }
+
+            var older = await Choose("Seed.cs");
+            await WaitForSignal(reads[0].Waiting.Task);
+            var newer = await Choose("Checkout.cs");
+            await WaitForSignal(reads[1].Waiting.Task);
+            var status = window.FindControl<TextBlock>("Status")!;
+            reads[1].Release.SetResult();
+            await WaitForSignal(newer);
+            await WaitFor(() => status.Text?.StartsWith("Couldn't open Checkout.cs", StringComparison.Ordinal) == true, window);
+            reads[0].Release.SetResult();
+            await WaitForSignal(older);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            string? Editor() => dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
+            await WaitFor(() => Editor() is not null, window);
+            var pane = Editor()!;
+
+            issue.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window), "The file shown in the view keeps it.");
+            Assert.AreEqual(pane, Editor());
+            Assert.AreEqual("Seed.cs", dock.TitleOf(pane));
+            StringAssert.StartsWith(status.Text, "Couldn't open Checkout.cs", "The newer choice keeps the status.");
+            Assert.IsNull(DiscoveryStatusOf(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            issue.Release.TrySetResult();
+            foreach (var read in reads)
+                read.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown")]
     [DataRow("read fails")]
     public Task AFileSplitFromATargetsDiffOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
