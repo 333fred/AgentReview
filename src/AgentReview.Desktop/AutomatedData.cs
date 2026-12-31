@@ -41,6 +41,61 @@ internal sealed record ManifestTarget(string? Branch, string? Head, string? Unkn
 /// <param name="Repository">The favorite's <c>owner/name</c> on github.com.</param>
 internal sealed record ManifestPlan(string Repository, ImmutableArray<ManifestTarget> Targets);
 
+/// <summary>A dotnet/dotnet branch's manifest entries by repository, or why they couldn't be read.</summary>
+internal sealed record ManifestFile(IReadOnlyDictionary<string, string>? Entries, string? Failure);
+
+/// <summary>
+/// The manifests one load of the page reads with one sign-in, each branch's read once however many favorites flow into
+/// it, as vs-insertions shares them. Closing it leaves reads under way to those already waiting and starts no others.
+/// </summary>
+internal sealed class ManifestShare(object signIn, long showing, CancellationToken lifetime)
+{
+    private readonly Dictionary<string, Task<ManifestFile>> _reads = new(StringComparer.Ordinal);
+    private bool _closed;
+
+    public object SignIn => signIn;
+    public long Showing => showing;
+    public CancellationToken Lifetime => lifetime;
+
+    public void Close()
+    {
+        lock (_reads)
+        {
+            _closed = true;
+            _reads.Clear();
+        }
+    }
+
+    /// <summary>The branch's read, started if it's the first asked for; null once the share is closed and it wasn't.</summary>
+    public Task<ManifestFile>? Get(string branch, Func<CancellationToken, Task<ManifestFile>> read)
+    {
+        lock (_reads)
+        {
+            if (_reads.TryGetValue(branch, out var shared))
+                return shared;
+            if (_closed)
+                return null;
+            shared = Task.Run(() => read(lifetime), lifetime);
+            _reads[branch] = shared;
+            _ = shared.ContinueWith(ended =>
+            {
+                // Observed even when nothing waits for it any more.
+                _ = ended.Exception;
+                // A read the content stopped is no answer about the branch.
+                if (ended.IsCanceled)
+                {
+                    lock (_reads)
+                    {
+                        if (_reads.TryGetValue(branch, out var held) && held == ended)
+                            _reads.Remove(branch);
+                    }
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return shared;
+        }
+    }
+}
+
 /// <summary>
 /// Automated pull requests and source-manifest freshness, read as jjonescz/vs-insertions reads them for a repository on
 /// github.com.
@@ -210,12 +265,27 @@ internal static partial class AutomatedData
                 && entry.TryGetProperty("remoteUri", out var remote) && remote.ValueKind == JsonValueKind.String
                 && remote.GetString() is { } address && !address.Contains('@')
                 && Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.UserInfo.Length == 0
-                && CodeflowData.GitHub(uri) is { } name
+                && Repository(uri) is { } name
                 && entry.TryGetProperty("commitSha", out var commit) && commit.ValueKind == JsonValueKind.String
                 && commit.GetString() is { } sha && Sha().IsMatch(sha))
                 entries.TryAdd(name, sha);
         }
         return entries;
+    }
+
+    /// <summary>
+    /// The repository a manifest entry's address names, as vs-insertions reads it: the first two segments of its path, less
+    /// one trailing <c>.git</c>. Only github.com addresses whose name is safe to search count.
+    /// </summary>
+    private static string? Repository(Uri uri)
+    {
+        if (uri is not { Scheme: "https" } || !uri.IdnHost.Equals("github.com", StringComparison.OrdinalIgnoreCase) || !uri.IsDefaultPort)
+            return null;
+        var path = uri.AbsolutePath.Trim('/');
+        if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            path = path[..^4];
+        var segments = path.Split('/');
+        return segments.Length >= 2 && $"{segments[0]}/{segments[1]}" is var name && CodeflowData.SafeName().IsMatch(name) ? name : null;
     }
 
     /// <summary>The manifest's text from a contents response, or null when GitHub didn't include it, as for a large file.</summary>
@@ -355,7 +425,11 @@ internal static class AutomatedSource
             AutomatedData.Notes(searches), error);
     }
 
-    public static async Task<ManifestResult> ReadManifestAsync(GitHubNotificationsClient client, ManifestPlan plan,
+    /// <summary>
+    /// The favorite's freshness, with each branch's manifest from <paramref name="share"/>; null when the share's load was
+    /// replaced or stopped before the read could have every manifest it needs, so it's read again in the newer one.
+    /// </summary>
+    public static async Task<ManifestResult?> ReadManifestAsync(GitHubNotificationsClient client, ManifestPlan plan, ManifestShare share,
         GitHubCredential credential, GitHubAccount account, CancellationToken cancellationToken)
     {
         var results = new ManifestBranch?[plan.Targets.Length];
@@ -374,7 +448,20 @@ internal static class AutomatedSource
             var branch = target.Branch!;
             var first = !commits.TryGetValue(branch, out var read);
             if (first)
-                commits[branch] = read = await CommitAsync(client, plan.Repository, branch, credential, account, cancellationToken).ConfigureAwait(false);
+            {
+                if (share.Get(branch, lifetime => FileAsync(client, branch, credential, account, lifetime)) is not { } shared)
+                    return null;
+                ManifestFile file;
+                try
+                {
+                    file = await shared.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+                commits[branch] = read = (file.Entries?.GetValueOrDefault(plan.Repository), file.Failure);
+            }
             if (read.Failure is not null || read.Commit is null)
             {
                 repeated[i] = !first;
@@ -415,22 +502,21 @@ internal static class AutomatedSource
         return new([.. results.Where((_, i) => !repeated[i]).Select(result => result!)]);
     }
 
-    /// <summary>The favorite's commit in the manifest at the branch, or why it couldn't be read. Sign-in failures end the read.</summary>
-    private static async Task<(string? Commit, string? Failure)> CommitAsync(GitHubNotificationsClient client, string repository,
-        string branch, GitHubCredential credential, GitHubAccount account, CancellationToken cancellationToken)
+    /// <summary>The branch's manifest entries, or why they couldn't be read. Sign-in failures end the read.</summary>
+    private static async Task<ManifestFile> FileAsync(GitHubNotificationsClient client, string branch, GitHubCredential credential,
+        GitHubAccount account, CancellationToken cancellationToken)
     {
         try
         {
             using var contents = await client.GetSourceManifestAsync(credential, account, branch, cancellationToken).ConfigureAwait(false);
             if (contents is null)
-                return (null, ManifestNotFound);
+                return new(null, ManifestNotFound);
             using var manifest = AutomatedData.Manifest(contents.RootElement);
-            return manifest is null ? (null, ManifestTooLarge)
-                : (AutomatedData.Entries(manifest.RootElement).GetValueOrDefault(repository), null);
+            return manifest is null ? new(null, ManifestTooLarge) : new(AutomatedData.Entries(manifest.RootElement), null);
         }
         catch (GitHubNotificationsException error) when (error.Kind != NotificationFailureKind.Auth)
         {
-            return (null, CodeflowData.Text(error, "dotnet/dotnet's source manifest"));
+            return new(null, CodeflowData.Text(error, "dotnet/dotnet's source manifest"));
         }
     }
 }

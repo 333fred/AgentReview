@@ -461,7 +461,7 @@ internal static partial class CodeflowData
         new(NotificationFailureKind.Inconsistent, "GitHub returned an unexpected codeflow response.");
 
     [GeneratedRegex(@"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\z")]
-    private static partial Regex SafeName();
+    internal static partial Regex SafeName();
 
     [GeneratedRegex(@"^[A-Za-z0-9_=-]+\z")]
     private static partial Regex NodeId();

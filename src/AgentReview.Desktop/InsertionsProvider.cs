@@ -452,6 +452,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         private readonly Part _automated;
         private readonly Part _manifest;
         private readonly Part[] _parts;
+        // The manifests the newest load reads with the current sign-in; only the UI thread replaces it.
+        private ManifestShare? _manifests;
         private readonly IDiscoveryWorkspaces? _workspaces;
         private string? _saveError;
         private bool _seeded;
@@ -502,8 +504,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                         ? new(null, null, new ManifestResult([.. targets.Select(target => AutomatedData.Unknown(target.Branch, target.Unknown!, target.Channel))]))
                         : new(null, new ManifestPlan(repository, targets));
                 },
-                Read = async (work, credential, account, token) =>
-                    await AutomatedSource.ReadManifestAsync(client, (ManifestPlan)work, credential, account, token).ConfigureAwait(false),
+                Share = (work, signIn, showing) => Manifests(signIn, showing) is { } share ? ((ManifestPlan)work, share) : null,
+                Read = async (work, credential, account, token) => work is (ManifestPlan plan, ManifestShare share)
+                    ? await AutomatedSource.ReadManifestAsync(client, plan, share, credential, account, token).ConfigureAwait(false)
+                    : throw new InvalidOperationException("A manifest read needs its load's share."),
             };
             _parts = [_codeflow, _automated, _manifest];
             var list = new ItemsControl
@@ -634,6 +638,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 _provider._view = null;
             _attached?.Cancel();
             _attached = null;
+            _manifests?.Close();
+            _manifests = null;
             // What was loading can be asked for again once the content is back.
             _loading.Clear();
             _loadingMore = false;
@@ -894,7 +900,13 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             /// <summary>Works out what to read; it grows with the flows, so it runs off the UI thread.</summary>
             public required Func<string, MaestroFlows, PartPlan> Plan { get; init; }
 
-            public required Func<object, GitHubCredential, GitHubAccount, CancellationToken, Task<object>> Read { get; init; }
+            public required Func<object, GitHubCredential, GitHubAccount, CancellationToken, Task<object?>> Read { get; init; }
+
+            /// <summary>
+            /// Joins the work to what the load shares with the sign-in, on the UI thread; null when the load or sign-in
+            /// was replaced, so the favorite is read in the newer one. A read giving null was replaced the same way.
+            /// </summary>
+            public Func<object, CodeflowSignIn, long, object?>? Share { get; init; }
         }
 
         private static string LocationNote(RepositoryLocation location, string skipped) => location switch
@@ -982,6 +994,27 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             state.Read?.Dispose();
             state.Read = null;
+        }
+
+        /// <summary>
+        /// The manifests shared by reads of the newest load with the current sign-in, or null for a read of an older one,
+        /// which never starts a request or adds to them.
+        /// </summary>
+        private ManifestShare? Manifests(CodeflowSignIn signIn, long showing)
+        {
+            if (showing != _host.Showing || signIn != _provider._signIn || _attached is not { } attached)
+                return null;
+            if (_manifests is { } current && current.SignIn == signIn && current.Showing == showing && current.Lifetime == attached.Token)
+                return current;
+            _manifests?.Close();
+            return _manifests = new(signIn, showing, attached.Token);
+        }
+
+        /// <summary>The read belonged to a load or sign-in since replaced, so the favorite is read in the current one.</summary>
+        private void Replaced(Part part, string favorite, FavoriteRead state, CancellationTokenSource read)
+        {
+            Drop(part, favorite, state, read);
+            StartCodeflow([favorite]);
         }
 
         private async Task ReadPartAsync(Part part, string favorite, FavoriteRead state, CancellationTokenSource read, MaestroFlows flows,
@@ -1081,6 +1114,15 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
             object? result = null;
             string? error = null;
+            if (part.Share is { } join)
+            {
+                if (join(work, signIn, showing) is not { } joined)
+                {
+                    Replaced(part, favorite, state, read);
+                    return;
+                }
+                work = joined;
+            }
             try
             {
                 result = await Task.Run(() => part.Read(work, credential, account, token), token);
@@ -1104,6 +1146,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             if (!Current(part, favorite, state, read))
             {
                 Drop(part, favorite, state, read);
+                return;
+            }
+            if (result is null && error is null)
+            {
+                Replaced(part, favorite, state, read);
                 return;
             }
             Finish(state);

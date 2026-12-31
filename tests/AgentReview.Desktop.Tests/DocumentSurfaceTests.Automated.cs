@@ -438,7 +438,7 @@ public sealed partial class DocumentSurfaceTests
             ("https://x-access-token:SECRET@github.com/dotnet/roslyn", Commit('d')),
             ("https://github.com/DotNet/Roslyn", Commit('A')),
             ("https://github.com/dotnet/roslyn", Commit('e')));
-        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/roslyn", Commit('c')));
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/roslyn.git", Commit('c')));
         github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
         github.Heads["dotnet/roslyn:refs/heads/release/9.0.1xx"] = Commit('b');
         var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
@@ -530,9 +530,9 @@ public sealed partial class DocumentSurfaceTests
                 Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
             CollectionAssert.AreEquivalent(new[]
             {
-                "manifest:?ref=main", "manifest:?ref=main", "manifest:?ref=main",
+                "manifest:?ref=main",
                 "heads:dotnet/e:refs/heads/main,refs/heads/release/y", "heads:dotnet/f:refs/heads/main",
-            }, ManifestRequests(github), "Nothing is read for a favorite with nothing to compare.");
+            }, ManifestRequests(github), "Nothing is read for a favorite with nothing to compare, and main's manifest is read once for all.");
             CollectionAssert.AreEqual(new[] { "localization|main|3|1 check passed" }, AutomatedRows(window, "dotnet/b"),
                 "Automated PRs don't need a manifest to compare.");
             // A default channel naming no branch is still the enabled one the flow's state comes from.
@@ -605,7 +605,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r8").Single());
             CollectionAssert.Contains(ManifestRequests(github), "heads:dotnet/r9:refs/heads/refs/heads/main");
             CollectionAssert.Contains(ManifestRequests(github), "heads:dotnet/r10:refs/heads/-regex:release/.*");
-            Assert.AreEqual(chosen.Length + 2, ManifestRequests(github).Count(request => request == "manifest:?ref=main"), "Only favorites with a source branch read the manifest.");
+            Assert.AreEqual(1, ManifestRequests(github).Count(request => request == "manifest:?ref=main"), "Favorites with a source branch share one read of the manifest.");
             Assert.IsFalse(ManifestRequests(github).Any(request => request.StartsWith("heads:dotnet/r5", StringComparison.Ordinal) || request.StartsWith("heads:dotnet/r6", StringComparison.Ordinal)
                 || request.StartsWith("heads:dotnet/r8", StringComparison.Ordinal)));
             CollectionAssert.AreEqual(new[] { "localization|main|5|No checks" }, AutomatedRows(window, "dotnet/r5"));
@@ -912,12 +912,13 @@ public sealed partial class DocumentSurfaceTests
             opened.Tokens.Next("x");
             await RefreshInsertions(opened);
             await WaitForSignal(replacement.Reached.Task);
+            // The replaced content's shared read was stopped with it.
+            await WaitForSignal(old.Canceled.Task);
             var stale = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('b'))));
             var fresh = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('a'))));
             if (oldFirst)
             {
                 old.Answer.SetResult(stale);
-                await WaitFor(() => github.ManifestEnded.Count >= 1, window);
                 await IdleAsync(window);
                 Assert.AreEqual("Loading source-manifest freshness...", ManifestOf(window, "dotnet/roslyn").Status);
                 Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Result);
@@ -926,15 +927,16 @@ public sealed partial class DocumentSurfaceTests
             else
             {
                 replacement.Answer.SetResult(fresh);
-                await WaitFor(() => github.ManifestEnded.Count >= 1, window);
+                await WaitFor(() => ManifestOf(window, "dotnet/roslyn").Result is not null, window);
                 await IdleAsync(window);
                 CollectionAssert.AreEqual(newer, ManifestTexts(window, "dotnet/roslyn"));
                 old.Answer.SetResult(stale);
             }
-            await WaitFor(() => github.ManifestEnded.Count >= 2, window);
+            await WaitFor(() => github.ManifestEnded.Count >= 2 && ManifestOf(window, "dotnet/roslyn").Result is not null, window);
             await IdleAsync(window);
             CollectionAssert.AreEqual(newer, ManifestTexts(window, "dotnet/roslyn"));
             Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Status);
+            Assert.AreEqual(2, ManifestRequests(github).Count(request => request == "manifest:?ref=main"));
 
             var next = github.Hold("manifest:?ref=main");
             opened.Tokens.Next("x");
@@ -1029,6 +1031,366 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.AreEqual(new[] { "localization|main|1|No checks" }, AutomatedRows(window, "dotnet/roslyn"));
             Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
             Assert.AreEqual(requests, github.AutomatedRequests.Count, "What was read is kept, not read again.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    /// <summary>Each repository flowing into dotnet/dotnet's branch on its own channel, mapped to the repository's main.</summary>
+    private static FakeVs IntoDotnet(params (string Repository, string Branch)[] flows)
+    {
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList([.. flows.Select((flow, i) => Sub($"https://github.com/{flow.Repository}", DotnetDotnet, $"C{i}", branch: flow.Branch))]),
+            DefaultChannels = JsonList([.. flows.Select((flow, i) => Dc($"https://github.com/{flow.Repository}", $"C{i}", branch: "main"))]),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        return ado;
+    }
+
+    private static async Task ManifestsShown(InsertionsWindow opened, params string[] favorites)
+    {
+        await WaitFor(() => favorites.All(favorite => ManifestOf(opened.Window, favorite) is { Result: not null, Status: null }), opened.Window);
+        await IdleAsync(opened.Window);
+    }
+
+    private static int ManifestReads(FakeCodeflow github, string branch) =>
+        github.AutomatedRequests.Count(request => request == "manifest:?ref=" + Uri.EscapeDataString(branch));
+
+    private static string CurrentText(string branch, char head = 'a') => $"Current|dotnet/dotnet {branch}: up to date with main ({new string(head, 7)}).|";
+
+    [TestMethod]
+    public Task ManifestEntriesNameRepositoriesAsVsInsertionsReadsThemAndEachBranchIsReadOncePerLoad() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string[] main = ["dotnet/roslyn", "dotnet/e", "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/k", "dotnet/m", "dotnet/n", "dotnet/p"];
+        var ado = IntoDotnet([.. main.Append("dotnet/late").Select(repository => (repository, "main")), ("dotnet/z", "release/10.0")]);
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(
+            ("https://github.com/dotnet/roslyn.GIT/", Commit('a')),
+            ("https://github.com/dotnet/e.git", Commit('1')),
+            ("https://github.com/dotnet/e", Commit('2')),
+            ("https://github.com/dotnet/f.git.git", Commit('a')),
+            ("https://github.com/dotnet/h.gitx", Commit('a')),
+            // Only a trailing .git goes, so this names dotnet/i.git.
+            ("https://github.com/dotnet/i.git/tree.git", Commit('a')),
+            ("https://github.com/dotnet/k/tree/main", Commit('a')),
+            ("https://u@github.com/dotnet/m.git", Commit('a')),
+            ("http://github.com/dotnet/m.git", Commit('a')),
+            ("https://github.com:8443/dotnet/m.git", Commit('a')),
+            ("https://example.com/dotnet/m.git", Commit('a')),
+            ("https://github.com/dotnet/n/.git", Commit('a')),
+            ("https://github.com/dotnet%2Fp", Commit('a')),
+            ("https://github.com/dotnet/late", Commit('a')));
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/z", Commit('a')));
+        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late", "dotnet/z" })
+            github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/e:refs/heads/main"] = Commit('1');
+        var held = github.Hold("manifest:?ref=main");
+        string[] first = [.. main, "dotnet/z"];
+        var opened = await OpenInsertions(ado, Favorites(first), height: 8000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            // A favorite whose read starts once main's manifest is being read shares that read.
+            AddFavorite(window, "dotnet/late");
+            await IdleAsync(window);
+            held.Answer.SetResult(null);
+            await ManifestsShown(opened, [.. first, "dotnet/late"]);
+            foreach (var current in new[] { "dotnet/roslyn", "dotnet/k", "dotnet/n", "dotnet/late" })
+                Assert.AreEqual(CurrentText("main"), ManifestTexts(window, current).Single(), current);
+            Assert.AreEqual(CurrentText("main", '1'), ManifestTexts(window, "dotnet/e").Single(), "The first entry for a repository is the one read.");
+            Assert.AreEqual(CurrentText("release/10.0"), ManifestTexts(window, "dotnet/z").Single());
+            foreach (var missing in new[] { "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/m", "dotnet/p" })
+                Assert.AreEqual($"Unknown|dotnet/dotnet main: unknown. Its source manifest has no entry for {missing}.|", ManifestTexts(window, missing).Single(), missing);
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+            Assert.AreEqual(1, ManifestReads(github, "release/10.0"));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AManifestThatFailsFailsEachFavoriteOnItsBranchUntilTheNextLoad() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main"), ("dotnet/c", "release/10.0"), ("dotnet/d", "main"));
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')),
+            ("https://github.com/dotnet/d", Commit('a')));
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/c", Commit('a')));
+        foreach (var repository in new[] { "dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d" })
+            github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
+        Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot", repository: "dotnet/a", repositoryId: 51);
+        var failing = true;
+        github.Respond = key => failing && key == "manifest:?ref=main" ? Status(HttpStatusCode.InternalServerError) : null;
+        var opened = await OpenInsertions(ado, Favorites("dotnet/a", "dotnet/b", "dotnet/c"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await ManifestsShown(opened, "dotnet/a", "dotnet/b", "dotnet/c");
+            await AutomatedRead(opened, "dotnet/a");
+            var failed = ManifestTexts(window, "dotnet/a").Single();
+            Assert.StartsWith("Failed|dotnet/dotnet main: couldn't check. ", failed);
+            CollectionAssert.AreEqual(new[] { failed }, ManifestTexts(window, "dotnet/b"));
+            Assert.AreEqual(CurrentText("release/10.0"), ManifestTexts(window, "dotnet/c").Single());
+            CollectionAssert.AreEqual(new[] { "localization|main|1|No checks" }, AutomatedRows(window, "dotnet/a"));
+            Assert.AreEqual((1, 1), (ManifestReads(github, "main"), ManifestReads(github, "release/10.0")));
+
+            // Added during the same load, a favorite on main shows what its read found.
+            AddFavorite(window, "dotnet/d");
+            await ManifestsShown(opened, "dotnet/d");
+            CollectionAssert.AreEqual(new[] { failed }, ManifestTexts(window, "dotnet/d"));
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+
+            failing = false;
+            opened.Tokens.Next("x");
+            await RefreshInsertions(opened);
+            await WaitFor(() => new[] { "dotnet/a", "dotnet/b", "dotnet/d" }.All(favorite => ManifestTexts(window, favorite) is [var text]
+                && text == CurrentText("main")), window);
+            await ManifestsShown(opened, "dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d");
+            Assert.AreEqual((2, 2), (ManifestReads(github, "main"), ManifestReads(github, "release/10.0")), "The next load reads each branch once more.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RemovingTheFavoriteThatStartedAManifestReadLeavesItForTheOthers() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main"), ("dotnet/c", "main"));
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')),
+            ("https://github.com/dotnet/c", Commit('a')));
+        foreach (var repository in new[] { "dotnet/a", "dotnet/b", "dotnet/c" })
+            github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
+        var held = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/a"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            AddFavorite(window, "dotnet/b");
+            await IdleAsync(window);
+            Assert.DoesNotContain("dotnet/a", github.ManifestEnded);
+            ClickRow(window, "Remove favorite dotnet/a");
+            await WaitFor(() => github.ManifestEnded.Contains("dotnet/a"), window);
+            await IdleAsync(window);
+            Assert.IsFalse(held.Canceled.Task.IsCompleted, "Removing the favorite that started main's read ends only its own.");
+            held.Answer.SetResult(null);
+            await ManifestsShown(opened, "dotnet/b");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/b").Single());
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+
+            // Added once main's read is done, in the same load, a favorite uses it.
+            AddFavorite(window, "dotnet/c");
+            await ManifestsShown(opened, "dotnet/c");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/c").Single());
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task ASignInGitHubRefusesForASharedManifestFailsEveryFavoriteWithOneRequest() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var ado = IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main"), ("dotnet/c", "main"));
+        var github = new FakeCodeflow();
+        var held = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/a"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            AddFavorite(window, "dotnet/b");
+            await IdleAsync(window);
+            held.Answer.SetResult(FakeCodeflow.Unauthorized());
+            const string Refused = "Couldn't load source-manifest freshness. Couldn't use your GitHub.com sign-in. Run \"gh auth login\" in a terminal outside AgentReview, then refresh.";
+            await WaitFor(() => ManifestOf(window, "dotnet/a").Status == Refused && ManifestOf(window, "dotnet/b").Status == Refused, window);
+            await IdleAsync(window);
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+            var sent = (github.Requests.Count, github.AutomatedRequests.Count);
+
+            // GitHub refused the sign-in for this load, so nothing more is asked for in it.
+            AddFavorite(window, "dotnet/c");
+            await WaitFor(() => ManifestOf(window, "dotnet/c").Status == Refused, window);
+            await IdleAsync(window);
+            Assert.AreEqual(sent, (github.Requests.Count, github.AutomatedRequests.Count));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ManifestsReadForAnEarlierAccountAreNeitherSharedNorShownForTheNextOne(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        var old = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            var replacement = github.Hold("manifest:?ref=main");
+            var epoch = window.AccountEpochForTesting;
+            github.AccountId = 2;
+            var probe = github.Hold("user");
+            ToggleSettings(window, open: true);
+            await IdleAsync(window);
+            opened.Tokens.Next("x");
+            ToggleSettings(window, open: false);
+            await opened.Page.CurrentLoad;
+            await WaitForSignal(probe.Reached.Task);
+            var gate = opened.Tokens.Next("x", gated: true)!;
+            probe.Answer.SetResult(null);
+            await WaitFor(() => window.AccountEpochForTesting == epoch + 1, window);
+            gate.SetResult();
+            await opened.Page.CurrentLoad;
+            await WaitForSignal(replacement.Reached.Task);
+            // The earlier account's read ended with its content, so nothing waits for its answer.
+            await WaitForSignal(old.Canceled.Task);
+            var stale = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('b'))));
+            var fresh = Json(ManifestContents(("https://github.com/dotnet/roslyn", Commit('a'))));
+            if (oldFirst)
+            {
+                old.Answer.SetResult(stale);
+                await IdleAsync(window);
+                Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Result);
+                replacement.Answer.SetResult(fresh);
+            }
+            else
+            {
+                replacement.Answer.SetResult(fresh);
+                await ManifestsShown(opened, "dotnet/roslyn");
+                old.Answer.SetResult(stale);
+            }
+            await ManifestsShown(opened, "dotnet/roslyn");
+            await IdleAsync(window);
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/roslyn").Single());
+            Assert.AreEqual(2, ManifestReads(github, "main"), "The next account reads the manifest for itself.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AReadOfAnEarlierLoadNeitherAddsToNorShowsOverTheNewerLoadsManifests() => s_session.Dispatch(async Task<bool> () =>
+    {
+        // Each favorite flows into main, then release/10.0.
+        var ado = IntoDotnet(("dotnet/a", "main"), ("dotnet/a", "release/10.0"), ("dotnet/b", "main"), ("dotnet/b", "release/10.0"));
+        var github = new FakeCodeflow();
+        github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')));
+        github.Heads["dotnet/a:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/b:refs/heads/main"] = Commit('a');
+        var old = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(ado, Favorites("dotnet/a"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            // The refresh fails, so the content and a's read carry on into the newer load.
+            await ShowAgain(opened, leave: false, null);
+            var newer = github.Hold("manifest:?ref=main");
+            AddFavorite(window, "dotnet/b");
+            await WaitForSignal(newer.Reached.Task);
+            old.Answer.SetResult(Json(ManifestContents(("https://github.com/dotnet/a", Commit('b')), ("https://github.com/dotnet/b", Commit('b')))));
+            await IdleAsync(window);
+            newer.Answer.SetResult(Json(ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')))));
+            await ManifestsShown(opened, "dotnet/a", "dotnet/b");
+            string[] current = [CurrentText("main"), CurrentText("release/10.0")];
+            CollectionAssert.AreEqual(current, ManifestTexts(window, "dotnet/a"), "a is read again in the newer load.");
+            CollectionAssert.AreEqual(current, ManifestTexts(window, "dotnet/b"));
+            Assert.AreEqual((2, 1), (ManifestReads(github, "main"), ManifestReads(github, "release/10.0")),
+                "The earlier load's read starts nothing once a newer one shares the manifests.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AReadOfAnEarlierLoadThatSignsInLateStartsNoManifestReadOfItsOwn() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')));
+        github.Heads["dotnet/a:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/b:refs/heads/main"] = Commit('a');
+        var signIn = github.HoldToken();
+        var opened = await OpenInsertions(IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main")), Favorites("dotnet/a"), height: 3000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(signIn.Reached.Task);
+            // a's read waits for the sign-in through a refresh that fails, so it signs in during the newer load.
+            await ShowAgain(opened, leave: false, null);
+            signIn.Answer.SetResult();
+            await ManifestsShown(opened, "dotnet/a");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/a").Single());
+            AddFavorite(window, "dotnet/b");
+            await ManifestsShown(opened, "dotnet/b");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/b").Single());
+            Assert.AreEqual(1, ManifestReads(github, "main"), "a is read in the newer load, whose read b shares.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AManifestReadStoppedWithItsContentIsReadAgainOnceShownAndNeverShowsLate() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.Load(null, [FakeNotificationsApi.Thread("1")]);
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')));
+        github.Heads["dotnet/a:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/b:refs/heads/main"] = Commit('a');
+        var old = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main")), Favorites("dotnet/a"), height: 3000,
+            github: github, notifications: api.Provider(Time));
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(old.Reached.Task);
+            await ShowAgain(opened, leave: true, Page(window, "Notifications"));
+            await WaitForSignal(old.Canceled.Task);
+            await ManifestsShown(opened, "dotnet/a");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/a").Single());
+            Assert.AreEqual(2, ManifestReads(github, "main"));
+
+            old.Answer.SetResult(Json(ManifestContents(("https://github.com/dotnet/a", Commit('b')), ("https://github.com/dotnet/b", Commit('b')))));
+            await IdleAsync(window);
+            // A favorite added now uses what this visit read, not the stopped read's late answer.
+            AddFavorite(window, "dotnet/b");
+            await ManifestsShown(opened, "dotnet/b");
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/b").Single());
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/a").Single());
+            Assert.AreEqual(2, ManifestReads(github, "main"));
             return true;
         }
         finally
