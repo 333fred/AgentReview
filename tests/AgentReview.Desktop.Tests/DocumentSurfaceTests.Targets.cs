@@ -1231,6 +1231,244 @@ public sealed partial class DocumentSurfaceTests
             Directory.Delete(root, recursive: true);
         }
     }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("state read before the choice")]
+    [DataRow("loads after the drop")]
+    [DataRow("reload since the choice")]
+    public Task AFileDroppedBeforeItShowsLeavesAPullRequestsStatusToItsLoads(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-dropped-pr-").FullName;
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        var github = new TargetGitHub { Worktree = root };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var first = (Waiting: Signal(), Release: Signal());
+        var stateRead = (Waiting: Signal(), Release: Signal());
+        var heldRead = (Waiting: Signal(), Release: Signal());
+        var reload = (Waiting: Signal(), Release: Signal());
+        var readsState = order != "reload since the choice";
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            const string stateError = "Couldn't read review state: state is locked";
+            if (readsState)
+            {
+                // The review state read waits, then fails, so its error shows only if it holds the status by then.
+                window.BeforeReviewStateRead = async () =>
+                {
+                    stateRead.Waiting.TrySetResult();
+                    await stateRead.Release.Task;
+                    throw new IOException("state is locked");
+                };
+            }
+            if (order == "loads after the drop")
+                github.ItemLoads.Enqueue((first.Waiting, first.Release, null));
+            var opening = window.OpenGitHubTargetAsync(Target(42));
+            var status = window.FindControl<TextBlock>("Status")!;
+            if (order == "loads after the drop")
+            {
+                await WaitForSignal(first.Waiting.Task);
+                await WaitFor(() => status.Text == "Loading pull request #42...", window);
+            }
+            else
+            {
+                var opened = await WaitForSignal(opening);
+                Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+                if (readsState)
+                    await WaitForSignal(stateRead.Waiting.Task);
+                await WaitFor(() => status.Text?.StartsWith("Local checkout ", StringComparison.Ordinal) == true, window);
+            }
+            var held = status.Text;
+
+            window.BeforeGoToRead = async () =>
+            {
+                heldRead.Waiting.TrySetResult();
+                await heldRead.Release.Task;
+            };
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            KeyInput.Type(palette.Query, "Checkout.cs");
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
+            KeyInput.Send(palette.Query, "<C-CR>");
+            var dropped = window.GoToOpenTask!;
+            await WaitForSignal(heldRead.Waiting.Task);
+
+            Task? reloading = null;
+            if (order == "reload since the choice")
+            {
+                // A reload starts while the file reads, so the status is the reload's, not the load's the read took it from.
+                github.Overrides["status --porcelain -z --untracked-files=all"] = HeldOnce(reload.Waiting, reload.Release, "");
+                reloading = window.RefreshCurrentReviewFilesAsync();
+                await WaitForSignal(reload.Waiting.Task);
+                Assert.AreEqual("Reloading changed files...", status.Text);
+                held = status.Text;
+            }
+
+            var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+            void ToggleSettings(bool open)
+            {
+                settings.IsChecked = open;
+                settings.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                Assert.AreEqual(open, window.FindControl<Grid>("SettingsPage")!.IsVisible);
+            }
+            ToggleSettings(true);
+            heldRead.Release.SetResult();
+            await WaitForSignal(dropped);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            Assert.IsFalse(dock.Panes.Any(pane => pane.StartsWith("editor-", StringComparison.Ordinal)), "The dropped file never shows.");
+            Assert.AreEqual(held, status.Text, "Giving the status back shows where the loads got to.");
+
+            if (order == "loads after the drop")
+            {
+                first.Release.SetResult();
+                var opened = await WaitForSignal(opening);
+                Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+                await WaitFor(() => status.Text?.StartsWith("Local checkout ", StringComparison.Ordinal) == true, window);
+                await WaitForSignal(stateRead.Waiting.Task);
+            }
+            else if (reloading is not null)
+            {
+                reload.Release.SetResult();
+                await WaitForSignal(reloading);
+                await WaitFor(() => status.Text?.StartsWith("Local checkout ", StringComparison.Ordinal) == true, window);
+            }
+
+            var shown = status.Text;
+            ToggleSettings(false);
+            Assert.AreEqual(shown, status.Text, "Closing Settings leaves the status.");
+            if (readsState)
+            {
+                stateRead.Release.SetResult();
+                await WaitFor(() => status.Text == stateError, window);
+            }
+            await IdleAsync(window);
+            Assert.AreEqual(readsState ? stateError : shown, status.Text);
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            stateRead.Release.TrySetResult();
+            heldRead.Release.TrySetResult();
+            reload.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("shown", "fails first")]
+    [DataRow("shown", "fails last")]
+    [DataRow("read fails", "fails first")]
+    [DataRow("read fails", "fails last")]
+    public Task AFileChosenInATargetsSideEditorUnderSettingsShowsThere(string read, string load) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-goto-side-settings-").FullName;
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var first = (Waiting: Signal(), Release: Signal());
+        var heldRead = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            github.ItemLoads.Enqueue((first.Waiting, first.Release, LeakyFailure("other")));
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(first.Waiting.Task);
+            await IdleAsync(window);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+            }
+
+            await Choose("Seed.cs", "<C-CR>");
+            await WaitForSignal(window.GoToOpenTask!);
+            await IdleAsync(window);
+            var pane = dock.FocusedPane;
+            Assert.StartsWith("editor-", pane ?? "");
+
+            // The file chosen in the editor reads while Settings covers the view and the first load fails.
+            window.BeforeGoToRead = async () =>
+            {
+                heldRead.Waiting.TrySetResult();
+                await heldRead.Release.Task;
+            };
+            if (read == "read fails")
+                File.Delete(Path.Combine(root, "Checkout.cs"));
+            await Choose("Checkout.cs", "<CR>");
+            var here = window.GoToOpenTask!;
+            await WaitForSignal(heldRead.Waiting.Task);
+            var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+            settings.IsChecked = true;
+            settings.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.IsTrue(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+
+            TargetOpenResult? result = null;
+            async Task Fail()
+            {
+                first.Release.SetResult();
+                result = await WaitForSignal(opening);
+            }
+            if (load == "fails first")
+                await Fail();
+            heldRead.Release.SetResult();
+            await WaitForSignal(here);
+            if (load == "fails last")
+                await Fail();
+            await IdleAsync(window);
+
+            // The editor isn't covered by its page, so the file shows there as it always has.
+            var expected = read == "shown" ? Path.Combine(root, "Checkout.cs") : null;
+            void AssertShown()
+            {
+                Assert.AreEqual(pane, dock.Panes.Single(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+                Assert.AreEqual(read == "shown" ? "Checkout.cs" : "Seed.cs", dock.TitleOf(pane!));
+                if (expected is not null)
+                    Assert.AreEqual(expected, status.Text);
+                else
+                    StringAssert.StartsWith(status.Text, "Couldn't open Checkout.cs");
+            }
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result!.Outcome, result.Message);
+            AssertShown();
+            settings.IsChecked = false;
+            settings.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.IsFalse(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+            await IdleAsync(window);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.IsNull(DiscoveryStatusOf(window));
+            AssertShown();
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            heldRead.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
     [TestMethod]
     public Task AnOlderSideFileShownAfterANewerOneFailsStillOwnsTheView() => s_session.Dispatch(async Task<bool> () =>
     {

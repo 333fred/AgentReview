@@ -160,12 +160,16 @@ public sealed partial class ReviewWindow
     {
         if (choice.Status is not { IsCurrent: true })
             return;
-        var issue = ReferenceEquals(choice.Issue, _issueStatusAuthority) ? choice.Issue : null;
-        var review = ReferenceEquals(choice.Review, _reviewStatusAuthority) ? choice.Review : null;
-        var stateRead = ReferenceEquals(choice.StateRead, _shownReview?.StateReadStatus) ? choice.StateRead : null;
-        if (_showingIssue && _shownIssueStatus is not null ? issue is null : review is null && stateRead is null)
+        // A load that replaced one of them started since, under the read's own stamp, so the status is its to show;
+        // giving any of the others back would take it from that load.
+        if (Replaced(choice.Issue, _issueStatusAuthority) || Replaced(choice.Review, _reviewStatusAuthority)
+            || Replaced(choice.StateRead, _shownReview?.StateReadStatus))
             return;
-        RestoreShownItemStatus(issue, review, stateRead);
+        if (_showingIssue && _shownIssueStatus is not null ? choice.Issue is null : choice.Review is null && choice.StateRead is null)
+            return;
+        RestoreShownItemStatus(choice.Issue, choice.Review, choice.StateRead);
+
+        static bool Replaced(StatusAuthority? taken, StatusAuthority? current) => taken is not null && !ReferenceEquals(taken, current);
     }
 
     private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
