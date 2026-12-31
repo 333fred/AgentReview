@@ -27,12 +27,16 @@ internal sealed record AutomatedResult(ImmutableArray<AutomatedGroup> Groups, Im
 internal enum ManifestState { Unknown, Failed, Current, Behind }
 
 /// <param name="Branch">The dotnet/dotnet branch whose manifest was read, or null when no subscription names one.</param>
-internal sealed record ManifestBranch(string? Branch, ManifestState State, string Text, Uri? Compare = null);
+/// <param name="Source">The favorite's branch compared with it, when the row is about one.</param>
+internal sealed record ManifestBranch(string? Branch, ManifestState State, string Text, Uri? Compare = null, string? Source = null);
 
 internal sealed record ManifestResult(ImmutableArray<ManifestBranch> Branches);
 
-/// <summary>A dotnet/dotnet branch to read the manifest of, with the source branch to compare, or why it can't be.</summary>
-internal sealed record ManifestTarget(string? Branch, string? Head, string? Unknown);
+/// <summary>
+/// A dotnet/dotnet branch to read the manifest of, with the source branch to compare, or why a subscription's flow
+/// can't be compared, scoped to its channel when the reason is the subscription's own.
+/// </summary>
+internal sealed record ManifestTarget(string? Branch, string? Head, string? Unknown, string? Channel = null);
 
 /// <param name="Repository">The favorite's <c>owner/name</c> on github.com.</param>
 internal sealed record ManifestPlan(string Repository, ImmutableArray<ManifestTarget> Targets);
@@ -67,31 +71,47 @@ internal static partial class AutomatedData
     ];
 
     /// <summary>
-    /// The group vs-insertions lists a pull request in: a merge by the branches its title names, falling back to its
-    /// target; a Dependabot update by its target and the dependency its title names; any other by its target.
+    /// The group vs-insertions lists a pull request in, compared ignoring case: a merge by the source its title names and
+    /// the target it names, falling back to its base; a Dependabot update by its target and the dependency its title
+    /// names; any other by its target.
     /// </summary>
     public static string Group(AutomatedKind kind, CodeflowPr pr)
     {
-        var target = pr.BaseBranch is { Length: > 0 } branch ? branch : UnknownBranch;
         if (kind == AutomatedKind.Merge)
         {
             var (source, into) = MergeBranches(pr.Title);
-            return $"{(source is { Length: > 0 } ? source : UnknownBranch)} => {(into is { Length: > 0 } ? into : target)}";
+            return $"{source ?? "?"}=>{into ?? Base(pr) ?? "?"}";
         }
+        return Label(kind, pr);
+    }
+
+    /// <summary>
+    /// What a group is shown as, from its newest pull request: a merge's source and the branch it actually targets, as
+    /// vs-insertions shows them, with <c>—</c> for what's missing.
+    /// </summary>
+    public static string Label(AutomatedKind kind, CodeflowPr pr)
+    {
+        if (kind == AutomatedKind.Merge)
+            return $"{MergeBranches(pr.Title).Source ?? Missing} => {Base(pr) ?? Missing}";
+        var target = Base(pr) ?? UnknownBranch;
         if (kind == AutomatedKind.Dependabot)
         {
             var bump = Bump().Match(pr.Title);
-            return $"{target} · {(!bump.Success ? "unknown dependency"
+            return $"{target} · {(!bump.Success ? Missing
                 : bump.Groups["group"].Success ? bump.Groups["group"].Value + " group" : bump.Groups["dependency"].Value)}";
         }
         return target;
     }
 
+    private static string? Base(CodeflowPr pr) => pr.BaseBranch is { Length: > 0 } branch ? branch : null;
+
     private const string UnknownBranch = "unknown branch";
+    private const string Missing = "—";
 
     /// <summary>
     /// The branches a merge title names, read as vs-insertions reads them: <c>Merge branch '&lt;source&gt;'</c>, then
-    /// <c>=&gt; '&lt;target&gt;'</c>, where a name without its closing quote runs to the end of the title.
+    /// <c>=&gt; '&lt;target&gt;'</c> anywhere after it, where a target without its closing quote runs to the end of the
+    /// title. A source without its closing quote names neither.
     /// </summary>
     private static (string? Source, string? Target) MergeBranches(string title)
     {
@@ -100,16 +120,16 @@ internal static partial class AutomatedData
         var at = title.IndexOf(Merge, StringComparison.OrdinalIgnoreCase);
         if (at < 0)
             return (null, null);
-        var (source, end) = Quoted(title, at + Merge.Length);
-        var into = end < 0 ? -1 : title.IndexOf(Into, end, StringComparison.Ordinal);
-        return (source, into < 0 ? null : Quoted(title, into + Into.Length).Name);
-    }
-
-    /// <summary>The name from <paramref name="start"/> to the next quote, and the index after that quote, or -1 at the end.</summary>
-    private static (string Name, int End) Quoted(string title, int start)
-    {
+        var start = at + Merge.Length;
         var close = title.IndexOf('\'', start);
-        return close < 0 ? (title[start..], -1) : (title[start..close], close + 1);
+        if (close < 0)
+            return (null, null);
+        var into = title.IndexOf(Into, close + 1, StringComparison.Ordinal);
+        if (into < 0)
+            return (title[start..close], null);
+        var from = into + Into.Length;
+        var end = title.IndexOf('\'', from);
+        return (title[start..close], end < 0 ? title[from..] : title[from..end]);
     }
 
     /// <summary>
@@ -126,10 +146,11 @@ internal static partial class AutomatedData
                 CodeflowPr[] prs = [.. group.OrderByDescending(pr => pr.Number)];
                 var source = kind == AutomatedKind.Fba && bodies.GetValueOrDefault(prs[0].Id) is { } body
                     && FbaSource().Match(body) is { Success: true } match ? match.Groups[1].Value : null;
-                return new AutomatedGroup(kind, Group(kind, prs[0]), source,
+                return new AutomatedGroup(kind, Label(kind, prs[0]), source,
                     [.. prs.Select(pr => new AutomatedRow(kind, pr, CodeflowData.UnknownChecks))]);
             })
-            .OrderBy(group => group.Label, StringComparer.OrdinalIgnoreCase)),
+            .OrderBy(group => group.Label, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(group => Group(kind, group.Rows[0].Pr), StringComparer.OrdinalIgnoreCase)),
     ];
 
     public static ImmutableArray<string> Notes(IReadOnlyList<CodeflowSearch> searches) =>
@@ -152,22 +173,24 @@ internal static partial class AutomatedData
                 && "dotnet/dotnet".Equals(CodeflowData.GitHub(subscription.TargetUrl), StringComparison.OrdinalIgnoreCase))];
         if (subscriptions.Length == 0)
             return [new(null, null, "No subscription flows this repository into dotnet/dotnet.")];
-        // Each subscription into a branch is resolved, so one without a usable mapping doesn't hide another's; a branch is
-        // unknown only when none of its subscriptions can be compared.
+        // Every subscription is resolved and none is chosen over another: each distinct source branch into a dotnet/dotnet
+        // branch is compared, and flows that can't be are listed only for a branch with nothing to compare.
         return [.. subscriptions.Select(subscription => Target(subscription, flows.Channels))
             .GroupBy(target => target.Branch ?? "", StringComparer.Ordinal)
-            .Select(branch => branch.FirstOrDefault(target => target.Unknown is null) ?? branch.First())];
+            .SelectMany(branch => branch.Any(target => target.Unknown is null) ? branch.Where(target => target.Unknown is null) : branch)
+            .Distinct()];
     }
 
     private static ManifestTarget Target(MaestroSubscription subscription, ImmutableArray<MaestroDefaultChannel> channels)
     {
+        var channel = subscription.Channel;
         if (subscription.Branch is not { Length: > 0 } branch)
-            return new(null, null, "Its subscription into dotnet/dotnet names no branch.");
+            return new(null, null, "Its subscription into dotnet/dotnet names no branch.", channel);
         if (channels.IsDefault)
             return new(branch, null, "Maestro's default channels couldn't be read.");
         var mapping = MaestroData.Mapping(subscription, channels);
-        return mapping is not { Enabled: true } ? new(branch, null, "No enabled default channel maps its channel.")
-            : mapping.Branch is not { } head ? new(branch, null, "Its default channel names no branch.")
+        return mapping is not { Enabled: true } ? new(branch, null, "No enabled default channel maps its channel.", channel)
+            : mapping.Branch is not { Length: > 0 } head ? new(branch, null, "Its default channel names no branch.", channel)
             : new(branch, head, null);
     }
 
@@ -255,16 +278,19 @@ internal static partial class AutomatedData
     {
         var at = $"dotnet/dotnet {branch}";
         return manifest.Equals(source, StringComparison.OrdinalIgnoreCase)
-            ? new(branch, ManifestState.Current, $"{at}: up to date with {head} ({Short(source)}).")
+            ? new(branch, ManifestState.Current, $"{at}: up to date with {head} ({Short(source)}).", Source: head)
             : new(branch, ManifestState.Behind, $"{at}: has {Short(manifest)}; {head} is at {Short(source)}.",
-                new Uri($"https://github.com/{repository}/compare/{manifest}...{source}"));
+                new Uri($"https://github.com/{repository}/compare/{manifest}...{source}"), head);
     }
 
-    public static ManifestBranch Unknown(string? branch, string reason) =>
-        new(branch, ManifestState.Unknown, $"{(branch is null ? "dotnet/dotnet" : $"dotnet/dotnet {branch}")}: unknown. {reason}");
+    public static ManifestBranch Unknown(string? branch, string reason, string? channel = null, string? source = null) =>
+        new(branch, ManifestState.Unknown,
+            $"dotnet/dotnet{(branch is null ? "" : $" {branch}")}{(channel is null ? "" : $" (channel {channel})")}: unknown. {reason}",
+            Source: source);
 
-    public static ManifestBranch Failed(string branch, string reason) =>
-        new(branch, ManifestState.Failed, $"dotnet/dotnet {branch}: couldn't check. {reason}");
+    public static ManifestBranch Failed(string branch, string reason, string? source = null) =>
+        new(branch, ManifestState.Failed,
+            $"dotnet/dotnet {branch}: couldn't {(source is null ? "check" : $"compare with {source}")}. {reason}", Source: source);
 
     private static string Short(string sha) => sha[..7];
 
@@ -333,22 +359,28 @@ internal static class AutomatedSource
         GitHubCredential credential, GitHubAccount account, CancellationToken cancellationToken)
     {
         var results = new ManifestBranch?[plan.Targets.Length];
+        // A manifest that can't be read, or has no entry, is one fact about its branch, shown once however many sources
+        // flow into it.
+        var repeated = new bool[plan.Targets.Length];
         var commits = new Dictionary<string, (string? Commit, string? Failure)>(StringComparer.Ordinal);
         for (var i = 0; i < plan.Targets.Length; i++)
         {
             var target = plan.Targets[i];
             if (target.Unknown is { } reason)
             {
-                results[i] = AutomatedData.Unknown(target.Branch, reason);
+                results[i] = AutomatedData.Unknown(target.Branch, reason, target.Channel);
                 continue;
             }
             var branch = target.Branch!;
-            if (!commits.TryGetValue(branch, out var read))
+            var first = !commits.TryGetValue(branch, out var read);
+            if (first)
                 commits[branch] = read = await CommitAsync(client, plan.Repository, branch, credential, account, cancellationToken).ConfigureAwait(false);
-            if (read.Failure is { } failed)
-                results[i] = AutomatedData.Failed(branch, failed);
-            else if (read.Commit is null)
-                results[i] = AutomatedData.Unknown(branch, $"Its source manifest has no entry for {plan.Repository}.");
+            if (read.Failure is not null || read.Commit is null)
+            {
+                repeated[i] = !first;
+                results[i] = read.Failure is { } failed ? AutomatedData.Failed(branch, failed)
+                    : AutomatedData.Unknown(branch, $"Its source manifest has no entry for {plan.Repository}.");
+            }
         }
         int[] pending = [.. Enumerable.Range(0, results.Length).Where(i => results[i] is null)];
         if (pending.Length > 0)
@@ -373,14 +405,14 @@ internal static class AutomatedSource
             foreach (var i in pending)
             {
                 var (branch, head) = (plan.Targets[i].Branch!, plan.Targets[i].Head!);
-                results[i] = failure is not null ? AutomatedData.Failed(branch, failure)
-                    : found is null ? AutomatedData.Unknown(branch, $"GitHub found no repository {plan.Repository}.")
+                results[i] = failure is not null ? AutomatedData.Failed(branch, failure, head)
+                    : found is null ? AutomatedData.Unknown(branch, $"GitHub found no repository {plan.Repository} to read {head} from.", source: head)
                     : found[Array.IndexOf(heads, head)] is not { } source
-                        ? AutomatedData.Unknown(branch, $"GitHub found no branch {head} in {plan.Repository}.")
+                        ? AutomatedData.Unknown(branch, $"GitHub found no branch {head} in {plan.Repository}.", source: head)
                     : AutomatedData.Compare(plan.Repository, branch, head, commits[branch].Commit!, source);
             }
         }
-        return new([.. results.Select(result => result!)]);
+        return new([.. results.Where((_, i) => !repeated[i]).Select(result => result!)]);
     }
 
     /// <summary>The favorite's commit in the manifest at the branch, or why it couldn't be read. Sign-in failures end the read.</summary>

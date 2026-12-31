@@ -31,7 +31,7 @@ public sealed partial class DocumentSurfaceTests
     private static string AutomatedKey(string repository) => "automated:" + string.Join("|", JanQueries(repository));
 
     private static void Automated(FakeCodeflow github, int number, string title, string author = "app/github-actions", string body = "",
-        string state = "OPEN", string baseRef = "main", string repository = "dotnet/roslyn", long repositoryId = 11) =>
+        string state = "OPEN", string? baseRef = "main", string repository = "dotnet/roslyn", long repositoryId = 11) =>
         github.Pool.Enqueue((repository, author, title, body, CodeflowPr(number, title, state, repository, repositoryId, baseRef: baseRef)));
 
     private static string Commit(char digit) => new(digit, 40);
@@ -132,7 +132,7 @@ public sealed partial class DocumentSurfaceTests
         Automated(github, 25, "deps: Bump System.Text.Json from 8.0.0 to 9.0.0", author: "app/dependabot");
         // Only a title starting with the update, after any prefix, names the dependency.
         Automated(github, 26, "Weekly bump Foo", author: "app/dependabot");
-        // A branch without its closing quote runs to the end of the title.
+        // A source without its closing quote names no branches; a target without one runs to the end of the title.
         Automated(github, 20, "[automated] Merge branch 'release/8.0");
         Automated(github, 21, "[automated] Merge branch 'dev' => 'main", baseRef: "release/x");
         Automated(github, 16, "Localized file check-in by OneLocBuild Task: 16", repository: "dotnet/razor", repositoryId: 12);
@@ -148,14 +148,14 @@ public sealed partial class DocumentSurfaceTests
             {
                 "localization|main|1|No checks",
                 "localization|release/x|2|No checks",
-                "merge|dev => main|21|No checks",
+                "merge|dev => release/x|21|No checks",
                 "merge|fba => main|11|No checks",
                 "merge|main => release/x|5|No checks",
-                "merge|release/8.0 => main|20|No checks",
-                "merge|Release/9.0 => Main|18|No checks",
-                "merge|Release/9.0 => Main|17|No checks",
-                "merge|Release/9.0 => Main|4|No checks",
-                "merge|unknown branch => main|6|No checks",
+                "merge|Release/9.0 => main|18|No checks",
+                "merge|Release/9.0 => main|17|No checks",
+                "merge|Release/9.0 => main|4|No checks",
+                "merge|— => main|20|No checks",
+                "merge|— => main|6|No checks",
                 "FBA|main|11|No checks",
                 "FBA|main|8|No checks",
                 "FBA|release/x|19|No checks",
@@ -165,7 +165,7 @@ public sealed partial class DocumentSurfaceTests
                 "Dependabot|main · nuget group|22|No checks",
                 "Dependabot|main · System.Text.Json|25|No checks",
                 "Dependabot|main · System.Text.Json|12|No checks",
-                "Dependabot|main · unknown dependency|26|No checks",
+                "Dependabot|main · —|26|No checks",
                 "Dependabot|release/x · System.Text.Json|14|No checks",
             }, AutomatedRows(window, "dotnet/roslyn"), string.Join("\n", AutomatedRows(window, "dotnet/roslyn")));
             var texts = ContentTexts(window);
@@ -185,6 +185,57 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(2, texts.Count(text => text == "PR dotnet/roslyn#11 · open · No checks"));
             CollectionAssert.IsSubsetOf(new[] { "Open FBA PR dotnet/roslyn#11", "Open merge PR dotnet/roslyn#11" }, ButtonNames(window, "PR dotnet/roslyn#11"));
             Assert.IsNull(AutomatedOf(window, "dotnet/roslyn").Status);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task AutomatedMergeAndDependabotGroupsAreTheOnesVsInsertionsKeys() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new FakeCodeflow();
+        // An empty source is a source; a source without its closing quote names nothing, so it falls back to the base.
+        Automated(github, 31, "[automated] Merge branch '' => 'main'");
+        Automated(github, 32, "[automated] Merge branch 'unclosed");
+        // The target follows the marker wherever it is; one differing only in case, from another base, is the same group,
+        // shown with the newest one's base.
+        Automated(github, 33, "[automated] Merge branch 'a' and then some => 'x'", baseRef: "b1");
+        Automated(github, 34, "[automated] Merge branch 'A' => 'X'", baseRef: "b2");
+        // A target without its closing quote runs to the end of the title, so it isn't the base.
+        Automated(github, 35, "[automated] Merge branch 'c' => 'rest of title");
+        Automated(github, 36, "[automated] Merge branch 'c' => 'main'");
+        // Without a target, the base; without that either, nothing.
+        Automated(github, 37, "[automated] Merge branch 'd'", baseRef: null);
+        Automated(github, 38, "[automated] Merge branch 'd'");
+        Automated(github, 41, "Weird title", author: "app/dependabot");
+        Automated(github, 42, "Another odd one", author: "app/dependabot");
+        Automated(github, 43, "Bump Foo from 1 to 2", author: "app/dependabot");
+        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 6000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await AutomatedRead(opened, "dotnet/roslyn");
+            CollectionAssert.AreEqual(new[]
+            {
+                "merge| => main|31",
+                "merge|A => b2|34,33",
+                "merge|c => main|36",
+                "merge|c => main|35",
+                "merge|d => main|38",
+                "merge|d => —|37",
+                "merge|— => main|32",
+                "Dependabot|main · Foo|43",
+                "Dependabot|main · —|42,41",
+            }, AutomatedOf(window, "dotnet/roslyn").Result!.Groups
+                .Select(group => $"{AutomatedData.Label(group.Kind)}|{group.Label}|{string.Join(",", group.Rows.Select(row => row.Pr.Number))}").ToArray(),
+                string.Join("\n", AutomatedOf(window, "dotnet/roslyn").Result!.Groups.Select(group => group.Label)));
+            var texts = ContentTexts(window);
+            CollectionAssert.IsSubsetOf(new[] { "Merge:  => main", "Merge: — => main", "Merge: A => b2", "Merge: d => —", "Dependabot: main · —" }, texts);
+            Assert.IsFalse(texts.Any(text => text.Contains("=>m", StringComparison.Ordinal) || text.Contains("?", StringComparison.Ordinal)),
+                "The key a group is matched by isn't shown.");
             return true;
         }
         finally
@@ -363,15 +414,20 @@ public sealed partial class DocumentSurfaceTests
     {
         var ado = new FakeVs
         {
+            // Two sources flow into main, one of them also into release/10.0; C4 repeats C's pair, and C0, C6 and C5 can't be
+            // compared, which says nothing more about branches that something else flows into.
             Subscriptions = JsonList(
-                // The first subscription into main has no mapping; the first one into a branch that does is compared.
-                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C0", branch: "main"),
                 Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C", branch: "main"),
-                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "release/10.0"),
                 Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C3", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C4", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C0", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C6", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "release/10.0"),
                 Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C5", branch: "release/10.0")),
             DefaultChannels = JsonList(
+                Dc("https://github.com/dotnet/roslyn", "C0", branch: ""),
                 Dc("https://github.com/dotnet/roslyn", "C", branch: "main"),
+                Dc("https://github.com/dotnet/roslyn", "C4", branch: "main"),
                 Dc("https://github.com/dotnet/roslyn", "C2", branch: "release/9.0.1xx"),
                 Dc("https://github.com/dotnet/roslyn", "C3", branch: "release/9.0.1xx")),
         };
@@ -390,25 +446,34 @@ public sealed partial class DocumentSurfaceTests
         {
             var window = opened.Window;
             await ManifestRead(opened, "dotnet/roslyn");
-            CollectionAssert.AreEquivalent(new[]
+            CollectionAssert.AreEqual(new[]
             {
                 "manifest:?ref=main",
                 "manifest:?ref=release%2F10.0",
                 "heads:dotnet/roslyn:refs/heads/main,refs/heads/release/9.0.1xx",
-            }, ManifestRequests(github));
-            var compare = $"https://github.com/dotnet/roslyn/compare/{Commit('c')}...{Commit('b')}";
+            }, ManifestRequests(github), string.Join("\n", ManifestRequests(github)));
+            var intoMain = $"https://github.com/dotnet/roslyn/compare/{Commit('A')}...{Commit('b')}";
+            var intoRelease = $"https://github.com/dotnet/roslyn/compare/{Commit('c')}...{Commit('b')}";
             CollectionAssert.AreEqual(new[]
             {
                 "Current|dotnet/dotnet main: up to date with main (aaaaaaa).|",
-                $"Behind|dotnet/dotnet release/10.0: has ccccccc; release/9.0.1xx is at bbbbbbb.|{compare}",
-            }, ManifestTexts(window, "dotnet/roslyn"));
+                $"Behind|dotnet/dotnet main: has AAAAAAA; release/9.0.1xx is at bbbbbbb.|{intoMain}",
+                $"Behind|dotnet/dotnet release/10.0: has ccccccc; release/9.0.1xx is at bbbbbbb.|{intoRelease}",
+            }, ManifestTexts(window, "dotnet/roslyn"), string.Join("\n", ManifestTexts(window, "dotnet/roslyn")));
+            CollectionAssert.AreEqual(new[] { "main<-main", "main<-release/9.0.1xx", "release/10.0<-release/9.0.1xx" },
+                ManifestOf(window, "dotnet/roslyn").Result!.Branches.Select(branch => $"{branch.Branch}<-{branch.Source}").ToArray(),
+                "Each distinct pair the subscriptions make is compared once.");
             Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Status);
             Assert.IsFalse(ContentTexts(window).Any(text => text.Contains("SECRET", StringComparison.Ordinal)));
-            CollectionAssert.AreEqual(new[] { "Compare dotnet/roslyn with dotnet/dotnet release/10.0" }, ButtonNames(window, "Compare "));
+            CollectionAssert.AreEqual(new[]
+            {
+                "Compare dotnet/roslyn release/9.0.1xx with dotnet/dotnet main",
+                "Compare dotnet/roslyn release/9.0.1xx with dotnet/dotnet release/10.0",
+            }, ButtonNames(window, "Compare "));
 
-            ClickRow(window, "Compare dotnet/roslyn with dotnet/dotnet release/10.0");
+            ClickRow(window, "Compare dotnet/roslyn release/9.0.1xx with dotnet/dotnet main");
             await WaitFor(() => !opened.Launched.IsEmpty, window);
-            CollectionAssert.AreEqual(new[] { new Uri(compare) }, opened.Launched.ToArray());
+            CollectionAssert.AreEqual(new[] { new Uri(intoMain) }, opened.Launched.ToArray());
             Assert.IsNull(FlowsOf(window).GitHubError);
             Assert.AreEqual(1, ListRows(window).Length);
             return true;
@@ -429,15 +494,18 @@ public sealed partial class DocumentSurfaceTests
         {
             Subscriptions = JsonList(
                 Sub("https://github.com/dotnet/a", "https://github.com/dotnet/x", "C"),
-                Into("dotnet/b"), Into("dotnet/c"), Into("dotnet/d"), Into("dotnet/e"), Into("dotnet/f"), Into("dotnet/g", branch: null)),
+                Into("dotnet/b"), Into("dotnet/c"), Into("dotnet/d"), Into("dotnet/e"), Into("dotnet/f"), Into("dotnet/g", branch: null),
+                // Second sources into main: d's missing entry is one fact about main, and e's other source is compared though main's isn't.
+                Sub("https://github.com/dotnet/d", DotnetDotnet, "C7", branch: "main"), Sub("https://github.com/dotnet/e", DotnetDotnet, "C8", branch: "main")),
             DefaultChannels = JsonList(
                 Mapped("dotnet/b", enabled: false), Mapped("dotnet/c", branch: null), Mapped("dotnet/d"), Mapped("dotnet/e"),
-                Mapped("dotnet/f"), Mapped("dotnet/g")),
+                Mapped("dotnet/f"), Mapped("dotnet/g"), Dc("https://github.com/dotnet/d", "C7", branch: "release/x"), Dc("https://github.com/dotnet/e", "C8", branch: "release/y")),
         };
         ado.Lists[s_inserter] = Roslyns(1);
         var github = new FakeCodeflow();
         github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/e", Commit('1')), ("https://github.com/dotnet/f", Commit('2')));
         github.MissingRepositories["dotnet/f"] = true;
+        github.Heads["dotnet/e:refs/heads/release/y"] = Commit('1');
         Automated(github, 3, "Localized file check-in by OneLocBuild Task: 3", repository: "dotnet/b", repositoryId: 52);
         github.Runs[CodeflowId("dotnet/b", 3)] = """[{"status":"COMPLETED","conclusion":"SUCCESS"}]""";
         string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e", "dotnet/f", "dotnet/g"];
@@ -448,23 +516,27 @@ public sealed partial class DocumentSurfaceTests
             await ManifestRead(opened, favorites);
             await AutomatedRead(opened, favorites);
             Assert.AreEqual("Unknown|dotnet/dotnet: unknown. No subscription flows this repository into dotnet/dotnet.|", ManifestTexts(window, "dotnet/a").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/b").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/c").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/b").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/c").Single());
             Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its source manifest has no entry for dotnet/d.|", ManifestTexts(window, "dotnet/d").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no branch main in dotnet/e.|", ManifestTexts(window, "dotnet/e").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/f.|", ManifestTexts(window, "dotnet/f").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet: unknown. Its subscription into dotnet/dotnet names no branch.|", ManifestTexts(window, "dotnet/g").Single());
+            CollectionAssert.AreEqual(new[]
+            {
+                "Unknown|dotnet/dotnet main: unknown. GitHub found no branch main in dotnet/e.|",
+                "Current|dotnet/dotnet main: up to date with release/y (1111111).|",
+            }, ManifestTexts(window, "dotnet/e"));
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/f to read main from.|", ManifestTexts(window, "dotnet/f").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet (channel C): unknown. Its subscription into dotnet/dotnet names no branch.|", ManifestTexts(window, "dotnet/g").Single());
             foreach (var favorite in favorites)
                 Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
             CollectionAssert.AreEquivalent(new[]
             {
                 "manifest:?ref=main", "manifest:?ref=main", "manifest:?ref=main",
-                "heads:dotnet/e:refs/heads/main", "heads:dotnet/f:refs/heads/main",
+                "heads:dotnet/e:refs/heads/main,refs/heads/release/y", "heads:dotnet/f:refs/heads/main",
             }, ManifestRequests(github), "Nothing is read for a favorite with nothing to compare.");
             CollectionAssert.AreEqual(new[] { "localization|main|3|1 check passed" }, AutomatedRows(window, "dotnet/b"),
                 "Automated PRs don't need a manifest to compare.");
             // A default channel naming no branch is still the enabled one the flow's state comes from.
-            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal))
+            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal)).DistinctBy(flow => flow.Split('|')[0])
                 .ToDictionary(flow => flow.Split('|')[0], flow => flow.Split('|')[^1]);
             Assert.AreEqual(states["dotnet/d"], states["dotnet/c"]);
             Assert.AreNotEqual(states["dotnet/b"], states["dotnet/c"]);
@@ -528,16 +600,16 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual($"Current|dotnet/dotnet main: up to date with {branch} (aaaaaaa).|", ManifestTexts(window, favorite).Single(), favorite);
                 CollectionAssert.Contains(ManifestRequests(github), $"heads:{favorite}:refs/heads/{branch}");
             }
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r5").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/r6").Single());
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r8").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r5").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. No enabled default channel maps its channel.|", ManifestTexts(window, "dotnet/r6").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main (channel C): unknown. Its default channel names no branch.|", ManifestTexts(window, "dotnet/r8").Single());
             CollectionAssert.Contains(ManifestRequests(github), "heads:dotnet/r9:refs/heads/refs/heads/main");
             CollectionAssert.Contains(ManifestRequests(github), "heads:dotnet/r10:refs/heads/-regex:release/.*");
             Assert.AreEqual(chosen.Length + 2, ManifestRequests(github).Count(request => request == "manifest:?ref=main"), "Only favorites with a source branch read the manifest.");
             Assert.IsFalse(ManifestRequests(github).Any(request => request.StartsWith("heads:dotnet/r5", StringComparison.Ordinal) || request.StartsWith("heads:dotnet/r6", StringComparison.Ordinal)
                 || request.StartsWith("heads:dotnet/r8", StringComparison.Ordinal)));
             CollectionAssert.AreEqual(new[] { "localization|main|5|No checks" }, AutomatedRows(window, "dotnet/r5"));
-            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal))
+            var states = FlowTexts(window).Where(flow => flow.Contains(">dotnet/dotnet|", StringComparison.Ordinal)).DistinctBy(flow => flow.Split('|')[0])
                 .ToDictionary(flow => flow.Split('|')[0], flow => flow.Split('|')[^1]);
             Assert.AreEqual(states["dotnet/r7"], states["dotnet/r5"], "A default channel without a branch leaves the flow's state as it was.");
             Assert.AreEqual(states["dotnet/r7"], states["dotnet/r8"], "Nor does one without the property.");
@@ -561,7 +633,11 @@ public sealed partial class DocumentSurfaceTests
         var ado = RoslynIntoDotnet("main", "release/10.0");
         ado.Subscriptions = JsonList(Sub("https://github.com/dotnet/arcade", "https://github.com/dotnet/roslyn", "C"),
             Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C0", branch: "main"),
-            Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C1", branch: "release/10.0"));
+            Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C1", branch: "release/10.0"),
+            // A second source into main: the manifest failing is still one fact about main.
+            Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "main"));
+        ado.DefaultChannels = JsonList(Dc("https://github.com/dotnet/roslyn", "C0", branch: "main"), Dc("https://github.com/dotnet/roslyn", "C1", branch: "main"),
+            Dc("https://github.com/dotnet/roslyn", "C2", branch: "release/9.0.1xx"));
         var github = new FakeCodeflow();
         github.Prs[Incoming("dotnet/roslyn")] = [CodeflowPr(7, "from dotnet/arcade")];
         Automated(github, 1, "Localized file check-in by OneLocBuild Task: 1", author: "app/dotnet-bot");
@@ -816,8 +892,18 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new FakeCodeflow();
         github.Heads["dotnet/roslyn:refs/heads/main"] = Commit('a');
+        github.Heads["dotnet/roslyn:refs/heads/release/9.0.1xx"] = Commit('c');
+        // Two sources into main, so a read is one manifest and two comparisons.
+        var ado = RoslynIntoDotnet("main", "main");
+        ado.DefaultChannels = JsonList(Dc("https://github.com/dotnet/roslyn", "C0", branch: "main"),
+            Dc("https://github.com/dotnet/roslyn", "C1", branch: "release/9.0.1xx"));
+        string[] newer =
+        [
+            "Current|dotnet/dotnet main: up to date with main (aaaaaaa).|",
+            $"Behind|dotnet/dotnet main: has aaaaaaa; release/9.0.1xx is at ccccccc.|https://github.com/dotnet/roslyn/compare/{Commit('a')}...{Commit('c')}",
+        ];
         var old = github.Hold("manifest:?ref=main");
-        var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 3000, github: github);
+        var opened = await OpenInsertions(ado, Favorites("dotnet/roslyn"), height: 3000, github: github);
         try
         {
             var window = opened.Window;
@@ -842,12 +928,12 @@ public sealed partial class DocumentSurfaceTests
                 replacement.Answer.SetResult(fresh);
                 await WaitFor(() => github.ManifestEnded.Count >= 1, window);
                 await IdleAsync(window);
-                Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+                CollectionAssert.AreEqual(newer, ManifestTexts(window, "dotnet/roslyn"));
                 old.Answer.SetResult(stale);
             }
             await WaitFor(() => github.ManifestEnded.Count >= 2, window);
             await IdleAsync(window);
-            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State);
+            CollectionAssert.AreEqual(newer, ManifestTexts(window, "dotnet/roslyn"));
             Assert.IsNull(ManifestOf(window, "dotnet/roslyn").Status);
 
             var next = github.Hold("manifest:?ref=main");
@@ -856,7 +942,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitForSignal(next.Reached.Task);
             await IdleAsync(window);
             Assert.AreEqual("Refreshing source-manifest freshness; showing earlier results.", ManifestOf(window, "dotnet/roslyn").Status);
-            Assert.AreEqual(ManifestState.Current, ManifestOf(window, "dotnet/roslyn").Result!.Branches.Single().State, "The newer read is the one kept.");
+            CollectionAssert.AreEqual(newer, ManifestTexts(window, "dotnet/roslyn"), "The newer read is the one kept.");
             next.Answer.SetResult(null);
             return true;
         }

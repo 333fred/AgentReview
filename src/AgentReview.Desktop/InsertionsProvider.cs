@@ -499,7 +499,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     var targets = AutomatedData.Targets(favorite, flows);
                     // With nothing to compare, nothing is read.
                     return targets.All(target => target.Unknown is not null)
-                        ? new(null, null, new ManifestResult([.. targets.Select(target => AutomatedData.Unknown(target.Branch, target.Unknown!))]))
+                        ? new(null, null, new ManifestResult([.. targets.Select(target => AutomatedData.Unknown(target.Branch, target.Unknown!, target.Channel))]))
                         : new(null, new ManifestPlan(repository, targets));
                 },
                 Read = async (work, credential, account, token) =>
@@ -1657,7 +1657,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     continue;
                 }
                 var open = new Button { Content = "Compare", Classes = { "ghost" }, FontSize = 12, IsEnabled = _opener is not null, [Grid.ColumnProperty] = 1 };
-                AutomationProperties.SetName(open, $"Compare {item.Repository} with dotnet/dotnet {branch.Branch}");
+                AutomationProperties.SetName(open, $"Compare {item.Repository} {branch.Source} with dotnet/dotnet {branch.Branch}");
                 open.Click += async (_, _) => await _opener!.OpenInBrowserAsync("github.com", compare, $"comparison of {item.Repository}");
                 panel.Children.Add(new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Children = { text, open } });
             }
