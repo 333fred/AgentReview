@@ -60,6 +60,9 @@ public sealed partial class ReviewWindow
     // Only ever increases: each choice in a target view that loads an item claims it before anything awaits, so an open
     // that sees it move knows a newer choice owns the view.
     private long _targetNavigation;
+    // Counts choices in the target view as they're made. A file read claims _targetNavigation only once it succeeds, so
+    // this is how it tells whether a newer choice was made while it read.
+    private long _targetChoices;
     private (TargetView View, long Navigation, string Message)? _targetLoadFailure;
 
     internal Func<Uri, Task<bool>>? LaunchTargetUri { get; init; }
@@ -243,7 +246,16 @@ public sealed partial class ReviewWindow
             ? TargetFailureMessage(error, subject.View.Host, subject.Label, "add") : null;
 
     /// <summary>Claims the target view for a choice that loads an item in it, before that load awaits anything.</summary>
-    private void ClaimTargetNavigation() => _targetNavigation++;
+    private void ClaimTargetNavigation()
+    {
+        _targetNavigation++;
+        _targetChoices++;
+    }
+
+    private long BeginTargetChoice() => ++_targetChoices;
+
+    /// <summary>Claims the target view for a file read once it succeeded; the read was a choice when it started.</summary>
+    private void ClaimTargetNavigationAfterRead() => _targetNavigation++;
 
     /// <summary>
     /// <c>owner/name#number</c>, or the noun applied to <c>owner/name</c>, when the repository is on the view's host and

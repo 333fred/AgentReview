@@ -650,77 +650,114 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("read finishes first")]
-    [DataRow("reopen fails first")]
-    public Task AChoiceMadeWhileASideFileReadsKeepsTheStatus(string order) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow("reopen", "older first", false)]
+    [DataRow("reopen", "newer first", false)]
+    [DataRow("reopen", "newer first", true)]
+    [DataRow("side", "older first", false)]
+    [DataRow("side", "newer first", false)]
+    [DataRow("side", "newer first", true)]
+    [DataRow("document", "older first", false)]
+    [DataRow("document", "newer first", false)]
+    [DataRow("document", "newer first", true)]
+    public Task AChoiceMadeWhileASideFileReadsKeepsTheStatus(string newer, string order, bool olderFails) =>
+        s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-side-newer-").FullName;
         File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        File.WriteAllText(Path.Combine(root, "Other.cs"), "class Other {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
-        var read = (Waiting: Signal(), Release: Signal());
+        var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
         var reopen = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)LeakyFailure("other"));
         try
         {
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
-            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Other.cs\0");
             var opened = await window.OpenGitHubTargetAsync(Target());
             Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
             await IdleAsync(window);
 
+            // Each read waits for its own release, in the order the reads start.
+            var started = 0;
             window.BeforeGoToRead = async () =>
             {
+                var read = reads[Interlocked.Increment(ref started) - 1];
                 read.Waiting.TrySetResult();
                 await read.Release.Task;
             };
-            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
             var palette = window.FindControl<GoToPalette>("GoTo")!;
-            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
-            KeyInput.Send(palette.Query, "<C-CR>");
-            var goTo = window.GoToOpenTask!;
-            await WaitForSignal(read.Waiting.Task);
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
 
-            // Reopening the item is a newer choice in the view, made while the file still reads.
-            github.ItemLoads.Enqueue(reopen);
-            var tabs = window.FindControl<ListBox>("ItemTabs")!;
-            tabs.SelectedIndex = 0;
-            KeyInput.Send(tabs, "<CR>");
-            await WaitForSignal(reopen.Waiting.Task);
+            var older = await Choose("Checkout.cs", "<C-CR>");
+            await WaitForSignal(reads[0].Waiting.Task);
+            if (olderFails)
+                File.Delete(Path.Combine(root, "Checkout.cs"));
 
-            var dock = window.FindControl<DockHost>("Dock")!;
             var status = window.FindControl<TextBlock>("Status")!;
             const string failure = "Couldn't load else/renamed#9 from github.com.";
-            if (order == "read finishes first")
+            Task? newerOpen = null;
+            if (newer == "reopen")
             {
-                read.Release.SetResult();
-                await WaitForSignal(goTo);
-                await WaitFor(() => dock.Panes.Any(pane => pane.StartsWith("editor-", StringComparison.Ordinal)), window);
-                reopen.Release.SetResult();
-                await WaitFor(() => status.Text == failure, window);
+                github.ItemLoads.Enqueue(reopen);
+                var tabs = window.FindControl<ListBox>("ItemTabs")!;
+                tabs.SelectedIndex = 0;
+                KeyInput.Send(tabs, "<CR>");
+                await WaitForSignal(reopen.Waiting.Task);
             }
             else
             {
-                reopen.Release.SetResult();
-                await WaitFor(() => status.Text == failure, window);
-                read.Release.SetResult();
-                await WaitForSignal(goTo);
-                await IdleAsync(window);
-                Assert.IsNotNull(dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+                newerOpen = await Choose("Other.cs", newer == "side" ? "<C-CR>" : "<CR>");
+                await WaitForSignal(reads[1].Waiting.Task);
             }
 
+            bool NewerSpoke() => newer == "reopen" ? status.Text == failure
+                : status.Text?.StartsWith(Path.Combine(root, "Other.cs"), StringComparison.Ordinal) == true;
+            async Task FinishNewer()
+            {
+                if (newer == "reopen")
+                    reopen.Release.SetResult();
+                else
+                {
+                    reads[1].Release.SetResult();
+                    await WaitForSignal(newerOpen!);
+                }
+                await WaitFor(NewerSpoke, window);
+            }
+
+            if (order == "older first")
+            {
+                reads[0].Release.SetResult();
+                await WaitForSignal(older);
+                await FinishNewer();
+            }
+            else
+            {
+                await FinishNewer();
+                reads[0].Release.SetResult();
+                await WaitForSignal(older);
+            }
             await IdleAsync(window);
-            Assert.AreEqual(failure, status.Text, "The file that finished reading doesn't speak over the newer choice.");
+
+            Assert.IsTrue(NewerSpoke(), $"The newer choice keeps the status, not \"{status.Text}\".");
             Assert.IsTrue(TargetViewShown(window));
             AssertNoSecretShown(window);
             return true;
         }
         finally
         {
-            read.Release.TrySetResult();
+            foreach (var read in reads)
+                read.Release.TrySetResult();
             reopen.Release.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(root, recursive: true);

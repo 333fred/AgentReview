@@ -77,14 +77,14 @@ public sealed partial class ReviewWindow
 
         var from = CurrentPane();
         var visit = _editorVisits;
-        var navigation = _targetNavigation;
-        if (await LoadEditorBlockAsync(file, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
+        var choice = BeginTargetChoice();
+        if (await LoadEditorBlockAsync(file, choice, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
             return;
         // The pane it was opened from may have closed while the file loaded.
         var anchor = (Dock.Layout.IsClosed(from) ? null : Dock.Layout.GroupOf(from))?.Id
             ?? Dock.Layout.GroupOf(Panes.Document)?.Id ?? Dock.Layout.Groups.First().Id;
         var view = CreateEditor(file);
-        Show(view, file, block, notice, line, navigation);
+        Show(view, file, block, notice, line, choice);
         Dock.Commit(Dock.Layout.Add(view.Pane, anchor, side));
         Dispatcher.UIThread.Post(() => Dock.FocusPane(view.Pane), DispatcherPriority.Loaded);
     }
@@ -93,15 +93,15 @@ public sealed partial class ReviewWindow
     private async Task ShowInEditorAsync(EditorView view, GoToFile file, int? line)
     {
         var request = ++view.Requests;
-        var navigation = _targetNavigation;
-        if (await LoadEditorBlockAsync(file, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
+        var choice = BeginTargetChoice();
+        if (await LoadEditorBlockAsync(file, choice, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
             return;
-        Show(view, file, block, notice, line, navigation);
+        Show(view, file, block, notice, line, choice);
         Dock.FocusPane(view.Pane);
     }
 
     /// <summary>Reads a file for an editor, or null when it couldn't be read or the editor it was for no longer wants it.</summary>
-    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, Func<bool> isCurrent)
+    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, long choice, Func<bool> isCurrent)
     {
         try
         {
@@ -116,28 +116,33 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (isCurrent())
+            if (isCurrent() && SpeaksFor(choice))
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
             return null;
         }
     }
 
-    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, long navigation)
+    /// <summary>
+    /// Whether a file read that started as <paramref name="choice"/> still speaks for the window: always outside a target
+    /// view, and in one only while no newer choice was made there.
+    /// </summary>
+    private bool SpeaksFor(long choice) => _target is null || _targetChoices == choice;
+
+    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, long choice)
     {
+        var speaks = SpeaksFor(choice);
         // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it or
-        // the status, as when a file opens in the document there. A choice made in the view while it read owns both.
-        var owns = _targetNavigation == navigation;
-        if (owns)
+        // the status, as when a file opens in the document there.
+        if (_target is not null && speaks)
         {
-            ClaimTargetNavigation();
-            if (_target is not null)
-                InvalidateStatusNavigation();
+            ClaimTargetNavigationAfterRead();
+            InvalidateStatusNavigation();
         }
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
         UpdateEditorTitle(view);
-        if (owns || _target is null)
+        if (speaks)
             Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
         if (line is { } row && block is CodeBlock code)
             CenterSoon(code, row, view.Surface);

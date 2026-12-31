@@ -602,6 +602,7 @@ public sealed partial class ReviewWindow
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
         var navigation = ReserveNavigation();
+        BeginTargetChoice();
         var statusNavigation = _statusNavigation.Capture();
         var status = _itemChangeStatus.Capture();
         if (file.Root is null)
@@ -644,7 +645,7 @@ public sealed partial class ReviewWindow
         if (!navigation.IsCurrent)
             return;
 
-        ClaimTargetNavigation();
+        ClaimTargetNavigationAfterRead();
         CancelLoad();
         SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         ClearPullRequest();
