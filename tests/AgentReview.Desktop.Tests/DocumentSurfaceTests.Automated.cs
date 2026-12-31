@@ -113,7 +113,7 @@ public sealed partial class DocumentSurfaceTests
         Automated(github, 17, "[automated] Merge branch 'release/9.0' => 'main'");
         Automated(github, 18, "[automated] Merge branch 'Release/9.0' => 'Main'");
         Automated(github, 5, "[automated] Merge branch 'main'", baseRef: "release/x");
-        // Merge searches have no in:title, so the body matches; a title naming no branches groups by target.
+        // Merge searches have no in:title, so the body matches; a title naming no branches has no known source.
         Automated(github, 6, "Weekly sync", body: "[automated] Merge branch 'a' => 'b'");
         Automated(github, 7, "[automated] Merge branch 'a' => 'b'", author: "app/other");
         Automated(github, 8, "Update FBA sources", body: "Updates from dotnet/sdk `other`");
@@ -126,6 +126,15 @@ public sealed partial class DocumentSurfaceTests
         Automated(github, 13, "Bump Newtonsoft.Json from 13.0.1 to 13.0.3", author: "app/dependabot");
         Automated(github, 14, "Bump System.Text.Json from 8.0.0 to 8.0.5", author: "app/dependabot", baseRef: "release/x");
         Automated(github, 15, "Bump X from 1 to 2", author: "app/dependabot", state: "CLOSED");
+        Automated(github, 22, "Bump the nuget group with 3 updates", author: "app/dependabot");
+        Automated(github, 23, "Bump the npm group with 2 updates", author: "app/dependabot");
+        Automated(github, 24, "Update Microsoft.Build from 17.0 to 17.1", author: "app/dependabot");
+        Automated(github, 25, "deps: Bump System.Text.Json from 8.0.0 to 9.0.0", author: "app/dependabot");
+        // Only a title starting with the update, after any prefix, names the dependency.
+        Automated(github, 26, "Weekly bump Foo", author: "app/dependabot");
+        // A branch without its closing quote runs to the end of the title.
+        Automated(github, 20, "[automated] Merge branch 'release/8.0");
+        Automated(github, 21, "[automated] Merge branch 'dev' => 'main", baseRef: "release/x");
         Automated(github, 16, "Localized file check-in by OneLocBuild Task: 16", repository: "dotnet/razor", repositoryId: 12);
         var opened = await OpenInsertions(RoslynIntoDotnet("main"), Favorites("dotnet/roslyn"), height: 6000, github: github);
         try
@@ -139,23 +148,32 @@ public sealed partial class DocumentSurfaceTests
             {
                 "localization|main|1|No checks",
                 "localization|release/x|2|No checks",
+                "merge|dev => main|21|No checks",
                 "merge|fba => main|11|No checks",
-                "merge|main|6|No checks",
                 "merge|main => release/x|5|No checks",
+                "merge|release/8.0 => main|20|No checks",
                 "merge|Release/9.0 => Main|18|No checks",
                 "merge|Release/9.0 => Main|17|No checks",
                 "merge|Release/9.0 => Main|4|No checks",
+                "merge|unknown branch => main|6|No checks",
                 "FBA|main|11|No checks",
                 "FBA|main|8|No checks",
                 "FBA|release/x|19|No checks",
+                "Dependabot|main · Microsoft.Build|24|No checks",
                 "Dependabot|main · Newtonsoft.Json|13|No checks",
+                "Dependabot|main · npm group|23|No checks",
+                "Dependabot|main · nuget group|22|No checks",
+                "Dependabot|main · System.Text.Json|25|No checks",
                 "Dependabot|main · System.Text.Json|12|No checks",
+                "Dependabot|main · unknown dependency|26|No checks",
                 "Dependabot|release/x · System.Text.Json|14|No checks",
             }, AutomatedRows(window, "dotnet/roslyn"), string.Join("\n", AutomatedRows(window, "dotnet/roslyn")));
             var texts = ContentTexts(window);
             Assert.AreEqual(1, texts.Count(text => text.Equals("Merge: release/9.0 => main", StringComparison.OrdinalIgnoreCase)),
                 "Groups differing only in case are one.");
             CollectionAssert.Contains(texts, "Dependabot: main · System.Text.Json");
+            CollectionAssert.Contains(texts, "Dependabot: main · nuget group");
+            CollectionAssert.Contains(texts, "Dependabot: main · npm group");
             // The FBA source is the newest one's, by target branch: a label, not what the group is.
             CollectionAssert.Contains(texts, "FBA: main · from dotnet/sdk release/10.0.1xx");
             CollectionAssert.Contains(texts, "FBA: release/x");
@@ -346,11 +364,16 @@ public sealed partial class DocumentSurfaceTests
         var ado = new FakeVs
         {
             Subscriptions = JsonList(
+                // The first subscription into main has no mapping; the first one into a branch that does is compared.
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C0", branch: "main"),
                 Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C", branch: "main"),
-                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "release/10.0")),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C2", branch: "release/10.0"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C3", branch: "main"),
+                Sub("https://github.com/dotnet/roslyn", DotnetDotnet, "C5", branch: "release/10.0")),
             DefaultChannels = JsonList(
                 Dc("https://github.com/dotnet/roslyn", "C", branch: "main"),
-                Dc("https://github.com/dotnet/roslyn", "C2", branch: "release/9.0.1xx")),
+                Dc("https://github.com/dotnet/roslyn", "C2", branch: "release/9.0.1xx"),
+                Dc("https://github.com/dotnet/roslyn", "C3", branch: "release/9.0.1xx")),
         };
         ado.Lists[s_inserter] = Roslyns(1);
         var github = new FakeCodeflow();

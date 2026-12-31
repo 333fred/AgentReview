@@ -72,12 +72,44 @@ internal static partial class AutomatedData
     /// </summary>
     public static string Group(AutomatedKind kind, CodeflowPr pr)
     {
-        var target = pr.BaseBranch is { Length: > 0 } branch ? branch : "unknown branch";
-        if (kind == AutomatedKind.Merge && MergeTitle().Match(pr.Title) is { Success: true } merge)
-            return $"{merge.Groups["source"].Value} => {(merge.Groups["target"].Success ? merge.Groups["target"].Value : target)}";
-        if (kind == AutomatedKind.Dependabot && Bump().Match(pr.Title) is { Success: true } bump)
-            return $"{target} · {bump.Groups["dependency"].Value}";
+        var target = pr.BaseBranch is { Length: > 0 } branch ? branch : UnknownBranch;
+        if (kind == AutomatedKind.Merge)
+        {
+            var (source, into) = MergeBranches(pr.Title);
+            return $"{(source is { Length: > 0 } ? source : UnknownBranch)} => {(into is { Length: > 0 } ? into : target)}";
+        }
+        if (kind == AutomatedKind.Dependabot)
+        {
+            var bump = Bump().Match(pr.Title);
+            return $"{target} · {(!bump.Success ? "unknown dependency"
+                : bump.Groups["group"].Success ? bump.Groups["group"].Value + " group" : bump.Groups["dependency"].Value)}";
+        }
         return target;
+    }
+
+    private const string UnknownBranch = "unknown branch";
+
+    /// <summary>
+    /// The branches a merge title names, read as vs-insertions reads them: <c>Merge branch '&lt;source&gt;'</c>, then
+    /// <c>=&gt; '&lt;target&gt;'</c>, where a name without its closing quote runs to the end of the title.
+    /// </summary>
+    private static (string? Source, string? Target) MergeBranches(string title)
+    {
+        const string Merge = "Merge branch '";
+        const string Into = "=> '";
+        var at = title.IndexOf(Merge, StringComparison.OrdinalIgnoreCase);
+        if (at < 0)
+            return (null, null);
+        var (source, end) = Quoted(title, at + Merge.Length);
+        var into = end < 0 ? -1 : title.IndexOf(Into, end, StringComparison.Ordinal);
+        return (source, into < 0 ? null : Quoted(title, into + Into.Length).Name);
+    }
+
+    /// <summary>The name from <paramref name="start"/> to the next quote, and the index after that quote, or -1 at the end.</summary>
+    private static (string Name, int End) Quoted(string title, int start)
+    {
+        var close = title.IndexOf('\'', start);
+        return close < 0 ? (title[start..], -1) : (title[start..close], close + 1);
     }
 
     /// <summary>
@@ -120,17 +152,23 @@ internal static partial class AutomatedData
                 && "dotnet/dotnet".Equals(CodeflowData.GitHub(subscription.TargetUrl), StringComparison.OrdinalIgnoreCase))];
         if (subscriptions.Length == 0)
             return [new(null, null, "No subscription flows this repository into dotnet/dotnet.")];
-        return [.. subscriptions.DistinctBy(subscription => subscription.Branch ?? "", StringComparer.Ordinal).Select(subscription =>
-        {
-            if (subscription.Branch is not { Length: > 0 } branch)
-                return new ManifestTarget(null, null, "Its subscription into dotnet/dotnet names no branch.");
-            if (flows.Channels.IsDefault)
-                return new ManifestTarget(branch, null, "Maestro's default channels couldn't be read.");
-            var mapping = MaestroData.Mapping(subscription, flows.Channels);
-            return mapping is not { Enabled: true } ? new ManifestTarget(branch, null, "No enabled default channel maps its channel.")
-                : mapping.Branch is not { } head ? new ManifestTarget(branch, null, "Its default channel names no branch.")
-                : new ManifestTarget(branch, head, null);
-        })];
+        // Each subscription into a branch is resolved, so one without a usable mapping doesn't hide another's; a branch is
+        // unknown only when none of its subscriptions can be compared.
+        return [.. subscriptions.Select(subscription => Target(subscription, flows.Channels))
+            .GroupBy(target => target.Branch ?? "", StringComparer.Ordinal)
+            .Select(branch => branch.FirstOrDefault(target => target.Unknown is null) ?? branch.First())];
+    }
+
+    private static ManifestTarget Target(MaestroSubscription subscription, ImmutableArray<MaestroDefaultChannel> channels)
+    {
+        if (subscription.Branch is not { Length: > 0 } branch)
+            return new(null, null, "Its subscription into dotnet/dotnet names no branch.");
+        if (channels.IsDefault)
+            return new(branch, null, "Maestro's default channels couldn't be read.");
+        var mapping = MaestroData.Mapping(subscription, channels);
+        return mapping is not { Enabled: true } ? new(branch, null, "No enabled default channel maps its channel.")
+            : mapping.Branch is not { } head ? new(branch, null, "Its default channel names no branch.")
+            : new(branch, head, null);
     }
 
     /// <summary>
@@ -230,10 +268,7 @@ internal static partial class AutomatedData
 
     private static string Short(string sha) => sha[..7];
 
-    [GeneratedRegex(@"Merge branch '(?<source>[^']+)'(?:\s*=>\s*'(?<target>[^']+)')?", RegexOptions.IgnoreCase)]
-    private static partial Regex MergeTitle();
-
-    [GeneratedRegex(@"\bbump (?<dependency>\S+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?:[^:]*:\s*)?(?:bump|update)\s+(?:the\s+(?<group>\S+)\s+group\b|(?<dependency>\S+))", RegexOptions.IgnoreCase)]
     private static partial Regex Bump();
 
     [GeneratedRegex("from dotnet/sdk `([^`]+)`")]
