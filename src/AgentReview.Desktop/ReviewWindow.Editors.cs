@@ -117,7 +117,12 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             if (isCurrent() && SpeaksFor(choice))
+            {
+                // As when it shows, a choice in a target view takes the status from loads that started before it.
+                if (_target is not null)
+                    InvalidateStatusNavigation();
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
+            }
             return null;
         }
     }

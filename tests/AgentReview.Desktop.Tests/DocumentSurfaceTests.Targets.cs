@@ -765,6 +765,118 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("document", "older first")]
+    [DataRow("document", "newer first")]
+    [DataRow("first load", "older first")]
+    [DataRow("first load", "newer first")]
+    public Task ASideFileThatFailsToReadKeepsTheStatusFromOlderLoads(string older, string order) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-fails-").FullName;
+        File.WriteAllText(Path.Combine(root, "Other.cs"), "class Other {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
+        var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            // Checkout.cs is listed but not on disk, so choosing it fails its read.
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Other.cs\0");
+            Task<TargetOpenResult> opening;
+            if (older == "first load")
+            {
+                github.ItemLoads.Enqueue(first);
+                opening = window.OpenGitHubTargetAsync(Target());
+                await WaitForSignal(first.Waiting.Task);
+            }
+            else
+            {
+                opening = window.OpenGitHubTargetAsync(Target());
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(opening)).Outcome);
+            }
+            await IdleAsync(window);
+
+            var started = 0;
+            window.BeforeGoToRead = async () =>
+            {
+                var read = reads[Interlocked.Increment(ref started) - 1];
+                read.Waiting.TrySetResult();
+                await read.Release.Task;
+            };
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
+
+            Task? olderOpen = null;
+            if (older == "document")
+            {
+                olderOpen = await Choose("Other.cs", "<CR>");
+                await WaitForSignal(reads[0].Waiting.Task);
+            }
+            var newer = await Choose("Checkout.cs", "<C-CR>");
+            await WaitForSignal(reads[older == "document" ? 1 : 0].Waiting.Task);
+
+            var status = window.FindControl<TextBlock>("Status")!;
+            async Task FinishOlder()
+            {
+                if (older == "document")
+                {
+                    reads[0].Release.SetResult();
+                    await WaitForSignal(olderOpen!);
+                    await WaitFor(() => window.FindControl<TextBlock>("DiffTitle")!.Text == "Other.cs", window);
+                }
+                else
+                {
+                    first.Release.SetResult();
+                    Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(opening)).Outcome);
+                }
+            }
+            async Task FinishNewer()
+            {
+                reads[older == "document" ? 1 : 0].Release.SetResult();
+                await WaitForSignal(newer);
+                await WaitFor(() => status.Text?.StartsWith("Couldn't open Checkout.cs", StringComparison.Ordinal) == true, window);
+            }
+
+            if (order == "older first")
+            {
+                await FinishOlder();
+                await FinishNewer();
+            }
+            else
+            {
+                await FinishNewer();
+                await FinishOlder();
+            }
+            await IdleAsync(window);
+
+            StringAssert.StartsWith(status.Text, "Couldn't open Checkout.cs", "The newer choice's failure keeps the status.");
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            foreach (var read in reads)
+                read.Release.TrySetResult();
+            first.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown")]
     [DataRow("read fails")]
     public Task AFileSplitFromATargetsDiffOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
