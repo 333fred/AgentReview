@@ -154,7 +154,7 @@ public sealed partial class DocumentSurfaceTests
         /// What GitHub's search returns for a query of <c>repo:</c>, <c>is:pr</c>, <c>author:</c> and phrases, each
         /// matched in the title, or the title or body without <c>in:title</c>. Anything else isn't a query the page sends.
         /// </summary>
-        private string[] Find(string query)
+        private string[] Find(string query, bool body)
         {
             var tokens = Regex.Matches(query, "\"[^\"]*\"|\\S+").Select(match => match.Value).ToArray();
             string? repository = null;
@@ -180,8 +180,20 @@ public sealed partial class DocumentSurfaceTests
                     && (author is null || pr.Author == author)
                     && phrases.All(phrase => pr.Title.Contains(phrase, StringComparison.OrdinalIgnoreCase)
                         || !inTitle && pr.Body.Contains(phrase, StringComparison.OrdinalIgnoreCase)))
-                .Select(pr => pr.Node).Take(CodeflowData.SearchSize)];
+                .Select(pr => body ? WithBody(pr.Node, pr.Body) : pr.Node)
+                .Take(CodeflowData.SearchSize)];
         }
+
+        private static string WithBody(string node, string body)
+        {
+            var parsed = JsonNode.Parse(node)!.AsObject();
+            parsed["body"] = body;
+            return parsed.ToJsonString();
+        }
+
+        /// <summary>The searches of a query that read their pull requests' descriptions.</summary>
+        private static HashSet<int> Bodied(string query) =>
+            [.. Regex.Matches(query, @"s(\d+):search\([^)]*\)\{nodes\{\.\.\.on PullRequest\{body ").Select(match => int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture))];
 
         /// <summary>The account <c>/user</c> answers with when it's answered.</summary>
         public long AccountId { get; set; } = 1;
@@ -262,6 +274,7 @@ public sealed partial class DocumentSurfaceTests
             string[] queries = [];
             string[] ids = [];
             string[] refs = [];
+            HashSet<int> bodied = [];
             var automated = false;
             if (request.RequestUri!.AbsoluteUri == "https://api.github.com/user")
             {
@@ -289,6 +302,7 @@ public sealed partial class DocumentSurfaceTests
                     var variables = body.RootElement.GetProperty("variables");
                     queries = [.. Enumerable.Range(0, variables.EnumerateObject().Count()).Select(i => variables.GetProperty($"q{i}").GetString()!)];
                     automated = !queries.Any(query => query.Contains("author:app/dotnet-maestro", StringComparison.Ordinal));
+                    bodied = Bodied(query);
                     key = (automated ? "automated:" : "search:") + string.Join("|", queries);
                 }
                 else if (query.Contains("repository(owner:", StringComparison.Ordinal))
@@ -330,7 +344,7 @@ public sealed partial class DocumentSurfaceTests
             if (key.StartsWith("search:", StringComparison.Ordinal))
                 return Search([.. queries.Select(query => Prs.GetValueOrDefault(query) ?? [])]);
             if (key.StartsWith("automated:", StringComparison.Ordinal))
-                return Search([.. queries.Select(Find)]);
+                return Search([.. queries.Select((query, i) => Find(query, bodied.Contains(i)))]);
             if (key.StartsWith("manifest:", StringComparison.Ordinal))
             {
                 var at = Uri.UnescapeDataString(request.RequestUri.Query["?ref=".Length..]);

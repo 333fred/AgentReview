@@ -407,6 +407,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <param name="Status">What reading the favorite's automated pull requests is doing, or why it failed or wasn't done.</param>
     internal sealed record AutomatedItem(string Repository, string? Status, bool Failed, AutomatedResult? Result);
 
+    /// <summary>A group of a favorite's automated pull requests, listed after its <see cref="AutomatedItem"/>.</summary>
+    internal sealed record AutomatedGroupItem(string Repository, AutomatedGroup Group);
+
+    internal sealed record AutomatedRowItem(string Repository, AutomatedRow Row);
+
     /// <param name="Status">What reading the favorite's source-manifest freshness is doing, or why it failed or wasn't done.</param>
     internal sealed record ManifestItem(string Repository, string? Status, bool Failed, ManifestResult? Result);
 
@@ -514,6 +519,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     FlowsGroup group => FlowsGroupTitle(group),
                     FlowsRow row => FlowRow(row),
                     AutomatedItem automated => Automated(automated),
+                    AutomatedGroupItem group => AutomatedGroupTitle(group),
+                    AutomatedRowItem row => AutomatedPr(row),
                     ManifestItem manifest => Manifest(manifest),
                     _ => new Panel(),
                 }),
@@ -686,7 +693,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 _items.Add(Group(repository, shown is not null && rows.Length == 0));
                 foreach (var row in rows)
                     _items.Add(row);
-                _items.Add(AutomatedOf(repository));
+                foreach (var item in AutomatedItems(AutomatedOf(repository)))
+                    _items.Add(item);
                 _items.Add(ManifestOf(repository));
             }
             RenderFavorites();
@@ -724,6 +732,18 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             var (text, failed) = Status(_automated, repository, false);
             return new(repository, text, failed, _automated.States.GetValueOrDefault(repository)?.Result as AutomatedResult);
+        }
+
+        /// <summary>The favorite's automated pull requests as list items, each group and row its own so the list virtualizes them.</summary>
+        private static IEnumerable<object> AutomatedItems(AutomatedItem item)
+        {
+            yield return item;
+            foreach (var group in item.Result?.Groups ?? [])
+            {
+                yield return new AutomatedGroupItem(item.Repository, group);
+                foreach (var row in group.Rows)
+                    yield return new AutomatedRowItem(item.Repository, row);
+            }
         }
 
         private ManifestItem ManifestOf(string repository)
@@ -774,7 +794,22 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                         break;
                     case AutomatedItem automated when Mine(automated.Repository):
                         if (AutomatedOf(automated.Repository) is var now && now != automated)
+                        {
+                            var end = i + 1;
+                            while (end < _items.Count && _items[end] is AutomatedGroupItem or AutomatedRowItem)
+                                end++;
+                            if (now.Result == automated.Result)
+                            {
+                                _items[i] = now;
+                                i = end - 1;
+                                break;
+                            }
+                            for (var at = end - 1; at > i; at--)
+                                _items.RemoveAt(at);
                             _items[i] = now;
+                            foreach (var item in AutomatedItems(now).Skip(1))
+                                _items.Insert(++i, item);
+                        }
                         break;
                     case ManifestItem manifest when Mine(manifest.Repository):
                         if (ManifestOf(manifest.Repository) is var current && current != manifest)
@@ -1575,21 +1610,27 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 panel.Children.Add(Colored(note, "Yellow"));
             if (result.Rows.IsEmpty)
                 panel.Children.Add(Colored("No open automated PRs.", "Base04"));
-            foreach (var group in result.Rows.GroupBy(row => (row.Kind, Group: row.Group.ToUpperInvariant())))
-            {
-                var first = group.First();
-                panel.Children.Add(Colored($"{AutomatedData.Heading(first.Kind)}: {first.Group}", "Base05"));
-                foreach (var row in group)
-                {
-                    var text = new StackPanel { Spacing = 2 };
-                    text.Children.Add(Colored($"PR {row.Pr.Repository}#{row.Pr.Number} · open · {row.Checks}", "Base06"));
-                    text.Children.Add(Colored(row.Pr.Title, "Base04"));
-                    var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
-                    PrActions($"{AutomatedData.Label(row.Kind)} PR {row.Pr.Repository}#{row.Pr.Number}", row.Pr.Target, side);
-                    panel.Children.Add(new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Margin = new(0, 2), Children = { text, side } });
-                }
-            }
             return panel;
+        }
+
+        private static Control AutomatedGroupTitle(AutomatedGroupItem item)
+        {
+            var group = item.Group;
+            var source = group.Source is { } branch ? $" · from dotnet/sdk {branch}" : "";
+            var title = Colored($"{AutomatedData.Heading(group.Kind)}: {group.Label}{source}", "Base05");
+            title.Margin = new(12, 4, 0, 0);
+            return title;
+        }
+
+        private Control AutomatedPr(AutomatedRowItem item)
+        {
+            var row = item.Row;
+            var text = new StackPanel { Spacing = 2 };
+            text.Children.Add(Colored($"PR {row.Pr.Repository}#{row.Pr.Number} · open · {row.Checks}", "Base06"));
+            text.Children.Add(Colored(row.Pr.Title, "Base04"));
+            var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
+            PrActions($"{AutomatedData.Label(row.Kind)} PR {row.Pr.Repository}#{row.Pr.Number}", row.Pr.Target, side);
+            return new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Margin = new(12, 2, 0, 2), Children = { text, side } };
         }
 
         /// <summary>Whether dotnet/dotnet's source manifest has the favorite's current commit, for each branch it flows into.</summary>

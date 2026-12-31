@@ -222,16 +222,33 @@ internal static partial class CodeflowData
         return -1;
     }
 
-    public static string SearchQuery(int count)
+    /// <param name="withBody">The search whose pull requests' descriptions are read too, if any.</param>
+    public static string SearchQuery(int count, int withBody = -1)
     {
         var query = new StringBuilder("query(");
         query.AppendJoin(',', Enumerable.Range(0, count).Select(i => $"$q{i}:String!")).Append("){");
         for (var i = 0; i < count; i++)
         {
             query.Append(CultureInfo.InvariantCulture, $"s{i}:search(query:$q{i},type:ISSUE,first:{SearchSize}){{nodes{{...on PullRequest{{")
+                .Append(i == withBody ? "body " : "")
                 .Append("id number title state merged url createdAt updatedAt closedAt baseRefName repository{databaseId nameWithOwner}}}}");
         }
         return query.Append('}').ToString();
+    }
+
+    /// <summary>The descriptions a search read, by node ID; a pull request without one has none.</summary>
+    public static Dictionary<string, string> Bodies(JsonElement search)
+    {
+        var bodies = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (search.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.ValueKind == JsonValueKind.Object && Text(node, "id") is { } id && Text(node, "body") is { } body)
+                    bodies.TryAdd(id, body);
+            }
+        }
+        return bodies;
     }
 
     public static string ChecksQuery(IEnumerable<string> ids) =>

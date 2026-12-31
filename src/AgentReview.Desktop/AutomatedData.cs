@@ -10,12 +10,19 @@ namespace AgentReview.Desktop;
 
 internal enum AutomatedKind { Localization, Merge, Fba, Dependabot }
 
-/// <param name="Group">What the pull request updates, which keeps different targets of one kind apart.</param>
-internal sealed record AutomatedRow(AutomatedKind Kind, string Group, CodeflowPr Pr, string Checks);
+internal sealed record AutomatedRow(AutomatedKind Kind, CodeflowPr Pr, string Checks);
+
+/// <summary>Pull requests of one kind that update the same thing, newest first.</summary>
+/// <param name="Label">What they update, as the first of them names it; groups differing only in case are one.</param>
+/// <param name="Source">For FBA updates, the SDK branch the first one's description says it's from, as vs-insertions shows it.</param>
+internal sealed record AutomatedGroup(AutomatedKind Kind, string Label, string? Source, ImmutableArray<AutomatedRow> Rows);
 
 /// <param name="Notes">What the searches may have missed.</param>
 /// <param name="ChecksError">Why some rows' checks couldn't be read; the rows still show.</param>
-internal sealed record AutomatedResult(ImmutableArray<AutomatedRow> Rows, ImmutableArray<string> Notes, string? ChecksError);
+internal sealed record AutomatedResult(ImmutableArray<AutomatedGroup> Groups, ImmutableArray<string> Notes, string? ChecksError)
+{
+    public ImmutableArray<AutomatedRow> Rows { get; } = [.. Groups.SelectMany(group => group.Rows)];
+}
 
 internal enum ManifestState { Unknown, Failed, Current, Behind }
 
@@ -73,12 +80,24 @@ internal static partial class AutomatedData
         return target;
     }
 
-    /// <summary>The open pull requests of each search, by kind, then group, then newest first. Kinds aren't merged.</summary>
-    public static ImmutableArray<AutomatedRow> Rows(IReadOnlyList<CodeflowSearch> searches) =>
+    /// <summary>
+    /// The open pull requests of each search, by kind, then group, then newest first. Kinds aren't merged, so a pull
+    /// request two searches find is listed under each.
+    /// </summary>
+    /// <param name="bodies">FBA pull requests' descriptions, by node ID.</param>
+    public static ImmutableArray<AutomatedGroup> Groups(IReadOnlyList<CodeflowSearch> searches, IReadOnlyDictionary<string, string> bodies) =>
     [
         .. Kinds.SelectMany((kind, i) => searches[i].Prs.Where(pr => pr.State == CodeflowState.Open)
-            .Select(pr => new AutomatedRow(kind, Group(kind, pr), pr, CodeflowData.UnknownChecks))
-            .OrderBy(row => row.Group, StringComparer.OrdinalIgnoreCase).ThenByDescending(row => row.Pr.Number)),
+            .GroupBy(pr => Group(kind, pr), StringComparer.OrdinalIgnoreCase)
+            .Select(group =>
+            {
+                CodeflowPr[] prs = [.. group.OrderByDescending(pr => pr.Number)];
+                var source = kind == AutomatedKind.Fba && bodies.GetValueOrDefault(prs[0].Id) is { } body
+                    && FbaSource().Match(body) is { Success: true } match ? match.Groups[1].Value : null;
+                return new AutomatedGroup(kind, Group(kind, prs[0]), source,
+                    [.. prs.Select(pr => new AutomatedRow(kind, pr, CodeflowData.UnknownChecks))]);
+            })
+            .OrderBy(group => group.Label, StringComparer.OrdinalIgnoreCase)),
     ];
 
     public static ImmutableArray<string> Notes(IReadOnlyList<CodeflowSearch> searches) =>
@@ -217,6 +236,9 @@ internal static partial class AutomatedData
     [GeneratedRegex(@"\bbump (?<dependency>\S+)", RegexOptions.IgnoreCase)]
     private static partial Regex Bump();
 
+    [GeneratedRegex("from dotnet/sdk `([^`]+)`")]
+    private static partial Regex FbaSource();
+
     [GeneratedRegex(@"^[0-9a-fA-F]{40}\z")]
     private static partial Regex Sha();
 }
@@ -231,15 +253,16 @@ internal static class AutomatedSource
         GitHubAccount account, CancellationToken cancellationToken)
     {
         var queries = AutomatedData.Queries(repository);
-        var response = await client.GraphQLAsync(credential, account, CodeflowData.SearchQuery(queries.Length),
+        var fba = AutomatedData.Kinds.IndexOf(AutomatedKind.Fba);
+        var response = await client.GraphQLAsync(credential, account, CodeflowData.SearchQuery(queries.Length, withBody: fba),
             queries.Select((query, i) => ($"q{i}", query)).ToDictionary(pair => pair.Item1, pair => pair.query), cancellationToken)
             .ConfigureAwait(false);
         var unanswered = CodeflowData.Unanswered(response,
             Enumerable.Range(0, queries.Length).Select(i => $"s{i}").ToHashSet(StringComparer.Ordinal), "nodes");
         CodeflowSearch[] searches = [.. queries.Select((_, i) => response.Data!.TryGetValue($"s{i}", out var search)
             ? CodeflowData.Search(search, unanswered.GetValueOrDefault($"s{i}") ?? []) : throw CodeflowData.Unreadable())];
-        var rows = AutomatedData.Rows(searches);
-        var prs = rows.Select(row => row.Pr).DistinctBy(pr => pr.Id).ToDictionary(pr => pr.Id, StringComparer.Ordinal);
+        var groups = AutomatedData.Groups(searches, CodeflowData.Bodies(response.Data![$"s{fba}"]));
+        var prs = groups.SelectMany(group => group.Rows).Select(row => row.Pr).DistinctBy(pr => pr.Id).ToDictionary(pr => pr.Id, StringComparer.Ordinal);
         var summaries = new Dictionary<string, string>(StringComparer.Ordinal);
         string? error = null;
         try
@@ -264,7 +287,10 @@ internal static class AutomatedSource
         {
             error = CodeflowData.Text(CodeflowData.Unreadable());
         }
-        return new([.. rows.Select(row => row with { Checks = summaries.GetValueOrDefault(row.Pr.Id) ?? CodeflowData.UnknownChecks })],
+        return new([.. groups.Select(group => group with
+            {
+                Rows = [.. group.Rows.Select(row => row with { Checks = summaries.GetValueOrDefault(row.Pr.Id) ?? CodeflowData.UnknownChecks })],
+            })],
             AutomatedData.Notes(searches), error);
     }
 
@@ -296,7 +322,7 @@ internal static class AutomatedSource
             var parts = plan.Repository.Split('/');
             var variables = new Dictionary<string, string> { ["o"] = parts[0], ["n"] = parts[1] };
             for (var i = 0; i < heads.Length; i++)
-                variables[$"r{i}"] = heads[i];
+                variables[$"r{i}"] = $"refs/heads/{heads[i]}";
             string?[]? found = null;
             string? failure = null;
             try
