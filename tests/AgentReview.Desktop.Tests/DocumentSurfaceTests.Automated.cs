@@ -1089,10 +1089,12 @@ public sealed partial class DocumentSurfaceTests
             ("https://github.com/dotnet/S", Commit('a')),
             ("https://github.com/dotnet/late", Commit('a')));
         github.Manifests["release/10.0"] = ManifestContents(("https://github.com/dotnet/z", Commit('a')));
-        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late", "dotnet/z", "dotnet/s.git" })
+        foreach (var repository in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late", "dotnet/z" })
             github.Heads[$"{repository}:refs/heads/main"] = Commit('a');
         github.Heads["dotnet/e:refs/heads/main"] = Commit('1');
         github.Heads["dotnet/k:refs/heads/main"] = Commit('b');
+        // Only the manifest's entry is matched without .git; heads, searches and comparisons use Maestro's name, as vs-insertions does.
+        github.Heads["dotnet/s.git:refs/heads/main"] = Commit('b');
         var held = github.Hold("manifest:?ref=main");
         string[] first = [.. main, "dotnet/z"];
         var opened = await OpenInsertions(ado, Favorites(first), height: 8000, github: github);
@@ -1105,10 +1107,16 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             held.Answer.SetResult(null);
             await ManifestsShown(opened, [.. first, "dotnet/late"]);
-            foreach (var current in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late", "dotnet/s.git" })
+            foreach (var current in new[] { "dotnet/roslyn", "dotnet/n", "dotnet/late" })
                 Assert.AreEqual(CurrentText("main"), ManifestTexts(window, current).Single(), current);
             Assert.AreEqual($"Behind|dotnet/dotnet main: has aaaaaaa; main is at bbbbbbb.|https://github.com/dotnet/k/compare/{Commit('a')}...{Commit('b')}",
                 ManifestTexts(window, "dotnet/k").Single());
+            Assert.AreEqual($"Behind|dotnet/dotnet main: has aaaaaaa; main is at bbbbbbb.|https://github.com/dotnet/s.git/compare/{Commit('a')}...{Commit('b')}",
+                ManifestTexts(window, "dotnet/s.git").Single());
+            CollectionAssert.Contains(ManifestRequests(github), "heads:dotnet/s.git:refs/heads/main");
+            CollectionAssert.Contains(ButtonNames(window, "Compare dotnet/s"), "Compare dotnet/s.git main with dotnet/dotnet main");
+            await AutomatedRead(opened, "dotnet/s.git");
+            CollectionAssert.Contains(github.AutomatedRequests, AutomatedKey("dotnet/s.git"));
             Assert.AreEqual(CurrentText("main", '1'), ManifestTexts(window, "dotnet/e").Single(), "The first entry for a repository is the one read.");
             Assert.AreEqual(CurrentText("release/10.0"), ManifestTexts(window, "dotnet/z").Single());
             foreach (var missing in new[] { "dotnet/f", "dotnet/h", "dotnet/i", "dotnet/m", "dotnet/p" })
