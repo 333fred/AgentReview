@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using AgentReview.Core;
+using AgentReview.Desktop.Docking;
 using AgentReview.Desktop.Editor;
 using AgentReview.Desktop.Palette;
 using Avalonia;
@@ -52,9 +53,12 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>The pull request fixture behind everything this fake doesn't answer itself, such as its diff.</summary>
         public MovingPullRequest Moving { get; private set; } = null!;
 
+        /// <summary>A checkout of pull request 42 at its head, which the fixture behind it describes.</summary>
+        public string? Worktree { get; init; }
+
         public ReviewService Service()
         {
-            Moving = new MovingPullRequest { Reviewed = Reviewed };
+            Moving = new MovingPullRequest { Reviewed = Reviewed, Worktree = Worktree };
             var pullRequest = Moving.Service().Run;
             return new ReviewService(async (directory, program, args, token) =>
             {
@@ -447,6 +451,282 @@ public sealed partial class DocumentSurfaceTests
         {
             issue.Release.TrySetResult();
             read.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("<C-CR>", "shown")]
+    [DataRow("<C-CR>", "read fails")]
+    [DataRow("<C-CR>", "issue fails first")]
+    [DataRow("<C-CR>", "issue fails first, read fails")]
+    [DataRow("<C-S-CR>", "shown")]
+    [DataRow("<C-S-CR>", "read fails")]
+    [DataRow("<C-S-CR>", "issue fails first")]
+    [DataRow("<C-S-CR>", "issue fails first, read fails")]
+    public Task AFileChosenBesideInATargetOwnsItOverItsFirstLoad(string key, string order) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-goto-beside-").FullName;
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var issue = (Waiting: Signal(), Release: Signal());
+        var read = (Waiting: Signal(), Release: Signal());
+        var issueFirst = order.StartsWith("issue fails first", StringComparison.Ordinal);
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0");
+            github.Overrides["--json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+                HeldOnce(issue.Waiting, issue.Release, "", LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(issue.Waiting.Task);
+            await IdleAsync(window);
+            if (issueFirst)
+            {
+                window.BeforeGoToRead = async () =>
+                {
+                    read.Waiting.TrySetResult();
+                    await read.Release.Task;
+                };
+            }
+
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == "Checkout.cs", window);
+            // The listed file is removed after it's offered, so choosing it reads nothing.
+            if (order.EndsWith("read fails", StringComparison.Ordinal))
+                File.Delete(Path.Combine(root, "Checkout.cs"));
+            KeyInput.Send(palette.Query, key);
+            var goTo = window.GoToOpenTask!;
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            string? Editor() => dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
+
+            if (issueFirst)
+            {
+                await WaitForSignal(read.Waiting.Task);
+                issue.Release.SetResult();
+                var failed = await WaitForSignal(opening);
+                Assert.AreEqual(TargetOpenOutcome.Failed, failed.Outcome, failed.Message);
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                read.Release.SetResult();
+                await WaitForSignal(goTo);
+                await IdleAsync(window);
+
+                // The read finishing after the view is gone neither opens an editor nor speaks for the page.
+                Assert.IsNull(Editor());
+                Assert.AreNotEqual(Path.Combine(root, "Checkout.cs"), status.Text);
+                Assert.IsFalse(status.Text?.StartsWith("Couldn't open Checkout.cs", StringComparison.Ordinal) == true, status.Text);
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                Assert.AreEqual("Couldn't load else/renamed#9 from github.com.", DiscoveryStatusOf(window));
+                AssertNoSecretShown(window);
+                return true;
+            }
+
+            await WaitForSignal(goTo);
+            await IdleAsync(window);
+            var pane = Editor();
+            if (order == "shown")
+            {
+                Assert.IsNotNull(pane);
+                Assert.AreEqual("Checkout.cs", dock.TitleOf(pane));
+                Assert.AreEqual(Path.Combine(root, "Checkout.cs"), status.Text);
+            }
+            else
+            {
+                StringAssert.StartsWith(status.Text, "Couldn't open Checkout.cs");
+                Assert.IsNull(pane, "A file that couldn't be read opens no editor.");
+            }
+
+            issue.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            if (order == "shown")
+            {
+                Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+                Assert.IsTrue(TargetViewShown(window), "The file chosen in the view keeps it.");
+                Assert.AreEqual(pane, Editor(), "The editor the file opened in stays.");
+                Assert.AreEqual("Checkout.cs", dock.TitleOf(pane!));
+                Assert.AreEqual(Path.Combine(root, "Checkout.cs"), status.Text);
+                Assert.IsNull(DiscoveryStatusOf(window));
+            }
+            else
+            {
+                Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                Assert.AreEqual("Couldn't load else/renamed#9 from github.com.", DiscoveryStatusOf(window));
+            }
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            issue.Release.TrySetResult();
+            read.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("shown")]
+    [DataRow("read fails")]
+    public Task AFileChosenInATargetsSideEditorShowsThere(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-goto-side-").FullName;
+        File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
+        File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var issue = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            github.Overrides["--json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+                HeldOnce(issue.Waiting, issue.Release, "", LeakyFailure("other"));
+            var opening = window.OpenGitHubTargetAsync(Target());
+            await WaitForSignal(issue.Waiting.Task);
+            await IdleAsync(window);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+
+            async Task Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                await WaitForSignal(window.GoToOpenTask!);
+                await IdleAsync(window);
+            }
+
+            await Choose("Seed.cs", "<C-CR>");
+            var pane = dock.FocusedPane;
+            Assert.StartsWith("editor-", pane ?? "");
+            Assert.AreEqual("Seed.cs", dock.TitleOf(pane!));
+            if (order == "read fails")
+                File.Delete(Path.Combine(root, "Checkout.cs"));
+            await Choose("Checkout.cs", "<CR>");
+
+            Assert.AreEqual(pane, dock.Panes.Single(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+            Assert.AreEqual(order == "shown" ? "Checkout.cs" : "Seed.cs", dock.TitleOf(pane!));
+            if (order == "shown")
+                Assert.AreEqual(Path.Combine(root, "Checkout.cs"), status.Text);
+            else
+                StringAssert.StartsWith(status.Text, "Couldn't open Checkout.cs");
+
+            issue.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+            Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+            Assert.IsTrue(TargetViewShown(window));
+            Assert.AreEqual(order == "shown" ? "Checkout.cs" : "Seed.cs", dock.TitleOf(pane!));
+            if (order == "shown")
+                Assert.AreEqual(Path.Combine(root, "Checkout.cs"), status.Text);
+            Assert.IsNull(DiscoveryStatusOf(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            issue.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("shown")]
+    [DataRow("read fails")]
+    public Task AFileSplitFromATargetsDiffOwnsItOverItsFirstLoad(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-vsplit-").FullName;
+        File.WriteAllText(Path.Combine(root, "app.txt"), "3\n");
+        var github = new TargetGitHub { Worktree = root };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var anchors = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Moving.Dirty = true;
+            github.Moving.LocalPath = "app.txt";
+            // Matching uncommitted lines to the head reads the file there, after the diff shows; that read fails.
+            github.Overrides[$"show {new string('3', 40)}:app.txt"] = async () =>
+            {
+                anchors.Waiting.TrySetResult();
+                await anchors.Release.Task;
+                throw new IOException($"pipe closed {TargetSecret}");
+            };
+            var opening = window.OpenGitHubTargetAsync(Target(42));
+            await WaitForSignal(anchors.Waiting.Task);
+            await IdleAsync(window);
+
+            var browser = window.FindControl<ListBox>("ReviewFiles")!;
+            browser.SelectedItem = browser.Items.OfType<ReviewBrowserItem>().Single(item => item.Path == "app.txt");
+            KeyInput.Send(browser, "<CR>");
+            var diff = window.FindControl<DocumentSurface>("Diff")!;
+            await WaitFor(() => window.CurrentLocalFile() is { Path: "app.txt" }, window);
+            if (order == "read fails")
+                File.Delete(Path.Combine(root, "app.txt"));
+            KeyInput.Send(diff, ":vs<CR>");
+            await IdleAsync(window);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var pane = dock.Panes.FirstOrDefault(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
+            if (order == "shown")
+            {
+                await WaitFor(() => status.Text == Path.Combine(root, "app.txt"), window);
+                Assert.AreEqual("app.txt", dock.TitleOf(pane!));
+            }
+            else
+            {
+                await WaitFor(() => status.Text?.StartsWith("Couldn't open app.txt", StringComparison.Ordinal) == true, window);
+                Assert.IsNull(pane);
+            }
+
+            anchors.Release.SetResult();
+            var result = await WaitForSignal(opening);
+            await IdleAsync(window);
+
+            if (order == "shown")
+            {
+                Assert.AreEqual(TargetOpenOutcome.Superseded, result.Outcome, result.Message);
+                Assert.IsTrue(TargetViewShown(window), "The split chosen in the view keeps it.");
+                Assert.IsTrue(dock.Panes.Contains(pane!));
+                Assert.AreEqual("app.txt", dock.TitleOf(pane!));
+                Assert.AreEqual(Path.Combine(root, "app.txt"), status.Text);
+                Assert.IsNull(DiscoveryStatusOf(window));
+            }
+            else
+            {
+                Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, result.Message);
+                Assert.AreEqual("Notifications", ShownDestination(window));
+                Assert.AreEqual("Couldn't load else/renamed#42 from github.com.", DiscoveryStatusOf(window));
+            }
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            anchors.Release.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(root, recursive: true);
         }

@@ -77,7 +77,7 @@ public sealed partial class ReviewWindow
 
         var from = CurrentPane();
         var visit = _editorVisits;
-        if (await LoadEditorBlockAsync(file) is not var (block, notice) || _closed || !IsWorkspaceShown || _editorVisits != visit)
+        if (await LoadEditorBlockAsync(file, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
             return;
         // The pane it was opened from may have closed while the file loaded.
         var anchor = (Dock.Layout.IsClosed(from) ? null : Dock.Layout.GroupOf(from))?.Id
@@ -92,17 +92,21 @@ public sealed partial class ReviewWindow
     private async Task ShowInEditorAsync(EditorView view, GoToFile file, int? line)
     {
         var request = ++view.Requests;
-        if (await LoadEditorBlockAsync(file) is not var (block, notice) || !_editors.Contains(view) || view.Requests != request)
+        if (await LoadEditorBlockAsync(file, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
             return;
         Show(view, file, block, notice, line);
         Dock.FocusPane(view.Pane);
     }
 
-    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file)
+    /// <summary>Reads a file for an editor, or null when it couldn't be read or the editor it was for no longer wants it.</summary>
+    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, Func<bool> isCurrent)
     {
         try
         {
-            return await LoadGoToBlockAsync(file, _goToLifetime.Token);
+            if (BeforeGoToRead is { } beforeRead)
+                await beforeRead();
+            var loaded = await LoadGoToBlockAsync(file, _goToLifetime.Token);
+            return isCurrent() ? loaded : null;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {
@@ -110,13 +114,19 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
+            if (isCurrent())
+                Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
             return null;
         }
     }
 
     private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line)
     {
+        // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it or
+        // the status, as when a file opens in the document there.
+        ClaimTargetNavigation();
+        if (_target is not null)
+            InvalidateStatusNavigation();
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
