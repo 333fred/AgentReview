@@ -332,7 +332,15 @@ internal static partial class AutomatedData
                 || repository.ValueKind != JsonValueKind.Null))
             throw CodeflowData.Unreadable();
         if (repository.ValueKind == JsonValueKind.Null)
-            return null;
+        {
+            // GitHub hides a repository the account can't see as not found; any other reason is a failure to read it.
+            GraphQLError[] errors = response.Errors ?? [];
+            if (errors.All(error => error.Type == "NOT_FOUND"))
+                return null;
+            throw errors.All(error => error.Type is "FORBIDDEN" or "INSUFFICIENT_SCOPES")
+                ? new GitHubNotificationsException(NotificationFailureKind.Permission, "GitHub didn't allow reading the source repository.")
+                : CodeflowData.Unreadable();
+        }
         var heads = new string?[count];
         for (var i = 0; i < count; i++)
         {

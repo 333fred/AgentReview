@@ -151,6 +151,12 @@ public sealed partial class DocumentSurfaceTests
         public ConcurrentDictionary<string, bool> MissingRepositories { get; } = new();
 
         /// <summary>
+        /// Repositories GitHub answers null for, with an error at <c>repository</c> of each type, or with no type when null;
+        /// <see cref="MissingRepositories"/> answer one <c>NOT_FOUND</c>.
+        /// </summary>
+        public ConcurrentDictionary<string, string?[]> RepositoryErrors { get; } = new();
+
+        /// <summary>
         /// What GitHub's search returns for a query of <c>repo:</c>, <c>is:pr</c>, <c>author:</c> and phrases, each
         /// matched in the title, or the title or body without <c>in:title</c>. Anything else isn't a query the page sends.
         /// </summary>
@@ -354,16 +360,23 @@ public sealed partial class DocumentSurfaceTests
             if (key.StartsWith("heads:", StringComparison.Ordinal))
             {
                 var repository = key["heads:".Length..key.LastIndexOf(':')];
+                string?[]? errors = RepositoryErrors.TryGetValue(repository, out var types) ? types
+                    : MissingRepositories.ContainsKey(repository) ? ["NOT_FOUND"] : null;
                 return Json(new JsonObject
                 {
                     ["data"] = new JsonObject
                     {
-                        ["repository"] = MissingRepositories.ContainsKey(repository) ? null : new JsonObject(refs.Select((head, i) =>
+                        ["repository"] = errors is not null ? null : new JsonObject(refs.Select((head, i) =>
                             KeyValuePair.Create<string, JsonNode?>($"h{i}", Heads.TryGetValue($"{repository}:{head}", out var sha)
                                 ? new JsonObject { ["target"] = new JsonObject { ["oid"] = sha } } : null))),
                     },
-                    ["errors"] = MissingRepositories.ContainsKey(repository)
-                        ? new JsonArray(new JsonObject { ["type"] = "NOT_FOUND", ["path"] = new JsonArray("repository") }) : null,
+                    ["errors"] = errors is null ? null : new JsonArray([.. errors.Select(type =>
+                    {
+                        var error = new JsonObject { ["path"] = new JsonArray("repository"), ["message"] = "server text " + repository };
+                        if (type is not null)
+                            error["type"] = type;
+                        return (JsonNode)error;
+                    })]),
                 }.ToJsonString());
             }
             return Json(new JsonObject

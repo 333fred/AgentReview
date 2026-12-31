@@ -1398,6 +1398,52 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task AHeadsLookupGitHubRefusesFailsOnlyItsFavoriteAndOnlyNotFoundMeansNoRepository() => s_session.Dispatch(async Task<bool> () =>
+    {
+        string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e"];
+        var github = new FakeCodeflow();
+        github.Manifests["main"] = ManifestContents([.. favorites.Select(favorite => ($"https://github.com/{favorite}", Commit('a')))]);
+        github.RepositoryErrors["dotnet/a"] = ["NOT_FOUND"];
+        github.RepositoryErrors["dotnet/b"] = ["FORBIDDEN"];
+        github.RepositoryErrors["dotnet/c"] = [null];
+        github.RepositoryErrors["dotnet/d"] = ["NOT_FOUND", "FORBIDDEN"];
+        github.Heads["dotnet/e:refs/heads/main"] = Commit('a');
+        Automated(github, 4, "Localized file check-in by OneLocBuild Task: 4", repository: "dotnet/b", repositoryId: 54);
+        var held = github.Hold("manifest:?ref=main");
+        var opened = await OpenInsertions(IntoDotnet([.. favorites.Select(favorite => (favorite, "main"))]), Favorites(favorites), height: 4000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            var tokens = github.TokenRuns;
+            held.Answer.SetResult(null);
+            await ManifestRead(opened, favorites);
+            await AutomatedRead(opened, favorites);
+            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/a to read main from.|", ManifestTexts(window, "dotnet/a").Single());
+            Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub didn't allow reading the source repository.|", ManifestTexts(window, "dotnet/b").Single());
+            foreach (var unreadable in new[] { "dotnet/c", "dotnet/d" })
+                Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub returned something AgentReview couldn't read.|",
+                    ManifestTexts(window, unreadable).Single(), unreadable);
+            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/e").Single());
+            foreach (var favorite in favorites)
+                Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
+            Assert.IsNull(FlowsOf(window).GitHubError, "A refused lookup is that favorite's failure, not the sign-in's.");
+            CollectionAssert.AreEqual(new[] { "localization|main|4|No checks" }, AutomatedRows(window, "dotnet/b"));
+            Assert.AreEqual(1, ManifestReads(github, "main"));
+            foreach (var favorite in favorites)
+                Assert.AreEqual(1, github.AutomatedRequests.Count(request => request == $"heads:{favorite}:refs/heads/main"), favorite);
+            var requests = github.AutomatedRequests.Count;
+            await IdleAsync(window);
+            Assert.AreEqual((tokens, requests), (github.TokenRuns, github.AutomatedRequests.Count), "Nothing signs in or reads again.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task AManifestReadOfAnEarlierLoadThatEndsBeforeANewerOneStartsIsKept() => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new FakeCodeflow();
