@@ -521,10 +521,10 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. Its source manifest has no entry for dotnet/d.|", ManifestTexts(window, "dotnet/d").Single());
             CollectionAssert.AreEqual(new[]
             {
-                "Unknown|dotnet/dotnet main: unknown. GitHub found no branch main in dotnet/e.|",
+                "Unknown|dotnet/dotnet main: has 1111111; unknown. GitHub found no branch main in dotnet/e.|",
                 "Current|dotnet/dotnet main: up to date with release/y (1111111).|",
             }, ManifestTexts(window, "dotnet/e"));
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/f to read main from.|", ManifestTexts(window, "dotnet/f").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet main: has 2222222; unknown. GitHub didn't return repository dotnet/f to read main from.|", ManifestTexts(window, "dotnet/f").Single());
             Assert.AreEqual("Unknown|dotnet/dotnet (channel C): unknown. Its subscription into dotnet/dotnet names no branch.|", ManifestTexts(window, "dotnet/g").Single());
             foreach (var favorite in favorites)
                 Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
@@ -1328,6 +1328,8 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("manifest", false)]
     [DataRow("heads", true)]
     [DataRow("heads", false)]
+    [DataRow("heads 500", true)]
+    [DataRow("heads 500", false)]
     [DataRow("500", true)]
     [DataRow("500", false)]
     [DataRow("401", true)]
@@ -1339,7 +1341,7 @@ public sealed partial class DocumentSurfaceTests
         github.Manifests["main"] = ManifestContents(("https://github.com/dotnet/a", Commit('a')), ("https://github.com/dotnet/b", Commit('a')));
         github.Heads["dotnet/a:refs/heads/main"] = Commit('a');
         github.Heads["dotnet/b:refs/heads/main"] = Commit('a');
-        var old = github.Hold(stale == "heads" ? "heads:dotnet/a:refs/heads/main" : "manifest:?ref=main");
+        var old = github.Hold(stale.StartsWith("heads", StringComparison.Ordinal) ? "heads:dotnet/a:refs/heads/main" : "manifest:?ref=main");
         var opened = await OpenInsertions(IntoDotnet(("dotnet/a", "main"), ("dotnet/b", "main")), Favorites("dotnet/a"), height: 3000, github: github);
         try
         {
@@ -1355,7 +1357,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 "manifest" => Json(ManifestContents(("https://github.com/dotnet/a", Commit('b')), ("https://github.com/dotnet/b", Commit('b')))),
                 "heads" => MainAt(Commit('b')),
-                "500" => Status(HttpStatusCode.InternalServerError),
+                "500" or "heads 500" => Status(HttpStatusCode.InternalServerError),
                 _ => FakeCodeflow.Unauthorized(),
             };
             if (oldFirst)
@@ -1383,7 +1385,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsNull(FlowsOf(window).GitHubError);
             Assert.AreEqual(tokens, github.TokenRuns, "A refusal from the replaced load asks for no new sign-in.");
             Assert.AreEqual(2, ManifestReads(github, "main"));
-            Assert.AreEqual(stale is "manifest" or "heads" ? 2 : 1, github.AutomatedRequests.Count(request => request == "heads:dotnet/a:refs/heads/main"),
+            Assert.AreEqual(stale is "manifest" or "heads" or "heads 500" ? 2 : 1, github.AutomatedRequests.Count(request => request == "heads:dotnet/a:refs/heads/main"),
                 "a's head is read once more in the newer load when the replaced read got as far as reading it.");
             Assert.AreEqual(1, github.AutomatedRequests.Count(request => request == "heads:dotnet/b:refs/heads/main"));
             var requests = github.AutomatedRequests.Count;
@@ -1398,20 +1400,31 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task AHeadsLookupGitHubRefusesFailsOnlyItsFavoriteAndOnlyNotFoundMeansNoRepository() => s_session.Dispatch(async Task<bool> () =>
+    public Task AHeadsLookupGitHubRefusesFailsOnlyItsFavoriteAndOneItReturnsNoRepositoryForIsUnknown() => s_session.Dispatch(async Task<bool> () =>
     {
-        string[] favorites = ["dotnet/a", "dotnet/b", "dotnet/c", "dotnet/d", "dotnet/e", "dotnet/f"];
+        // Each favorite's manifest commit is its own, so a row showing another's fails.
+        var manifests = new Dictionary<string, char>
+        {
+            ["dotnet/a"] = '1', ["dotnet/b"] = '2', ["dotnet/c"] = '3', ["dotnet/d"] = '4', ["dotnet/e"] = '5', ["dotnet/f"] = '6',
+            ["dotnet/g"] = '7', ["dotnet/h"] = '8', ["dotnet/i"] = '9', ["dotnet/j"] = 'b', ["dotnet/k"] = 'c',
+        };
+        string[] favorites = [.. manifests.Keys];
         var github = new FakeCodeflow();
-        github.Manifests["main"] = ManifestContents([.. favorites.Select(favorite => ($"https://github.com/{favorite}", Commit('a')))]);
+        github.Manifests["main"] = ManifestContents([.. favorites.Select(favorite => ($"https://github.com/{favorite}", Commit(manifests[favorite])))]);
         github.RepositoryErrors["dotnet/a"] = ["NOT_FOUND"];
         github.RepositoryErrors["dotnet/b"] = ["FORBIDDEN"];
         github.RepositoryErrors["dotnet/c"] = [null];
         github.RepositoryErrors["dotnet/d"] = ["NOT_FOUND", "FORBIDDEN"];
         github.RepositoryErrors["dotnet/f"] = ["INSUFFICIENT_SCOPES"];
-        github.Heads["dotnet/e:refs/heads/main"] = Commit('a');
+        github.UnexplainedRepositories["dotnet/g"] = "absent";
+        github.UnexplainedRepositories["dotnet/h"] = "null";
+        github.UnexplainedRepositories["dotnet/i"] = "empty";
+        github.MissingRepositories["dotnet/j"] = true;
+        github.RepositoryErrors["dotnet/k"] = ["FORBIDDEN", "INSUFFICIENT_SCOPES"];
+        github.Heads["dotnet/e:refs/heads/main"] = Commit('5');
         Automated(github, 4, "Localized file check-in by OneLocBuild Task: 4", repository: "dotnet/b", repositoryId: 54);
         var held = github.Hold("manifest:?ref=main");
-        var opened = await OpenInsertions(IntoDotnet([.. favorites.Select(favorite => (favorite, "main"))]), Favorites(favorites), height: 4000, github: github);
+        var opened = await OpenInsertions(IntoDotnet([.. favorites.Select(favorite => (favorite, "main"))]), Favorites(favorites), height: 6000, github: github);
         try
         {
             var window = opened.Window;
@@ -1420,13 +1433,17 @@ public sealed partial class DocumentSurfaceTests
             held.Answer.SetResult(null);
             await ManifestRead(opened, favorites);
             await AutomatedRead(opened, favorites);
-            Assert.AreEqual("Unknown|dotnet/dotnet main: unknown. GitHub found no repository dotnet/a to read main from.|", ManifestTexts(window, "dotnet/a").Single());
-            foreach (var refused in new[] { "dotnet/b", "dotnet/f" })
-                Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub didn't allow reading the source repository.|", ManifestTexts(window, refused).Single(), refused);
+            string Has(string favorite) => $"dotnet/dotnet main: has {new string(manifests[favorite], 7)};";
+            foreach (var unexplained in new[] { "dotnet/a", "dotnet/g", "dotnet/h", "dotnet/i", "dotnet/j" })
+                Assert.AreEqual($"Unknown|{Has(unexplained)} unknown. GitHub didn't return repository {unexplained} to read main from.|",
+                    ManifestTexts(window, unexplained).Single(), unexplained);
+            foreach (var refused in new[] { "dotnet/b", "dotnet/f", "dotnet/k" })
+                Assert.AreEqual($"Failed|{Has(refused)} couldn't compare with main. GitHub didn't allow reading the source repository.|",
+                    ManifestTexts(window, refused).Single(), refused);
             foreach (var unreadable in new[] { "dotnet/c", "dotnet/d" })
-                Assert.AreEqual("Failed|dotnet/dotnet main: couldn't compare with main. GitHub returned something AgentReview couldn't read.|",
+                Assert.AreEqual($"Failed|{Has(unreadable)} couldn't compare with main. GitHub returned something AgentReview couldn't read.|",
                     ManifestTexts(window, unreadable).Single(), unreadable);
-            Assert.AreEqual(CurrentText("main"), ManifestTexts(window, "dotnet/e").Single());
+            Assert.AreEqual(CurrentText("main", '5'), ManifestTexts(window, "dotnet/e").Single());
             foreach (var favorite in favorites)
                 Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
             Assert.IsNull(FlowsOf(window).GitHubError, "A refused lookup is that favorite's failure, not the sign-in's.");
@@ -1434,6 +1451,88 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(1, ManifestReads(github, "main"));
             foreach (var favorite in favorites)
                 Assert.AreEqual(1, github.AutomatedRequests.Count(request => request == $"heads:{favorite}:refs/heads/main"), favorite);
+            var requests = github.AutomatedRequests.Count;
+            await IdleAsync(window);
+            Assert.AreEqual((tokens, requests), (github.TokenRuns, github.AutomatedRequests.Count), "Nothing signs in or reads again.");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+    [TestMethod]
+    [DataRow("500")]
+    [DataRow("network")]
+    [DataRow("timeout")]
+    [DataRow("rate")]
+    [DataRow("null data")]
+    public Task AHeadsLookupThatFailsKeepsItsManifestCommitAndChangesNoOtherRow(string how) => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string Failing = "heads:dotnet/x:refs/heads/main";
+        // Every source flows from main into a dotnet/dotnet release branch, so a row that swaps them fails.
+        var ado = new FakeVs
+        {
+            Subscriptions = JsonList(
+                Sub("https://github.com/dotnet/x", DotnetDotnet, "C0", branch: "release/1"), Sub("https://github.com/dotnet/y", DotnetDotnet, "C1", branch: "release/1"),
+                Sub("https://github.com/dotnet/z", DotnetDotnet, "C2", branch: "release/1"), Sub("https://github.com/dotnet/u", DotnetDotnet, "C3", branch: "release/1"),
+                Sub("https://github.com/dotnet/w", DotnetDotnet, "C4", branch: "release/2"), Sub("https://github.com/dotnet/w", DotnetDotnet, "C5", branch: "release/1")),
+            DefaultChannels = JsonList(
+                Dc("https://github.com/dotnet/x", "C0", branch: "main"), Dc("https://github.com/dotnet/y", "C1", branch: "main"),
+                Dc("https://github.com/dotnet/z", "C2", branch: "main"), Dc("https://github.com/dotnet/u", "C3", enabled: false, branch: "main"),
+                Dc("https://github.com/dotnet/w", "C4", branch: "main"), Dc("https://github.com/dotnet/w", "C5", enabled: false, branch: "main")),
+        };
+        ado.Lists[s_inserter] = Roslyns(1);
+        var github = new FakeCodeflow();
+        // u has an entry, but no mapping to compare it by, and one of w's two flows has none; release/2 has no manifest to read.
+        github.Manifests["release/1"] = ManifestContents(("https://github.com/dotnet/x", Commit('1')), ("https://github.com/dotnet/y", Commit('2')),
+            ("https://github.com/dotnet/u", Commit('3')));
+        github.Heads["dotnet/y:refs/heads/main"] = Commit('2');
+        github.Respond = key => key != Failing ? null : how switch
+        {
+            "500" => Status(HttpStatusCode.InternalServerError, "{}"),
+            "network" => throw new HttpRequestException("connection reset"),
+            "timeout" => throw new TaskCanceledException(),
+            "rate" => FakeCodeflow.RateLimited(),
+            _ => Json("""{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}"""),
+        };
+        var held = github.Hold(Failing);
+        string[] favorites = ["dotnet/x", "dotnet/y", "dotnet/z", "dotnet/u", "dotnet/w"];
+        var opened = await OpenInsertions(ado, Favorites(favorites), height: 4000, github: github);
+        try
+        {
+            var window = opened.Window;
+            await WaitForSignal(held.Reached.Task);
+            var tokens = github.TokenRuns;
+            // Everything else is read first, so a wait GitHub asks for reaches nothing else.
+            await ManifestRead(opened, [.. favorites.Skip(1)]);
+            await AutomatedRead(opened, favorites);
+            await CodeflowRead(opened, favorites);
+            held.Answer.SetResult(null);
+            await ManifestRead(opened, favorites);
+            var reason = how == "rate"
+                ? "GitHub asked to wait before more requests. Try again after "
+                    + new DateTimeOffset(2026, 12, 27, 12, 1, 0, TimeSpan.Zero).ToLocalTime().ToString("g", System.Globalization.CultureInfo.CurrentCulture) + "."
+                : "Couldn't reach GitHub. Check your connection, then refresh.";
+            Assert.AreEqual($"Failed|dotnet/dotnet release/1: has 1111111; couldn't compare with main. {reason}|", ManifestTexts(window, "dotnet/x").Single());
+            Assert.AreEqual(CurrentText("release/1", '2'), ManifestTexts(window, "dotnet/y").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet release/1: unknown. Its source manifest has no entry for dotnet/z.|", ManifestTexts(window, "dotnet/z").Single());
+            Assert.AreEqual("Unknown|dotnet/dotnet release/1 (channel C3): unknown. No enabled default channel maps its channel.|",
+                ManifestTexts(window, "dotnet/u").Single());
+            CollectionAssert.AreEquivalent(new[]
+            {
+                "Failed|dotnet/dotnet release/2: couldn't check. GitHub found no manifest there, or the account can't see dotnet/dotnet.|",
+                "Unknown|dotnet/dotnet release/1 (channel C5): unknown. No enabled default channel maps its channel.|",
+            }, ManifestTexts(window, "dotnet/w"));
+            if (how == "timeout")
+                Assert.IsFalse(held.Canceled.Task.IsCompleted, "The lookup timed out on its own; nothing canceled it.");
+            foreach (var favorite in favorites)
+                Assert.IsNull(ManifestOf(window, favorite).Status, favorite);
+            Assert.IsNull(FlowsOf(window).GitHubError);
+            Assert.AreEqual(1, ManifestReads(github, "release/1"));
+            Assert.AreEqual(1, ManifestReads(github, "release/2"));
+            CollectionAssert.AreEquivalent(new[] { Failing, "heads:dotnet/y:refs/heads/main" },
+                github.AutomatedRequests.Where(request => request.StartsWith("heads:", StringComparison.Ordinal)).ToArray());
             var requests = github.AutomatedRequests.Count;
             await IdleAsync(window);
             Assert.AreEqual((tokens, requests), (github.TokenRuns, github.AutomatedRequests.Count), "Nothing signs in or reads again.");

@@ -322,8 +322,8 @@ internal static partial class AutomatedData
     }
 
     /// <summary>
-    /// Each branch's head commit, or null for a branch GitHub found no ref for; null when it found no repository, which is
-    /// the only error it may tie to the answer. An error tied to a branch could hide its commit, so it fails the read.
+    /// Each branch's head commit, or null for a branch GitHub found no ref for; null when it returned no repository, saying
+    /// nothing or only that it wasn't found. An error tied to a branch could hide its commit, so it fails the read.
     /// </summary>
     public static string?[]? Heads(GraphQLResponse response, int count)
     {
@@ -333,7 +333,8 @@ internal static partial class AutomatedData
             throw CodeflowData.Unreadable();
         if (repository.ValueKind == JsonValueKind.Null)
         {
-            // GitHub hides a repository the account can't see as not found; any other reason is a failure to read it.
+            // GitHub hides a repository the account can't see as not found, so neither that nor no reason at all says whether
+            // it exists; any other reason is a failure to read it.
             GraphQLError[] errors = response.Errors ?? [];
             if (errors.All(error => error.Type == "NOT_FOUND"))
                 return null;
@@ -364,14 +365,17 @@ internal static partial class AutomatedData
                 new Uri($"https://github.com/{repository}/compare/{manifest}...{source}"), head);
     }
 
-    public static ManifestBranch Unknown(string? branch, string reason, string? channel = null, string? source = null) =>
+    public static ManifestBranch Unknown(string? branch, string reason, string? channel = null, string? source = null,
+        string? manifest = null) =>
         new(branch, ManifestState.Unknown,
-            $"dotnet/dotnet{(branch is null ? "" : $" {branch}")}{(channel is null ? "" : $" (channel {channel})")}: unknown. {reason}",
+            $"dotnet/dotnet{(branch is null ? "" : $" {branch}")}{(channel is null ? "" : $" (channel {channel})")}: {Has(manifest)}unknown. {reason}",
             Source: source);
 
-    public static ManifestBranch Failed(string branch, string reason, string? source = null) =>
+    public static ManifestBranch Failed(string branch, string reason, string? source = null, string? manifest = null) =>
         new(branch, ManifestState.Failed,
-            $"dotnet/dotnet {branch}: couldn't {(source is null ? "check" : $"compare with {source}")}. {reason}", Source: source);
+            $"dotnet/dotnet {branch}: {Has(manifest)}couldn't {(source is null ? "check" : $"compare with {source}")}. {reason}", Source: source);
+
+    private static string Has(string? manifest) => manifest is null ? "" : $"has {Short(manifest)}; ";
 
     private static string Short(string sha) => sha[..7];
 
@@ -503,12 +507,13 @@ internal static class AutomatedSource
             }
             foreach (var i in pending)
             {
-                var (branch, head) = (plan.Targets[i].Branch!, plan.Targets[i].Head!);
-                results[i] = failure is not null ? AutomatedData.Failed(branch, failure, head)
-                    : found is null ? AutomatedData.Unknown(branch, $"GitHub found no repository {plan.Repository} to read {head} from.", source: head)
+                var (branch, head, manifest) = (plan.Targets[i].Branch!, plan.Targets[i].Head!, commits[plan.Targets[i].Branch!].Commit!);
+                results[i] = failure is not null ? AutomatedData.Failed(branch, failure, head, manifest)
+                    : found is null ? AutomatedData.Unknown(branch, $"GitHub didn't return repository {plan.Repository} to read {head} from.",
+                        source: head, manifest: manifest)
                     : found[Array.IndexOf(heads, head)] is not { } source
-                        ? AutomatedData.Unknown(branch, $"GitHub found no branch {head} in {plan.Repository}.", source: head)
-                    : AutomatedData.Compare(plan.Repository, branch, head, commits[branch].Commit!, source);
+                        ? AutomatedData.Unknown(branch, $"GitHub found no branch {head} in {plan.Repository}.", source: head, manifest: manifest)
+                    : AutomatedData.Compare(plan.Repository, branch, head, manifest, source);
             }
         }
         return new([.. results.Where((_, i) => !repeated[i]).Select(result => result!)]);
