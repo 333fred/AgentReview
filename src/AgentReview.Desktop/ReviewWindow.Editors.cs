@@ -118,42 +118,39 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             if (isCurrent() && HoldsStatus(choice))
-            {
-                // As when it shows, a choice in a target view takes the status from loads that started before it.
-                if (_target is not null)
-                    InvalidateStatusNavigation();
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
-            }
             return null;
         }
     }
 
-    /// <summary>A file read for an editor, as the choice it started as and the status authority it started with.</summary>
-    private readonly record struct EditorChoice(long Number, LatestOnly.Stamp Status);
-
-    private EditorChoice BeginEditorChoice() => new(BeginTargetChoice(), _statusNavigation.Capture());
+    /// <summary>A file read for an editor, as the status authority it started with in a target view.</summary>
+    private readonly record struct EditorChoice(LatestOnly.Stamp? Status);
 
     /// <summary>
-    /// Whether a file read that started as <paramref name="choice"/> may take the status: always outside a target view,
-    /// and in one only while no newer choice was made there. Choices that don't open files or items, such as choosing
-    /// iterations, take the status without counting as choices, so a read started before them leaves it too.
+    /// In a target view, a file chosen for an editor takes the status from loads that started before it, such as the
+    /// view's first load, and leaves it to any choice made while it reads. Outside one, it takes the status as it always has.
     /// </summary>
-    private bool HoldsStatus(EditorChoice choice) => _target is null || _targetChoices == choice.Number && choice.Status.IsCurrent;
+    private EditorChoice BeginEditorChoice()
+    {
+        if (_target is null)
+            return new(null);
+        InvalidateStatusNavigation();
+        return new(_statusNavigation.Capture());
+    }
+
+    private static bool HoldsStatus(EditorChoice choice) => choice.Status?.IsCurrent != false;
 
     private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
     {
-        var holdsStatus = HoldsStatus(choice);
         // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it, as
         // when a file opens in the document there, whichever choices were made while it read.
         if (_target is not null)
-            ClaimTargetNavigationAfterRead();
-        if (_target is not null && holdsStatus)
-            InvalidateStatusNavigation();
+            ClaimTargetNavigation();
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
         UpdateEditorTitle(view);
-        if (holdsStatus)
+        if (HoldsStatus(choice))
             Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
         if (line is { } row && block is CodeBlock code)
             CenterSoon(code, row, view.Surface);

@@ -945,6 +945,104 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("shown", true)]
+    [DataRow("shown", false)]
+    [DataRow("read fails", true)]
+    [DataRow("read fails", false)]
+    public Task ASideFileReadForAnEarlierTargetLeavesTheNextOneAlone(string read, bool nextLoadFails) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-earlier-").FullName;
+        File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var next = (Waiting: Signal(), Release: Signal());
+        var sideRead = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            // Checkout.cs is listed but not on disk, so choosing it fails its read.
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            var first = await window.OpenGitHubTargetAsync(Target());
+            Assert.AreEqual(TargetOpenOutcome.Opened, first.Outcome, first.Message);
+            await IdleAsync(window);
+
+            window.BeforeGoToRead = async () =>
+            {
+                sideRead.Waiting.TrySetResult();
+                await sideRead.Release.Task;
+            };
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            var file = read == "shown" ? "Seed.cs" : "Checkout.cs";
+            Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+            KeyInput.Type(palette.Query, file);
+            await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+            KeyInput.Send(palette.Query, "<C-CR>");
+            var side = window.GoToOpenTask!;
+            await WaitForSignal(sideRead.Waiting.Task);
+
+            // Returning to the destination leaves the first target, and the next one opens from there.
+            var rail = window.FindControl<ListBox>("DiscoveryRail")!;
+            var row = rail.GetVisualDescendants().OfType<ListBoxItem>().First(item => item.IsSelected);
+            var center = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+            await WaitFor(() => ShownDestination(window) == "Notifications", window);
+
+            github.ItemLoads.Enqueue((next.Waiting, next.Release, nextLoadFails ? LeakyFailure("other") : null));
+            var opening = window.OpenGitHubTargetAsync(Target(7));
+            await WaitForSignal(next.Waiting.Task);
+            var status = window.FindControl<TextBlock>("Status")!;
+            var dock = window.FindControl<DockHost>("Dock")!;
+            bool HasEditor() => dock.Panes.Any(pane => pane.StartsWith("editor-", StringComparison.Ordinal));
+
+            TargetOpenResult result;
+            if (nextLoadFails)
+            {
+                // The earlier target's read finishes while the next target's first load is pending, then that load fails.
+                sideRead.Release.SetResult();
+                await WaitForSignal(side);
+                Assert.IsFalse(HasEditor(), "A read for the earlier target doesn't show in the next one.");
+                next.Release.SetResult();
+                result = await WaitForSignal(opening);
+                await IdleAsync(window);
+                Assert.AreEqual(TargetOpenOutcome.Failed, result.Outcome, "The earlier target's read doesn't claim the next one.");
+                Assert.IsFalse(TargetViewShown(window));
+            }
+            else
+            {
+                // The next target loads, then the earlier target's read finishes.
+                next.Release.SetResult();
+                result = await WaitForSignal(opening);
+                Assert.AreEqual(TargetOpenOutcome.Opened, result.Outcome, result.Message);
+                await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#7 Item 7", window);
+                var shownStatus = status.Text;
+                sideRead.Release.SetResult();
+                await WaitForSignal(side);
+                await IdleAsync(window);
+                Assert.IsTrue(TargetViewShown(window));
+                Assert.AreEqual("#7 Item 7", window.FindControl<TextBlock>("IssueTitle")!.Text);
+                Assert.AreEqual(shownStatus, status.Text, "The earlier target's read leaves the next one's status.");
+            }
+
+            Assert.IsFalse(HasEditor());
+            Assert.IsFalse(status.Text?.Contains(file, StringComparison.Ordinal) == true, status.Text);
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            next.Release.TrySetResult();
+            sideRead.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task AnOlderSideFileShownAfterANewerOneFailsStillOwnsTheView() => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-side-older-").FullName;
