@@ -141,7 +141,11 @@ public static class NotificationPollPolicy
         if (failure.Kind is NotificationFailureKind.Auth or NotificationFailureKind.Permission)
             return null;
         var backoff = GitHubNotificationsClient.MinimumWait * Math.Pow(2, Math.Clamp(consecutiveFailures - 1, 0, 10));
-        var next = now + (backoff < MaximumBackoff ? backoff : MaximumBackoff);
+        var wait = backoff < MaximumBackoff ? backoff : MaximumBackoff;
+        // GitHub's interval isn't capped: the backoff limit bounds only our own waiting.
+        if (failure.PollInterval is { } interval && interval > wait)
+            wait = interval;
+        var next = now + wait;
         return failure.NotBefore is { } notBefore && notBefore > next ? notBefore : next;
     }
 }

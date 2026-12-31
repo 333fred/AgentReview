@@ -286,6 +286,39 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task NotificationsRetryAfterALaterPageFailsWaitsForGitHubsInterval() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        api.User();
+        api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json(
+            $"[{FakeNotificationsApi.Thread("1")}]", "\"p1\"", FakeNotificationsApi.Page(2), "300"));
+        api.On(FakeNotificationsApi.Page(2), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+        var (window, page, _) = OpenNotificationsWindow(api);
+        try
+        {
+            await ShowNotifications(window, page);
+            StringAssert.StartsWith(DiscoveryFailure(window), "Couldn't load Notifications. GitHub returned HTTP 502.");
+            var sent = api.Sent.Count;
+
+            await AdvanceAsync(window, TimeSpan.FromSeconds(299));
+            Assert.AreEqual(sent, api.Sent.Count, "GitHub asked to wait 300 seconds, even though a later page failed.");
+
+            api.Load(null, [FakeNotificationsApi.Thread("2")]);
+            await AdvanceAsync(window, TimeSpan.FromSeconds(1));
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            Assert.IsGreaterThan(sent, api.Sent.Count);
+            Assert.IsNull(DiscoveryFailure(window));
+            CollectionAssert.AreEqual(new[] { "2" }, ShownThreadIds(window));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task NotificationsReloadThatChangesNothingKeepsTheListItHas() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();

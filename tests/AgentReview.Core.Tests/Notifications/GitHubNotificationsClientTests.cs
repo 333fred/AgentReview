@@ -409,6 +409,27 @@ public sealed class GitHubNotificationsClientTests
     }
 
     [TestMethod]
+    public void PollPolicyAfterFailureWaitsAtLeastGitHubsInterval()
+    {
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        GitHubNotificationsException Failure(NotificationFailureKind kind, TimeSpan interval, DateTimeOffset? notBefore = null) =>
+            new(kind, "", notBefore) { PollInterval = interval };
+        var fiveMinutes = TimeSpan.FromMinutes(5);
+
+        CollectionAssert.AreEqual(new DateTimeOffset?[] { now.AddMinutes(5), now.AddMinutes(5), now.AddMinutes(8) },
+            new[] { 1, 2, 4 }.Select(failures => NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.Network, fiveMinutes), failures)).ToArray());
+        Assert.AreEqual(now.AddMinutes(20),
+            NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.Network, TimeSpan.FromMinutes(20)), 20),
+            "The backoff limit doesn't shorten GitHub's interval.");
+        Assert.AreEqual(now.AddMinutes(5),
+            NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.RateLimited, fiveMinutes, now.AddMinutes(2)), 1));
+        Assert.AreEqual(now.AddHours(1),
+            NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.RateLimited, fiveMinutes, now.AddHours(1)), 1));
+        Assert.IsNull(NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.Auth, fiveMinutes), 1));
+        Assert.IsNull(NotificationPollPolicy.AfterFailure(now, Failure(NotificationFailureKind.Permission, fiveMinutes), 1));
+    }
+
+    [TestMethod]
     [DataRow("PullRequest", "https://api.github.com/repos/octo/repo/pulls/5", WorkspaceItemKind.PullRequest, 5, "https://github.com/octo/repo/pull/5")]
     [DataRow("Issue", "https://api.github.com/repos/octo/repo/issues/6", WorkspaceItemKind.Issue, 6, "https://github.com/octo/repo/issues/6")]
     public void PullRequestsAndIssuesTargetExactlyTheirItem(string type, string url, WorkspaceItemKind kind, int number, string web)
