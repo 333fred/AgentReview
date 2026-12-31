@@ -79,6 +79,12 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
             };
         }
         DiscoveryScroll.AddHandler(RequestBringIntoViewEvent, BringNestedIntoView, RoutingStrategies.Bubble, handledEventsToo: true);
+        // While the page is scrolled, a message or banner coming and going above keeps what's shown below it still.
+        DiscoveryScroll.TemplateApplied += (_, _) =>
+        {
+            DiscoveryScroll.RegisterAnchorCandidate(DiscoveryContent);
+            DiscoveryScroll.RegisterAnchorCandidate(HotlistRulesSection);
+        };
         Closed += (_, _) => CloseDiscovery();
     }
 

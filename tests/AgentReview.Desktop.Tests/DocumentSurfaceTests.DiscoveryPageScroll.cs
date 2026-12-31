@@ -384,6 +384,71 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task ARefreshInFlightLeavesWhatsShownStill(bool scrolled) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueLongHotlist(api, 40);
+        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
+        try
+        {
+            await MeasureCollapsedAtMinimum(window, page);
+            await ExpandHotlistRules(window);
+            var outer = PageScrollOf(window);
+            var editor = window.HotlistEditorForTesting!;
+            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
+            var message = window.FindControl<SelectableTextBlock>("DiscoveryMessage")!;
+            if (scrolled)
+            {
+                await TabTo(window, field);
+                Assert.IsTrue(outer.Offset.Y > 0, "The page is scrolled to the field.");
+            }
+            else
+            {
+                Assert.AreEqual(0, outer.Offset.Y, 0.5);
+            }
+            var watched = scrolled ? (Control)field : FilterOf(window);
+            var before = InWindow(watched, window);
+
+            var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+            api.On(FakeNotificationsApi.Page(1), () => held.Task);
+            page.Refresh();
+            await IdleAsync(window);
+            Pump();
+            await IdleAsync(window);
+            Assert.IsTrue(message.IsVisible, "The page says it's refreshing.");
+            if (scrolled)
+            {
+                Assert.AreEqual(before.Top, InWindow(field, window).Top, 0.5, "The field being typed in doesn't move while the page refreshes.");
+                AssertFullyShown(window, field, "eligibility team while refreshing");
+                Assert.AreSame(field, FocusedIn(window));
+            }
+            else
+            {
+                AssertFullyShown(window, message, "refreshing message at the page's top");
+            }
+
+            held.SetResult(new HttpResponseMessage(HttpStatusCode.NotModified));
+            await Settle(window, page);
+            Pump();
+            await IdleAsync(window);
+            if (scrolled)
+            {
+                Assert.IsFalse(message.IsVisible);
+                Assert.AreEqual(before.Top, InWindow(field, window).Top, 0.5, "The field doesn't move once the refresh ends.");
+            }
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task AQueryErrorKeepsTheHotlistItsRoomAndSettlesThroughResizes() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
