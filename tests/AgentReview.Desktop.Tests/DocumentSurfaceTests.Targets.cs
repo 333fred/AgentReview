@@ -1921,6 +1921,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("between the choices", true)]
     [DataRow("between the choices", false)]
     [DataRow("after the choices", true)]
+    [DataRow("done before the files show", true)]
     public Task AnAddGoingWhileFilesAreChosenInATargetSaysHowItEnded(string start, bool adds) =>
         s_session.Dispatch(async Task<bool> () =>
     {
@@ -1978,26 +1979,45 @@ public sealed partial class DocumentSurfaceTests
                 await StartAdd();
             var newer = await Choose("Other.cs");
             await WaitForSignal(reads[1].Waiting.Task);
-            if (start == "after the choices")
+            if (start is "after the choices" or "done before the files show")
                 await StartAdd();
 
             var status = window.FindControl<TextBlock>("Status")!;
-            reads[0].Release.SetResult();
-            await WaitForSignal(older);
-            reads[1].Release.SetResult();
-            await WaitForSignal(newer);
-            Assert.AreEqual(Path.Combine(root, "Other.cs"), status.Text);
-
-            // The add was asked for on its own, so it still says how it ended after the files show.
-            lookup.Release.SetResult();
-            var added = await WaitForSignal(adding!);
-            Assert.AreEqual(adds ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Failed, added.Outcome, added.Message);
-            await WaitFor(() => status.Text == added.Message, window);
+            DiscoveryHandoffResult? added = null;
+            async Task FinishAdd()
+            {
+                lookup.Release.SetResult();
+                added = await WaitForSignal(adding!);
+                Assert.AreEqual(adds ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Failed, added.Outcome, added.Message);
+                await WaitFor(() => status.Text == added.Message, window);
+            }
+            async Task ShowFiles()
+            {
+                reads[0].Release.SetResult();
+                await WaitForSignal(older);
+                reads[1].Release.SetResult();
+                await WaitForSignal(newer);
+                Assert.AreEqual(2, window.FindControl<DockHost>("Dock")!.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+            }
+            if (start == "done before the files show")
+            {
+                // The add's notice is newer than the choices, so the files showing after it leave it.
+                await FinishAdd();
+                await ShowFiles();
+                Assert.AreEqual(added!.Message, status.Text);
+            }
+            else
+            {
+                await ShowFiles();
+                Assert.AreEqual(Path.Combine(root, "Other.cs"), status.Text);
+                // The add was asked for on its own, so it still says how it ended after the files show.
+                await FinishAdd();
+            }
 
             first.Release.SetResult();
             Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
             await IdleAsync(window);
-            Assert.AreEqual(added.Message, status.Text, "The load the files were chosen over stays quiet.");
+            Assert.AreEqual(added!.Message, status.Text, "The load the files were chosen over stays quiet.");
             Assert.IsTrue(TargetViewShown(window));
             AssertNoSecretShown(window);
             return true;

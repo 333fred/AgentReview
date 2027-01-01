@@ -124,11 +124,11 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>
-    /// A file chosen for an editor in a target view: its place among the view's choices, the status authority current
-    /// when it was chosen, and the shown item's loads that held the status then.
+    /// A file chosen for an editor in a target view: its place among the view's choices, the status authority and item
+    /// change notice current when it was chosen, and the shown item's loads that held the status then.
     /// </summary>
-    private readonly record struct EditorChoice(int Sequence, LatestOnly.Stamp? Status, StatusAuthority? Issue = null,
-        StatusAuthority? Review = null, StatusAuthority? StateRead = null);
+    private readonly record struct EditorChoice(int Sequence, LatestOnly.Stamp? Status, LatestOnly.Stamp ItemChange = default,
+        StatusAuthority? Issue = null, StatusAuthority? Review = null, StatusAuthority? StateRead = null);
 
     /// <summary>Counts the choices made in target views, so a choice that finishes late can't speak over a later one.</summary>
     private int _targetChoices;
@@ -147,16 +147,17 @@ public sealed partial class ReviewWindow
         var issue = _issueStatusRestorable && _issueStatusAuthority is { IsCurrent: true } issueStatus ? issueStatus : null;
         var review = _reviewStatusRestorable && _reviewStatusAuthority.IsCurrent ? _reviewStatusAuthority : null;
         var stateRead = _shownReview is { StateReadRestorable: true, StateReadStatus: { IsCurrent: true } read } ? read : null;
-        return new(++_targetChoices, _statusNavigation.Capture(), issue, review, stateRead);
+        return new(++_targetChoices, _statusNavigation.Capture(), _itemChangeStatus.Capture(), issue, review, stateRead);
     }
 
     /// <summary>
-    /// Whether a choice may report how it ended. In a target view it may while nothing has taken the status since it was
-    /// chosen and no later choice has reported, and then the shown item's loads it was chosen over stop reporting.
+    /// Whether a choice may report how it ended. In a target view it may while nothing has taken the status or reported an
+    /// item change since it was chosen and no later choice has reported, and then the shown item's loads it was chosen over
+    /// stop reporting.
     /// </summary>
     private bool TakeStatus(EditorChoice choice)
     {
-        if (choice.Status is not { IsCurrent: true } || !TakeTargetStatus(choice.Sequence))
+        if (choice.Status is not { IsCurrent: true } || !choice.ItemChange.IsCurrent || !TakeTargetStatus(choice.Sequence))
             return choice.Status is null;
         Revoke(choice.Issue, _issueStatusAuthority);
         Revoke(choice.StateRead, _shownReview?.StateReadStatus);
