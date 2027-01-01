@@ -54,19 +54,22 @@ public sealed partial class DocumentSurfaceTests
         return held;
     }
 
-    private static HotlistRulesStore HotlistRulesIn(string database, string team = "org/team")
+    /// <param name="others">How many more rule sets to save, for repositories with no notifications.</param>
+    private static HotlistRulesStore HotlistRulesIn(string database, string team = "org/team", int others = 0)
     {
         var rules = new HotlistRulesStore(Path.ChangeExtension(database, ".hotlist-rules.json"));
-        rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", team, [], [], out _)!], out _)!);
+        rules.Save(HotlistRules.Create([HotlistRuleSet.Create("github.com", 901, "else/renamed", team, [], [], out _)!,
+            .. Enumerable.Range(1, others).Select(other => HotlistRuleSet.Create("github.com", 901 + other, $"else/other{other}", team, [], [], out _)!)],
+            out _)!);
         return rules;
     }
 
     private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace) HotlistWindow(FakeNotificationsApi api,
-        string team = "org/team")
+        string team = "org/team", int otherRuleSets = 0)
     {
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
         var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
-        var rules = HotlistRulesIn(database, team);
+        var rules = HotlistRulesIn(database, team, otherRuleSets);
         var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules)], hotlistRules: rules)
         {
