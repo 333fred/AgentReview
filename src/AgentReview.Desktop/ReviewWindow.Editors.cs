@@ -120,7 +120,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            if (!isCurrent())
+            if (choice.Status is not null && !isCurrent())
                 ReturnStatus(choice);
             else if (HoldsStatus(choice))
                 Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
@@ -160,14 +160,15 @@ public sealed partial class ReviewWindow
     {
         if (choice.Status is not { IsCurrent: true })
             return;
-        // A load that replaced one of them started since, under the read's own stamp, so the status is its to show;
-        // giving any of the others back would take it from that load.
+        // A load that replaced one of them took the status under the read's stamp; giving the others back would show
+        // what they last reported over it.
         if (Replaced(choice.Issue, _issueStatusAuthority) || Replaced(choice.Review, _reviewStatusAuthority)
             || Replaced(choice.StateRead, _shownReview?.StateReadStatus))
             return;
         if (_showingIssue && _shownIssueStatus is not null ? choice.Issue is null : choice.Review is null && choice.StateRead is null)
             return;
-        RestoreShownItemStatus(choice.Issue, choice.Review, choice.StateRead);
+        // Anything that took the status since under the read's stamp, such as an add from the discovery page, keeps it.
+        RestoreShownItemStatus(choice.Issue, choice.Review, choice.StateRead, share: true);
 
         static bool Replaced(StatusAuthority? taken, StatusAuthority? current) => taken is not null && !ReferenceEquals(taken, current);
     }

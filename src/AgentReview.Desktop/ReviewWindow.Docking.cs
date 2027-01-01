@@ -208,17 +208,19 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Gives the status back to the shown item's loads and shows what they last reported.</summary>
-    private void RestoreShownItemStatus(StatusAuthority? issueAuthority, StatusAuthority? reviewAuthority, StatusAuthority? stateReadAuthority)
+    /// <param name="share">Shares the status with whatever holds it now rather than taking it from them.</param>
+    private void RestoreShownItemStatus(StatusAuthority? issueAuthority, StatusAuthority? reviewAuthority, StatusAuthority? stateReadAuthority,
+        bool share = false)
     {
         if (_showingIssue && _shownIssueStatus is { } status)
         {
-            RestoreStatusAuthority(issueAuthority, restoreStatusVersion: true);
+            RestoreStatusAuthority(issueAuthority, restoreStatusVersion: true, share: share);
             if (_itemChangeStatusText != Status.Text)
                 Status.Text = status;
         }
         else if (DocumentShown)
         {
-            RestoreStatusAuthority(reviewAuthority, stateReadAuthority, restoreStatusVersion: true);
+            RestoreStatusAuthority(reviewAuthority, stateReadAuthority, restoreStatusVersion: true, share: share);
             if (_itemChangeStatusText != Status.Text)
             {
                 if (_shownReview is not { } review || !ShowReviewStateError(review, requireCurrentAuthority: false))

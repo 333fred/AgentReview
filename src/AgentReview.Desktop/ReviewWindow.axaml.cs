@@ -1295,11 +1295,12 @@ public sealed partial class ReviewWindow : Window
         new(_statusNavigation.Capture(), _itemChangeStatus.Capture(), _statusVersion.Capture(), canPublish);
 
     private void RestoreStatusAuthority(StatusAuthority? authority, StatusAuthority? other = null,
-        bool preserveItemChangeNotice = true, bool restoreStatusVersion = false)
+        bool preserveItemChangeNotice = true, bool restoreStatusVersion = false, bool share = false)
     {
         if (authority is null && other is null || preserveItemChangeNotice && _itemChangeStatusText == Status.Text)
             return;
-        using var request = _statusNavigation.Begin();
+        if (!share)
+            InvalidateStatusNavigation();
         var navigation = _statusNavigation.Capture();
         var itemChange = _itemChangeStatus.Capture();
         authority?.RestoreNavigation(navigation);
