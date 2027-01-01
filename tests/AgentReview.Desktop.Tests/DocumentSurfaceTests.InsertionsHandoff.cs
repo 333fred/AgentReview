@@ -23,18 +23,17 @@ public sealed partial class DocumentSurfaceTests
     /// <summary>Lookups of repository 901, each of which the test can hold and then fail, in the order they're made.</summary>
     private sealed class HeldResolves
     {
-        private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, TaskCompletionSource Failed, string Failure)> _steps = new();
+        private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, string Failure)> _steps = new();
         private int _calls;
 
         public int Calls => Volatile.Read(ref _calls);
 
-        public (TaskCompletionSource Waiting, TaskCompletionSource Release, TaskCompletionSource Failed) Hold(string failure)
+        public (TaskCompletionSource Waiting, TaskCompletionSource Release) Hold(string failure)
         {
             var step = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
-                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
                 new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), failure);
             _steps.Enqueue(step);
-            return (step.Item1, step.Item2, step.Item3);
+            return (step.Item1, step.Item2);
         }
 
         public async Task<string> Respond()
@@ -44,9 +43,64 @@ public sealed partial class DocumentSurfaceTests
                 return """{"id":901,"full_name":"else/renamed"}""";
             step.Waiting.TrySetResult();
             await step.Release.Task;
-            step.Failed.TrySetResult();
             throw new CommandException(step.Failure);
         }
+    }
+
+    /// <summary>
+    /// Runs a click's async handlers on the UI thread as usual while counting them, so a test can wait for a handler to end
+    /// even when what it ends with is dropped rather than shown.
+    /// </summary>
+    private sealed class HandlerTracker : SynchronizationContext
+    {
+        private int _running;
+        private TaskCompletionSource _idle = NewIdle();
+
+        private static TaskCompletionSource NewIdle()
+        {
+            var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            idle.SetResult();
+            return idle;
+        }
+
+        public int Running => Volatile.Read(ref _running);
+
+        /// <summary>Completes once every handler started under this context has ended.</summary>
+        public Task Idle => Volatile.Read(ref _idle).Task;
+
+        public void Run(Action click)
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                click();
+            }
+            finally
+            {
+                SetSynchronizationContext(previous);
+            }
+        }
+
+        public override void OperationStarted()
+        {
+            if (Interlocked.Increment(ref _running) == 1)
+                Volatile.Write(ref _idle, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        }
+
+        public override void OperationCompleted()
+        {
+            if (Interlocked.Decrement(ref _running) == 0)
+                Volatile.Read(ref _idle).TrySetResult();
+        }
+
+        public override void Post(SendOrPostCallback callback, object? state) =>
+            Avalonia.Threading.Dispatcher.UIThread.Post(() => callback(state));
+
+        public override void Send(SendOrPostCallback callback, object? state) =>
+            Avalonia.Threading.Dispatcher.UIThread.Invoke(() => callback(state));
+
+        public override SynchronizationContext CreateCopy() => this;
     }
 
     /// <summary>A favorite with a codeflow pull request, 42, and an automated one, 43, in the same repository.</summary>
@@ -308,8 +362,10 @@ public sealed partial class DocumentSurfaceTests
             var menu = await OpenAddMenu(window, CodeflowName);
             var create = RowButton(window, $"Create a workspace from {CodeflowName}")!;
             var old = resolves.Hold("gh: old reset");
-            ClickRow(window, $"Create a workspace from {CodeflowName}");
+            var handlers = new HandlerTracker();
+            handlers.Run(() => ClickRow(window, $"Create a workspace from {CodeflowName}"));
             await WaitForSignal(old.Waiting.Task);
+            Assert.AreEqual(1, handlers.Running, "The earlier account's handoff is under way.");
             var earlier = InsertionsContent(window)!;
 
             var epoch = window.AccountEpochForTesting;
@@ -328,11 +384,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsFalse(earlier.IsAttachedToVisualTree());
 
             // While the next account's content loads, the earlier one's actions no longer hand anything off.
-            Choose(menu, "Dest");
+            handlers.Run(() => Choose(menu, "Dest"));
             menu.Close();
-            create.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            handlers.Run(() => create.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
             await IdleAsync(window);
             Assert.AreEqual(1, resolves.Calls);
+            Assert.AreEqual(1, handlers.Running, "The earlier account's actions end without starting anything.");
 
             replacement.SetResult();
             await opened.Page.CurrentLoad;
@@ -350,8 +407,8 @@ public sealed partial class DocumentSurfaceTests
             async Task ReleaseOld()
             {
                 old.Release.SetResult();
-                await WaitForSignal(old.Failed.Task);
-                await IdleAsync(window);
+                // The earlier account's result is dropped rather than shown, so only its handler ending says it's done.
+                await WaitForSignal(handlers.Idle);
                 await IdleAsync(window);
             }
             if (oldFirst)
