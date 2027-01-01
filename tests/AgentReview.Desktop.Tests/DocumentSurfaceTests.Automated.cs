@@ -393,6 +393,9 @@ public sealed partial class DocumentSurfaceTests
 
             CollectionAssert.AreEqual(new[] { "Dest" }, await AddFromRowAsync(window, Name, "Dest"));
             await WaitFor(() => Saved(opened.Database).Workspaces.Single().Items.Any(item => item.Number == 42), window);
+            await AssertPrShown(window, Name, 42, new("Added pull request else/renamed#42 to Dest.", Pending: false, Failed: false));
+            await AddFromRowAsync(window, Name, "Dest");
+            await AssertPrShown(window, Name, 42, new("Pull request else/renamed#42 is already in Dest.", Pending: false, Failed: false));
             var repository = Saved(opened.Database).Repositories.Single();
             Assert.AreEqual(901L, repository.GitHubId);
 
