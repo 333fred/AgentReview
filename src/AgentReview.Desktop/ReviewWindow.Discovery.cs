@@ -179,6 +179,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     {
         _catalog = catalog;
         _hotlistEditor?.SetCatalog(catalog.Repositories);
+        if (_target is not null)
+            UpdateItemMenuButton();
     }
 
     internal static string Ago(TimeSpan age) => age switch

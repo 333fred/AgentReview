@@ -333,10 +333,12 @@ public sealed partial class DocumentSurfaceTests
         else
             github.Overrides["issue view 9 --repo github.com/else/renamed --json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
                 () => Task.FromResult($$"""{"number":9,"title":"Item 9","state":"OPEN","body":"[Linked](https://github.com/{{repository}}/issues/{{linked}})"}""");
-        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
+        var (window, _) = TargetWindow(github, WorkspaceCatalog.Empty.AddWorkspace(dest));
         try
         {
             await IdleAsync(window);
+            SelectDestination(window, "Notifications");
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(opened))).Outcome);
             await IdleAsync(window);
             var button = window.FindControl<Button>("ItemMenuButton")!;
@@ -352,8 +354,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(TargetViewShown(window));
             Assert.IsFalse(button.IsVisible, "The linked issue can't hand off the original target.");
             var menu = TargetTabMenu(window);
-            Assert.IsTrue(TargetMenuChoice(menu, NewTargetWorkspace).IsEnabled, "The original tab can still hand itself off.");
+            InvokeTargetMenu(TargetMenuChoice(menu, dest.Name));
             menu.Close();
+            await IdleAsync(window);
+
+            var saved = window.CatalogForTesting;
+            Assert.AreEqual(opened, saved.Workspaces.Single().Items
+                .Single(item => item.Kind == (opened == 42 ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue)).Number);
+            Assert.AreEqual($"#{linked} Item {linked}", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Assert.AreEqual(repository == "else/renamed", button.IsVisible,
+                "The linked issue gets the ordinary menu when its own repository enters the catalog.");
             return true;
         }
         finally
