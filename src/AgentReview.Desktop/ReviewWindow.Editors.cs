@@ -2,6 +2,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
+using AgentReview.Core;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Editor;
 using AgentReview.Desktop.Input;
@@ -77,13 +78,14 @@ public sealed partial class ReviewWindow
 
         var from = CurrentPane();
         var visit = _editorVisits;
-        if (await LoadEditorBlockAsync(file) is not var (block, notice) || _closed || !IsWorkspaceShown || _editorVisits != visit)
+        var choice = BeginEditorChoice();
+        if (await LoadEditorBlockAsync(file, choice, () => !_closed && IsWorkspaceShown && _editorVisits == visit) is not var (block, notice))
             return;
         // The pane it was opened from may have closed while the file loaded.
         var anchor = (Dock.Layout.IsClosed(from) ? null : Dock.Layout.GroupOf(from))?.Id
             ?? Dock.Layout.GroupOf(Panes.Document)?.Id ?? Dock.Layout.Groups.First().Id;
         var view = CreateEditor(file);
-        Show(view, file, block, notice, line);
+        Show(view, file, block, notice, line, choice);
         Dock.Commit(Dock.Layout.Add(view.Pane, anchor, side));
         Dispatcher.UIThread.Post(() => Dock.FocusPane(view.Pane), DispatcherPriority.Loaded);
     }
@@ -92,17 +94,22 @@ public sealed partial class ReviewWindow
     private async Task ShowInEditorAsync(EditorView view, GoToFile file, int? line)
     {
         var request = ++view.Requests;
-        if (await LoadEditorBlockAsync(file) is not var (block, notice) || !_editors.Contains(view) || view.Requests != request)
+        var choice = BeginEditorChoice();
+        if (await LoadEditorBlockAsync(file, choice, () => _editors.Contains(view) && view.Requests == request) is not var (block, notice))
             return;
-        Show(view, file, block, notice, line);
+        Show(view, file, block, notice, line, choice);
         Dock.FocusPane(view.Pane);
     }
 
-    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file)
+    /// <summary>Reads a file for an editor, or null when it couldn't be read or the editor it was for no longer wants it.</summary>
+    private async Task<(SurfaceBlock Block, string? Notice)?> LoadEditorBlockAsync(GoToFile file, EditorChoice choice, Func<bool> isCurrent)
     {
         try
         {
-            return await LoadGoToBlockAsync(file, _goToLifetime.Token);
+            if (BeforeGoToRead is { } beforeRead)
+                await beforeRead();
+            var loaded = await LoadGoToBlockAsync(file, _goToLifetime.Token);
+            return isCurrent() ? loaded : null;
         }
         catch (OperationCanceledException) when (_goToLifetime.IsCancellationRequested)
         {
@@ -110,18 +117,90 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
+            if (choice.Status is null || isCurrent() && TakeStatus(choice))
+                Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
             return null;
         }
     }
 
-    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line)
+    /// <summary>
+    /// A file chosen for an editor in a target view: its place among the view's choices, the status authority and item
+    /// change notice current when it was chosen, and the shown item's loads that held the status then.
+    /// </summary>
+    private readonly record struct EditorChoice(int Sequence, LatestOnly.Stamp? Status, LatestOnly.Stamp ItemChange = default,
+        StatusAuthority? Issue = null, StatusAuthority? Review = null, StatusAuthority? StateRead = null);
+
+    /// <summary>Counts the choices made in target views, so a choice that finishes late can't speak over a later one.</summary>
+    private int _targetChoices;
+
+    /// <summary>The latest choice in a target view that has taken the status.</summary>
+    private int _targetStatusChoice;
+
+    /// <summary>
+    /// In a target view, a file chosen for an editor leaves the status with whatever holds it, such as the view's first
+    /// load or an add, until the file shows or fails to read. Outside one, it takes the status as it always has.
+    /// </summary>
+    private EditorChoice BeginEditorChoice()
     {
+        if (_target is null)
+            return default;
+        var issue = _issueStatusRestorable && _issueStatusAuthority is { IsCurrent: true } issueStatus ? issueStatus : null;
+        var review = _reviewStatusRestorable && _reviewStatusAuthority.IsCurrent ? _reviewStatusAuthority : null;
+        var stateRead = _shownReview is { StateReadRestorable: true, StateReadStatus: { IsCurrent: true } read } ? read : null;
+        return new(++_targetChoices, _statusNavigation.Capture(), _itemChangeStatus.Capture(), issue, review, stateRead);
+    }
+
+    /// <summary>
+    /// Whether a choice may report how it ended. In a target view it may while nothing has taken the status or reported an
+    /// item change since it was chosen and no later choice has reported, and then the shown item's loads it was chosen over
+    /// stop reporting.
+    /// </summary>
+    private bool TakeStatus(EditorChoice choice)
+    {
+        if (choice.Status is not { IsCurrent: true } || !choice.ItemChange.IsCurrent || !TakeTargetStatus(choice.Sequence))
+            return choice.Status is null;
+        Revoke(choice.Issue, _issueStatusAuthority);
+        Revoke(choice.StateRead, _shownReview?.StateReadStatus);
+        // The shown pull request's state read may have started from the same load since, with an authority of its own.
+        if (choice.Review is not null && ReferenceEquals(choice.Review, _reviewStatusAuthority))
+            _shownReview?.StateReadStatus?.RestoreNavigation(default);
+        Revoke(choice.Review, _reviewStatusAuthority);
+        return true;
+
+        // A load that replaced one since took the status after the choice, so it keeps it.
+        static void Revoke(StatusAuthority? taken, StatusAuthority? current)
+        {
+            if (taken is not null && ReferenceEquals(taken, current))
+                taken.RestoreNavigation(default);
+        }
+    }
+
+    /// <summary>
+    /// Records a target view's choice as the latest to report, unless a later one already has. Choices outside one,
+    /// numbered zero, aren't counted.
+    /// </summary>
+    private bool TakeTargetStatus(int sequence)
+    {
+        if (sequence == 0)
+            return true;
+        if (sequence < _targetStatusChoice)
+            return false;
+        _targetStatusChoice = sequence;
+        return true;
+    }
+
+    private void Show(EditorView view, GoToFile file, SurfaceBlock block, string? notice, int? line, EditorChoice choice)
+    {
+        // A file shown in a target view is a choice made in it, so the view's pending first load no longer owns it, as
+        // when a file opens in the document there, whichever choices were made while it read.
+        if (_target is not null)
+            ClaimTargetNavigation();
         view.File = file;
         view.Block = block as CodeBlock;
         view.Surface.SetBlocks([block]);
         UpdateEditorTitle(view);
-        Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
+        if (TakeStatus(choice))
+            Status.Text = notice ?? Path.Combine(file.Root!, file.Path);
         if (line is { } row && block is CodeBlock code)
             CenterSoon(code, row, view.Surface);
     }

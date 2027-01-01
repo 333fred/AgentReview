@@ -601,7 +601,10 @@ public sealed partial class ReviewWindow
 
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
-        var navigation = ReserveNavigation();
+        // In a target view, a checkout file chosen for an editor beside the document leaves the status with whatever holds
+        // it until the file shows or fails to read, as one opened beside does.
+        var editor = EditorOf(ActiveEditor);
+        var navigation = ReserveNavigation(paneSwitch: _target is not null && editor is not null && file.Root is not null);
         var statusNavigation = _statusNavigation.Capture();
         var status = _itemChangeStatus.Capture();
         if (file.Root is null)
@@ -611,12 +614,13 @@ public sealed partial class ReviewWindow
         }
 
         // From an editor beside the document, files open in that editor, as in the current Vim window.
-        if (EditorOf(ActiveEditor) is { } editor)
+        if (editor is not null)
         {
             await ShowInEditorAsync(editor, file, line);
             return;
         }
 
+        var choice = _target is null ? 0 : ++_targetChoices;
         SurfaceBlock block;
         string? notice = null;
         try
@@ -633,7 +637,7 @@ public sealed partial class ReviewWindow
         {
             if (navigation.IsCurrent)
             {
-                if (status.IsCurrent && statusNavigation.IsCurrent)
+                if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
                     Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
             }
@@ -661,7 +665,7 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        if (status.IsCurrent && statusNavigation.IsCurrent)
+        if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
             Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
                 ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
                 : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));

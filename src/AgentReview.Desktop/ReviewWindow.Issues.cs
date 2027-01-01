@@ -27,7 +27,7 @@ public sealed partial class ReviewWindow
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, OriginHere(issue.Repository, issue.Number), refresh: false);
 
     private async Task ShowIssueAsync(Issue issue, LoadOrigin origin, bool refresh, bool activate = true, bool foreground = true,
-        StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
+        StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null, bool statusReserved = false)
     {
         var loadSubject = origin.Subject;
         if (issue.RepositoryIdentity is not { } identity)
@@ -36,7 +36,7 @@ public sealed partial class ReviewWindow
                 Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
         }
-        var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
+        var navigation = !refresh && foreground ? ReserveNavigation(paneSwitch: statusReserved) : _navigation.Capture();
         var sourceStatus = statusAuthority ?? CaptureStatus();
         ReviewWorkspace? source;
         try
@@ -399,9 +399,11 @@ public sealed partial class ReviewWindow
         return () =>
         {
             ClaimTargetNavigation();
-            return Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
+            return IssueReferenceTask = Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
         };
     }
+
+    internal Task? IssueReferenceTask { get; private set; }
 
     private async Task OpenIssueReferenceAsync(string slug, int number, LoadOrigin origin)
     {
@@ -418,11 +420,13 @@ public sealed partial class ReviewWindow
                 RepositoryIdentity = repository.GitHubIdentity,
                 IsLive = true,
             };
+            // In a target view the link took the status when it was clicked, so a file chosen while its repository was looked
+            // up can still report once it shows.
             await ShowIssueAsync(new Issue(number, "Issue", "", [])
             {
                 Repository = repository.Slug,
                 RepositoryIdentity = repository.GitHubIdentity,
-            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source);
+            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source, statusReserved: subject is not null);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {

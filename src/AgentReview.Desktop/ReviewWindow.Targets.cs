@@ -302,7 +302,9 @@ public sealed partial class ReviewWindow
         target?.Origin.Subject is { } subject && error is not null
             ? TargetFailureMessage(error, subject.View.Host, subject.Label, "add") : null;
 
-    /// <summary>Claims the target view for a choice that loads an item in it, before that load awaits anything.</summary>
+    /// <summary>
+    /// Claims the target view for a choice made in it: before an item load awaits anything, or once a file read succeeds.
+    /// </summary>
     private void ClaimTargetNavigation() => _targetNavigation++;
 
     /// <summary>
