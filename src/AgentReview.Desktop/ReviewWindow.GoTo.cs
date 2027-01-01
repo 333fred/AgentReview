@@ -601,7 +601,10 @@ public sealed partial class ReviewWindow
 
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
-        var navigation = ReserveNavigation();
+        // In a target view, a checkout file chosen for an editor beside the document leaves the status with whatever holds
+        // it until the file shows or fails to read, as one opened beside does.
+        var editor = EditorOf(ActiveEditor);
+        var navigation = ReserveNavigation(paneSwitch: _target is not null && editor is not null && file.Root is not null);
         var statusNavigation = _statusNavigation.Capture();
         var status = _itemChangeStatus.Capture();
         if (file.Root is null)
@@ -611,7 +614,7 @@ public sealed partial class ReviewWindow
         }
 
         // From an editor beside the document, files open in that editor, as in the current Vim window.
-        if (EditorOf(ActiveEditor) is { } editor)
+        if (editor is not null)
         {
             await ShowInEditorAsync(editor, file, line);
             return;

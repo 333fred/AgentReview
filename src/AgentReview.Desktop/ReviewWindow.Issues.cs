@@ -399,9 +399,11 @@ public sealed partial class ReviewWindow
         return () =>
         {
             ClaimTargetNavigation();
-            return Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
+            return IssueReferenceTask = Tracked(OpenIssueReferenceAsync(target, number, OriginHere(target, number)));
         };
     }
+
+    internal Task? IssueReferenceTask { get; private set; }
 
     private async Task OpenIssueReferenceAsync(string slug, int number, LoadOrigin origin)
     {

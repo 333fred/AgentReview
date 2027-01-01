@@ -1366,6 +1366,128 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("issue load", false)]
+    [DataRow("issue load", true)]
+    [DataRow("review reload", false)]
+    [DataRow("review reload", true)]
+    public Task AFileDroppedFromATargetsSideEditorLeavesTheStatusToItsLoads(string owner, bool fails) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-here-dropped-").FullName;
+        foreach (var name in new[] { "Checkout.cs", "Seed.cs" })
+            File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
+        var issue = owner == "issue load";
+        var github = new TargetGitHub { Worktree = issue ? null : root };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var first = (Waiting: Signal(), Release: Signal(), Failure: issue && fails ? LeakyFailure("other") : null);
+        var reload = (Waiting: Signal(), Release: Signal());
+        var heldRead = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            if (issue)
+                github.ItemLoads.Enqueue(first);
+            var opening = window.OpenGitHubTargetAsync(Target(issue ? 9 : 42));
+            var status = window.FindControl<TextBlock>("Status")!;
+            if (issue)
+                await WaitForSignal(first.Waiting.Task);
+            else
+                Assert.AreEqual(TargetOpenOutcome.Opened, (await WaitForSignal(opening)).Outcome);
+
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
+            await WaitForSignal(await Choose("Seed.cs", "<C-CR>"));
+            await WaitFor(() => status.Text == Path.Combine(root, "Seed.cs"), window);
+            await WaitFor(() => dock.FocusedPane?.StartsWith("editor-", StringComparison.Ordinal) == true, window);
+            var pane = dock.FocusedPane!;
+            Assert.StartsWith("editor-", pane);
+
+            Task? reloading = null;
+            if (issue)
+            {
+                // Going back to the issue gives its load the status back.
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Document));
+                Assert.IsTrue(dock.FocusPane(ReviewWindow.Panes.Issue));
+                Assert.AreEqual("Loading issue #9...", status.Text);
+            }
+            else
+            {
+                github.Overrides["status --porcelain -z --untracked-files=all"] = HeldOnce(reload.Waiting, reload.Release, "",
+                    fails ? new CommandException("fatal: index is locked") : null);
+                reloading = window.RefreshCurrentReviewFilesAsync();
+                await WaitForSignal(reload.Waiting.Task);
+                Assert.AreEqual("Reloading changed files...", status.Text);
+            }
+            var held = status.Text;
+
+            window.BeforeGoToRead = async () =>
+            {
+                heldRead.Waiting.TrySetResult();
+                await heldRead.Release.Task;
+            };
+            Assert.IsTrue(dock.FocusPane(pane));
+            var dropped = await Choose("Checkout.cs", "<CR>");
+            await WaitForSignal(heldRead.Waiting.Task);
+            Assert.AreEqual(held, status.Text, "The file chosen leaves the status to the load until it shows.");
+
+            // Closing the editor from its tab, with focus back in the shown item, drops the file it was to show.
+            Assert.IsTrue(dock.FocusPane(issue ? ReviewWindow.Panes.Issue : ReviewWindow.Panes.Document));
+            Assert.AreEqual(held, status.Text, "Going back to the item the editor was beside isn't a switch.");
+            dock.Close(pane);
+            await WaitFor(() => !dock.Panes.Contains(pane), window);
+            heldRead.Release.SetResult();
+            await WaitForSignal(dropped);
+            Assert.AreEqual(held, status.Text, "The dropped file leaves the status where it was.");
+
+            if (issue)
+            {
+                first.Release.SetResult();
+                Assert.AreEqual(TargetOpenOutcome.Superseded, (await WaitForSignal(opening)).Outcome);
+            }
+            else
+            {
+                reload.Release.SetResult();
+                await WaitForSignal(reloading!);
+            }
+            await IdleAsync(window);
+
+            Assert.AreEqual(0, dock.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)), "The dropped file never shows.");
+            if (issue && fails)
+                Assert.AreEqual("Couldn't load else/renamed#9 from github.com.", status.Text);
+            else if (issue)
+                StringAssert.StartsWith(status.Text, "Issue #9 ·");
+            else if (fails)
+                StringAssert.StartsWith(status.Text, "GitHub patch ·", "The reload falls back to the patch.");
+            else
+                StringAssert.StartsWith(status.Text, "Local checkout ");
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            reload.Release.TrySetResult();
+            heldRead.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("shown", "fails first")]
     [DataRow("shown", "fails last")]
     [DataRow("read fails", "fails first")]
@@ -1916,6 +2038,211 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("target document", true)]
+    [DataRow("target document", false)]
+    [DataRow("workspace side editor", true)]
+    [DataRow("workspace side editor", false)]
+    [DataRow("review file", true)]
+    [DataRow("review file", false)]
+    public Task AFileChosenInPlaceKeepsItsStatusFromAnAddAlreadyGoing(string where, bool adds) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("here-add-parity-").FullName;
+        foreach (var name in new[] { "Checkout.cs", "Seed.cs" })
+            File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
+        var github = new TargetGitHub();
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var catalog = WorkspaceCatalog.Empty;
+        var items = new List<WorkspaceItem>();
+        if (where != "review file")
+        {
+            (catalog, var repository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+            if (where == "workspace side editor")
+                items.Add(WorkspaceItem.ForRepository(repository.Id));
+        }
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [.. items]);
+        // The add goes into a workspace that isn't shown, so only the add itself can speak when it ends.
+        var into = new WorkspaceRecord(Guid.NewGuid(), "Into", []);
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(main).AddWorkspace(into));
+        var lookup = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            await IdleAsync(window);
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
+
+            string? pane = null;
+            var chosen = "Checkout.cs";
+            if (where == "workspace side editor")
+            {
+                SelectWorkspace(window, main.Id);
+                await IdleAsync(window);
+                Assert.AreEqual("Main", ShownWorkspace(window));
+                await WaitForSignal(await Choose("Seed.cs", "<C-CR>"));
+                await WaitFor(() => dock.FocusedPane?.StartsWith("editor-", StringComparison.Ordinal) == true, window);
+                pane = dock.FocusedPane!;
+            }
+            else
+            {
+                SelectDestination(window, "Notifications");
+                await IdleAsync(window);
+                var opened = await window.OpenGitHubTargetAsync(Target(where == "review file" ? 42 : 9));
+                Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
+                await IdleAsync(window);
+                if (where == "review file")
+                    chosen = window.FindControl<ListBox>("ReviewFiles")!.Items.OfType<ReviewBrowserItem>()
+                        .First(item => !item.IsOverview && !item.IsDirectory && item.Change != FileChange.Deleted).Path;
+            }
+
+            github.Overrides["repositories/903"] = HeldOnce(lookup.Waiting, lookup.Release,
+                """{"id":903,"full_name":"else/third"}""", adds ? null : new CommandException("gh: Not Found (HTTP 404)"));
+            var adding = window.AddDiscoveryItemAsync(into.Id, Target(11, 903, hint: "else/third"), TestContext.CancellationToken);
+            await WaitForSignal(lookup.Waiting.Task);
+
+            if (pane is not null)
+                Assert.IsTrue(dock.FocusPane(pane));
+            var before = status.Text;
+            await WaitForSignal(await Choose(chosen, "<CR>"));
+            await IdleAsync(window);
+            string expected;
+            switch (where)
+            {
+                case "workspace side editor":
+                    expected = Path.Combine(root, chosen);
+                    Assert.AreEqual(chosen, dock.TitleOf(pane!));
+                    break;
+                case "target document":
+                    expected = Path.Combine(root, chosen);
+                    Assert.AreEqual(chosen, window.FindControl<TextBlock>("DiffTitle")!.Text);
+                    break;
+                default:
+                    // A pull request's own file shows in its diff, which says which file it is.
+                    expected = status.Text!;
+                    Assert.AreNotEqual(before, status.Text);
+                    StringAssert.Contains(expected, chosen);
+                    Assert.AreEqual(chosen, window.FindControl<ListBox>("ReviewFiles")!.SelectedItem is ReviewBrowserItem page ? page.Path : null);
+                    break;
+            }
+            Assert.AreEqual(expected, status.Text);
+
+            // The add was going before the file was chosen in place, so it no longer speaks over it.
+            lookup.Release.SetResult();
+            var added = await WaitForSignal(adding);
+            Assert.AreEqual(adds ? DiscoveryHandoffOutcome.Added : DiscoveryHandoffOutcome.Failed, added.Outcome, added.Message);
+            await IdleAsync(window);
+            Assert.AreEqual(expected, status.Text);
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow("lookup first")]
+    [DataRow("file first")]
+    public Task AFileChosenInATargetsSideEditorWhileALinkedIssueIsLookedUpReplacesTheLink(string order) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var root = Directory.CreateTempSubdirectory("target-side-here-linked-").FullName;
+        foreach (var name in new[] { "Checkout.cs", "Seed.cs" })
+            File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
+        var github = new TargetGitHub { Worktree = root, LinkedIssues = """[{"url":"https://github.com/else/third/issues/7"}]""" };
+        github.Remotes[root] = "https://github.com/else/renamed.git";
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
+        var lookup = (Waiting: Signal(), Release: Signal());
+        var heldRead = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            await IdleAsync(window);
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Seed.cs\0");
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
+            var link = await Find<Button>(overview, button => button.Content is TextBlock { Text: "else/third #7" });
+
+            var dock = window.FindControl<DockHost>("Dock")!;
+            var status = window.FindControl<TextBlock>("Status")!;
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            async Task<Task> Choose(string file, string key)
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                KeyInput.Type(palette.Query, file);
+                await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
+                KeyInput.Send(palette.Query, key);
+                return window.GoToOpenTask!;
+            }
+            await WaitForSignal(await Choose("Seed.cs", "<C-CR>"));
+            await WaitFor(() => dock.FocusedPane?.StartsWith("editor-", StringComparison.Ordinal) == true, window);
+            var pane = dock.FocusedPane!;
+
+            github.Overrides["repos/else/third"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""");
+            Click(link);
+            await WaitForSignal(lookup.Waiting.Task);
+
+            window.BeforeGoToRead = async () =>
+            {
+                heldRead.Waiting.TrySetResult();
+                await heldRead.Release.Task;
+            };
+            Assert.IsTrue(dock.FocusPane(pane));
+            var here = await Choose("Checkout.cs", "<CR>");
+            await WaitForSignal(heldRead.Waiting.Task);
+
+            // The file was chosen after the link, so the link no longer goes anywhere once its repository is found.
+            var path = Path.Combine(root, "Checkout.cs");
+            if (order == "file first")
+            {
+                heldRead.Release.SetResult();
+                await WaitForSignal(here);
+                Assert.AreEqual(path, status.Text);
+            }
+            lookup.Release.SetResult();
+            if (order == "lookup first")
+            {
+                // The link has found its repository and given up before the file shows.
+                await WaitForSignal(window.IssueReferenceTask!);
+                Assert.AreNotEqual("#7 Item 7", window.FindControl<TextBlock>("IssueTitle")!.Text);
+                heldRead.Release.SetResult();
+                await WaitForSignal(here);
+            }
+            await IdleAsync(window);
+
+            Assert.AreEqual("Checkout.cs", dock.TitleOf(pane));
+            Assert.AreEqual(path, status.Text);
+            Assert.AreNotEqual("#7 Item 7", window.FindControl<TextBlock>("IssueTitle")!.Text);
+            Assert.AreEqual("#42 Item 42", window.FindControl<TextBlock>("DiffTitle")!.Text);
+            Assert.IsTrue(TargetViewShown(window));
+            AssertNoSecretShown(window);
+            return true;
+        }
+        finally
+        {
+            lookup.Release.TrySetResult();
+            heldRead.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(root, recursive: true);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task AFileChosenWhileALinkedIssuesRepositoryIsLookedUpReportsOnceItShows(bool issueFails) =>
@@ -1986,22 +2313,34 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("before the choices", true)]
-    [DataRow("before the choices", false)]
-    [DataRow("between the choices", true)]
-    [DataRow("between the choices", false)]
-    [DataRow("after the choices", true)]
-    [DataRow("after the choices", false)]
-    [DataRow("done before the files show", true)]
-    [DataRow("done before the files show", false)]
-    [DataRow("after the newer file shows", true)]
-    [DataRow("after the newer file shows", false)]
-    [DataRow("after the newer file shows, older fails", true)]
-    public Task AnAddGoingWhileFilesAreChosenInATargetSaysHowItEnded(string start, bool adds) =>
+    [DataRow("<C-CR>", "before the choices", true)]
+    [DataRow("<C-CR>", "before the choices", false)]
+    [DataRow("<C-CR>", "between the choices", true)]
+    [DataRow("<C-CR>", "between the choices", false)]
+    [DataRow("<C-CR>", "after the choices", true)]
+    [DataRow("<C-CR>", "after the choices", false)]
+    [DataRow("<C-CR>", "done before the files show", true)]
+    [DataRow("<C-CR>", "done before the files show", false)]
+    [DataRow("<C-CR>", "after the newer file shows", true)]
+    [DataRow("<C-CR>", "after the newer file shows", false)]
+    [DataRow("<C-CR>", "after the newer file shows, older fails", true)]
+    [DataRow("<CR>", "before the choices", true)]
+    [DataRow("<CR>", "before the choices", false)]
+    [DataRow("<CR>", "between the choices", true)]
+    [DataRow("<CR>", "between the choices", false)]
+    [DataRow("<CR>", "after the choices", true)]
+    [DataRow("<CR>", "after the choices", false)]
+    [DataRow("<CR>", "done before the files show", true)]
+    [DataRow("<CR>", "done before the files show", false)]
+    [DataRow("<CR>", "after the newer file shows", true)]
+    [DataRow("<CR>", "after the newer file shows", false)]
+    [DataRow("<CR>", "after the newer file shows, older fails", true)]
+    public Task AnAddGoingWhileFilesAreChosenInATargetSaysHowItEnded(string key, string start, bool adds) =>
+
         s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-side-add-").FullName;
-        foreach (var name in new[] { "Checkout.cs", "Other.cs" })
+        foreach (var name in new[] { "Checkout.cs", "Other.cs", "Seed.cs", "Seed2.cs" })
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
@@ -2016,10 +2355,28 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
-            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Other.cs\0");
+            github.Overrides["ls-files -z --cached --others --exclude-standard"] = () => Task.FromResult("Checkout.cs\0Other.cs\0Seed.cs\0Seed2.cs\0");
             github.ItemLoads.Enqueue(first);
             var opening = window.OpenGitHubTargetAsync(Target());
             await WaitForSignal(first.Waiting.Task);
+
+            var palette = window.FindControl<GoToPalette>("GoTo")!;
+            var dock = window.FindControl<DockHost>("Dock")!;
+            // Enter from an editor beside the document opens the file in that editor, so each choice gets its own.
+            var editors = new List<string>();
+            if (key == "<CR>")
+            {
+                foreach (var seed in new[] { "Seed.cs", "Seed2.cs" })
+                {
+                    Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
+                    KeyInput.Type(palette.Query, seed);
+                    await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == seed, window);
+                    KeyInput.Send(palette.Query, "<C-CR>");
+                    await WaitForSignal(window.GoToOpenTask!);
+                    await IdleAsync(window);
+                    editors.Add(dock.FocusedPane!);
+                }
+            }
 
             var started = 0;
             window.BeforeGoToRead = async () =>
@@ -2028,13 +2385,17 @@ public sealed partial class DocumentSurfaceTests
                 read.Waiting.TrySetResult();
                 await read.Release.Task;
             };
-            var palette = window.FindControl<GoToPalette>("GoTo")!;
             async Task<Task> Choose(string file)
             {
+                if (key == "<CR>")
+                {
+                    Assert.IsTrue(dock.FocusPane(editors[started]));
+                    Assert.AreEqual(editors[started], dock.FocusedPane);
+                }
                 Assert.IsTrue(window.OpenGoTo(GoToSources.Files));
                 KeyInput.Type(palette.Query, file);
                 await WaitFor(() => palette.Results.Items.OfType<GoToItem>().FirstOrDefault()?.Text == file, window);
-                KeyInput.Send(palette.Query, "<C-CR>");
+                KeyInput.Send(palette.Query, key);
                 return window.GoToOpenTask!;
             }
             Task<DiscoveryHandoffResult>? adding = null;
@@ -2073,6 +2434,8 @@ public sealed partial class DocumentSurfaceTests
                 reads[1].Release.SetResult();
                 await WaitForSignal(newer);
                 Assert.AreEqual(2, window.FindControl<DockHost>("Dock")!.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+                if (key == "<CR>")
+                    CollectionAssert.AreEqual(new[] { "Checkout.cs", "Other.cs" }, editors.Select(dock.TitleOf).ToArray());
             }
             var path = Path.Combine(root, "Other.cs");
             string expected;
@@ -2099,8 +2462,10 @@ public sealed partial class DocumentSurfaceTests
                     File.Delete(Path.Combine(root, "Checkout.cs"));
                 reads[0].Release.SetResult();
                 await WaitForSignal(older);
-                Assert.AreEqual(olderFails ? 1 : 2,
+                Assert.AreEqual(olderFails && key == "<C-CR>" ? 1 : 2,
                     window.FindControl<DockHost>("Dock")!.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
+                if (key == "<CR>")
+                    Assert.AreEqual(olderFails ? "Seed.cs" : "Checkout.cs", dock.TitleOf(editors[0]));
                 expected = added!.Message!;
                 Assert.AreEqual(expected, status.Text);
             }
