@@ -421,11 +421,15 @@ public sealed partial class ReviewWindow
         }
     }
 
-    private List<Control> ItemMenuEntries(object item) => DescribeItem(item) is { } target
-        ? BuildItemMenu(target, pinnable: item is not RepositoryEntry, item)
-        : TargetMenuView(item) is { } view ? BuildTargetMenu(view) : [];
+    private List<Control> ItemMenuEntries(object item)
+    {
+        var view = TargetMenuView(item);
+        return DescribeItem(item) is { } target ? BuildItemMenu(target, pinnable: item is not RepositoryEntry, item, view)
+            : view is not null ? [TargetAddMenu(view, null)] : [];
+    }
 
-    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
+    /// <param name="view">The target view the item is the verified subject of, whose choices go by its repository ID.</param>
+    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null, TargetView? view = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
         if (ShownWorkspaceRecord is { } workspace && UnassignedWorktreeItem(target) is { } unassigned)
@@ -450,8 +454,8 @@ public sealed partial class ReviewWindow
         }
 
         var others = _catalog.Workspaces.Where(workspace => !pinnable || workspace.Id != shown?.Id).ToArray();
-        var add = new MenuItem { Header = "Add to workspace" };
-        foreach (var choice in (List<Control>)
+        var add = view is not null ? TargetAddMenu(view, target) : new MenuItem { Header = "Add to workspace" };
+        foreach (var choice in view is not null ? [] : (List<Control>)
         [
             .. others.Select(workspace =>
             {

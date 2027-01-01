@@ -31,6 +31,8 @@ public sealed partial class ReviewWindow
         public GitHubItemTarget Handoff { get; } = handoff;
         public string Host => Handoff.Host;
         public string Label { get; } = label;
+        /// <summary>The add and create requests its menus started that haven't finished, which leaving the view gives up.</summary>
+        public List<CancellationTokenSource> Handoffs { get; } = [];
     }
 
     /// <summary>What a load in a target view is of, taken from validated values before the load starts.</summary>
@@ -166,18 +168,54 @@ public sealed partial class ReviewWindow
         _ => default,
     }) == (view.Handoff.RepositoryIdentity, view.Handoff.Number, view.Handoff.Kind) ? view : null;
 
-    private List<Control> BuildTargetMenu(TargetView view)
+    /// <summary>
+    /// The target's workspace choices. Adding and creating go by the repository ID the view verified, since any name the
+    /// item was listed or loaded under may have passed to another repository since; a checked workspace removes the
+    /// catalog's item, which needs no lookup. Each choice does what its row showed when the menu was built.
+    /// </summary>
+    private MenuItem TargetAddMenu(TargetView view, ItemTarget? cataloged)
     {
         var add = new MenuItem { Header = "Add to workspace" };
         foreach (var workspace in _catalog.Workspaces)
-            add.Items.Add(MenuAction(workspace.Name, () => _target == view
-                ? AddDiscoveryItemAsync(workspace.Id, view.Handoff, _discoveryLifetime.Token) : Task.CompletedTask));
+        {
+            var contained = cataloged is not null && Contains(workspace, cataloged.Item);
+            var choice = MenuAction(workspace.Name, contained
+                ? () => _target == view ? SetWorkspaceItemResultAsync(workspace.Id, cataloged!, false, false, default) : Task.CompletedTask
+                : () => RunTargetHandoff(view, token =>
+                    AddDiscoveryItemAsync(workspace.Id, view.Handoff, token, ownsStatus: () => _target == view)));
+            if (cataloged is not null)
+            {
+                choice.ToggleType = MenuItemToggleType.CheckBox;
+                choice.IsChecked = contained;
+            }
+            add.Items.Add(choice);
+        }
         if (add.Items.Count > 0)
             add.Items.Add(new Separator());
-        add.Items.Add(MenuAction("New workspace from this item…", () => _target == view
-            ? CreateWorkspaceFromDiscoveryAsync(view.Handoff, _discoveryLifetime.Token) : Task.CompletedTask));
-        return [add];
+        add.Items.Add(MenuAction("New workspace from this item…",
+            () => RunTargetHandoff(view, token => CreateWorkspaceFromDiscoveryAsync(view.Handoff, token))));
+        return add;
     }
+
+    /// <summary>Runs a handoff the view's menu asked for until it finishes, the view ends, or the window closes.</summary>
+    private async Task RunTargetHandoff(TargetView view, Func<CancellationToken, Task<DiscoveryHandoffResult>> handoff)
+    {
+        if (_target != view)
+            return;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_discoveryLifetime.Token);
+        view.Handoffs.Add(lifetime);
+        try
+        {
+            var result = await handoff(lifetime.Token);
+            TargetHandoffFinishedForTesting?.Invoke(result);
+        }
+        finally
+        {
+            view.Handoffs.Remove(lifetime);
+        }
+    }
+
+    internal Action<DiscoveryHandoffResult>? TargetHandoffFinishedForTesting { get; set; }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>
     internal async Task<TargetOpenResult> OpenTargetInBrowserAsync(string host, Uri? webUrl, string label)
@@ -333,6 +371,9 @@ public sealed partial class ReviewWindow
         if (_target is not { } view)
             return;
         _target = null;
+        // A save already under way still lands; everything the view's menus asked for before that is given up.
+        foreach (var handoff in view.Handoffs.ToArray())
+            handoff.Cancel();
         if (_codeRequestTarget == view)
             _codeRequest?.Cancel();
         // The palette lists and previews the view's files; closing it ends those loads with it.

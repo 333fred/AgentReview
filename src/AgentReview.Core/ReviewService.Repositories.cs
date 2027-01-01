@@ -40,8 +40,10 @@ public sealed partial class ReviewService
             $"repositories/{target.RepositoryId.ToString(CultureInfo.InvariantCulture)}", token).ConfigureAwait(false);
         if (repository.GitHubId != target.RepositoryId)
             throw new JsonException("GitHub returned a different repository ID.");
+        token.ThrowIfCancellationRequested();
         var reference = new ItemReference(repository.Slug!, target.Number, target.Kind);
         var item = await ResolveReferenceAsync(reference, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         // Names can change hands between the lookups, so even an unchanged name is checked by ID. A rename is the same
         // repository; a different ID under any name means the item isn't in the one that was found.
         var current = await ResolveRepositoryAsync(item.Repository, token).ConfigureAwait(false);

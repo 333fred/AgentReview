@@ -76,6 +76,7 @@ public sealed partial class ReviewWindow
                 : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
                     knownRepository is { } source ? preparedItem.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
                     repository, number, cancellationToken), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             var issues = new List<PreparedLink>();
             foreach (var reference in linked)
                 if (TryIssueReference(reference.Url, repository, out var slug, out var issue))

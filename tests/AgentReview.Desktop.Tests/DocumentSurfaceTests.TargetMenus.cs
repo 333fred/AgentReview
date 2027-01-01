@@ -40,13 +40,19 @@ public sealed partial class DocumentSurfaceTests
     private static void InvokeTargetMenu(MenuItem choice) => choice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task OpenedTargetMenuUsesTheCurrentRepositoryAndLinkedIssues(bool create) => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public Task OpenedTargetMenuUsesTheCurrentRepositoryAndLinkedIssues(bool create, bool cataloged) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
-        var (window, database) = TargetWindow(github, create ? WorkspaceCatalog.Empty : WorkspaceCatalog.Empty.AddWorkspace(dest));
+        // A cataloged repository also has the shown pull request's links to issue 7, loaded under the name 902 took since.
+        var (known, record) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var home = new WorkspaceRecord(Guid.NewGuid(), "Home", [WorkspaceItem.ForRepository(record.Id)]);
+        var seeded = cataloged ? known.AddWorkspace(home) : WorkspaceCatalog.Empty;
+        var (window, database) = TargetWindow(github, create ? seeded : seeded.AddWorkspace(dest));
         try
         {
             await IdleAsync(window);
@@ -86,7 +92,9 @@ public sealed partial class DocumentSurfaceTests
             var repository = saved.Repositories.Single();
             Assert.AreEqual("github.com/else/current", repository.Slug);
             Assert.AreEqual(901L, repository.GitHubId);
-            var workspace = saved.Workspaces.Single();
+            if (cataloged)
+                Assert.AreEqual(record.Id, repository.Id, "The catalog's record of the repository is kept.");
+            var workspace = saved.Workspaces.Single(entry => entry.Id != home.Id);
             Assert.AreEqual(create ? "Item 42" : dest.Name, workspace.Name);
             if (!create)
                 Assert.AreEqual(dest.Id, workspace.Id);

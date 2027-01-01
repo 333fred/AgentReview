@@ -288,12 +288,16 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     /// Adds the item, with its repository, to a workspace. The window stays where it is, on the discovery page or
     /// another workspace.
     /// </summary>
+    /// <param name="ownsStatus">
+    /// Whether the status bar is still this request's to report in, besides the newer status anything has claimed since.
+    /// By default only until another page or workspace is chosen.
+    /// </param>
     internal async Task<DiscoveryHandoffResult> AddDiscoveryItemAsync(Guid workspaceId, GitHubItemTarget target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<bool>? ownsStatus = null)
     {
         // Another page or workspace chosen meanwhile owns the status bar, though the result still goes to this page.
         var selectionVersion = _workspaceSelectionVersion;
-        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
+        var statusAuthority = CaptureStatus(ownsStatus ?? (() => _workspaceSelectionVersion == selectionVersion));
         var statusNavigation = _statusNavigation.Capture();
         var origin = HandoffOrigin(target);
         var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
