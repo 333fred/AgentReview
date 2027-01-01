@@ -403,16 +403,26 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         };
         // The window scrolls the page rather than squeezing the lists below this, so a taller filter or expanded rules
         // don't leave them too short to read.
+        // Set from a query's change until the filter has been laid out for it, so its old size isn't recorded as the new
+        // query's; content built meanwhile doesn't match the query last recorded, and starts without a minimum.
+        var relabel = false;
         void Measured()
         {
-            if (filter.Bounds.Height <= 0)
+            // Content that has been replaced or left the window no longer speaks for the query shown.
+            if (filter.Bounds.Height <= 0 || TopLevel.GetTopLevel(filter) is null)
                 return;
+            relabel = false;
             page.MinHeight = filter.Bounds.Height + filter.Margin.Bottom + MinimumListsHeight;
             _pageMinimum = (createdFrom.AccountEpoch, input.Text ?? "", page.MinHeight);
         }
         filter.SizeChanged += (_, _) => Measured();
-        // A query that leaves the filter's size alone is still the one the measurement now belongs to.
-        input.TextChanged += (_, _) => Measured();
+        input.TextChanged += (_, _) => relabel = true;
+        // A query that leaves the filter's size alone is still the one the measurement belongs to once it's laid out.
+        filter.LayoutUpdated += (_, _) =>
+        {
+            if (relabel && filter.IsMeasureValid && filter.IsArrangeValid)
+                Measured();
+        };
         shown[Grid.RowProperty] = 2;
         page.Children.Add(shown);
         if (snapshot.Hotlist is { } part && hotlist is { } sources)

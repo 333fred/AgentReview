@@ -30,6 +30,7 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     private readonly CancellationTokenSource _discoveryLifetime = new();
     private DiscoveryDestination[] _discoveryPages = [];
     private DiscoveryDestination? _discovery;
+    private DiscoveryDestination? _lastShownDiscovery;
     // The page that's loading and polling: the chosen one, only while no target or Settings covers it.
     private DiscoveryDestination? _runningDiscovery;
     // Bumped when the signed-in account may have changed, so nothing loaded for the previous one is shown.
@@ -149,8 +150,13 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         if (_discovery == page)
             return;
         _discovery = page;
-        // Every page shares the page's scroll position, so each starts at its top rather than where the last one was left.
-        DiscoveryScroll.Offset = default;
+        // Every page shares the page's scroll position, so a different page starts at its top; coming back to the last one
+        // from a workspace keeps the place its lists are still at.
+        if (page is not null && page != _lastShownDiscovery)
+        {
+            _lastShownDiscovery = page;
+            DiscoveryScroll.Offset = default;
+        }
         RunDiscovery();
     }
 

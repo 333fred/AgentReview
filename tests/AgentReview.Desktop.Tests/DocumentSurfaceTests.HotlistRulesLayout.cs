@@ -193,7 +193,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var api = new FakeNotificationsApi();
         QueueLongHotlist(api, 40);
-        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
+        var (window, page, _, store) = HotlistAndTallWindow(api);
         try
         {
             await MeasureCollapsedAtMinimum(window, page);
@@ -219,6 +219,15 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             Assert.IsFalse(editor.IsDirty, "Enter on Save saves the rules.");
             Assert.AreEqual("Saved.", editor.Status.Text);
+            var saved = new HotlistRulesStore(store.FilePath).Load().Rules!.RuleSets;
+            Assert.AreEqual(new HotlistTeam("org", "teamx"), saved.Single(ruleSet => ruleSet.Key.Id == 901).EligibilityTeam,
+                "The edit typed into the field is what's saved.");
+            CollectionAssert.AreEquivalent(new long[] { 901, 902, 903 }, saved.Select(ruleSet => ruleSet.Key.Id).ToArray());
+            Assert.IsTrue(saved.Where(ruleSet => ruleSet.Key.Id != 901).All(ruleSet => ruleSet.EligibilityTeam == new HotlistTeam("org", "team")),
+                "The other rule sets are saved unchanged.");
+            Assert.AreEqual("org/teamx", editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901).EligibilityTeam,
+                "The saved edit is still what the rules show after the page reloads.");
+            Assert.AreEqual("org/teamx", field.Text);
 
             // Saving reloads the page, which replaces its filter.
             await TabUntil(window, focused => focused == FilterOf(window), "the filter", back: true);

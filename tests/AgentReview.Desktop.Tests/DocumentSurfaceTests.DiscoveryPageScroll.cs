@@ -1,9 +1,12 @@
 using System.Net;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -462,6 +465,49 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             Assert.AreEqual(measured, seeded.Single().MinHeight, 0.5, "A reload with the query typed since starts at its minimum.");
 
+            // A reload published after the query changes, before the filter has been laid out for it, doesn't start at the
+            // last query's minimum. Only jobs above layout's priority run until the reload is published, so it's built first.
+            var held = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var prs42 = string.Join(',', Enumerable.Range(1, 42).Select(number => $"\"p{number}\":{HotlistPr(number)}"));
+            QueueHotlistLoad(api, () => held.Task, HotlistThreads(42, 1));
+            api.On(FakeNotificationsApi.GraphQL, () => Task.FromResult(HotlistAnswer(prs42)));
+            var asked = api.Sent.Count(url => url == FakeNotificationsApi.GraphQL);
+            page.Refresh();
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == asked + 1, window);
+            var filter = FilterOf(window);
+            var laidOut = false;
+            var laidOutWhenSeeded = true;
+            filter.LayoutUpdated += (_, _) => laidOut = true;
+            DiscoveryContentOf(window).PropertyChanged += (_, args) =>
+            {
+                if (args.Property == ContentControl.ContentProperty)
+                    laidOutWhenSeeded = laidOut;
+            };
+            // A valid query, so the 42nd thread changes the rows shown and the content is built again; it's no taller than
+            // "PR", so only the query tells the measurements apart.
+            filter.Text = "PR 4";
+            held.SetResult(HotlistAnswer(prs42));
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (seeded.Count < 2 && waited.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs(Avalonia.Threading.DispatcherPriority.Normal);
+                Thread.Sleep(1);
+            }
+            Assert.AreEqual(2, seeded.Count, $"The reload is published: {page.State} {page.Error}.");
+            Assert.IsFalse(laidOutWhenSeeded, "The reload was built before the filter was laid out for the new query.");
+            Assert.AreEqual(0, seeded[1].MinHeight, "A reload for a query not yet measured doesn't start at another query's minimum.");
+            await Settle(window, page);
+            await SettleLayout(window);
+            Assert.AreNotSame(filter, FilterOf(window), "The reload replaced the page's content.");
+            Assert.AreEqual(measured, ((Control)DiscoveryContentOf(window).Content!).MinHeight, 0.5, "Its own measurement sets its minimum.");
+
+            // Once laid out, the query it was measured for seeds the next reload.
+            QueueLongHotlist(api, 40);
+            page.Refresh();
+            await Settle(window, page);
+            Assert.AreEqual(3, seeded.Count);
+            Assert.AreEqual(measured, seeded[2].MinHeight, 0.5, "A reload with the measured query starts at its minimum.");
+
             // Another account's first content hasn't been measured, though it has the same (empty) query.
             await TypeQuery(window, "");
             await SettleLayout(window);
@@ -488,25 +534,99 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    /// <summary>The notifications page with the rules saved in <c>Rules</c>, and the tall page beside it.</summary>
+    private (ReviewWindow Window, DiscoveryDestination Page, WorkspaceRecord Workspace, HotlistRulesStore Rules) HotlistAndTallWindow(
+        FakeNotificationsApi api)
+    {
+        var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [workspace]));
+        var rules = HotlistRulesIn(database, others: 2);
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(database), sessions: Sessions,
+            watchers: Watches.Service, time: Time, discovery: [api.Provider(Time, rules: rules), new TallDiscoveryProvider()],
+            hotlistRules: rules) { Width = 1000, Height = 900, LaunchTargetUri = _ => Task.FromResult(true) };
+        window.Show();
+        return (window, Page(window, "Notifications"), workspace, rules);
+    }
+
     [TestMethod]
-    public Task ChoosingTheShownPageAgainKeepsItsPlace() => s_session.Dispatch(async Task<bool> () =>
+    public Task ComingBackToAPageKeepsItsPlaceAndAnotherPageStartsAtItsTop() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
-        QueueLongHotlist(api, 40);
-        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
+        // Pull requests 3 to 42, so pull request 42 is one the gh fake can open.
+        QueueLongHotlist(api, 40, first: 3);
+        var (window, page, workspace, _) = HotlistAndTallWindow(api);
         try
         {
             await MeasureCollapsedAtMinimum(window, page);
             await ExpandHotlistRules(window);
             var outer = PageScrollOf(window);
-            outer.Offset = new(0, outer.Extent.Height);
-            await IdleAsync(window);
-            var at = outer.Offset.Y;
-            Assert.IsTrue(at > 0);
-            SelectDestination(window, "Notifications");
-            await IdleAsync(window);
+            var inbox = InboxScrollOf(window);
+            // The page is scrolled down to the inbox, which only realizes rows where the page shows it.
+            outer.Offset = new(0, InWindow(inbox, window).Top - InWindow(outer, window).Top);
+            inbox.Offset = new(0, inbox.Extent.Height / 2);
             await SettleLayout(window);
-            Assert.AreEqual(at, outer.Offset.Y, 0.5, "Choosing the page that's shown leaves it where it was.");
+            Assert.IsTrue(outer.Offset.Y > 0 && inbox.Offset.Y > 0, "The page and the inbox are both scrolled.");
+            AssertFullyShown(window, inbox, "inbox");
+
+            // The title of the inbox's first row showing in its viewport, and where the window shows it.
+            (string? Title, double Top) Shown()
+            {
+                var viewport = InWindow(InboxScrollOf(window), window);
+                var title = InboxScrollOf(window).GetVisualDescendants().OfType<SelectableTextBlock>()
+                    .First(text => text.IsEffectivelyVisible && text.Text?.StartsWith("PR ", StringComparison.Ordinal) == true
+                        && InWindow(text, window).Intersects(viewport));
+                return (title.Text, InWindow(title, window).Top);
+            }
+            var outerAt = outer.Offset.Y;
+            var inboxAt = inbox.Offset.Y;
+            var rowAt = Shown();
+            async Task AssertKept(string after)
+            {
+                await Settle(window, page);
+                await SettleLayout(window);
+                Assert.AreEqual(outerAt, outer.Offset.Y, 0.5, $"The page keeps its place {after}.");
+                Assert.AreSame(inbox, InboxScrollOf(window), $"The inbox is the same one {after}.");
+                Assert.AreEqual(inboxAt, inbox.Offset.Y, 0.5, $"The inbox keeps its place {after}.");
+                var row = Shown();
+                Assert.AreEqual(rowAt.Title, row.Title, $"The same notification is shown {after}.");
+                Assert.AreEqual(rowAt.Top, row.Top, 0.5, $"The notification stays where it was {after}.");
+            }
+
+            QueueLongHotlist(api, 40, first: 3);
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+            Assert.AreEqual("W", ShownWorkspace(window));
+            SelectDestination(window, "Notifications");
+            await AssertKept("after a workspace is shown and the page chosen again");
+
+            QueueLongHotlist(api, 40, first: 3);
+            var open = HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+                .First(button => AutomationProperties.GetName(button) == "Open PR 42");
+            open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitFor(() => TargetViewShown(window), window);
+            await IdleAsync(window);
+            ClickShownDestination(window);
+            await WaitFor(() => !TargetViewShown(window), window);
+            await AssertKept("after an item is opened from it and left");
+
+            SelectDestination(window, TallDiscoveryProvider.PageName);
+            await Page(window, TallDiscoveryProvider.PageName).CurrentLoad;
+            await SettleLayout(window);
+            Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, "The other page scrolls too.");
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, "Another page starts at its top.");
+            outer.Offset = new(0, 200);
+            await SettleLayout(window);
+            SelectWorkspace(window, workspace.Id);
+            await IdleAsync(window);
+            SelectDestination(window, TallDiscoveryProvider.PageName);
+            await SettleLayout(window);
+            Assert.AreEqual(200, outer.Offset.Y, 0.5, "That page keeps its own place after a workspace is shown.");
+
+            QueueLongHotlist(api, 40, first: 3);
+            SelectDestination(window, "Notifications");
+            await Settle(window, page);
+            await SettleLayout(window);
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, "Switching back from another page starts at the top.");
             return true;
         }
         finally
@@ -706,6 +826,83 @@ public sealed partial class DocumentSurfaceTests
             window.Height = 900;
             await IdleAsync(window);
             AssertInsertions("at a normal size");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task TheShippedPagesFitTheWindowAndDontKeepTheNotificationsMinimum() => s_session.Dispatch(async Task<bool> () =>
+    {
+        async Task AssertFits(ReviewWindow window, string page, string message, string when)
+        {
+            SelectDestination(window, page);
+            await Page(window, page).CurrentLoad;
+            await SettleLayout(window);
+            var outer = PageScrollOf(window);
+            Assert.AreEqual(Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, outer.HorizontalScrollBarVisibility);
+            AssertPageDoesntScroll(window, $"on {page} {when}");
+            AssertContentFillsPage(window);
+            var content = (Control)DiscoveryContentOf(window).Content!;
+            Assert.AreEqual(0, content.MinHeight, $"{page} asks for no height of its own {when}.");
+            var text = DiscoveryContentOf(window).GetVisualDescendants().OfType<SelectableTextBlock>().Single();
+            Assert.AreEqual(message, text.Text);
+            AssertFullyShown(window, text, $"{page} message {when}");
+        }
+
+        // The pages the app ships with when no provider is configured.
+        var window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(SeedCatalog(WorkspaceCatalog.Empty)),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 780, Height = 480 };
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            Assert.AreEqual(new Size(780, 480), window.ClientSize);
+            foreach (var size in new[] { "at the smallest size", "at a normal size" })
+            {
+                if (size == "at a normal size")
+                {
+                    window.Width = 1000;
+                    window.Height = 900;
+                }
+                await AssertFits(window, "Notifications", "Notifications will appear here.", size);
+                await AssertFits(window, "Insertions and flows", "Insertions and flows will appear here.", size);
+                await AssertFits(window, "Notifications", "Notifications will appear here.", $"{size}, chosen again");
+            }
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+
+        // The shipped placeholder after notifications whose query error makes the smallest page scroll.
+        var api = new FakeNotificationsApi();
+        api.Load(null, [.. Enumerable.Range(1, 40).Select(id => FakeNotificationsApi.Thread(id.ToString(System.Globalization.CultureInfo.InvariantCulture), title: $"PR {id}"))]);
+        window = new ReviewWindow(null, new TargetGitHub().Service(), new WorkspaceCatalogStore(SeedCatalog(WorkspaceCatalog.Empty)),
+            sessions: Sessions, watchers: Watches.Service, time: Time,
+            discovery: [api.Provider(Time), new TallDiscoveryProvider(), PlaceholderDiscoveryProvider.Insertions])
+        { Width = 780, Height = 480 };
+        window.Show();
+        try
+        {
+            var notifications = Page(window, "Notifications");
+            await notifications.CurrentLoad;
+            await IdleAsync(window);
+            await TypeQuery(window, "is:saved");
+            await SettleLayout(window);
+            Assert.IsTrue(PageScrollOf(window).Extent.Height > PageScrollOf(window).Viewport.Height + 1,
+                "The notifications' minimum makes the smallest page scroll.");
+            await AssertFits(window, "Insertions and flows", "Insertions and flows will appear here.", "after notifications with a query error");
+
+            // Nothing docked beside the content changes between these two, so only the content tells the page its height.
+            SelectDestination(window, TallDiscoveryProvider.PageName);
+            await Page(window, TallDiscoveryProvider.PageName).CurrentLoad;
+            await SettleLayout(window);
+            Assert.IsTrue(PageScrollOf(window).Extent.Height > PageScrollOf(window).Viewport.Height + 1, "The tall page scrolls.");
+            await AssertFits(window, "Insertions and flows", "Insertions and flows will appear here.", "after a page that scrolls");
             return true;
         }
         finally
