@@ -38,6 +38,14 @@ public sealed partial class ReviewWindow
         }
         var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
         var sourceStatus = statusAuthority ?? CaptureStatus();
+        // In a target view the load holds the status while it reads another repository, so a file chosen meanwhile takes
+        // the status from it rather than being reported over once the load goes on.
+        if (loadSubject is not null && !refresh && foreground)
+        {
+            _issueStatusAuthority = sourceStatus;
+            _issueStatusRestorable = sourceStatus.IsCurrent;
+            statusAuthority = sourceStatus;
+        }
         ReviewWorkspace? source;
         try
         {
