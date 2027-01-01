@@ -65,6 +65,17 @@ public sealed partial class ReviewWindow
         var preparedItem = ApplyRememberedCheckout(target.Item, knownRepository, remembered);
         try
         {
+            var directory = preparedItem.ResolveCheckout(knownRepository) ?? Path.GetTempPath();
+            // A handoff verified the repository's name by ID, which its links are confirmed against in the same answers.
+            if (target is { VerifiedRepositoryId: { } verifiedId, NewRepository: { } verified } && verified.GitHubId == verifiedId)
+            {
+                var links = await Task.Run(() => _reviews.LoadVerifiedLinkedIssuesAsync(directory, verified, number,
+                    cancellationToken), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return new(itemId, repositoryItemId, identity, remembered,
+                    [.. links.Select(link => new PreparedLink(link.Repository, link.Number, Guid.NewGuid(), Guid.NewGuid()))], null);
+            }
+
             repository ??= (await _reviews.ReadRepositoryAsync(knownRepository, cancellationToken)).Slug
                 ?? throw new InvalidOperationException("The repository has no GitHub name.");
             // The open review's links name repositories as they were when its details loaded, which a rename since may
@@ -73,9 +84,8 @@ public sealed partial class ReviewWindow
                 && review.Workspace?.RepositoryIdentity == identity
                 && review.Details.LinkedIssues is { } known
                 ? known
-                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
-                    knownRepository is { } source ? preparedItem.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
-                    repository, number, cancellationToken), cancellationToken);
+                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(directory, repository, number, cancellationToken),
+                    cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             var issues = new List<PreparedLink>();
             foreach (var reference in linked)
@@ -88,6 +98,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
+            // A handoff cancelled by leaving its page reports nothing, including a sign-in GitHub asked for meanwhile.
+            cancellationToken.ThrowIfCancellationRequested();
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
             return new(itemId, repositoryItemId, identity, remembered, [], target.Origin.Subject is not null

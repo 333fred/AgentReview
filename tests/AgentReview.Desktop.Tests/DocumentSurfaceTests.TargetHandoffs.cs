@@ -12,6 +12,9 @@ public sealed partial class DocumentSurfaceTests
 {
     private const string Repository901 = """{"id":901,"full_name":"else/renamed"}""";
 
+    /// <summary>How every page of the verified linked-issue query for pull request 42 ends, whatever repository it names.</summary>
+    private const string LinkedIssuesOf42 = "-F number=42";
+
     /// <summary>A GitHub answer or catalog save that waits until the test releases it, optionally with a failure.</summary>
     private sealed class Held
     {
@@ -161,8 +164,7 @@ public sealed partial class DocumentSurfaceTests
             if (pending == "lookup")
                 github.Overrides["repositories/901"] = InOrder(Repository901, held);
             else
-                github.Overrides["--json closingIssuesReferences"] = InOrder(
-                    """{"closingIssuesReferences":[{"url":"https://github.com/else/renamed/issues/9"}]}""", held);
+                github.Overrides[LinkedIssuesOf42] = InOrder(LinkedIssuesPage(901, 42, [(901, "else/renamed", 9)]), held);
             var before = StoreBytes(database);
             ClickTarget(TargetTabMenu(window), dest.Name);
             await WaitForSignal(held.Waiting.Task);

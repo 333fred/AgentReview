@@ -307,10 +307,12 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
             var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
             var (outcome, message) = resolved is { } found
                 ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, origin, cancellationToken,
-                    statusAuthority, statusNavigation)
+                    statusAuthority, statusNavigation, verified: true)
                 : (DiscoveryHandoffOutcome.Failed, failure!);
-            // A successful add has already reported itself, and may be waiting for the workspace's listing to show it.
-            if (outcome != DiscoveryHandoffOutcome.Added && statusAuthority.IsCurrent)
+            // A successful add has already reported itself, and may be waiting for the workspace's listing to show it. In
+            // a view, another of its adds finishing first doesn't claim the status from this one, which is newer news.
+            if (outcome != DiscoveryHandoffOutcome.Added
+                && (ownsStatus is null ? statusAuthority.IsCurrent : statusAuthority.IsCurrentExceptItemChange))
                 Status.Text = message;
             return new(outcome, message);
         }
@@ -332,19 +334,23 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         YieldPendingTargetOpen();
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var origin = HandoffOrigin(target);
+        // A view's linked items and sign-ins don't choose anything in the rail, but once the view ends its own menu's
+        // request no longer speaks for it or gives it the window.
+        var view = _target is { } shown && ReferenceEquals(shown.Handoff, target) ? shown : null;
+        Func<bool>? ownsView = view is null ? null : () => _target == view;
         try
         {
             var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
             if (resolved is not { } found)
             {
-                if (statusAuthority.IsCurrent)
+                if (view is null ? statusAuthority.IsCurrent : statusAuthority.IsCurrentExceptItemChange && ownsView!())
                     Status.Text = failure;
                 return new(DiscoveryHandoffOutcome.Failed, failure);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item, origin), selectionVersion,
-                cancellationToken);
+            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item, origin, verified: true),
+                selectionVersion, cancellationToken, view is null ? null : statusAuthority, ownsView);
             return id is null ? new(DiscoveryHandoffOutcome.Failed, message) : new(DiscoveryHandoffOutcome.Created, message, id);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -375,6 +381,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
+            // Leaving the page gives the handoff up, including any sign-in GitHub asked for meanwhile.
+            cancellationToken.ThrowIfCancellationRequested();
             if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
                 ShowAuthExpired(auth.Host);
             return (null, origin.Subject is { } subject ? TargetFailureMessage(failure, target.Host, subject.Label, "add")

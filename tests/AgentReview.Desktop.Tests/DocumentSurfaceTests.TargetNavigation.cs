@@ -101,7 +101,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(TargetOpenOutcome.Opened, opened.Outcome, opened.Message);
             await IdleAsync(window);
             // The menu looks linked issues up again under the name verified by ID, so that lookup is what fails.
-            github.Overrides["--json closingIssuesReferences"] = () => Task.FromException<string>(LeakyFailure("other"));
+            github.Overrides[LinkedIssuesOf42] = () => Task.FromException<string>(LeakyFailure("other"));
             var statuses = new List<string?>();
             var status = window.FindControl<TextBlock>("Status")!;
             status.PropertyChanged += (_, change) =>

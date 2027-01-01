@@ -374,8 +374,12 @@ public sealed partial class ReviewWindow
     /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
+    /// <param name="VerifiedRepositoryId">
+    /// The ID a discovery handoff verified <paramref name="NewRepository"/>'s name against, whose linked issues are then
+    /// listed in answers that confirm it again.
+    /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null);
+        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null, long? VerifiedRepositoryId = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
@@ -787,8 +791,13 @@ public sealed partial class ReviewWindow
     /// before looking the item up. A later choice or request keeps the window where it is, and the new workspace is
     /// only listed.
     /// </param>
+    /// <param name="statusAuthority">The status this request may still report in, if it claimed one when the user asked.</param>
+    /// <param name="ownsView">
+    /// Whether the view the request was made in is still shown, when it was made in one. Once the view ends, the new
+    /// workspace is only listed and its outcome is only returned.
+    /// </param>
     private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, StatusAuthority? statusAuthority = null, Func<bool>? ownsView = null)
     {
         var id = Guid.NewGuid();
         // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
@@ -797,7 +806,8 @@ public sealed partial class ReviewWindow
             YieldPendingTargetOpen();
         // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
         // callers drop the message, so the status bar is the only place a failure can show.
-        bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;
+        bool MayShowOutcome() => (selectionVersion is null || ownSelection == _workspaceSelectionVersion)
+            && (statusAuthority?.IsCurrentExceptItemChange ?? true) && (ownsView?.Invoke() ?? true);
         try
         {
             var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
@@ -821,7 +831,7 @@ public sealed partial class ReviewWindow
                     Status.Text = message;
             }, _ =>
             {
-                creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
+                creationOwnsSelection = ownSelection == _workspaceSelectionVersion && (ownsView?.Invoke() ?? true);
                 if (creationOwnsSelection)
                     SetDiscovery(null);
                 return creationOwnsSelection

@@ -72,9 +72,8 @@ public sealed partial class DocumentSurfaceTests
             github.Overrides["repositories/902"] = github.Overrides["repos/else/renamed"] =
                 () => Task.FromResult("""{"id":902,"full_name":"else/renamed"}""");
             github.Overrides["repos/else/current"] = github.Overrides["repositories/901"];
-            github.Overrides["pr view 42 --repo else/current --json closingIssuesReferences"] =
-                github.Overrides["pr view 42 --repo github.com/else/current --json closingIssuesReferences"] =
-                () => Task.FromResult("""{"closingIssuesReferences":[{"url":"https://github.com/else/current/issues/11"}]}""");
+            github.Overrides["-f owner=else -f name=current -F number=42"] =
+                () => Task.FromResult(LinkedIssuesPage(901, 42, [(901, "else/current", 11)]));
 
             InvokeTargetMenu(choice);
             menu.Close();
@@ -84,10 +83,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.EndsWith("gh api --hostname github.com repositories/901", handoff[0]);
             Assert.IsTrue(handoff.Any(command => command.EndsWith("repos/else/current/issues/42", StringComparison.Ordinal)));
             Assert.IsTrue(handoff.Any(command => command.EndsWith("repos/else/current", StringComparison.Ordinal)));
-            Assert.IsTrue(handoff.Any(command => command.EndsWith("else/current --json closingIssuesReferences", StringComparison.Ordinal)));
+            Assert.IsTrue(handoff.Any(command => command.EndsWith("-f owner=else -f name=current -F number=42", StringComparison.Ordinal)));
             Assert.IsFalse(handoff.Any(command => command.EndsWith("repositories/902", StringComparison.Ordinal)
                 || command.EndsWith("repos/else/renamed", StringComparison.Ordinal)
-                || command.EndsWith("repos/else/renamed/issues/42", StringComparison.Ordinal)));
+                || command.EndsWith("repos/else/renamed/issues/42", StringComparison.Ordinal)
+                || command.Contains("-f name=renamed", StringComparison.Ordinal)
+                || command.EndsWith("--json closingIssuesReferences", StringComparison.Ordinal)));
             var saved = Saved(database);
             var repository = saved.Repositories.Single();
             Assert.AreEqual("github.com/else/current", repository.Slug);
@@ -297,12 +298,11 @@ public sealed partial class DocumentSurfaceTests
             SelectDestination(window, "Notifications");
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
             await IdleAsync(window);
-            github.Overrides["pr view 42 --repo else/renamed --json closingIssuesReferences"] =
-                github.Overrides["pr view 42 --repo github.com/else/renamed --json closingIssuesReferences"] = async () =>
+            github.Overrides["-f owner=else -f name=renamed -F number=42"] = async () =>
                 {
                     linked.Waiting.TrySetResult();
                     await linked.Release.Task;
-                    return """{"closingIssuesReferences":[]}""";
+                    return LinkedIssuesPage(901, 42, []);
                 };
             var menu = TargetTabMenu(window);
             InvokeTargetMenu(TargetMenuChoice(menu, dest.Name));

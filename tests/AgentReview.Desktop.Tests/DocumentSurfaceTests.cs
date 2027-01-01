@@ -83,20 +83,66 @@ public sealed partial class DocumentSurfaceTests
                 _ => null,
             };
             if (name is not null)
-            {
-                var id = name switch
-                {
-                    "org/main" => 101, "org/docs" => 102, "org/cache" => 103, "org/queue" => 104,
-                    "org/first" => 105, "org/second" => 106, "org/third" => 107,
-                    "fixture/finished-pins" => 108, "fixture/failed-filter" => 109, "org/beta" => 110,
-                    "org/other" => 111, _ => 113,
-                };
-                return Task.FromResult($$"""{"id":{{id}},"full_name":"{{name}}"}""");
-            }
+                return Task.FromResult($$"""{"id":{{FixtureRepositoryId(name)}},"full_name":"{{name}}"}""");
         }
 
         return run(directory, program, args, token);
     });
+
+    private static long FixtureRepositoryId(string name) => name switch
+    {
+        "org/main" => 101, "org/docs" => 102, "org/cache" => 103, "org/queue" => 104,
+        "org/first" => 105, "org/second" => 106, "org/third" => 107,
+        "fixture/finished-pins" => 108, "fixture/failed-filter" => 109, "org/beta" => 110,
+        "org/other" => 111, _ => 113,
+    };
+
+    /// <summary>A page of the issues GitHub lists pull request <paramref name="number"/> of repository <paramref name="repositoryId"/> as closing.</summary>
+    /// <param name="next">The cursor of the page after this one, or null when this is the last.</param>
+    private static string LinkedIssuesPage(long repositoryId, int number, IEnumerable<(long Id, string Slug, int Issue)> links,
+        string? next = null) => new System.Text.Json.Nodes.JsonObject
+        {
+            ["data"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["repository"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["databaseId"] = repositoryId,
+                    ["pullRequest"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["number"] = number,
+                        ["closingIssuesReferences"] = new System.Text.Json.Nodes.JsonObject
+                        {
+                            ["nodes"] = new System.Text.Json.Nodes.JsonArray([.. links.Select(link => new System.Text.Json.Nodes.JsonObject
+                            {
+                                ["number"] = link.Issue,
+                                ["repository"] = new System.Text.Json.Nodes.JsonObject { ["databaseId"] = link.Id, ["nameWithOwner"] = link.Slug },
+                            })]),
+                            ["pageInfo"] = new System.Text.Json.Nodes.JsonObject { ["hasNextPage"] = next is not null, ["endCursor"] = next },
+                        },
+                    },
+                },
+            },
+        }.ToJsonString();
+
+    /// <summary>Whether gh was asked for a pull request's linked issues by the query that confirms its repository's ID.</summary>
+    /// <param name="repository">The repository the query names, as host/owner/name.</param>
+    private static bool IsLinkedIssuesQuery(IReadOnlyList<string> args, out string repository, out int number, out string? cursor)
+    {
+        repository = "";
+        number = 0;
+        cursor = null;
+        if (args is not ["api", "graphql", "--hostname", var host, "-f", _, "-f", var owner, "-f", var name, .., "-F", var count]
+            || !owner.StartsWith("owner=", StringComparison.Ordinal) || !name.StartsWith("name=", StringComparison.Ordinal)
+            || !count.StartsWith("number=", StringComparison.Ordinal))
+            return false;
+        if (args.Count == 14 && args[10] == "-f" && args[11].StartsWith("cursor=", StringComparison.Ordinal))
+            cursor = args[11]["cursor=".Length..];
+        else if (args.Count != 12)
+            return false;
+        repository = $"{host}/{owner["owner=".Length..]}/{name["name=".Length..]}";
+        number = int.Parse(count["number=".Length..], System.Globalization.CultureInfo.InvariantCulture);
+        return true;
+    }
 
     [ClassCleanup]
     public static async Task Cleanup() => await s_session.DisposeAsync();

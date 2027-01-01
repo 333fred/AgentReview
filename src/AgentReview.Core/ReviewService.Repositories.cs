@@ -60,6 +60,99 @@ public sealed partial class ReviewService
         return (repository, item);
     }
 
+    private const string LinkedIssuesQuery = """
+        query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+          repository(owner: $owner, name: $name) {
+            databaseId
+            pullRequest(number: $number) {
+              number
+              closingIssuesReferences(first: 100, after: $cursor) {
+                nodes { number repository { databaseId nameWithOwner } }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }
+        }
+        """;
+
+    /// <summary>
+    /// Lists the issues a pull request closes, in the same answers that confirm its repository's ID, so a name handed to
+    /// another repository since it was verified can't supply another pull request's links. Each issue's repository
+    /// comes with its ID, so a linked name reused meanwhile can't either.
+    /// </summary>
+    /// <param name="repository">The pull request's repository, under the name GitHub gave it when its ID was verified.</param>
+    internal async Task<(RepositoryRecord Repository, int Number)[]> LoadVerifiedLinkedIssuesAsync(string directory,
+        RepositoryRecord repository, int number, CancellationToken token)
+    {
+        // Pages are only capped to stop a server that never finishes; reaching the cap fails rather than dropping links.
+        const int MaxPages = 50;
+        if (repository is not { Host: { } host, Owner: { } owner, Name: { } name, GitHubId: { } expected })
+            throw new InvalidOperationException("The repository has no GitHub identity.");
+        var issues = new List<(RepositoryRecord, int)>();
+        var seen = new HashSet<(long, int)>();
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        for (var page = 0; ; page++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (page == MaxPages)
+                throw new JsonException("GitHub kept listing more linked issues.");
+            List<string> arguments = ["api", "graphql", "--hostname", host, "-f", $"query={LinkedIssuesQuery}",
+                "-f", $"owner={owner}", "-f", $"name={name}"];
+            if (cursor is not null)
+                arguments.AddRange(["-f", $"cursor={cursor}"]);
+            arguments.AddRange(["-F", $"number={number.ToString(CultureInfo.InvariantCulture)}"]);
+            var json = await RunGitHubAsync(directory, repository.Slug!, arguments, token).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            // GitHub can answer with partial data alongside errors, which may be missing links.
+            if (root.ValueKind != JsonValueKind.Object
+                || root.TryGetProperty("errors", out var errors) && errors.ValueKind != JsonValueKind.Null
+                || Child(root, "data") is not { } data || Child(data, "repository") is not { } found
+                || Child(found, "pullRequest") is not { } request
+                || Child(request, "closingIssuesReferences") is not { } references
+                || Child(references, "nodes") is not { ValueKind: JsonValueKind.Array } nodes
+                || Child(references, "pageInfo") is not { } pageInfo
+                || Child(pageInfo, "hasNextPage") is not { ValueKind: JsonValueKind.True or JsonValueKind.False } more)
+                throw new JsonException("GitHub did not return the pull request's linked issues.");
+            if (Id(found) != expected || Number(request) != number)
+                throw new GitHubTargetMismatchException(
+                    $"{ItemReference.ShortRepository(repository.Slug!)} now belongs to a different repository.");
+
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (Number(node) is not { } issue || Child(node, "repository") is not { } linked || Id(linked) is not { } id
+                    || Child(linked, "nameWithOwner") is not { ValueKind: JsonValueKind.String } slug
+                    || slug.GetString()!.Split('/') is not [var linkedOwner, var linkedName])
+                    throw new JsonException("GitHub returned a linked issue without a valid number and repository.");
+                var record = new RepositoryRecord(Guid.NewGuid(), host.ToLowerInvariant(), linkedOwner, linkedName, GitHubId: id);
+                if (!record.HasValidIdentity)
+                    throw new JsonException("GitHub returned a linked issue without a valid number and repository.");
+                if (seen.Add((id, issue)))
+                    issues.Add((record, issue));
+            }
+
+            if (more.ValueKind == JsonValueKind.False)
+                return [.. issues];
+            if (Child(pageInfo, "endCursor") is not { ValueKind: JsonValueKind.String } next
+                || next.GetString() is not { Length: > 0 } value || !cursors.Add(value))
+                throw new JsonException("GitHub did not say where the next linked issues start.");
+            cursor = value;
+        }
+
+        static JsonElement? Child(JsonElement element, string property) =>
+            element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value)
+                && value.ValueKind != JsonValueKind.Null ? value : null;
+
+        static long? Id(JsonElement element) =>
+            Child(element, "databaseId") is { ValueKind: JsonValueKind.Number } id && id.TryGetInt64(out var value) && value > 0
+                ? value : null;
+
+        static int? Number(JsonElement element) =>
+            Child(element, "number") is { ValueKind: JsonValueKind.Number } number && number.TryGetInt32(out var value) && value > 0
+                ? value : null;
+    }
+
     private async Task<RepositoryRecord> ReadRepositoryAsync(string host, string endpoint, CancellationToken token)
     {
         var json = await RunGitHubAsync(Path.GetTempPath(), host + "/repository",
