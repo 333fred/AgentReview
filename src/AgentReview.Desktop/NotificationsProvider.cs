@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using AgentReview.Core;
 using AgentReview.Core.Hotlist;
 using AgentReview.Core.Notifications;
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -12,6 +13,7 @@ using Avalonia.Layout;
 using Avalonia.Controls.Shapes;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AgentReview.Desktop;
 
@@ -486,11 +488,25 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                     || !createdFrom.Accepts(prepared.Result))
                     return;
                 snapshot = prepared.Result;
-                Sync(items, [.. Matching(snapshot.Items)]);
+                Reconcile([.. Matching(snapshot.Items)]);
                 lock (_lock)
                     _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
                 ShowItems();
             }), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+        // A few changed rows are updated in place. More are swapped in as one new collection, as a filter is, and the rows
+        // shown and the focused control are then found again by thread.
+        void Reconcile(ImmutableArray<NotificationItem> target)
+        {
+            var focus = RowFocus(itemsControl);
+            if (!TrySyncInPlace(items, target))
+            {
+                // A focused row in view stays where it is, so its control can be focused again.
+                var anchors = ViewportRows(itemsControl, list).OrderBy(row => row.Thread == focus?.Thread ? 0 : 1).ToArray();
+                itemsControl.ItemsSource = items = new(target);
+                RestoreViewport(itemsControl, list, target, anchors);
+            }
+            RestoreFocus(itemsControl, items, focus);
         }
         page.AttachedToVisualTree += (_, _) =>
         {
@@ -506,32 +522,183 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         return page;
     }
 
-    private static void Sync(ObservableCollection<NotificationItem> items, ImmutableArray<NotificationItem> target)
+    /// <summary>The most rows a sync replaces, inserts or removes in place; beyond it, the list is swapped as a whole.</summary>
+    private const int MaxInPlaceChanges = 8;
+
+    /// <summary>
+    /// Updates <paramref name="items"/> to <paramref name="target"/> when they differ only by a few rows replaced, and one
+    /// run of rows inserted or removed, between runs of the same threads at each end.
+    /// </summary>
+    /// <returns>False, leaving <paramref name="items"/> as it was, when the rows differ by more.</returns>
+    private static bool TrySyncInPlace(ObservableCollection<NotificationItem> items, ImmutableArray<NotificationItem> target)
     {
-        var wanted = target.Select(item => item.Row.Thread.Id).ToHashSet(StringComparer.Ordinal);
-        for (var i = items.Count - 1; i >= 0; i--)
+        var count = items.Count;
+        var shorter = Math.Min(count, target.Length);
+        var prefix = 0;
+        while (prefix < shorter && SameThread(items[prefix], target[prefix]))
+            prefix++;
+        var suffix = 0;
+        while (suffix < shorter - prefix && SameThread(items[count - 1 - suffix], target[target.Length - 1 - suffix]))
+            suffix++;
+        var removed = count - prefix - suffix;
+        var inserted = target.Length - prefix - suffix;
+        if (removed > 0 && inserted > 0)
+            return false;
+        var changes = removed + inserted;
+        for (var i = 0; i < prefix && changes <= MaxInPlaceChanges; i++)
         {
-            if (!wanted.Contains(items[i].Row.Thread.Id))
-                items.RemoveAt(i);
+            if (items[i] != target[i])
+                changes++;
         }
-        for (var i = 0; i < target.Length; i++)
+        for (var i = 1; i <= suffix && changes <= MaxInPlaceChanges; i++)
         {
-            var at = -1;
-            for (var j = i; j < items.Count && at < 0; j++)
+            if (items[count - i] != target[^i])
+                changes++;
+        }
+        if (changes > MaxInPlaceChanges)
+            return false;
+
+        for (var i = 0; i < prefix; i++)
+        {
+            if (items[i] != target[i])
+                items[i] = target[i];
+        }
+        for (var i = 1; i <= suffix; i++)
+        {
+            if (items[count - i] != target[^i])
+                items[count - i] = target[^i];
+        }
+        for (var i = removed - 1; i >= 0; i--)
+            items.RemoveAt(prefix + i);
+        for (var i = 0; i < inserted; i++)
+            items.Insert(prefix + i, target[prefix + i]);
+        return true;
+    }
+
+    private static bool SameThread(NotificationItem left, NotificationItem right) =>
+        string.Equals(left.Row.Thread.Id, right.Row.Thread.Id, StringComparison.Ordinal);
+
+    /// <summary>A focused control in a row, told apart from the row's other controls by what it is and shows.</summary>
+    private sealed record FocusedRowControl(Control Control, string Thread, Type Type, string? Name, string? Text, int Ordinal)
+    {
+        public bool Matches(Control control) => control.GetType() == Type && AutomationProperties.GetName(control) == Name
+            && Shown(control) == Text;
+
+        public static string? Shown(Control control) => control switch
+        {
+            TextBlock text => text.Text,
+            ContentControl content => content.Content as string,
+            _ => null,
+        };
+    }
+
+    private static Control? RowContainer(ItemsControl list, Visual visual) =>
+        visual.GetSelfAndVisualAncestors().OfType<Control>()
+            .FirstOrDefault(control => ItemsControl.ItemsControlFromItemContainer(control) == list);
+
+    /// <summary>The control focused in one of the list's rows, or null when focus is anywhere else.</summary>
+    private static FocusedRowControl? RowFocus(ItemsControl list)
+    {
+        if (TopLevel.GetTopLevel(list)?.FocusManager?.GetFocusedElement() is not Control focused
+            || RowContainer(list, focused) is not { } container || list.ItemFromContainer(container) is not NotificationItem item)
+            return null;
+        var key = new FocusedRowControl(focused, item.Row.Thread.Id, focused.GetType(), AutomationProperties.GetName(focused),
+            FocusedRowControl.Shown(focused), 0);
+        return key with { Ordinal = container.GetVisualDescendants().OfType<Control>().Where(key.Matches).TakeWhile(control => control != focused).Count() };
+    }
+
+    /// <summary>
+    /// Focuses the same control on the same thread's row again after its row was rebuilt, or leaves nothing focused,
+    /// rather than focusing another row, when the row or the control is gone or the row isn't realized.
+    /// </summary>
+    private static void RestoreFocus(ItemsControl list, ObservableCollection<NotificationItem> items, FocusedRowControl? focus)
+    {
+        if (focus is null || TopLevel.GetTopLevel(list)?.FocusManager is not { } manager)
+            return;
+        var current = manager.GetFocusedElement();
+        // Focus moved on to something else, as the person using the app did.
+        if (current is not null && current != focus.Control)
+            return;
+        if (current is not null && focus.Control.IsEffectivelyVisible && RowContainer(list, focus.Control) is { } kept
+            && list.ItemFromContainer(kept) is NotificationItem shown && shown.Row.Thread.Id == focus.Thread)
+            return;
+
+        var index = -1;
+        for (var i = 0; i < items.Count && index < 0; i++)
+        {
+            if (items[i].Row.Thread.Id == focus.Thread)
+                index = i;
+        }
+        list.UpdateLayout();
+        var match = index >= 0 && list.ContainerFromIndex(index) is { IsVisible: true } container
+            ? container.GetVisualDescendants().OfType<Control>().Where(focus.Matches).Skip(focus.Ordinal).FirstOrDefault()
+            : null;
+        if (match is null)
+        {
+            manager.Focus(null);
+            return;
+        }
+        // Focusing scrolls the control into view through every scroller it's in, which would undo the viewport's restoring.
+        var scrollers = list.GetVisualAncestors().OfType<ScrollViewer>().Where(scroller => scroller.BringIntoViewOnFocusChange).ToArray();
+        foreach (var scroller in scrollers)
+            scroller.BringIntoViewOnFocusChange = false;
+        try
+        {
+            match.Focus();
+        }
+        finally
+        {
+            foreach (var scroller in scrollers)
+                scroller.BringIntoViewOnFocusChange = true;
+        }
+    }
+
+    /// <summary>The threads of the rows in the viewport, top first, with how far each is from its top.</summary>
+    private static (string Thread, double Top)[] ViewportRows(ItemsControl list, ScrollViewer scroller) =>
+        [.. list.GetRealizedContainers().Where(container => container.IsVisible)
+            .Select(container => (Container: container, Top: container.TranslatePoint(default, scroller)?.Y))
+            .Where(row => row.Top is { } top && top + row.Container.Bounds.Height > 0 && top < scroller.Viewport.Height
+                && list.ItemFromContainer(row.Container) is NotificationItem)
+            .OrderBy(row => row.Top)
+            .Select(row => (((NotificationItem)list.ItemFromContainer(row.Container)!).Row.Thread.Id, row.Top!.Value))];
+
+    /// <summary>
+    /// Scrolls the list so the first row that was in the viewport and is still listed is where it was. When none is,
+    /// the list keeps its offset, as it does when it isn't shown and so can't realize rows to measure.
+    /// </summary>
+    private static void RestoreViewport(ItemsControl list, ScrollViewer scroller, ImmutableArray<NotificationItem> target,
+        (string Thread, double Top)[] anchors)
+    {
+        if (anchors.Length == 0 || !list.IsEffectivelyVisible || TopLevel.GetTopLevel(list) is null)
+            return;
+        var order = new Dictionary<string, int>(anchors.Length, StringComparer.Ordinal);
+        foreach (var (thread, _) in anchors)
+            order.TryAdd(thread, order.Count);
+        var (index, rank) = (-1, int.MaxValue);
+        for (var i = 0; i < target.Length && rank > 0; i++)
+        {
+            if (order.TryGetValue(target[i].Row.Thread.Id, out var found) && found < rank)
+                (index, rank) = (i, found);
+        }
+        if (index < 0)
+            return;
+        var top = anchors.First(anchor => order[anchor.Thread] == rank).Top;
+        // Rows are measured as they're realized, so the offset is corrected as the ones around the anchor are.
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            list.UpdateLayout();
+            double wanted;
+            if (list.ContainerFromIndex(index) is { IsVisible: true } container && container.TranslatePoint(default, scroller) is { } at)
             {
-                if (items[j].Row.Thread.Id == target[i].Row.Thread.Id)
-                    at = j;
+                if (Math.Abs(at.Y - top) < 0.5)
+                    return;
+                wanted = scroller.Offset.Y + at.Y - top;
             }
-            if (at < 0)
-                items.Insert(i, target[i]);
             else
-            {
-                if (at != i)
-                    items.Move(at, i);
-                if (items[i] != target[i])
-                    items[i] = target[i];
-            }
+                wanted = index * scroller.Extent.Height / Math.Max(1, target.Length) - top;
+            scroller.Offset = scroller.Offset.WithY(wanted);
         }
+        list.UpdateLayout();
     }
     /// <summary>
     /// Marks the thread read with the sign-in of the current visit. Leaving the page doesn't cancel it, so a mark GitHub
