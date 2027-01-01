@@ -358,9 +358,10 @@ public sealed partial class DocumentSurfaceTests
         {
             var window = opened.Window;
             var github = opened.GitHub;
-            // A menu and button realized for the earlier account, which stay invocable after its content is gone.
-            var menu = await OpenAddMenu(window, CodeflowName);
-            var create = RowButton(window, $"Create a workspace from {CodeflowName}")!;
+            // A menu and button realized for the earlier account, for a pull request with no handoff of its own, which stay
+            // invocable after its content is gone.
+            var menu = await OpenAddMenu(window, AutomatedName);
+            var create = RowButton(window, $"Create a workspace from {AutomatedName}")!;
             var old = resolves.Hold("gh: old reset");
             var handlers = new HandlerTracker();
             handlers.Run(() => ClickRow(window, $"Create a workspace from {CodeflowName}"));
@@ -396,6 +397,7 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => InsertionsContent(window) is { } content && content != earlier
                 && RowButton(window, $"Add {CodeflowName} to a workspace") is not null, window);
             Assert.IsNull(PrHandoffOf(InsertionsContent(window), 42), "The next account's rows don't show the earlier one's handoff.");
+            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 43), "The earlier account's actions recorded nothing.");
             Assert.IsTrue(RowButton(window, $"Create a workspace from {CodeflowName}")!.IsEnabled);
 
             var fresh = resolves.Hold("gh: new reset");
