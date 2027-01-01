@@ -94,8 +94,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     /// </summary>
     /// <remarks>
     /// A request the page's own presenter handles is left to it. The page moves once the inner scroller has arranged at its
-    /// new offset, so the target's position includes it; by then, a target that left the page, or a page that was switched
-    /// away from, is ignored.
+    /// new offset, so the target's position includes it; by then, a target that left the page, or a request from a showing of
+    /// the page that has since ended, even one the same page was shown again after, is ignored.
     /// </remarks>
     private void BringNestedIntoView(object? sender, RequestBringIntoViewEventArgs args)
     {
@@ -104,10 +104,11 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
             return;
 
         var rect = args.TargetRect;
-        var page = _discovery;
+        var visit = _runningDiscovery?.VisitLifetime ?? new CancellationToken(canceled: true);
         Dispatcher.UIThread.Post(() =>
         {
-            if (page == _discovery && DiscoveryScroll.IsVisualAncestorOf(target) && outer.Extent.Height > outer.Viewport.Height)
+            if (!visit.IsCancellationRequested && DiscoveryScroll.IsVisualAncestorOf(target)
+                && outer.Extent.Height > outer.Viewport.Height)
                 outer.BringDescendantIntoView(target, rect);
         }, DispatcherPriority.Loaded);
     }

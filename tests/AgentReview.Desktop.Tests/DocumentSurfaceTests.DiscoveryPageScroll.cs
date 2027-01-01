@@ -300,6 +300,70 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("stays", DisplayName = "The page stays shown")]
+    [DataRow("another page", DisplayName = "Another page is shown, then this one")]
+    [DataRow("workspace", DisplayName = "A workspace is shown, then this page")]
+    public Task ARequestFromAnEarlierShowingOfThePageDoesntMoveIt(string meanwhile) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueLongHotlist(api, 40);
+        var (window, page, workspace, _) = HotlistAndTallWindow(api);
+        try
+        {
+            await MeasureCollapsedAtMinimum(window, page);
+            await ExpandHotlistRules(window);
+            var editor = window.HotlistEditorForTesting!;
+            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
+            var rules = RulesScrollOf(window);
+            var outer = PageScrollOf(window);
+            field.Focus(NavigationMethod.Tab);
+            field.CaretIndex = 3;
+            await SettleLayout(window);
+            rules.Offset = default;
+            outer.Offset = default;
+            await SettleLayout(window);
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, $"The page starts at its top, not {outer.Offset.Y}.");
+            Assert.IsFalse(FullyShown(window, editor.SaveButton), "Save starts out of view.");
+
+            // The rules scroll to Save at once; the page only follows once this job yields.
+            editor.SaveButton.BringIntoView();
+            Assert.IsTrue(rules.Offset.Y > 0, "The rules handled the request.");
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, "The page hasn't moved yet.");
+            QueueLongHotlist(api, 40);
+            if (meanwhile == "another page")
+            {
+                SelectDestination(window, TallDiscoveryProvider.PageName);
+                SelectDestination(window, "Notifications");
+            }
+            else if (meanwhile == "workspace")
+            {
+                SelectWorkspace(window, workspace.Id);
+                SelectDestination(window, "Notifications");
+            }
+            var focused = FocusedIn(window);
+            await Settle(window, page);
+            await SettleLayout(window);
+            await SettleLayout(window);
+
+            if (meanwhile == "stays")
+            {
+                Assert.IsTrue(outer.Offset.Y > 0, "The page follows the rules to Save.");
+                AssertFullyShown(window, editor.SaveButton, "Save");
+            }
+            else
+                Assert.AreEqual(0, outer.Offset.Y, 0.5, "A request from the page's earlier showing doesn't move it.");
+            Assert.AreSame(focused, FocusedIn(window), "The focus stays where it was.");
+            Assert.AreEqual(3, field.CaretIndex);
+            Assert.AreEqual("org/team", field.Text);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task ARequestThePageHandlesItselfMovesItOnce() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
