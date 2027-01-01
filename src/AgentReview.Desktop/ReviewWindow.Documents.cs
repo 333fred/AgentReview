@@ -108,17 +108,18 @@ public sealed partial class ReviewWindow
         : _showingChat ? _shownSession
         : _shownReview?.Request;
 
-    private void UpdateItemMenuButton() => ItemMenuButton.IsVisible = ShownItem is { } item && DescribeItem(item) is not null;
+    private void UpdateItemMenuButton() => ItemMenuButton.IsVisible = ShownItem is { } item
+        && (DescribeItem(item) is not null || TargetMenuView(item) is not null);
 
     private void OpenItemMenu(object? sender, Avalonia.Interactivity.RoutedEventArgs args)
     {
-        if (ShownItem is not { } item || DescribeItem(item) is not { } target)
+        if (ShownItem is not { } item || ItemMenuEntries(item) is not { Count: > 0 } entries)
         {
             return;
         }
 
         var menu = new ContextMenu { Placement = PlacementMode.BottomEdgeAlignedRight };
-        foreach (var entry in BuildItemMenu(target, pinnable: true, item))
+        foreach (var entry in entries)
         {
             menu.Items.Add(entry);
         }

@@ -267,6 +267,8 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     {
         _catalog = catalog;
         _hotlistEditor?.SetCatalog(catalog.Repositories);
+        if (_target is not null)
+            UpdateItemMenuButton();
     }
 
     internal static string Ago(TimeSpan age) => age switch
@@ -286,25 +288,36 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     /// Adds the item, with its repository, to a workspace. The window stays where it is, on the discovery page or
     /// another workspace.
     /// </summary>
+    /// <param name="ownsStatus">
+    /// Whether the status bar is still this request's to report in, besides the newer status anything has claimed since.
+    /// By default only until another page or workspace is chosen.
+    /// </param>
     internal async Task<DiscoveryHandoffResult> AddDiscoveryItemAsync(Guid workspaceId, GitHubItemTarget target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<bool>? ownsStatus = null)
     {
         // Another page or workspace chosen meanwhile owns the status bar, though the result still goes to this page.
         var selectionVersion = _workspaceSelectionVersion;
-        var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
+        var statusAuthority = CaptureStatus(ownsStatus ?? (() => _workspaceSelectionVersion == selectionVersion));
         var statusNavigation = _statusNavigation.Capture();
         var origin = HandoffOrigin(target);
         var workspaceName = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name
             ?? "the workspace";
         try
         {
-            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
-            var (outcome, message) = resolved is { } found
-                ? await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, origin, cancellationToken,
-                    statusAuthority, statusNavigation)
-                : (DiscoveryHandoffOutcome.Failed, failure!);
+            var (resolved, failure, signInHost) = await ResolveDiscoveryTargetAsync(target, origin, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            // In a view, another of its adds finishing first doesn't claim the status from this one, which is newer news.
+            bool OwnsStatus() => ownsStatus is null ? statusAuthority.IsCurrent : statusAuthority.IsCurrentExceptItemChange;
+            if (resolved is not { } found)
+            {
+                ShowLookupFailure(failure!, signInHost, OwnsStatus());
+                return new(DiscoveryHandoffOutcome.Failed, failure);
+            }
+
+            var (outcome, message) = await AddResolvedAsync(workspaceId, workspaceName, found.Repository, found.Item, origin,
+                cancellationToken, statusAuthority, statusNavigation, verified: true);
             // A successful add has already reported itself, and may be waiting for the workspace's listing to show it.
-            if (outcome != DiscoveryHandoffOutcome.Added && statusAuthority.IsCurrent)
+            if (outcome != DiscoveryHandoffOutcome.Added && OwnsStatus())
                 Status.Text = message;
             return new(outcome, message);
         }
@@ -326,19 +339,23 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         YieldPendingTargetOpen();
         var statusAuthority = CaptureStatus(() => _workspaceSelectionVersion == selectionVersion);
         var origin = HandoffOrigin(target);
+        // A view's linked items and sign-ins don't choose anything in the rail, but once the view ends its own menu's
+        // request no longer speaks for it or gives it the window.
+        var view = _target is { } shown && ReferenceEquals(shown.Handoff, target) ? shown : null;
+        Func<bool>? ownsView = view is null ? null : () => _target == view;
         try
         {
-            var (resolved, failure) = await ResolveDiscoveryTargetAsync(target, origin, statusAuthority, cancellationToken);
+            var (resolved, failure, signInHost) = await ResolveDiscoveryTargetAsync(target, origin, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (resolved is not { } found)
             {
-                if (statusAuthority.IsCurrent)
-                    Status.Text = failure;
+                ShowLookupFailure(failure!, signInHost,
+                    view is null ? statusAuthority.IsCurrent : statusAuthority.IsCurrentExceptItemChange && ownsView!());
                 return new(DiscoveryHandoffOutcome.Failed, failure);
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item, origin), selectionVersion,
-                cancellationToken);
+            var (id, message) = await CreateWorkspaceResultAsync(TargetFor(found.Repository, found.Item, origin, verified: true),
+                selectionVersion, cancellationToken, view is null ? null : statusAuthority, ownsView);
             return id is null ? new(DiscoveryHandoffOutcome.Failed, message) : new(DiscoveryHandoffOutcome.Created, message, id);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -348,11 +365,16 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     }
 
     /// <summary>Where a handoff for the target starts, named from its validated host, hint and number.</summary>
-    private LoadOrigin HandoffOrigin(GitHubItemTarget target) =>
-        OriginHere(target.RepositoryHint is { } hint ? $"{target.Host}/{hint}" : null, target.Number);
+    private LoadOrigin HandoffOrigin(GitHubItemTarget target) => _target is { } view && ReferenceEquals(view.Handoff, target)
+        ? LoadOrigin.InTarget(new(view, view.Label))
+        : OriginHere(target.RepositoryHint is { } hint ? $"{target.Host}/{hint}" : null, target.Number);
 
-    private async Task<((RepositoryRecord Repository, ResolvedItem Item)? Resolved, string? Failure)> ResolveDiscoveryTargetAsync(
-        GitHubItemTarget target, LoadOrigin origin, StatusAuthority statusAuthority, CancellationToken cancellationToken)
+    /// <summary>
+    /// Looks the item up by its repository's ID. A failure names the host that asked for a sign-in, which the caller shows
+    /// together with the failure only if it still owns the status.
+    /// </summary>
+    private async Task<((RepositoryRecord Repository, ResolvedItem Item)? Resolved, string? Failure, string? SignInHost)>
+        ResolveDiscoveryTargetAsync(GitHubItemTarget target, LoadOrigin origin, CancellationToken cancellationToken)
     {
         var repository = target.RepositoryHint is { } hint
             ? ItemReference.ShortRepository($"{target.Host}/{hint}")
@@ -361,17 +383,27 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         // gh hands an inherited enterprise token to whatever host a command names, as for pasted references.
         if (!IsChosenHost(target.Host))
             return (null, $"Couldn't add {display}: {target.Host} isn't a GitHub host you work with yet. "
-                + $"Register a local checkout from {target.Host} first.");
+                + $"Register a local checkout from {target.Host} first.", null);
         try
         {
-            return (await Task.Run(() => _reviews.ResolveTargetAsync(target, cancellationToken), cancellationToken), null);
+            return (await Task.Run(() => _reviews.ResolveTargetAsync(target, cancellationToken), cancellationToken), null, null);
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth && statusAuthority.IsCurrent)
-                ShowAuthExpired(auth.Host);
+            // Leaving the page gives the handoff up, including any sign-in GitHub asked for meanwhile.
+            cancellationToken.ThrowIfCancellationRequested();
             return (null, origin.Subject is { } subject ? TargetFailureMessage(failure, target.Host, subject.Label, "add")
-                : $"Couldn't add {display}: {OneLine(failure.Message)}");
+                : $"Couldn't add {display}: {OneLine(failure.Message)}", (failure as GitHubAuthException)?.Host);
         }
+    }
+
+    /// <summary>Shows a failed lookup, and the sign-in it asked for, only while the request still owns the status.</summary>
+    private void ShowLookupFailure(string failure, string? signInHost, bool ownsStatus)
+    {
+        if (!ownsStatus)
+            return;
+        if (signInHost is not null)
+            ShowAuthExpired(signInHost);
+        Status.Text = failure;
     }
 }

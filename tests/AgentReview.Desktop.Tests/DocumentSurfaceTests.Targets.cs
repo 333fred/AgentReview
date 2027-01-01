@@ -106,10 +106,12 @@ public sealed partial class DocumentSurfaceTests
                     ("gh", ["api", "--hostname", "github.com", "repos/else/third"]) => """{"id":903,"full_name":"else/third"}""",
                     ("gh", ["api", "--hostname", var host, var endpoint]) when endpoint.Split('/') is ["repos", var owner, var name, "issues", var number] =>
                         $$"""{"number":{{number}},"title":"Item {{number}}","user":{{(ItemAuthor is { } login ? $$"""{"login":"{{login}}"}""" : "null")}},"html_url":"https://{{host}}/{{owner}}/{{name}}/{{(number == "42" ? "pull" : "issues")}}/{{number}}"{{(number == "42" ? ""","pull_request":{}""" : "")}}}""",
-                    ("gh", ["pr", "view", "42", "--repo", "github.com/else/renamed" or "else/renamed", "--json", "closingIssuesReferences"]) =>
-                        """{"closingIssuesReferences":[{"url":"https://github.com/else/renamed/issues/9"}]}""",
+                    ("gh", ["api", "graphql", ..]) when IsLinkedIssuesQuery(args, out var repository, out var number, out _) =>
+                        repository == "github.com/else/renamed" && number == 42
+                            ? LinkedIssuesPage(901, 42, [(901, "else/renamed", 9)])
+                            : throw new CommandException($"Linked issues were asked of {repository}, not the name verified by ID."),
                     ("gh", ["pr", "view", _, "--repo", var other, "--json", "closingIssuesReferences"]) =>
-                        throw new CommandException($"Linked issues were asked of {other}, not the name verified by ID."),
+                        throw new CommandException($"Linked issues were asked of {other} by name, not with its verified ID."),
                     ("gh", ["issue", "view", var number, ..]) => $$"""{"number":{{number}},"title":"Item {{number}}","state":"{{IssueState}}","body":"Body"}""",
                     ("gh", ["pr" or "issue", "list", ..]) => "[]",
                     ("git", ["rev-parse", "--show-toplevel"]) => directory + "\n",
@@ -570,11 +572,13 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
 
             Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome, result.Message);
-            var asked = github.Commands.Select(command => command[(command.IndexOf('|') + 1)..])
-                .Where(command => command.EndsWith("--json closingIssuesReferences", StringComparison.Ordinal)).ToArray();
+            var commands = github.Commands.Select(command => command[(command.IndexOf('|') + 1)..]).ToArray();
+            var asked = commands.Where(command => command.StartsWith("gh api graphql ", StringComparison.Ordinal)
+                && command.Contains("closingIssuesReferences", StringComparison.Ordinal)).ToArray();
             Assert.AreEqual(1, asked.Length, "The shown review's links aren't reused for an item GitHub just verified.");
-            StringAssert.Contains(asked[0], "gh pr view 42 --repo ");
-            StringAssert.EndsWith(asked[0], "else/renamed --json closingIssuesReferences");
+            StringAssert.EndsWith(asked[0], "-f owner=else -f name=renamed -F number=42");
+            Assert.IsFalse(commands.Any(command => command.EndsWith("--json closingIssuesReferences", StringComparison.Ordinal)),
+                "Nothing asks for the links by name alone.");
             var catalog = window.CatalogForTesting;
             var repository = catalog.Repositories.Single();
             Assert.AreEqual(901L, repository.GitHubId);
