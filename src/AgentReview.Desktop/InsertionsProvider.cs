@@ -260,6 +260,44 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     private InsertionsView? _view;
     private event Action? SignInChanged;
 
+    private readonly record struct HandoffKey(long AccountEpoch, string Host, long RepositoryId, WorkspaceItemKind Kind, int Number)
+    {
+        public HandoffKey(long epoch, GitHubItemTarget target) : this(epoch, target.Host, target.RepositoryId, target.Kind, target.Number)
+        {
+        }
+    }
+
+    // Kept by the provider, as each load replaces the content that started them while they carry on; a key from before the
+    // account changed no longer matches any row. Only the UI thread reads or changes them.
+    private readonly Dictionary<HandoffKey, PrHandoff> _handoffs = [];
+    private event Action? HandoffsChanged;
+
+    private PrHandoff? HandoffOf(long epoch, GitHubItemTarget target) => _handoffs.GetValueOrDefault(new(epoch, target));
+
+    /// <summary>
+    /// Runs one handoff of the pull request, shown on every row of it until another replaces it. A second one for the same
+    /// pull request is ignored while the first is pending, even from a menu or row built before it started.
+    /// </summary>
+    private async Task HandOffAsync(long epoch, GitHubItemTarget target, string pending, Func<Task<DiscoveryHandoffResult>> handoff)
+    {
+        var key = new HandoffKey(epoch, target);
+        if (_handoffs.TryGetValue(key, out var existing) && existing.Pending)
+            return;
+        foreach (var earlier in _handoffs.Keys.Where(earlier => earlier.AccountEpoch < epoch).ToArray())
+            _handoffs.Remove(earlier);
+        var started = new PrHandoff(pending, Pending: true, Failed: false);
+        _handoffs[key] = started;
+        HandoffsChanged?.Invoke();
+        var result = await handoff();
+        if (!_handoffs.TryGetValue(key, out var current) || !ReferenceEquals(current, started))
+            return;
+        if (result.Message is { } message)
+            _handoffs[key] = new(message, Pending: false, result.Outcome == DiscoveryHandoffOutcome.Failed);
+        else
+            _handoffs.Remove(key);
+        HandoffsChanged?.Invoke();
+    }
+
     /// <summary>The sign-in codeflow reads on <paramref name="host"/> use now, asking for a new one if this one can't be.</summary>
     private CodeflowSignIn SignIn(IDiscoveryHost host)
     {
@@ -460,8 +498,6 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         // The manifests the newest load reads with the current sign-in; only the UI thread replaces it.
         private ManifestShare? _manifests;
         private readonly IDiscoveryWorkspaces? _workspaces;
-        // Kept through detaching, as the handoffs themselves carry on; only the UI thread reads or changes them.
-        private readonly Dictionary<HandoffKey, PrHandoff> _handoffs = [];
         private string? _saveError;
         private bool _seeded;
         private bool _rendering;
@@ -474,6 +510,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _provider = provider;
             _snapshot = snapshot;
             _host = host;
+            _epoch = host.AccountEpoch;
             _opener = host as IDiscoveryOpener;
             _workspaces = host as IDiscoveryWorkspaces;
             _cursors = [.. snapshot.Cursors];
@@ -618,6 +655,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _host.LoadEnded += LoadEnded;
             _provider.SignInChanged -= SignInUpdated;
             _provider.SignInChanged += SignInUpdated;
+            _provider.HandoffsChanged -= UpdateHandoffs;
+            _provider.HandoffsChanged += UpdateHandoffs;
             _provider._view = this;
             Rebuild();
             if (_started)
@@ -641,6 +680,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             _host.LoadEnded -= LoadEnded;
             _provider.SignInChanged -= SignInUpdated;
+            _provider.HandoffsChanged -= UpdateHandoffs;
             if (_provider._view == this)
                 _provider._view = null;
             _attached?.Cancel();
@@ -760,38 +800,18 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
         }
 
-        private readonly record struct HandoffKey(long AccountEpoch, string Host, long RepositoryId, WorkspaceItemKind Kind, int Number);
+        // The account the content was made for; it never shows or starts handoffs of a later one.
+        private readonly long _epoch;
 
-        // Only the account shown now; handoffs from before it changed are dropped with the rows they were about.
-        private HandoffKey KeyOf(GitHubItemTarget target) =>
-            new(_host.AccountEpoch, target.Host, target.RepositoryId, target.Kind, target.Number);
-
-        private PrHandoff? HandoffOf(GitHubItemTarget target) => _handoffs.GetValueOrDefault(KeyOf(target));
+        // Only the account the content was made for; handoffs from before it changed are dropped with the rows they were about.
+        private PrHandoff? HandoffOf(GitHubItemTarget target) => _provider.HandoffOf(_epoch, target);
 
         private FlowsRow WithHandoff(FlowsRow row) =>
             row with { Handoff = row.Codeflow?.Primary is { } pr ? HandoffOf(pr.Target) : null };
 
-        /// <summary>
-        /// Runs one handoff of the pull request, shown on every row of it until another replaces it. A second one for the same
-        /// pull request is ignored while the first is pending, even from a menu or row built before it started.
-        /// </summary>
-        private async Task HandOffAsync(GitHubItemTarget target, string pending, Func<Task<DiscoveryHandoffResult>> handoff)
-        {
-            var key = KeyOf(target);
-            if (_handoffs.TryGetValue(key, out var existing) && existing.Pending)
-                return;
-            var started = new PrHandoff(pending, Pending: true, Failed: false);
-            _handoffs[key] = started;
-            UpdateHandoffs();
-            var result = await handoff();
-            if (!_handoffs.TryGetValue(key, out var current) || !ReferenceEquals(current, started))
-                return;
-            if (result.Message is { } message)
-                _handoffs[key] = new(message, Pending: false, result.Outcome == DiscoveryHandoffOutcome.Failed);
-            else
-                _handoffs.Remove(key);
-            UpdateHandoffs();
-        }
+        // A menu the content showed before the account changed can still be chosen from, but it no longer speaks for the page.
+        private Task HandOffAsync(GitHubItemTarget target, string pending, Func<Task<DiscoveryHandoffResult>> handoff) =>
+            _epoch == _host.AccountEpoch ? _provider.HandOffAsync(_epoch, target, pending, handoff) : Task.CompletedTask;
 
         /// <summary>Replaces only the pull request rows whose handoff changed.</summary>
         private void UpdateHandoffs()

@@ -23,17 +23,18 @@ public sealed partial class DocumentSurfaceTests
     /// <summary>Lookups of repository 901, each of which the test can hold and then fail, in the order they're made.</summary>
     private sealed class HeldResolves
     {
-        private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, string Failure)> _steps = new();
+        private readonly ConcurrentQueue<(TaskCompletionSource Waiting, TaskCompletionSource Release, TaskCompletionSource Failed, string Failure)> _steps = new();
         private int _calls;
 
         public int Calls => Volatile.Read(ref _calls);
 
-        public (TaskCompletionSource Waiting, TaskCompletionSource Release) Hold(string failure)
+        public (TaskCompletionSource Waiting, TaskCompletionSource Release, TaskCompletionSource Failed) Hold(string failure)
         {
             var step = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
                 new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), failure);
             _steps.Enqueue(step);
-            return (step.Item1, step.Item2);
+            return (step.Item1, step.Item2, step.Item3);
         }
 
         public async Task<string> Respond()
@@ -43,6 +44,7 @@ public sealed partial class DocumentSurfaceTests
                 return """{"id":901,"full_name":"else/renamed"}""";
             step.Waiting.TrySetResult();
             await step.Release.Task;
+            step.Failed.TrySetResult();
             throw new CommandException(step.Failure);
         }
     }
@@ -229,36 +231,127 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("refresh", true)]
+    [DataRow("refresh", false)]
+    [DataRow("return", true)]
+    [DataRow("return", false)]
+    public Task InsertionsHandoffCarriesOverToTheAccountsNextContent(string how, bool reloadFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (opened, resolves) = await OpenHandoffInsertions(otherPage: true);
+        try
+        {
+            var window = opened.Window;
+            var held = resolves.Hold("gh: connection reset");
+            await AddFromRowAsync(window, CodeflowName, "Dest");
+            await WaitForSignal(held.Waiting.Task);
+            var earlier = InsertionsContent(window)!;
+
+            opened.Tokens.Next("x");
+            var list = opened.Ado.Hold(ListKey(s_inserter, 0));
+            if (how == "refresh")
+                ClickNamed(window, "DiscoveryRefresh");
+            else
+            {
+                SelectDestination(window, OtherPage);
+                await IdleAsync(window);
+                SelectDestination(window, opened.Page.Name);
+            }
+            await list.Reached.Task;
+            await IdleAsync(window);
+            Assert.AreSame(earlier, InsertionsContent(window), "The page keeps its content while it reloads.");
+
+            async Task Reload()
+            {
+                list.Answer.SetResult(null);
+                await opened.Page.CurrentLoad;
+                await WaitFor(() => InsertionsContent(window) != earlier
+                    && RowButton(window, $"Add {CodeflowName} to a workspace") is not null, window);
+                Assert.IsFalse(earlier.IsAttachedToVisualTree());
+            }
+            if (reloadFirst)
+            {
+                await Reload();
+                await AssertPrShown(window, CodeflowName, 42, Pending("Adding to Dest..."));
+                ClickRow(window, $"Create a workspace from {CodeflowName}");
+                await IdleAsync(window);
+                Assert.AreEqual(1, resolves.Calls, "The new content refuses a second handoff of the pull request.");
+                held.Release.SetResult();
+            }
+            else
+            {
+                held.Release.SetResult();
+                await AssertPrShown(window, CodeflowName, 42, Failure(42, "gh: connection reset"));
+                await Reload();
+            }
+            await AssertPrShown(window, CodeflowName, 42, Failure(42, "gh: connection reset"));
+            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 43));
+            Assert.AreEqual(1, resolves.Calls);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(true)]
     [DataRow(false)]
-    public Task InsertionsHandoffOfReplacedContentDoesntReachTheNewContent(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
+    public Task InsertionsHandoffForAnEarlierAccountNeverReachesTheNextOne(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
     {
         var (opened, resolves) = await OpenHandoffInsertions();
         try
         {
             var window = opened.Window;
+            var github = opened.GitHub;
+            // A menu and button realized for the earlier account, which stay invocable after its content is gone.
+            var menu = await OpenAddMenu(window, CodeflowName);
+            var create = RowButton(window, $"Create a workspace from {CodeflowName}")!;
             var old = resolves.Hold("gh: old reset");
-            await AddFromRowAsync(window, CodeflowName, "Dest");
+            ClickRow(window, $"Create a workspace from {CodeflowName}");
             await WaitForSignal(old.Waiting.Task);
             var earlier = InsertionsContent(window)!;
 
+            var epoch = window.AccountEpochForTesting;
+            github.AccountId = 2;
+            var probe = github.Hold("user");
+            ToggleSettings(window, open: true);
+            await IdleAsync(window);
             opened.Tokens.Next("x");
-            await RefreshInsertions(opened);
-            await WaitFor(() => InsertionsContent(window) != earlier && RowButton(window, $"Add {CodeflowName} to a workspace") is not null, window);
+            ToggleSettings(window, open: false);
+            await opened.Page.CurrentLoad;
+            await WaitForSignal(probe.Reached.Task);
+            var replacement = opened.Tokens.Next("x", gated: true)!;
+            probe.Answer.SetResult(null);
+            await WaitFor(() => window.AccountEpochForTesting == epoch + 1, window);
+            await IdleAsync(window);
             Assert.IsFalse(earlier.IsAttachedToVisualTree());
-            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 42), "New content starts without the handoff of the content it replaced.");
+
+            // While the next account's content loads, the earlier one's actions no longer hand anything off.
+            Choose(menu, "Dest");
+            menu.Close();
+            create.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await IdleAsync(window);
+            Assert.AreEqual(1, resolves.Calls);
+
+            replacement.SetResult();
+            await opened.Page.CurrentLoad;
+            await WaitFor(() => InsertionsContent(window) is { } content && content != earlier
+                && RowButton(window, $"Add {CodeflowName} to a workspace") is not null, window);
+            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 42), "The next account's rows don't show the earlier one's handoff.");
+            Assert.IsTrue(RowButton(window, $"Create a workspace from {CodeflowName}")!.IsEnabled);
 
             var fresh = resolves.Hold("gh: new reset");
             await AddFromRowAsync(window, CodeflowName, "Dest");
             await WaitForSignal(fresh.Waiting.Task);
-            Assert.AreEqual(2, resolves.Calls);
+            Assert.AreEqual(2, resolves.Calls, "The earlier account's pending handoff doesn't block this one's.");
             await AssertPrShown(window, CodeflowName, 42, Pending("Adding to Dest..."));
 
             async Task ReleaseOld()
             {
                 old.Release.SetResult();
-                // The old content keeps its own result, which shows it finished.
-                await WaitFor(() => PrHandoffOf(earlier, 42) == Failure(42, "gh: old reset"), window);
+                await WaitForSignal(old.Failed.Task);
+                await IdleAsync(window);
                 await IdleAsync(window);
             }
             if (oldFirst)
@@ -285,6 +378,49 @@ public sealed partial class DocumentSurfaceTests
         }
     }, TestContext.CancellationToken);
 
+    [TestMethod]
+    public Task InsertionsHandoffOutlivesItsAutomatedRowBeingReadAgain() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var (opened, resolves) = await OpenHandoffInsertions();
+        try
+        {
+            var window = opened.Window;
+            var github = opened.GitHub;
+            var held = resolves.Hold("gh: connection reset");
+            await AddFromRowAsync(window, AutomatedName, "Dest");
+            await WaitForSignal(held.Waiting.Task);
+
+            // The refreshed content shows the earlier automated pull requests while it reads them again.
+            var read = github.Hold(AutomatedKey("else/renamed"));
+            opened.Tokens.Next("x");
+            var earlier = InsertionsContent(window);
+            await RefreshInsertions(opened);
+            await WaitForSignal(read.Reached.Task);
+            await WaitFor(() => InsertionsContent(window) != earlier && RowButton(window, $"Open {AutomatedName}") is not null, window);
+            await AssertPrShown(window, AutomatedName, 43, Pending("Adding to Dest..."));
+            var row = PrRow(window, AutomatedName);
+
+            Automated(github, 44, "Localized file check-in by OneLocBuild Task: 44", repository: "else/renamed", repositoryId: 901);
+            read.Answer.SetResult(null);
+            await WaitFor(() => RowButton(window, "Open localization PR else/renamed#44") is not null, window);
+            Assert.AreNotSame(row, PrRow(window, AutomatedName), "The read replaced the row.");
+            await AssertPrShown(window, AutomatedName, 43, Pending("Adding to Dest..."));
+            ClickRow(window, $"Create a workspace from {AutomatedName}");
+            await IdleAsync(window);
+            Assert.AreEqual(1, resolves.Calls);
+
+            held.Release.SetResult();
+            await AssertPrShown(window, AutomatedName, 43, Failure(43, "gh: connection reset"));
+            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 42));
+            Assert.IsNull(PrHandoffOf(InsertionsContent(window), 44));
+            Assert.AreEqual(1, resolves.Calls);
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(opened.Window);
+        }
+    }, TestContext.CancellationToken);
     [TestMethod]
     public Task InsertionsHandoffCarriesOnWhileThePageIsLeft() => s_session.Dispatch(async Task<bool> () =>
     {
