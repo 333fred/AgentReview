@@ -844,7 +844,8 @@ public sealed partial class ReviewWindow
                     + (target?.Origin.Subject is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
                 if (target?.Origin.Subject is not null)
                     SettingsStatus.Text = message;
-                if (MayShowOutcome())
+                // A creation that took the window has left the view it came from, but its outcome is still the window's.
+                if (creationOwnsSelection || MayShowOutcome())
                     Status.Text = message;
             }
             return (id, message);

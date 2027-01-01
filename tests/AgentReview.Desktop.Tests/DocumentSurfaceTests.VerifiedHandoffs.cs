@@ -362,6 +362,46 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ATargetsNewWorkspaceThatTookTheWindowReportsAFailedUpdate() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
+        var (window, database, results) = await OpenTargetAsync(github, WorkspaceCatalog.Empty.AddWorkspace(dest));
+        var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+        var armed = false;
+        // Listing the new workspace fails after the target has given the window to it.
+        rail.PropertyChanged += (_, change) =>
+        {
+            if (armed && change.Property == ItemsControl.ItemsSourceProperty)
+            {
+                armed = false;
+                Assert.IsFalse(TargetViewShown(window));
+                throw new InvalidOperationException("render failed");
+            }
+        };
+        try
+        {
+            armed = true;
+            ClickTarget(TargetTabMenu(window), NewTargetWorkspace);
+            await WaitFor(() => !results.IsEmpty, window);
+            await IdleAsync(window);
+
+            var result = results.Single();
+            Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
+            Assert.AreEqual("Created Item 9, but the window couldn't be updated.", result.Message);
+            Assert.AreEqual(result.Message, StatusText(window));
+            Assert.AreEqual(result.Message, window.FindControl<TextBlock>("SettingsStatus")!.Text);
+            CollectionAssert.AreEqual(new[] { 9 }, Issues(Saved(database), result.Workspace!.Value));
+            return true;
+        }
+        finally
+        {
+            armed = false;
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow("fails after its sibling is added")]
     [DataRow("is added after its sibling fails")]
     [DataRow("fails under Settings after its sibling is added")]
