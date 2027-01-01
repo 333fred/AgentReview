@@ -617,6 +617,7 @@ public sealed partial class ReviewWindow
             return;
         }
 
+        var choice = _target is null ? 0 : ++_targetChoices;
         SurfaceBlock block;
         string? notice = null;
         try
@@ -633,7 +634,7 @@ public sealed partial class ReviewWindow
         {
             if (navigation.IsCurrent)
             {
-                if (status.IsCurrent && statusNavigation.IsCurrent)
+                if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
                     Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
             }
@@ -661,7 +662,7 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        if (status.IsCurrent && statusNavigation.IsCurrent)
+        if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
             Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
                 ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
                 : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
