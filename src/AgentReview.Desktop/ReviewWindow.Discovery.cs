@@ -260,8 +260,9 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
     }
 
     /// <summary>Where a handoff for the target starts, named from its validated host, hint and number.</summary>
-    private LoadOrigin HandoffOrigin(GitHubItemTarget target) =>
-        OriginHere(target.RepositoryHint is { } hint ? $"{target.Host}/{hint}" : null, target.Number);
+    private LoadOrigin HandoffOrigin(GitHubItemTarget target) => _target is { } view && ReferenceEquals(view.Handoff, target)
+        ? LoadOrigin.InTarget(new(view, view.Label))
+        : OriginHere(target.RepositoryHint is { } hint ? $"{target.Host}/{hint}" : null, target.Number);
 
     private async Task<((RepositoryRecord Repository, ResolvedItem Item)? Resolved, string? Failure)> ResolveDiscoveryTargetAsync(
         GitHubItemTarget target, LoadOrigin origin, StatusAuthority statusAuthority, CancellationToken cancellationToken)

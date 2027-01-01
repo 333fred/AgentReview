@@ -409,17 +409,22 @@ public sealed partial class ReviewWindow
         }
 
         var owner = source.GetSelfAndVisualAncestors().OfType<Control>().FirstOrDefault(control => control.ContextMenu is not null);
-        if (owner is not { ContextMenu: { } menu, DataContext: { } item } || DescribeItem(item) is not { } target)
+        if (owner is not { ContextMenu: { } menu, DataContext: { } item })
         {
             return;
         }
 
         menu.Items.Clear();
-        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry, item))
+        foreach (var entry in ItemMenuEntries(item))
         {
             menu.Items.Add(entry);
         }
     }
+
+    private List<Control> ItemMenuEntries(object item) => DescribeItem(item) is { } target
+        ? BuildItemMenu(target, pinnable: item is not RepositoryEntry, item)
+        : TargetMenuView(item) is { } view ? BuildTargetMenu(view) : [];
+
     internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);

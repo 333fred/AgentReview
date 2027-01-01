@@ -19,7 +19,7 @@ internal sealed record TargetOpenResult(TargetOpenOutcome Outcome, string Messag
 public sealed partial class ReviewWindow
 {
     internal sealed class TargetView(IDiscoveryDestination destination, ReviewWorkspace source, object item, Guid? returnTo,
-        WorkspaceItem? returnItem, string host, string label)
+        WorkspaceItem? returnItem, GitHubItemTarget handoff, string label)
     {
         public IDiscoveryDestination Destination { get; } = destination;
         public ReviewWorkspace Source { get; } = source;
@@ -28,7 +28,8 @@ public sealed partial class ReviewWindow
         public Guid? ReturnTo { get; } = returnTo;
         /// <summary>The item that workspace had open, to reopen if the workspace still has it.</summary>
         public WorkspaceItem? ReturnItem { get; } = returnItem;
-        public string Host { get; } = host;
+        public GitHubItemTarget Handoff { get; } = handoff;
+        public string Host => Handoff.Host;
         public string Label { get; } = label;
     }
 
@@ -119,7 +120,8 @@ public sealed partial class ReviewWindow
         var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
         if (verified != LinkedItem)
             label = verified;
-        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, target.Host, label);
+        var handoff = new GitHubItemTarget(repository.Host!, repository.GitHubId!.Value, item.Number, item.Kind, null);
+        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, handoff, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
             {
@@ -155,6 +157,26 @@ public sealed partial class ReviewWindow
             ? _shownReview?.Request is { } opened && opened.Number == item.Number && opened.RepositoryIdentity == source.RepositoryIdentity
             : _shownIssue?.Number == item.Number && !_shownIssueFailed;
         return loaded ? new(TargetOpenOutcome.Opened, $"Opened {label}.") : Superseded();
+    }
+
+    private TargetView? TargetMenuView(object item) => _target is { } view && (item switch
+    {
+        PullRequest request => (request.RepositoryIdentity, request.Number, WorkspaceItemKind.PullRequest),
+        Issue issue => (issue.RepositoryIdentity, issue.Number, WorkspaceItemKind.Issue),
+        _ => default,
+    }) == (view.Handoff.RepositoryIdentity, view.Handoff.Number, view.Handoff.Kind) ? view : null;
+
+    private List<Control> BuildTargetMenu(TargetView view)
+    {
+        var add = new MenuItem { Header = "Add to workspace" };
+        foreach (var workspace in _catalog.Workspaces)
+            add.Items.Add(MenuAction(workspace.Name, () => _target == view
+                ? AddDiscoveryItemAsync(workspace.Id, view.Handoff, _discoveryLifetime.Token) : Task.CompletedTask));
+        if (add.Items.Count > 0)
+            add.Items.Add(new Separator());
+        add.Items.Add(MenuAction("New workspace from this item…", () => _target == view
+            ? CreateWorkspaceFromDiscoveryAsync(view.Handoff, _discoveryLifetime.Token) : Task.CompletedTask));
+        return [add];
     }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>
