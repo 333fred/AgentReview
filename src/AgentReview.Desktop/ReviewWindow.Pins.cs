@@ -602,7 +602,8 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            var safe = TargetHandoffFailure(target, error);
+            // The removal message names only the workspace, so it needs none of the guarding gh's text does.
+            var safe = error is WorkspaceRemovedException ? null : TargetHandoffFailure(target, error);
             SettingsStatus.Text = safe ?? error.Message;
             var failure = safe ?? (!nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
                 // Removal is reported the same whether it landed before or after the caller's own check.

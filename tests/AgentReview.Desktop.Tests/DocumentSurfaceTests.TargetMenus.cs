@@ -276,6 +276,56 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task OpenedTargetMenuReportsADestinationRemovedWhileLinkedIssuesLoad() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
+        var (window, database) = TargetWindow(github, WorkspaceCatalog.Empty.AddWorkspace(main).AddWorkspace(dest));
+        var linked = (Waiting: Signal(), Release: Signal());
+        try
+        {
+            await IdleAsync(window);
+            SelectDestination(window, "Notifications");
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
+            await IdleAsync(window);
+            github.Overrides["pr view 42 --repo else/renamed --json closingIssuesReferences"] =
+                github.Overrides["pr view 42 --repo github.com/else/renamed --json closingIssuesReferences"] = async () =>
+                {
+                    linked.Waiting.TrySetResult();
+                    await linked.Release.Task;
+                    return """{"closingIssuesReferences":[]}""";
+                };
+            var menu = TargetTabMenu(window);
+            InvokeTargetMenu(TargetMenuChoice(menu, dest.Name));
+            menu.Close();
+            await WaitForSignal(linked.Waiting.Task);
+
+            var settings = window.FindControl<ListBox>("SavedWorkspaces")!;
+            settings.SelectedItem = settings.Items.OfType<WorkspaceEntry>().Single(entry => entry.Id == dest.Id);
+            window.FindControl<Button>("RemoveWorkspaceButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForSignal(window.CatalogEditsForTesting);
+            Assert.AreEqual(main.Id, Saved(database).Workspaces.Single().Id);
+            linked.Release.SetResult();
+            await IdleAsync(window);
+
+            var saved = Saved(database);
+            Assert.AreEqual(main.Id, saved.Workspaces.Single().Id);
+            Assert.IsEmpty(saved.Workspaces.Single().Items);
+            Assert.IsEmpty(saved.Repositories, "The failed add leaves no repository.");
+            Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            Assert.AreEqual("Couldn't add pull request else/renamed#42: Destination was removed.",
+                window.FindControl<TextBlock>("Status")!.Text);
+            return true;
+        }
+        finally
+        {
+            linked.Release.TrySetResult();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public Task AnOpenedTargetMenuCannotActAfterItsViewEnds(bool reopen) => s_session.Dispatch(async Task<bool> () =>
