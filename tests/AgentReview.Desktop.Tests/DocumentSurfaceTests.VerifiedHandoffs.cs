@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AgentReview.Core;
 using AgentReview.Desktop.Input;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
@@ -362,33 +363,115 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public Task ATargetLookupAsksToSignInOnlyWhereItReportsItsFailure(bool create, bool linkedItem) =>
+        s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new TargetGitHub();
+        github.Overrides["issue view 9 --repo github.com/else/renamed --json id,number,title,author,labels,state,stateReason,body,comments,createdAt,closedAt,assignees,milestone,reactionGroups"] =
+            () => Task.FromResult("""{"number":9,"title":"Item 9","state":"OPEN","body":"[Linked](https://github.com/else/renamed/issues/10)"}""");
+        var first = new WorkspaceRecord(Guid.NewGuid(), "First", []);
+        var second = new WorkspaceRecord(Guid.NewGuid(), "Second", []);
+        var (window, database, results) = await OpenTargetAsync(github, WorkspaceCatalog.Empty.AddWorkspace(first).AddWorkspace(second));
+        var held = new Held();
+        github.Overrides["repositories/901"] = InOrder(Repository901, held);
+        var authBar = window.FindControl<Border>("AuthBar")!;
+        // A later request that succeeds hides the bar again, so what matters is whether it was shown.
+        var authShown = false;
+        authBar.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == Avalonia.Visual.IsVisibleProperty && authBar.IsVisible)
+                authShown = true;
+        };
+        try
+        {
+            var workspaces = Saved(database).Workspaces.Length;
+            ClickTarget(TargetTabMenu(window), create ? NewTargetWorkspace : first.Name);
+            await WaitForSignal(held.Waiting.Task);
+            // The sibling's save claims the item-change status while the first lookup is still under way.
+            ClickTarget(TargetTabMenu(window), second.Name);
+            await WaitFor(() => results.Count == 1, window);
+            Assert.AreEqual(DiscoveryHandoffOutcome.Added, results.Single().Outcome);
+            var status = "Added issue else/renamed#9 to Second.";
+            await WaitFor(() => StatusText(window) == status, window);
+            if (linkedItem)
+            {
+                Click(await FindWhileHeld<Button>(window.FindControl<StackPanel>("IssueContent")!, button => Equals(button.Content, "Linked")));
+                await WaitFor(() => window.FindControl<TextBlock>("IssueTitle")!.Text == "#10 Item 10", window);
+                status = StatusText(window);
+            }
+            authShown = false;
+            held.Release(LeakyFailure("auth"));
+            await WaitFor(() => results.Count == 2, window);
+            await IdleAsync(window);
+
+            var result = results.Last();
+            Assert.AreEqual(DiscoveryHandoffOutcome.Failed, result.Outcome);
+            Assert.AreEqual("Sign in to github.com again to add else/renamed#9.", result.Message);
+            if (linkedItem)
+            {
+                Assert.AreEqual(status, StatusText(window), "The linked item's newer status stays.");
+                Assert.IsFalse(authShown, "A failure that can't report itself doesn't ask to sign in either.");
+            }
+            else
+            {
+                Assert.AreEqual(result.Message, StatusText(window));
+                Assert.IsTrue(authShown, "The failure that asks to sign in offers the way to.");
+            }
+            var saved = Saved(database);
+            Assert.AreEqual(workspaces, saved.Workspaces.Length);
+            CollectionAssert.AreEqual(Array.Empty<int>(), Issues(saved, first.Id));
+            CollectionAssert.AreEqual(new[] { 9 }, Issues(saved, second.Id));
+            Assert.AreEqual(Snapshot(saved), Snapshot(window.CatalogForTesting));
+            return true;
+        }
+        finally
+        {
+            held.Release();
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task ATargetsNewWorkspaceThatTookTheWindowReportsAFailedUpdate() => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
         var (window, database, results) = await OpenTargetAsync(github, WorkspaceCatalog.Empty.AddWorkspace(dest));
         var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+        var discovery = window.FindControl<ListBox>("DiscoveryRail")!;
+        var destinationRow = (ListBoxItem)discovery.ContainerFromItem(discovery.SelectedItem!)!;
+        var openName = AutomationProperties.GetName(destinationRow);
         var armed = false;
-        // Listing the new workspace fails after the target has given the window to it.
+        string? nameWhenListing = null;
+        // Listing the new workspace fails after the target has given the window to it. The product catches whatever
+        // this throws, so the handler only records what it saw.
         rail.PropertyChanged += (_, change) =>
         {
             if (armed && change.Property == ItemsControl.ItemsSourceProperty)
             {
                 armed = false;
-                Assert.IsFalse(TargetViewShown(window));
+                nameWhenListing = AutomationProperties.GetName(destinationRow);
                 throw new InvalidOperationException("render failed");
             }
         };
         try
         {
+            Assert.AreEqual("Back to Notifications", openName);
             armed = true;
             ClickTarget(TargetTabMenu(window), NewTargetWorkspace);
             await WaitFor(() => !results.IsEmpty, window);
             await IdleAsync(window);
 
+            Assert.AreEqual("Notifications", nameWhenListing, "The target had ended before its new workspace was listed.");
             var result = results.Single();
             Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome);
             Assert.AreEqual("Created Item 9, but the window couldn't be updated.", result.Message);
+            // The failed listing leaves the rails as they were, so the destination row's name is what shows the target ended.
+            Assert.AreEqual("Notifications", AutomationProperties.GetName(destinationRow));
             Assert.AreEqual(result.Message, StatusText(window));
             Assert.AreEqual(result.Message, window.FindControl<TextBlock>("SettingsStatus")!.Text);
             CollectionAssert.AreEqual(new[] { 9 }, Issues(Saved(database), result.Workspace!.Value));
