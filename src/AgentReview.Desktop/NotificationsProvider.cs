@@ -75,6 +75,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 {
     internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
 
+    /// <summary>
+    /// The room under the filter that the hotlist and the inbox keep however short the window: what they have below the
+    /// unfiltered filter at the window's minimum size, so the page scrolls there before either list loses a row.
+    /// </summary>
+    private const double MinimumListsHeight = 175;
+
     /// <summary>The page the app ships, signed in as gh is on this computer.</summary>
     internal static NotificationsProvider Create(TimeProvider time, HotlistRulesStore rules)
     {
@@ -98,6 +104,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private readonly Dictionary<HandoffKey, NotificationHandoff> _handoffs = [];
     // The query typed on the page, for the account change it was typed in. Only the UI thread uses it.
     private (long AccountEpoch, string Text) _query = (-1, "");
+    // The page's minimum as last measured, with the account and query it was measured for. Only the UI thread uses it.
+    private (long AccountEpoch, string Query, double Height)? _pageMinimum;
 
     /// <summary>Raised on the UI thread when a handoff starts or ends.</summary>
     private event Action? HandoffsChanged;
@@ -385,7 +393,36 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             itemsControl.ItemsSource = items = new(Matching(snapshot.Items));
             ShowItems();
         };
-        var page = new Grid { RowDefinitions = new("Auto,Auto,*"), Children = { filter } };
+        // Content built for a reload starts at the minimum last measured for the same account and query, so the window's
+        // scroll position isn't clamped before this filter has been laid out; its own measurement replaces it.
+        var page = new Grid
+        {
+            RowDefinitions = new("Auto,Auto,*"),
+            MinHeight = _pageMinimum is { } known && known.AccountEpoch == createdFrom.AccountEpoch && known.Query == text ? known.Height : 0,
+            Children = { filter },
+        };
+        // The window scrolls the page rather than squeezing the lists below this, so a taller filter or expanded rules
+        // don't leave them too short to read.
+        // Set from a query's change until the filter has been laid out for it, so its old size isn't recorded as the new
+        // query's; content built meanwhile doesn't match the query last recorded, and starts without a minimum.
+        var relabel = false;
+        void Measured()
+        {
+            // Content that has been replaced or left the window no longer speaks for the query shown.
+            if (filter.Bounds.Height <= 0 || TopLevel.GetTopLevel(filter) is null)
+                return;
+            relabel = false;
+            page.MinHeight = filter.Bounds.Height + filter.Margin.Bottom + MinimumListsHeight;
+            _pageMinimum = (createdFrom.AccountEpoch, input.Text ?? "", page.MinHeight);
+        }
+        filter.SizeChanged += (_, _) => Measured();
+        input.TextChanged += (_, _) => relabel = true;
+        // A query that leaves the filter's size alone is still the one the measurement belongs to once it's laid out.
+        filter.LayoutUpdated += (_, _) =>
+        {
+            if (relabel && filter.IsMeasureValid && filter.IsArrangeValid)
+                Measured();
+        };
         shown[Grid.RowProperty] = 2;
         page.Children.Add(shown);
         if (snapshot.Hotlist is { } part && hotlist is { } sources)
