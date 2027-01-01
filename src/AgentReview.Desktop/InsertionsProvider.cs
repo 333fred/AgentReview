@@ -260,6 +260,44 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     private InsertionsView? _view;
     private event Action? SignInChanged;
 
+    private readonly record struct HandoffKey(long AccountEpoch, string Host, long RepositoryId, WorkspaceItemKind Kind, int Number)
+    {
+        public HandoffKey(long epoch, GitHubItemTarget target) : this(epoch, target.Host, target.RepositoryId, target.Kind, target.Number)
+        {
+        }
+    }
+
+    // Kept by the provider, as each load replaces the content that started them while they carry on; a key from before the
+    // account changed no longer matches any row. Only the UI thread reads or changes them.
+    private readonly Dictionary<HandoffKey, PrHandoff> _handoffs = [];
+    private event Action? HandoffsChanged;
+
+    private PrHandoff? HandoffOf(long epoch, GitHubItemTarget target) => _handoffs.GetValueOrDefault(new(epoch, target));
+
+    /// <summary>
+    /// Runs one handoff of the pull request, shown on every row of it until another replaces it. A second one for the same
+    /// pull request is ignored while the first is pending, even from a menu or row built before it started.
+    /// </summary>
+    private async Task HandOffAsync(long epoch, GitHubItemTarget target, string pending, Func<Task<DiscoveryHandoffResult>> handoff)
+    {
+        var key = new HandoffKey(epoch, target);
+        if (_handoffs.TryGetValue(key, out var existing) && existing.Pending)
+            return;
+        foreach (var earlier in _handoffs.Keys.Where(earlier => earlier.AccountEpoch < epoch).ToArray())
+            _handoffs.Remove(earlier);
+        var started = new PrHandoff(pending, Pending: true, Failed: false);
+        _handoffs[key] = started;
+        HandoffsChanged?.Invoke();
+        var result = await handoff();
+        if (!_handoffs.TryGetValue(key, out var current) || !ReferenceEquals(current, started))
+            return;
+        if (result.Message is { } message)
+            _handoffs[key] = new(message, Pending: false, result.Outcome == DiscoveryHandoffOutcome.Failed);
+        else
+            _handoffs.Remove(key);
+        HandoffsChanged?.Invoke();
+    }
+
     /// <summary>The sign-in codeflow reads on <paramref name="host"/> use now, asking for a new one if this one can't be.</summary>
     private CodeflowSignIn SignIn(IDiscoveryHost host)
     {
@@ -402,7 +440,12 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
 
     /// <param name="Direction">Incoming, including a repository flowing to itself, or Outgoing.</param>
     /// <param name="Codeflow">The flow's codeflow pull request as last read, when it was looked up.</param>
-    internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction, CodeflowCell? Codeflow = null);
+    /// <param name="Handoff">How handing the codeflow pull request to a workspace is going or ended.</param>
+    internal sealed record FlowsRow(string Repository, MaestroFlow Flow, string Direction, CodeflowCell? Codeflow = null,
+        PrHandoff? Handoff = null);
+
+    /// <summary>A pull request's handoff to a workspace, shown on its row until another replaces it.</summary>
+    internal sealed record PrHandoff(string Text, bool Pending, bool Failed);
 
     /// <param name="Status">What reading the favorite's automated pull requests is doing, or why it failed or wasn't done.</param>
     internal sealed record AutomatedItem(string Repository, string? Status, bool Failed, AutomatedResult? Result);
@@ -410,7 +453,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     /// <summary>A group of a favorite's automated pull requests, listed after its <see cref="AutomatedItem"/>.</summary>
     internal sealed record AutomatedGroupItem(string Repository, AutomatedGroup Group);
 
-    internal sealed record AutomatedRowItem(string Repository, AutomatedRow Row);
+    internal sealed record AutomatedRowItem(string Repository, AutomatedRow Row, PrHandoff? Handoff = null);
 
     /// <param name="Status">What reading the favorite's source-manifest freshness is doing, or why it failed or wasn't done.</param>
     internal sealed record ManifestItem(string Repository, string? Status, bool Failed, ManifestResult? Result);
@@ -467,6 +510,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _provider = provider;
             _snapshot = snapshot;
             _host = host;
+            _epoch = host.AccountEpoch;
             _opener = host as IDiscoveryOpener;
             _workspaces = host as IDiscoveryWorkspaces;
             _cursors = [.. snapshot.Cursors];
@@ -611,6 +655,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             _host.LoadEnded += LoadEnded;
             _provider.SignInChanged -= SignInUpdated;
             _provider.SignInChanged += SignInUpdated;
+            _provider.HandoffsChanged -= UpdateHandoffs;
+            _provider.HandoffsChanged += UpdateHandoffs;
             _provider._view = this;
             Rebuild();
             if (_started)
@@ -634,6 +680,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         {
             _host.LoadEnded -= LoadEnded;
             _provider.SignInChanged -= SignInUpdated;
+            _provider.HandoffsChanged -= UpdateHandoffs;
             if (_provider._view == this)
                 _provider._view = null;
             _attached?.Cancel();
@@ -695,7 +742,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     .OrderBy(row => row.Direction == "Outgoing")
                     .ThenBy(row => row.Direction == "Outgoing" ? row.Flow.Subscription.Target : row.Flow.Subscription.Source, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(row => row.Flow.Subscription.Channel, StringComparer.OrdinalIgnoreCase)
-                    .Select(row => row with { Codeflow = Cell(repository, row.Flow) })];
+                    .Select(row => row with { Codeflow = Cell(repository, row.Flow) })
+                    .Select(WithHandoff)];
                 _items.Add(Group(repository, shown is not null && rows.Length == 0));
                 foreach (var row in rows)
                     _items.Add(row);
@@ -741,14 +789,44 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
 
         /// <summary>The favorite's automated pull requests as list items, each group and row its own so the list virtualizes them.</summary>
-        private static IEnumerable<object> AutomatedItems(AutomatedItem item)
+        private IEnumerable<object> AutomatedItems(AutomatedItem item)
         {
             yield return item;
             foreach (var group in item.Result?.Groups ?? [])
             {
                 yield return new AutomatedGroupItem(item.Repository, group);
                 foreach (var row in group.Rows)
-                    yield return new AutomatedRowItem(item.Repository, row);
+                    yield return new AutomatedRowItem(item.Repository, row, HandoffOf(row.Pr.Target));
+            }
+        }
+
+        // The account the content was made for; it never shows or starts handoffs of a later one.
+        private readonly long _epoch;
+
+        // Only the account the content was made for; handoffs from before it changed are dropped with the rows they were about.
+        private PrHandoff? HandoffOf(GitHubItemTarget target) => _provider.HandoffOf(_epoch, target);
+
+        private FlowsRow WithHandoff(FlowsRow row) =>
+            row with { Handoff = row.Codeflow?.Primary is { } pr ? HandoffOf(pr.Target) : null };
+
+        // A menu the content showed before the account changed can still be chosen from, but it no longer speaks for the page.
+        private Task HandOffAsync(GitHubItemTarget target, string pending, Func<Task<DiscoveryHandoffResult>> handoff) =>
+            _epoch == _host.AccountEpoch ? _provider.HandOffAsync(_epoch, target, pending, handoff) : Task.CompletedTask;
+
+        /// <summary>Replaces only the pull request rows whose handoff changed.</summary>
+        private void UpdateHandoffs()
+        {
+            for (var i = 0; i < _items.Count; i++)
+            {
+                switch (_items[i])
+                {
+                    case FlowsRow row when WithHandoff(row) is var now && now != row:
+                        _items[i] = now;
+                        break;
+                    case AutomatedRowItem row when HandoffOf(row.Row.Pr.Target) is var handoff && handoff != row.Handoff:
+                        _items[i] = row with { Handoff = handoff };
+                        break;
+                }
             }
         }
 
@@ -795,8 +873,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                             _items[i] = updated;
                         break;
                     case FlowsRow row when Mine(row.Repository):
-                        if (Cell(row.Repository, row.Flow) is var cell && cell != row.Codeflow)
-                            _items[i] = row with { Codeflow = cell };
+                        if (WithHandoff(row with { Codeflow = Cell(row.Repository, row.Flow) }) is var shownRow && shownRow != row)
+                            _items[i] = shownRow;
                         break;
                     case AutomatedItem automated when Mine(automated.Repository):
                         if (AutomatedOf(automated.Repository) is var now && now != automated)
@@ -1609,7 +1687,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 : row.Flow.Active ? "Green" : "Orange"));
             var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
             if (row.Codeflow is { } cell)
-                Codeflow(row.Flow, cell, text, side);
+                Codeflow(row.Flow, cell, row.Handoff, text, side);
             if (_opener is { } opener && CodeflowData.AzureDevOps(subscription.TargetUrl) is { } azureDevOps)
             {
                 var browse = new Button { Content = "Open in browser", Classes = { "ghost" }, FontSize = 12 };
@@ -1624,7 +1702,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
         }
 
         /// <summary>The flow's codeflow pull request, as vs-insertions shows it, with what can be done with it.</summary>
-        private void Codeflow(MaestroFlow flow, CodeflowCell cell, StackPanel text, StackPanel side)
+        private void Codeflow(MaestroFlow flow, CodeflowCell cell, PrHandoff? handoff, StackPanel text, StackPanel side)
         {
             var now = _provider._time.GetUtcNow();
             if (cell.Primary is not { } pr)
@@ -1641,7 +1719,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                 text.Children.Add(Colored($"PR {pr.Repository}#{pr.Number} · {state}{more} · {cell.Checks}", "Base06"));
                 text.Children.Add(Colored(pr.Title, "Base04"));
                 text.Children.Add(Colored($"PR activity: opened {ReviewWindow.Ago(now - pr.CreatedAt)} · updated {ReviewWindow.Ago(now - pr.UpdatedAt)}", "Base04"));
-                PrActions($"codeflow PR {pr.Repository}#{pr.Number}", pr.Target, side);
+                PrActions($"codeflow PR {pr.Repository}#{pr.Number}", pr.Target, handoff, text, side);
             }
             if (CodeflowData.Stuck(flow, cell, now) is { } warning)
                 text.Children.Add(Colored(warning, "Yellow"));
@@ -1683,7 +1761,7 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             text.Children.Add(Colored($"PR {row.Pr.Repository}#{row.Pr.Number} · open · {row.Checks}", "Base06"));
             text.Children.Add(Colored(row.Pr.Title, "Base04"));
             var side = new StackPanel { Spacing = 4, [Grid.ColumnProperty] = 1 };
-            PrActions($"{AutomatedData.Label(row.Kind)} PR {row.Pr.Repository}#{row.Pr.Number}", row.Pr.Target, side);
+            PrActions($"{AutomatedData.Label(row.Kind)} PR {row.Pr.Repository}#{row.Pr.Number}", row.Pr.Target, item.Handoff, text, side);
             return new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 10, Margin = new(12, 2, 0, 2), Children = { text, side } };
         }
 
@@ -1718,9 +1796,11 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             return panel;
         }
 
-        /// <summary>What can be done with a pull request a favorite shows, as with any discovered item.</summary>
-        private void PrActions(string name, GitHubItemTarget target, StackPanel side)
+        /// <summary>What can be done with a pull request a favorite shows, as with any discovered item, and how its handoff went.</summary>
+        private void PrActions(string name, GitHubItemTarget target, PrHandoff? handoff, StackPanel text, StackPanel side)
         {
+            if (handoff is not null)
+                text.Children.Add(Colored(handoff.Text, handoff.Failed ? "Red" : "Base04"));
             if (_opener is { } opener)
             {
                 var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12 };
@@ -1730,7 +1810,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
             }
             if (_workspaces is { } workspaces)
             {
-                var add = new Button { Content = "Add to workspace", Classes = { "ghost" }, FontSize = 12 };
+                var free = handoff is not { Pending: true };
+                var add = new Button { Content = "Add to workspace", IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
                 AutomationProperties.SetName(add, $"Add {name} to a workspace");
                 // Listed when clicked, so the choice is among the workspaces there are then. The menu is filled before
                 // it's shown, since one filled while opening shows no items.
@@ -1742,7 +1823,8 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                         // A text header, so underscores in the name aren't taken as access keys.
                         var choice = new MenuItem { Header = new TextBlock { Text = workspace } };
                         AutomationProperties.SetName(choice, $"Add to {workspace}");
-                        choice.Click += async (_, _) => await workspaces.AddAsync(id, target);
+                        choice.Click += async (_, _) => await HandOffAsync(target, $"Adding to {workspace}...",
+                            () => workspaces.AddAsync(id, target));
                         menu.Items.Add(choice);
                     }
                     if (menu.Items.Count == 0)
@@ -1750,9 +1832,10 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
                     menu.ShowAt(add);
                 };
                 side.Children.Add(add);
-                var create = new Button { Content = "New workspace", Classes = { "ghost" }, FontSize = 12 };
+                var create = new Button { Content = "New workspace", IsEnabled = free, Classes = { "ghost" }, FontSize = 12 };
                 AutomationProperties.SetName(create, $"Create a workspace from {name}");
-                create.Click += async (_, _) => await workspaces.CreateWorkspaceAsync(target);
+                create.Click += async (_, _) => await HandOffAsync(target, "Creating a workspace...",
+                    () => workspaces.CreateWorkspaceAsync(target));
                 side.Children.Add(create);
             }
         }
