@@ -318,11 +318,17 @@ public sealed partial class DocumentSurfaceTests
             var outer = PageScrollOf(window);
             field.Focus(NavigationMethod.Tab);
             field.CaretIndex = 3;
-            await SettleLayout(window);
+            Assert.AreSame(field, FocusedIn(window));
+            Assert.AreEqual(3, field.CaretIndex);
+            await IdleAsync(window);
+            // Focusing brings the field into view; both scrollers then start at their tops.
             rules.Offset = default;
             outer.Offset = default;
             await SettleLayout(window);
-            Assert.AreEqual(0, outer.Offset.Y, 0.5, $"The page starts at its top, not {outer.Offset.Y}.");
+            Assert.AreSame(field, FocusedIn(window));
+            Assert.AreEqual(3, field.CaretIndex);
+            var before = outer.Offset.Y;
+            Assert.AreEqual(0, before, 0.5, $"The page starts at its top, not {before}.");
             Assert.IsFalse(FullyShown(window, editor.SaveButton), "Save starts out of view.");
 
             // The rules scroll to Save at once; the page only follows once this job yields.
@@ -340,21 +346,33 @@ public sealed partial class DocumentSurfaceTests
                 SelectWorkspace(window, workspace.Id);
                 SelectDestination(window, "Notifications");
             }
-            var focused = FocusedIn(window);
+            if (meanwhile != "stays")
+            {
+                // Leaving the page takes the focus from the field, as it did before the page could scroll.
+                Assert.AreNotSame(field, FocusedIn(window), "Leaving the page takes the focus from its field.");
+                Assert.AreEqual(3, field.CaretIndex);
+                Assert.AreEqual("org/team", field.Text);
+            }
             await Settle(window, page);
             await SettleLayout(window);
             await SettleLayout(window);
 
+            Assert.AreSame(field, HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team"),
+                "The rules keep the same field.");
+            Assert.AreEqual(3, field.CaretIndex);
+            Assert.AreEqual("org/team", field.Text);
             if (meanwhile == "stays")
             {
                 Assert.IsTrue(outer.Offset.Y > 0, "The page follows the rules to Save.");
                 AssertFullyShown(window, editor.SaveButton, "Save");
+                Assert.AreSame(field, FocusedIn(window), "The focus stays on the field.");
             }
             else
-                Assert.AreEqual(0, outer.Offset.Y, 0.5, "A request from the page's earlier showing doesn't move it.");
-            Assert.AreSame(focused, FocusedIn(window), "The focus stays where it was.");
-            Assert.AreEqual(3, field.CaretIndex);
-            Assert.AreEqual("org/team", field.Text);
+            {
+                Assert.AreEqual(meanwhile == "workspace" ? before : 0, outer.Offset.Y, 0.5,
+                    "A request from the page's earlier showing doesn't move it.");
+                Assert.AreNotSame(field, FocusedIn(window), "The request doesn't give the field the focus back.");
+            }
             return true;
         }
         finally
