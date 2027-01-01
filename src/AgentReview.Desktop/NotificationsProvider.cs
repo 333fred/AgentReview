@@ -608,8 +608,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     }
 
     /// <summary>
-    /// Focuses the same control on the same thread's row again after its row was rebuilt, or leaves nothing focused when
-    /// the row or the control is gone, rather than focusing another row.
+    /// Focuses the same control on the same thread's row again after its row was rebuilt, or leaves nothing focused,
+    /// rather than focusing another row, when the row or the control is gone or the row isn't realized.
     /// </summary>
     private static void RestoreFocus(ItemsControl list, ObservableCollection<NotificationItem> items, FocusedRowControl? focus)
     {
@@ -664,12 +664,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
 
     /// <summary>
     /// Scrolls the list so the first row that was in the viewport and is still listed is where it was. When none is,
-    /// the list keeps its offset.
+    /// the list keeps its offset, as it does when it isn't shown and so can't realize rows to measure.
     /// </summary>
     private static void RestoreViewport(ItemsControl list, ScrollViewer scroller, ImmutableArray<NotificationItem> target,
         (string Thread, double Top)[] anchors)
     {
-        if (anchors.Length == 0 || TopLevel.GetTopLevel(list) is null)
+        if (anchors.Length == 0 || !list.IsEffectivelyVisible || TopLevel.GetTopLevel(list) is null)
             return;
         var order = new Dictionary<string, int>(anchors.Length, StringComparer.Ordinal);
         foreach (var (thread, _) in anchors)
