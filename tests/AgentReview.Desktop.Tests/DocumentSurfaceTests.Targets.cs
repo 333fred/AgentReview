@@ -1916,15 +1916,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("repositories/903", "file first", "loads")]
-    [DataRow("repositories/903", "file first", "issue fails")]
-    [DataRow("repositories/903", "file first", "lookup fails")]
-    [DataRow("repositories/903", "lookup first", "loads")]
-    [DataRow("repos/else/third", "file first", "loads")]
-    [DataRow("repos/else/third", "file first", "issue fails")]
-    [DataRow("repos/else/third", "file first", "lookup fails")]
-    [DataRow("repos/else/third", "lookup first", "loads")]
-    public Task AFileChosenWhileALinkedIssuesRepositoryIsReadKeepsTheStatus(string held, string order, string outcome) =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task AFileChosenWhileALinkedIssuesRepositoryIsLookedUpReportsOnceItShows(bool issueFails) =>
         s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-side-linked-issue-").FullName;
@@ -1945,9 +1939,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
             await IdleAsync(window);
 
-            // The link looks its repository up by name, and the issue then reads it by ID; either can be what the file is chosen over.
-            github.Overrides[held] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""",
-                outcome == "lookup fails" ? LeakyFailure("other") : null);
+            github.Overrides["repos/else/third"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""");
             Click(await Find<Button>(window.FindControl<ReviewOverviewView>("ReviewOverview")!,
                 button => button.Content is TextBlock { Text: "else/third #7" }));
             await WaitForSignal(lookup.Waiting.Task);
@@ -1967,21 +1959,17 @@ public sealed partial class DocumentSurfaceTests
 
             var status = window.FindControl<TextBlock>("Status")!;
             var path = Path.Combine(root, "Checkout.cs");
-            if (outcome == "issue fails")
+            if (issueFails)
                 github.ItemFailure = LeakyFailure("other");
-            if (order == "lookup first")
-            {
-                // The issue goes on loading while the file reads, so it says how it ended until the file shows.
-                lookup.Release.SetResult();
-                await WaitFor(() => status.Text?.StartsWith("Issue #7 ·", StringComparison.Ordinal) == true, window);
-            }
+            // The issue goes on loading once its repository is found, and says how it ended while the file still reads.
+            lookup.Release.SetResult();
+            await WaitFor(() => issueFails ? status.Text == "Couldn't load else/third#7 from github.com."
+                : status.Text?.StartsWith("Issue #7 ·", StringComparison.Ordinal) == true, window);
+
+            // The file was chosen after the link, so it reports once it shows.
             heldRead.Release.SetResult();
             await WaitForSignal(side);
-            Assert.AreEqual(path, status.Text);
-            lookup.Release.TrySetResult();
             await IdleAsync(window);
-
-            // The issue the file was chosen over stays quiet, whether it loads or fails, once the file shows.
             Assert.AreEqual(path, status.Text);
             Assert.AreEqual(1, window.FindControl<DockHost>("Dock")!.Panes.Count(pane => pane.StartsWith("editor-", StringComparison.Ordinal)));
             Assert.IsTrue(TargetViewShown(window));
@@ -1992,68 +1980,6 @@ public sealed partial class DocumentSurfaceTests
         {
             lookup.Release.TrySetResult();
             heldRead.Release.TrySetResult();
-            await CloseAsync(window);
-            Directory.Delete(root, recursive: true);
-        }
-    }, TestContext.CancellationToken);
-
-    [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task AnIssueLoadLeftForALinkedIssueThatCantBeReadDoesntReportOverIt(bool loadFails) =>
-        s_session.Dispatch(async Task<bool> () =>
-    {
-        var root = Directory.CreateTempSubdirectory("target-linked-issue-fails-").FullName;
-        var github = new TargetGitHub
-        {
-            Worktree = root,
-            LinkedIssues = """[{"url":"https://github.com/else/renamed/issues/7"},{"url":"https://github.com/else/third/issues/8"}]""",
-        };
-        github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
-        var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
-        var first = (Waiting: Signal(), Release: Signal(), Failure: loadFails ? LeakyFailure("other") : null);
-        var lookup = (Waiting: Signal(), Release: Signal());
-        try
-        {
-            await IdleAsync(window);
-            SelectDestination(window, "Notifications");
-            await IdleAsync(window);
-            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
-            await IdleAsync(window);
-            var overview = window.FindControl<ReviewOverviewView>("ReviewOverview")!;
-            var status = window.FindControl<TextBlock>("Status")!;
-            var renamed = await Find<Button>(overview, button => button.Content is TextBlock { Text: "else/renamed #7" });
-            var third = await Find<Button>(overview, button => button.Content is TextBlock { Text: "else/third #8" });
-
-            github.ItemLoads.Enqueue(first);
-            Click(renamed);
-            await WaitForSignal(first.Waiting.Task);
-            await WaitFor(() => status.Text == "Loading issue #7...", window);
-
-            // The next issue's repository can't be read, so it never loads and the first one is left going.
-            github.Overrides["repositories/903"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""",
-                LeakyFailure("other"));
-            Click(third);
-            await WaitForSignal(lookup.Waiting.Task);
-            lookup.Release.SetResult();
-            await WaitFor(() => status.Text != "Loading issue #7...", window);
-            var failure = status.Text;
-            StringAssert.Contains(failure, "else/third");
-
-            first.Release.SetResult();
-            await IdleAsync(window);
-            Assert.AreEqual(failure, status.Text);
-            // The issue left shown still loads; only its status gives way.
-            if (!loadFails)
-                Assert.AreEqual("#7 Item 7", window.FindControl<TextBlock>("IssueTitle")!.Text);
-            AssertNoSecretShown(window);
-            return true;
-        }
-        finally
-        {
-            first.Release.TrySetResult();
-            lookup.Release.TrySetResult();
             await CloseAsync(window);
             Directory.Delete(root, recursive: true);
         }

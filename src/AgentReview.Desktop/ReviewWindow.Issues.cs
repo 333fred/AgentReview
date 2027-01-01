@@ -38,14 +38,6 @@ public sealed partial class ReviewWindow
         }
         var navigation = !refresh && foreground ? ReserveNavigation(paneSwitch: statusReserved) : _navigation.Capture();
         var sourceStatus = statusAuthority ?? CaptureStatus();
-        // In a target view the load holds the status while it reads another repository, so a file chosen meanwhile takes
-        // the status from it rather than being reported over once the load goes on.
-        if (loadSubject is not null && !refresh && foreground)
-        {
-            _issueStatusAuthority = sourceStatus;
-            _issueStatusRestorable = sourceStatus.IsCurrent;
-            statusAuthority = sourceStatus;
-        }
         ReviewWorkspace? source;
         try
         {
@@ -111,8 +103,6 @@ public sealed partial class ReviewWindow
                 [details.Id, .. (details.Comments ?? []).Select(comment => comment.Id)], token));
         }
 
-        // A newer issue can take the status slot before this load is cancelled, so the load reports only while its own status holds.
-        StatusAuthority? loadStatus = null;
         Action<IssueView> display = view =>
             {
                 if (_shownIssue?.Number != issue.Number || _shownIssue.RepositoryIdentity != identity)
@@ -200,7 +190,7 @@ public sealed partial class ReviewWindow
                 if (details.Id is { } subject)
                     IssueContent.Children.Add(IssueComposer(surface, directory, identity, subject, details.State == "OPEN", referenceSource));
                 SetIssueStatus(WithCheckoutNotice(_issueNotice ?? $"Issue #{issue.Number} · {repository}", checkout?.Notice),
-                    loadStatus?.IsCurrent == true);
+                    _issueStatusAuthority?.IsCurrent == true);
                 _issueNotice = null;
                 if (refresh)
                 {
@@ -215,13 +205,12 @@ public sealed partial class ReviewWindow
 
         await RunLoadAsync(loading, origin, async (load, authority) =>
         {
-            loadStatus = _issueStatusAuthority;
             var (applied, _) = await FetchAsync(load, Fetch, display);
             if (!applied || !authority.IsCurrent)
                 return;
             var notice = await MarkdownCodeFence.HighlightAsync(fences, load.Token, _reviews.Run);
             if (!load.Token.IsCancellationRequested && authority.IsCurrent && notice is not null)
-                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), loadStatus?.IsCurrent == true);
+                SetIssueStatus(WithCheckoutNotice(notice, checkout?.Notice), _issueStatusAuthority?.IsCurrent == true);
         }, onFailure: () =>
             {
                 if (refresh || _shownIssue?.Number != issue.Number)
@@ -231,7 +220,7 @@ public sealed partial class ReviewWindow
             }, issueSlot: true, checkoutNotice: checkout?.Notice, showStatus: () => _showingIssue, onErrorStatus: failure =>
             {
                 _shownIssueFailed = true;
-                SetIssueStatus(failure, loadStatus?.IsCurrent == true);
+                SetIssueStatus(failure, _issueStatusAuthority?.IsCurrent == true);
             }, statusAuthority: statusAuthority, itemLoad: true);
     }
 
@@ -419,12 +408,6 @@ public sealed partial class ReviewWindow
         var subject = origin.Subject;
         var navigation = ReserveNavigation();
         var status = CaptureStatus();
-        // In a target view the link holds the status while its repository is looked up, so a file chosen meanwhile takes it.
-        if (subject is not null)
-        {
-            _issueStatusAuthority = status;
-            _issueStatusRestorable = status.IsCurrent;
-        }
         try
         {
             var repository = await Task.Run(() => _reviews.ResolveRepositoryAsync(slug, CancellationToken.None));
@@ -435,12 +418,13 @@ public sealed partial class ReviewWindow
                 RepositoryIdentity = repository.GitHubIdentity,
                 IsLive = true,
             };
+            // In a target view the link took the status when it was clicked, so a file chosen while its repository was looked
+            // up can still report once it shows.
             await ShowIssueAsync(new Issue(number, "Issue", "", [])
             {
                 Repository = repository.Slug,
                 RepositoryIdentity = repository.GitHubIdentity,
-            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source,
-                statusAuthority: subject is not null ? status : null, statusReserved: subject is not null);
+            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source, statusReserved: subject is not null);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {
