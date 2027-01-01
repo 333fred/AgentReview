@@ -27,7 +27,7 @@ public sealed partial class ReviewWindow
     internal Task OpenIssueAsync(Issue issue) => ShowIssueAsync(issue, OriginHere(issue.Repository, issue.Number), refresh: false);
 
     private async Task ShowIssueAsync(Issue issue, LoadOrigin origin, bool refresh, bool activate = true, bool foreground = true,
-        StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null)
+        StatusAuthority? statusAuthority = null, ReviewWorkspace? referenceSource = null, bool statusReserved = false)
     {
         var loadSubject = origin.Subject;
         if (issue.RepositoryIdentity is not { } identity)
@@ -36,7 +36,7 @@ public sealed partial class ReviewWindow
                 Status.Text = "Refresh this repository successfully before opening its cached issues.";
             return;
         }
-        var navigation = !refresh && foreground ? ReserveNavigation() : _navigation.Capture();
+        var navigation = !refresh && foreground ? ReserveNavigation(paneSwitch: statusReserved) : _navigation.Capture();
         var sourceStatus = statusAuthority ?? CaptureStatus();
         // In a target view the load holds the status while it reads another repository, so a file chosen meanwhile takes
         // the status from it rather than being reported over once the load goes on.
@@ -419,6 +419,12 @@ public sealed partial class ReviewWindow
         var subject = origin.Subject;
         var navigation = ReserveNavigation();
         var status = CaptureStatus();
+        // In a target view the link holds the status while its repository is looked up, so a file chosen meanwhile takes it.
+        if (subject is not null)
+        {
+            _issueStatusAuthority = status;
+            _issueStatusRestorable = status.IsCurrent;
+        }
         try
         {
             var repository = await Task.Run(() => _reviews.ResolveRepositoryAsync(slug, CancellationToken.None));
@@ -433,7 +439,8 @@ public sealed partial class ReviewWindow
             {
                 Repository = repository.Slug,
                 RepositoryIdentity = repository.GitHubIdentity,
-            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source);
+            }, origin.For(repository.Slug, number), refresh: false, referenceSource: source,
+                statusAuthority: subject is not null ? status : null, statusReserved: subject is not null);
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException)
         {

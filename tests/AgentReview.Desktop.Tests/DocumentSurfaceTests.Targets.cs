@@ -1916,11 +1916,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("file first", "loads")]
-    [DataRow("file first", "issue fails")]
-    [DataRow("file first", "lookup fails")]
-    [DataRow("lookup first", "loads")]
-    public Task AFileChosenWhileALinkedIssuesRepositoryIsReadKeepsTheStatus(string order, string outcome) =>
+    [DataRow("repositories/903", "file first", "loads")]
+    [DataRow("repositories/903", "file first", "issue fails")]
+    [DataRow("repositories/903", "file first", "lookup fails")]
+    [DataRow("repositories/903", "lookup first", "loads")]
+    [DataRow("repos/else/third", "file first", "loads")]
+    [DataRow("repos/else/third", "file first", "issue fails")]
+    [DataRow("repos/else/third", "file first", "lookup fails")]
+    [DataRow("repos/else/third", "lookup first", "loads")]
+    public Task AFileChosenWhileALinkedIssuesRepositoryIsReadKeepsTheStatus(string held, string order, string outcome) =>
         s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-side-linked-issue-").FullName;
@@ -1941,7 +1945,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
             await IdleAsync(window);
 
-            github.Overrides["repositories/903"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""",
+            // The link looks its repository up by name, and the issue then reads it by ID; either can be what the file is chosen over.
+            github.Overrides[held] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":903,"full_name":"else/third"}""",
                 outcome == "lookup fails" ? LeakyFailure("other") : null);
             Click(await Find<Button>(window.FindControl<ReviewOverviewView>("ReviewOverview")!,
                 button => button.Content is TextBlock { Text: "else/third #7" }));
