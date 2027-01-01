@@ -62,17 +62,22 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
+    /// <param name="linkedIssues">
+    /// The linked issues page GitHub gives for a repository, as host/owner/name, and pull request number; by default none,
+    /// under the ID the fixture gives that name.
+    /// </param>
     private ReviewWindow HandoffWindow(string database, TargetLookups lookups, bool failLinkedIssues = false,
-        string? checkout = null, Func<string, string>? linkedIssues = null, IDiscoveryProvider? notifications = null) =>
+        string? checkout = null, Func<string, int, string>? linkedIssues = null, IDiscoveryProvider? notifications = null) =>
         new(null, FixtureService((_, program, args, _) => (program, args) switch
         {
             ("git", ["rev-parse", "--show-toplevel"]) when checkout is not null => Task.FromResult(checkout + "\n"),
             ("git", ["remote"]) when checkout is not null => Task.FromResult("origin\n"),
             ("git", ["remote", "get-url", "origin"]) when checkout is not null => Task.FromResult("https://github.com/org/main.git\n"),
             ("gh", ["pr" or "issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["pr", "view", _, "--repo", var repository, .., "closingIssuesReferences"]) => failLinkedIssues
+            ("gh", ["api", "graphql", ..]) when IsLinkedIssuesQuery(args, out var repository, out var number, out _) => failLinkedIssues
                 ? Task.FromException<string>(new CommandException("gh: links unavailable"))
-                : Task.FromResult(linkedIssues?.Invoke(repository) ?? """{"closingIssuesReferences":[]}"""),
+                : Task.FromResult(linkedIssues?.Invoke(repository, number)
+                    ?? LinkedIssuesPage(FixtureRepositoryId(repository["github.com/".Length..]), number, [])),
             _ => Task.FromException<string>(new CommandException($"Unexpected command: {program} {string.Join(' ', args)}")),
         }, lookups.Respond), new WorkspaceCatalogStore(database), sessions: Sessions, watchers: Watches.Service, time: Time,
             discovery: notifications is null ? null : [notifications, PlaceholderDiscoveryProvider.Insertions]);
@@ -872,12 +877,12 @@ public sealed partial class DocumentSurfaceTests
         var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "First", [])]));
         var lookups = new TargetLookups();
         var asked = new ConcurrentQueue<string>();
-        var window = HandoffWindow(database, lookups, checkout: checkout, linkedIssues: repository =>
+        var window = HandoffWindow(database, lookups, checkout: checkout, linkedIssues: (repository, number) =>
         {
             asked.Enqueue(repository);
             return repository == "github.com/org/main"
-                ? """{"closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}"""
-                : """{"closingIssuesReferences":[]}""";
+                ? LinkedIssuesPage(202, number, [(202, "org/main", 9)])
+                : LinkedIssuesPage(101, number, []);
         });
         window.Show();
         try
@@ -921,10 +926,10 @@ public sealed partial class DocumentSurfaceTests
         lookups.Answer("repos/org/dest/issues/5", ItemJson("org/dest", 5, "Fix", pullRequest: true));
         lookups.Answer("repos/org/dest", """{"id":113,"full_name":"org/renamed"}""");
         var asked = new ConcurrentQueue<string>();
-        var window = HandoffWindow(database, lookups, linkedIssues: repository =>
+        var window = HandoffWindow(database, lookups, linkedIssues: (repository, number) =>
         {
             asked.Enqueue(repository);
-            return """{"closingIssuesReferences":[]}""";
+            return LinkedIssuesPage(113, number, []);
         });
         window.Show();
         try
@@ -961,7 +966,8 @@ public sealed partial class DocumentSurfaceTests
         {
             ("gh", ["pr", "list", ..]) => Task.FromResult("""[{"number":5,"title":"Fix","author":{"login":"dev"}}]"""),
             ("gh", ["issue", "list", ..]) => Task.FromResult("[]"),
-            ("gh", ["pr", "view", "5", "--repo", var repository, .., "closingIssuesReferences"]) => Links(repository),
+            ("gh", ["api", "graphql", ..]) when IsLinkedIssuesQuery(args, out var repository, out var number, out _) =>
+                Links(repository, number),
             ("gh", ["pr", "view", "5", "--repo", var repository, ..]) => Task.FromResult($$"""
                 {"baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}","state":"OPEN","body":"",
                  "closingIssuesReferences":[{"url":"https://{{repository}}/issues/9"}]}
@@ -982,12 +988,12 @@ public sealed partial class DocumentSurfaceTests
             diffs.Enqueue(string.Join(' ', args));
             return Task.FromResult("");
         }
-        Task<string> Links(string repository)
+        Task<string> Links(string repository, int number)
         {
             asked.Enqueue(repository);
             return Task.FromResult(repository == "github.com/org/main"
-                ? """{"closingIssuesReferences":[{"url":"https://github.com/org/main/issues/9"}]}"""
-                : """{"closingIssuesReferences":[]}""");
+                ? LinkedIssuesPage(202, number, [(202, "org/main", 9)])
+                : LinkedIssuesPage(101, number, []));
         }
         var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database), sessions: Sessions,
             watchers: Watches.Service, time: Time);

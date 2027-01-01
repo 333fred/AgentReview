@@ -374,8 +374,12 @@ public sealed partial class ReviewWindow
     /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
+    /// <param name="VerifiedRepositoryId">
+    /// The ID a discovery handoff verified <paramref name="NewRepository"/>'s name against, whose linked issues are then
+    /// listed in answers that confirm it again.
+    /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null);
+        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null, long? VerifiedRepositoryId = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
@@ -409,18 +413,27 @@ public sealed partial class ReviewWindow
         }
 
         var owner = source.GetSelfAndVisualAncestors().OfType<Control>().FirstOrDefault(control => control.ContextMenu is not null);
-        if (owner is not { ContextMenu: { } menu, DataContext: { } item } || DescribeItem(item) is not { } target)
+        if (owner is not { ContextMenu: { } menu, DataContext: { } item })
         {
             return;
         }
 
         menu.Items.Clear();
-        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry, item))
+        foreach (var entry in ItemMenuEntries(item))
         {
             menu.Items.Add(entry);
         }
     }
-    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
+
+    private List<Control> ItemMenuEntries(object item)
+    {
+        var view = TargetMenuView(item);
+        return DescribeItem(item) is { } target ? BuildItemMenu(target, pinnable: item is not RepositoryEntry, item, view)
+            : view is not null ? [TargetAddMenu(view, null)] : [];
+    }
+
+    /// <param name="view">The target view the item is the verified subject of, whose choices go by its repository ID.</param>
+    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null, TargetView? view = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
         if (ShownWorkspaceRecord is { } workspace && UnassignedWorktreeItem(target) is { } unassigned)
@@ -445,8 +458,8 @@ public sealed partial class ReviewWindow
         }
 
         var others = _catalog.Workspaces.Where(workspace => !pinnable || workspace.Id != shown?.Id).ToArray();
-        var add = new MenuItem { Header = "Add to workspace" };
-        foreach (var choice in (List<Control>)
+        var add = view is not null ? TargetAddMenu(view, target) : new MenuItem { Header = "Add to workspace" };
+        foreach (var choice in view is not null ? [] : (List<Control>)
         [
             .. others.Select(workspace =>
             {
@@ -597,7 +610,8 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            var safe = TargetHandoffFailure(target, error);
+            // The removal message names only the workspace, so it needs none of the guarding gh's text does.
+            var safe = error is WorkspaceRemovedException ? null : TargetHandoffFailure(target, error);
             SettingsStatus.Text = safe ?? error.Message;
             var failure = safe ?? (!nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
                 // Removal is reported the same whether it landed before or after the caller's own check.
@@ -777,8 +791,13 @@ public sealed partial class ReviewWindow
     /// before looking the item up. A later choice or request keeps the window where it is, and the new workspace is
     /// only listed.
     /// </param>
+    /// <param name="statusAuthority">The status this request may still report in, if it claimed one when the user asked.</param>
+    /// <param name="ownsView">
+    /// Whether the view the request was made in is still shown, when it was made in one. Once the view ends, the new
+    /// workspace is only listed and its outcome is only returned.
+    /// </param>
     private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, StatusAuthority? statusAuthority = null, Func<bool>? ownsView = null)
     {
         var id = Guid.NewGuid();
         // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
@@ -787,7 +806,8 @@ public sealed partial class ReviewWindow
             YieldPendingTargetOpen();
         // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
         // callers drop the message, so the status bar is the only place a failure can show.
-        bool MayShowOutcome() => selectionVersion is null || ownSelection == _workspaceSelectionVersion;
+        bool MayShowOutcome() => (selectionVersion is null || ownSelection == _workspaceSelectionVersion)
+            && (statusAuthority?.IsCurrentExceptItemChange ?? true) && (ownsView?.Invoke() ?? true);
         try
         {
             var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
@@ -811,7 +831,7 @@ public sealed partial class ReviewWindow
                     Status.Text = message;
             }, _ =>
             {
-                creationOwnsSelection = ownSelection == _workspaceSelectionVersion;
+                creationOwnsSelection = ownSelection == _workspaceSelectionVersion && (ownsView?.Invoke() ?? true);
                 if (creationOwnsSelection)
                     SetDiscovery(null);
                 return creationOwnsSelection
@@ -824,7 +844,8 @@ public sealed partial class ReviewWindow
                     + (target?.Origin.Subject is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
                 if (target?.Origin.Subject is not null)
                     SettingsStatus.Text = message;
-                if (MayShowOutcome())
+                // A creation that took the window has left the view it came from, but its outcome is still the window's.
+                if (creationOwnsSelection || MayShowOutcome())
                     Status.Text = message;
             }
             return (id, message);

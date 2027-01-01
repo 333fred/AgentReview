@@ -227,7 +227,7 @@ public sealed partial class DocumentSurfaceTests
                 github.Overrides[$"repos/else/renamed/contents/readme.md?ref={TargetHead}"] = Fail;
             }
             else if (path == "handoff")
-                github.Overrides["--json closingIssuesReferences"] = Fail;
+                github.Overrides[LinkedIssuesOf42] = Fail;
             var number = path is "linked item" or "linked lookup" or "handoff" or "review state" or "all files" or "unchanged file" ? 42 : 9;
             var opened = await window.OpenGitHubTargetAsync(Target(number));
             await IdleAsync(window);
@@ -315,7 +315,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new TargetGitHub();
         var lookup = (Waiting: Signal(), Release: Signal());
-        github.Overrides["--json closingIssuesReferences"] = async () =>
+        github.Overrides[LinkedIssuesOf42] = async () =>
         {
             lookup.Waiting.TrySetResult();
             await lookup.Release.Task;

@@ -10,6 +10,8 @@ public sealed partial class ReviewWindow
     internal WorkspaceCatalog CatalogForTesting => _catalog;
     /// <summary>Runs after a catalog edit is saved, before the window shows it.</summary>
     internal Action? WorkspaceListsUpdatingForTesting { get; set; }
+    /// <summary>Runs when a changed catalog starts saving, after the edit can no longer be given up.</summary>
+    internal Func<Task>? BeforeCatalogSaveForTesting { get; set; }
     internal Task BackgroundWritesForTesting => _backgroundWrites;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
@@ -134,7 +136,11 @@ public sealed partial class ReviewWindow
                     (next, result) = edit(_catalog);
                     changed = !SameCatalog(next, _catalog);
                     if (changed)
+                    {
+                        if (BeforeCatalogSaveForTesting is { } beforeSave)
+                            await beforeSave();
                         await Task.Run(() => _store.Save(next));
+                    }
                 }
                 catch (Exception error)
                 {

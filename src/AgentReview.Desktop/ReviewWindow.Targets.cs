@@ -19,7 +19,7 @@ internal sealed record TargetOpenResult(TargetOpenOutcome Outcome, string Messag
 public sealed partial class ReviewWindow
 {
     internal sealed class TargetView(IDiscoveryDestination destination, ReviewWorkspace source, object item, Guid? returnTo,
-        WorkspaceItem? returnItem, string host, string label)
+        WorkspaceItem? returnItem, GitHubItemTarget handoff, string label)
     {
         public IDiscoveryDestination Destination { get; } = destination;
         public ReviewWorkspace Source { get; } = source;
@@ -28,8 +28,11 @@ public sealed partial class ReviewWindow
         public Guid? ReturnTo { get; } = returnTo;
         /// <summary>The item that workspace had open, to reopen if the workspace still has it.</summary>
         public WorkspaceItem? ReturnItem { get; } = returnItem;
-        public string Host { get; } = host;
+        public GitHubItemTarget Handoff { get; } = handoff;
+        public string Host => Handoff.Host;
         public string Label { get; } = label;
+        /// <summary>The add and create requests its menus started that haven't finished, which leaving the view gives up.</summary>
+        public List<CancellationTokenSource> Handoffs { get; } = [];
     }
 
     /// <summary>What a load in a target view is of, taken from validated values before the load starts.</summary>
@@ -119,7 +122,8 @@ public sealed partial class ReviewWindow
         var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
         if (verified != LinkedItem)
             label = verified;
-        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, target.Host, label);
+        var handoff = new GitHubItemTarget(repository.Host!, repository.GitHubId!.Value, item.Number, item.Kind, null);
+        var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, handoff, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
             {
@@ -156,6 +160,62 @@ public sealed partial class ReviewWindow
             : _shownIssue?.Number == item.Number && !_shownIssueFailed;
         return loaded ? new(TargetOpenOutcome.Opened, $"Opened {label}.") : Superseded();
     }
+
+    private TargetView? TargetMenuView(object item) => _target is { } view && (item switch
+    {
+        PullRequest request => (request.RepositoryIdentity, request.Number, WorkspaceItemKind.PullRequest),
+        Issue issue => (issue.RepositoryIdentity, issue.Number, WorkspaceItemKind.Issue),
+        _ => default,
+    }) == (view.Handoff.RepositoryIdentity, view.Handoff.Number, view.Handoff.Kind) ? view : null;
+
+    /// <summary>
+    /// The target's workspace choices. Adding and creating go by the repository ID the view verified, since any name the
+    /// item was listed or loaded under may have passed to another repository since; a checked workspace removes the
+    /// catalog's item, which needs no lookup. Each choice does what its row showed when the menu was built.
+    /// </summary>
+    private MenuItem TargetAddMenu(TargetView view, ItemTarget? cataloged)
+    {
+        var add = new MenuItem { Header = "Add to workspace" };
+        foreach (var workspace in _catalog.Workspaces)
+        {
+            var contained = cataloged is not null && Contains(workspace, cataloged.Item);
+            var choice = MenuAction(workspace.Name, contained
+                ? () => _target == view ? SetWorkspaceItemResultAsync(workspace.Id, cataloged!, false, false, default) : Task.CompletedTask
+                : () => RunTargetHandoff(view, token =>
+                    AddDiscoveryItemAsync(workspace.Id, view.Handoff, token, ownsStatus: () => _target == view)));
+            if (cataloged is not null)
+            {
+                choice.ToggleType = MenuItemToggleType.CheckBox;
+                choice.IsChecked = contained;
+            }
+            add.Items.Add(choice);
+        }
+        if (add.Items.Count > 0)
+            add.Items.Add(new Separator());
+        add.Items.Add(MenuAction("New workspace from this item…",
+            () => RunTargetHandoff(view, token => CreateWorkspaceFromDiscoveryAsync(view.Handoff, token))));
+        return add;
+    }
+
+    /// <summary>Runs a handoff the view's menu asked for until it finishes, the view ends, or the window closes.</summary>
+    private async Task RunTargetHandoff(TargetView view, Func<CancellationToken, Task<DiscoveryHandoffResult>> handoff)
+    {
+        if (_target != view)
+            return;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_discoveryLifetime.Token);
+        view.Handoffs.Add(lifetime);
+        try
+        {
+            var result = await handoff(lifetime.Token);
+            TargetHandoffFinishedForTesting?.Invoke(result);
+        }
+        finally
+        {
+            view.Handoffs.Remove(lifetime);
+        }
+    }
+
+    internal Action<DiscoveryHandoffResult>? TargetHandoffFinishedForTesting { get; set; }
 
     /// <summary>Opens an item the app can't show, such as a discussion, in the browser when its link is on its host.</summary>
     internal async Task<TargetOpenResult> OpenTargetInBrowserAsync(string host, Uri? webUrl, string label)
@@ -313,6 +373,9 @@ public sealed partial class ReviewWindow
         if (_target is not { } view)
             return;
         _target = null;
+        // A save already under way still lands; everything the view's menus asked for before that is given up.
+        foreach (var handoff in view.Handoffs.ToArray())
+            handoff.Cancel();
         if (_codeRequestTarget == view)
             _codeRequest?.Cancel();
         // The palette lists and previews the view's files; closing it ends those loads with it.
