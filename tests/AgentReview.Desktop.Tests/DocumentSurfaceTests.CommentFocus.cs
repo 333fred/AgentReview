@@ -408,6 +408,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new CommentFocusGitHub { PendingId = "PRR_1" };
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? refresh = null;
         try
         {
             review.StartComment(left, upward);
@@ -420,11 +421,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(left ? 1 : 0, review.Diff.DiffSelection?.Side, "The diff reads the other side before saving.");
             box.Focus();
             KeyInput.Type(box, "Why?");
-            var refresh = github.Hold("load");
+            refresh = github.Hold("load");
             KeyInput.Send(box, "<C-CR>");
-            await WaitForSignal(refresh.Entered);
+            await WaitForSignal(refresh.Value.Entered);
             review.AssertOnCommentedLine(left, "while the refresh after saving loads");
-            refresh.Release.SetResult();
+            refresh.Value.Release.SetResult();
             await IdleAsync(review.Window);
             await CommentFocusReview.Drain();
             review.AssertOnCommentedLine(left, "after the refresh");
@@ -442,6 +443,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            refresh?.Release.TrySetResult();
             review.Window.Close();
         }
 
@@ -1708,6 +1710,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new CommentFocusGitHub();
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
         try
         {
             review.StartComment(left: false);
@@ -1719,15 +1722,15 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(box, review.Composer, "Asking again keeps the card.");
             Assert.AreSame(box, review.Focused);
 
-            var thread = github.Hold("thread");
+            thread = github.Hold("thread");
             KeyInput.Send(box, "<C-CR>");
-            await WaitForSignal(thread.Entered);
+            await WaitForSignal(thread.Value.Entered);
             await review.Reload();
             await CommentFocusReview.Drain();
             var replacement = review.Composer;
             Assert.IsTrue(replacement is not null && replacement != box && !box.IsAttachedToVisualTree() && review.HasButton("Add to review"),
                 "The started review replaces the card while its comment posts.");
-            thread.Release.SetResult();
+            thread.Value.Release.SetResult();
             await WaitFor(() => review.Composer is null, review.Window);
             await IdleAsync(review.Window);
             await CommentFocusReview.Drain();
@@ -1742,6 +1745,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            thread?.Release.TrySetResult();
             review.Window.Close();
         }
 
@@ -1762,6 +1766,7 @@ public sealed partial class DocumentSurfaceTests
         var review = await OpenCommentFocusReviewAsync(github);
         (Task Entered, TaskCompletionSource Release)? thread = null;
         (Task Entered, TaskCompletionSource Release)? resolving = null;
+        (Task Entered, TaskCompletionSource Release)? reload = null;
         try
         {
             review.StartComment(left: false);
@@ -1781,11 +1786,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(resolve, review.Focused);
             if (order == "resolve first")
             {
-                var reload = github.Hold("load");
+                reload = github.Hold("load");
                 Click(resolve);
-                await WaitForSignal(reload.Entered);
+                await WaitForSignal(reload.Value.Entered);
                 Assert.AreEqual(1, github.Written("resolveReviewThread").Length);
-                reload.Release.SetResult();
+                reload.Value.Release.SetResult();
                 await WaitFor(() => !resolve.IsAttachedToVisualTree(), review.Window);
             }
             else
@@ -1822,6 +1827,7 @@ public sealed partial class DocumentSurfaceTests
         {
             thread?.Release.TrySetResult();
             resolving?.Release.TrySetResult();
+            reload?.Release.TrySetResult();
             await CloseAsync(review.Window);
         }
 
@@ -2074,15 +2080,16 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new CommentFocusGitHub { PendingId = "PRR_1" };
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? write = null;
         try
         {
             review.StartComment(left: false);
             var first = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             var earlier = CurrentReviewDocument(review.Window);
             KeyInput.Type(first, "First");
-            var write = github.Hold("thread");
+            write = github.Hold("thread");
             KeyInput.Send(first, "<C-CR>");
-            await WaitForSignal(write.Entered);
+            await WaitForSignal(write.Value.Entered);
 
             await OpenFixturePullRequestAsync(review.Window, new("checkout", "origin", "github.com/org/main", [], []),
                 new(42, "Fix the build", "author", false));
@@ -2090,7 +2097,7 @@ public sealed partial class DocumentSurfaceTests
             review.OpenFile("src/app.txt");
             await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "src/app.txt" }], review.Window);
             Assert.AreNotSame(earlier, CurrentReviewDocument(review.Window), "Reopening the pull request makes a new document.");
-            Assert.IsFalse(write.Release.Task.IsCompleted, "The earlier comment's write is still held.");
+            Assert.IsFalse(write.Value.Release.Task.IsCompleted, "The earlier comment's write is still held.");
 
             review.StartComment(left: false);
             await WaitFor(() => review.Composer is not null, review.Window);
@@ -2099,7 +2106,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreSame(box, review.Focused);
             Assert.IsTrue(box is { Text: "First", IsReadOnly: true } && review.Posting, "The reopened composer shows the earlier write.");
 
-            write.Release.SetResult();
+            write.Value.Release.SetResult();
             await IdleAsync(review.Window);
             await CommentFocusReview.Drain();
             Assert.AreSame(box, review.Focused, "Saving the earlier comment doesn't take focus from the new one.");
@@ -2119,6 +2126,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            write?.Release.TrySetResult();
             review.Window.Close();
         }
 
