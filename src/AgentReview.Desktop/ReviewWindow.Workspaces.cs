@@ -269,6 +269,10 @@ public sealed partial class ReviewWindow
     {
         CancelRemovalConfirmation();
         var leavingSettings = SettingsPage.IsVisible && !visible;
+        if (visible && !SettingsPage.IsVisible)
+            _settingsShowings++;
+        if (visible)
+            EnsureHotlistEditor();
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;

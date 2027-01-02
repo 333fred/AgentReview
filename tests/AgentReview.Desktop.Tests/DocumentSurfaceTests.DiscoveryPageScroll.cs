@@ -16,6 +16,35 @@ public sealed partial class DocumentSurfaceTests
 {
     private static ContentControl DiscoveryContentOf(ReviewWindow window) => window.FindControl<ContentControl>("DiscoveryContent")!;
 
+    /// <summary>Makes the page's next load fail at the inbox, so it keeps what it showed under an error banner.</summary>
+    private static void FailNextRefresh(FakeNotificationsApi api)
+    {
+        api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+        api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
+        api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
+    }
+
+    /// <summary>
+    /// Shows the page at the smallest size, then fails a refresh: the error banner leaves the list the room it had, so the
+    /// page scrolls with the list inside it.
+    /// </summary>
+    private static async Task<SmallBaseline> StaleAtMinimum(FakeNotificationsApi api, ReviewWindow window, DiscoveryDestination page)
+    {
+        var baseline = await MeasureAtMinimum(window, page);
+        FailNextRefresh(api);
+        page.Refresh();
+        await Settle(window, page);
+        await SettleLayout(window);
+        Assert.AreEqual(DiscoveryState.Stale, page.State);
+        var outer = PageScrollOf(window);
+        Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, "The banner makes the smallest page scroll.");
+        return baseline;
+    }
+
+    /// <summary>The hotlist's button named <paramref name="name"/>.</summary>
+    private static Button HotlistButton(ReviewWindow window, string name) =>
+        ShownHotlist(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name);
+
     private static void AssertPageDoesntScroll(ReviewWindow window, string when)
     {
         var outer = PageScrollOf(window);
@@ -98,33 +127,27 @@ public sealed partial class DocumentSurfaceTests
         var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
+            await StaleAtMinimum(api, window, page);
             await TypeQuery(window, "PR");
             var filter = FilterOf(window);
             filter.SelectionStart = 0;
             filter.SelectionEnd = 1;
-            var hotlist = HotlistScrollOf(window);
-            var inbox = InboxScrollOf(window);
-            var rules = RulesScrollOf(window);
             var outer = PageScrollOf(window);
+            var banner = window.FindControl<SelectableTextBlock>("DiscoveryErrorText")!;
 
-            await WheelTo(window, () => LastTitle(hotlist, "PR 40"), hotlist, down: true, "last hotlist title");
-            await WheelTo(window, () => inbox.GetVisualDescendants().OfType<SelectableTextBlock>().LastOrDefault(text => text.Text == "PR 40"),
-                inbox, down: true, "last inbox title");
-            await WheelTo(window, () => RulesHeaderOf(window), null, down: true, "rules header");
-            await WheelTo(window, () => field, rules, down: true, "eligibility team");
-            await WheelTo(window, () => editor.SaveButton, rules, down: true, "Save button");
-            Assert.IsTrue(outer.Offset.Y > 0, "The wheel moves the page.");
-            Assert.IsTrue(rules.Offset.Y > 0, "The rules scrolled to Save.");
-
-            await WheelTo(window, () => field, rules, down: false, "eligibility team, going back");
-            await WheelTo(window, () => RulesHeaderOf(window), null, down: false, "rules header, going back");
-            await WheelTo(window, () => inbox.GetVisualDescendants().OfType<SelectableTextBlock>().FirstOrDefault(text => text.Text == "PR 1"),
-                inbox, down: false, "first inbox title");
-            await WheelTo(window, () => LastTitle(hotlist, "PR 1"), hotlist, down: false, "first hotlist title");
+            // Each view's list, with the checkbox switching between them, which leaves the focus where it was.
+            foreach (var hotlist in new[] { true, false })
+            {
+                var list = hotlist ? HotlistScrollOf(window) : InboxScrollOf(window);
+                var what = hotlist ? "hotlist" : "inbox";
+                Func<Control?> Title(string title) => () => list.GetVisualDescendants().OfType<SelectableTextBlock>()
+                    .LastOrDefault(text => text.Text == title && text.IsEffectivelyVisible);
+                await WheelTo(window, Title("PR 40"), list, down: true, $"last {what} title");
+                Assert.IsTrue(outer.Offset.Y > 0, "The wheel moves the page.");
+                Assert.IsTrue(list.Offset.Y > 0, $"The {what} scrolled to its end.");
+                await WheelTo(window, Title("PR 1"), list, down: false, $"first {what} title");
+                await WheelTo(window, () => banner, null, down: false, $"error banner, back from the {what}");
+            }
             await WheelTo(window, () => FilterOf(window), null, down: false, "filter");
 
             Assert.AreSame(filter, FocusedIn(window), "The wheel doesn't move the focus.");
@@ -138,88 +161,6 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
-
-    [TestMethod]
-    public Task FocusInsideTheRulesBringsThePageAlongInBothDirections() => s_session.Dispatch(async Task<bool> () =>
-    {
-        var api = new FakeNotificationsApi();
-        QueueLongHotlist(api, 40);
-        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
-        try
-        {
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
-            var editor = window.HotlistEditorForTesting!;
-            var draft = editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901);
-            var field = HotlistBox(editor, draft, "Eligibility team");
-            var rules = RulesScrollOf(window);
-            var outer = PageScrollOf(window);
-            // Save is only focusable once there's something to save.
-            field.Text = "org/team";
-            HotlistBox(editor, editor.Drafts[^1], "Eligibility team").Text = "org/edited";
-            await IdleAsync(window);
-            Assert.IsTrue(editor.SaveButton.IsEnabled);
-
-            // Each target is reached with Tab from the stop before it and with Shift+Tab from the stop after it, starting with the
-            // rules and the page scrolled the way the key moves, or the other way when the target is still in view there.
-            async Task TabInto(Control target, bool forward, string what)
-            {
-                target.Focus();
-                window.KeyPress(Key.Tab, forward ? RawInputModifiers.Shift : RawInputModifiers.None, PhysicalKey.Tab, null);
-                await IdleAsync(window);
-                Assert.AreNotSame(target, FocusedIn(window));
-                async Task Place(bool atTop)
-                {
-                    rules.Offset = atTop ? default : new(0, rules.Extent.Height);
-                    outer.Offset = atTop ? default : new(0, outer.Extent.Height);
-                    await IdleAsync(window);
-                }
-                await Place(atTop: forward);
-                if (FullyShown(window, target))
-                    await Place(atTop: !forward);
-                Assert.IsFalse(FullyShown(window, target),
-                    $"The {what} starts out of view: at {InWindow(target, window)}, rules {rules.Offset.Y}/{rules.Extent.Height}, page {outer.Offset.Y}/{outer.Extent.Height}, page viewport {InWindow(outer, window)}.");
-
-                window.KeyPress(Key.Tab, forward ? RawInputModifiers.None : RawInputModifiers.Shift, PhysicalKey.Tab, null);
-                await IdleAsync(window);
-                Assert.AreSame(target, FocusedIn(window), $"{(forward ? "Tab" : "Shift+Tab")} reaches the {what}.");
-                AssertFullyShown(window, target, $"{what}, reached with {(forward ? "Tab" : "Shift+Tab")}");
-            }
-
-            foreach (var forward in new[] { true, false })
-            {
-                await TabInto(field, forward, "eligibility team");
-                await TabInto(editor.SaveButton, forward, "Save button");
-                await TabInto(HotlistNamed<Button>(editor, editor.Drafts[^1], "Remove rule set"), forward, "last Remove rule set");
-            }
-
-            // Typing, Home and End move the caret within the field, which stays shown and keeps the page still.
-            await TabInto(field, forward: true, "eligibility team");
-            var at = outer.Offset.Y;
-            var rulesAt = rules.Offset.Y;
-            window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
-            window.KeyTextInput("-x");
-            await IdleAsync(window);
-            Assert.AreEqual("org/team-x", field.Text);
-            Assert.AreEqual(field.Text!.Length, field.CaretIndex);
-            window.KeyPress(Key.Home, RawInputModifiers.None, PhysicalKey.Home, null);
-            await IdleAsync(window);
-            Assert.AreEqual(0, field.CaretIndex);
-            window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
-            await IdleAsync(window);
-            Assert.AreEqual(field.Text!.Length, field.CaretIndex);
-            Assert.AreEqual(at, outer.Offset.Y, 0.5, "The caret doesn't make the page jump.");
-            Assert.AreEqual(rulesAt, rules.Offset.Y, 0.5, "The caret doesn't make the rules jump.");
-            AssertFullyShown(window, field, "eligibility team after Home and End");
-            Assert.AreSame(field, FocusedIn(window));
-            return true;
-        }
-        finally
-        {
-            await CloseAsync(window);
-        }
-    }, TestContext.CancellationToken);
-
     [TestMethod]
     public Task ARequestForSomethingGoneOrOnAnotherPageLeavesThePageAndFocusAlone() => s_session.Dispatch(async Task<bool> () =>
     {
@@ -234,32 +175,28 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             var page = Page(window, "Notifications");
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
-            var rules = RulesScrollOf(window);
+            await StaleAtMinimum(api, window, page);
+            var hotlist = HotlistScrollOf(window);
             var outer = PageScrollOf(window);
-            await AssertReachable(window, field, "eligibility team");
-            field.Focus(NavigationMethod.Tab);
-            field.CaretIndex = 3;
+            // A control near the hotlist's end has the focus, with the page scrolled to it.
+            var focused = HotlistButton(window, "Open PR 40");
+            await AssertReachable(window, focused, "last Open");
+            focused.Focus(NavigationMethod.Tab);
             await IdleAsync(window);
             var at = outer.Offset.Y;
-            Assert.IsTrue(at > 0, "The page is scrolled to the field.");
+            Assert.IsTrue(at > 0, "The page is scrolled to the focused button.");
 
-            // The last rule set's Remove is asked for, then moved out of the page, though still in the window, before the page
+            // The first row's Open is asked for, then moved out of the page, though still in the window, before the page
             // would move to it.
-            var last = editor.Drafts[^1];
-            var remove = HotlistNamed<Button>(editor, last, "Remove rule set");
-            rules.Offset = default;
+            var first = HotlistButton(window, "Open PR 1");
+            hotlist.Offset = default;
             await IdleAsync(window);
-            remove.BringIntoView();
-            ((Panel)remove.GetVisualParent()!).Children.Remove(remove);
-            window.FindControl<Grid>("ReviewPage")!.Children.Add(remove);
+            first.BringIntoView();
+            ((Panel)first.GetVisualParent()!).Children.Remove(first);
+            window.FindControl<Grid>("ReviewPage")!.Children.Add(first);
             await IdleAsync(window);
             Assert.AreEqual(at, outer.Offset.Y, 0.5, "A request for a control that left the page doesn't move the page.");
-            Assert.AreSame(field, FocusedIn(window));
-            Assert.AreEqual(3, field.CaretIndex);
+            Assert.AreSame(focused, FocusedIn(window));
 
             // A request on the notifications page doesn't move the page that replaces it, though that one scrolls, or take the
             // focus back.
@@ -268,29 +205,26 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, "The page switched to scrolls.");
             Assert.AreEqual(0, outer.Offset.Y, 0.5, $"The page switched to starts at its top, not at {at} where the last was left.");
+            FailNextRefresh(api);
             SelectDestination(window, "Notifications");
+            await Settle(window, page);
+            Assert.AreSame(hotlist, HotlistScrollOf(window), "The page failed to refresh, so it keeps its list.");
+            // Rows are built again on return, for marks settled while away.
+            focused = HotlistButton(window, "Open PR 40");
+            focused.Focus(NavigationMethod.Tab);
             await IdleAsync(window);
-            field.Focus(NavigationMethod.Tab);
-            await IdleAsync(window);
-            field.CaretIndex = 3;
-            rules.Offset = default;
+            hotlist.Offset = default;
             outer.Offset = default;
             await IdleAsync(window);
-            Assert.AreSame(field, FocusedIn(window));
-            Assert.AreEqual(3, field.CaretIndex);
-            HotlistNamed<Button>(editor, editor.Drafts[^2], "Remove rule set").BringIntoView();
+            Assert.AreSame(focused, FocusedIn(window));
+            HotlistButton(window, "Open PR 20").BringIntoView();
             SelectDestination(window, TallDiscoveryProvider.PageName);
             await IdleAsync(window);
             Pump();
             await IdleAsync(window);
             Assert.AreEqual(0, outer.Offset.Y, 0.5, "The page switched to stays at its top.");
-            Assert.IsFalse(field.IsEffectivelyVisible);
-            Assert.AreNotSame(field, window.FocusManager!.GetFocusedElement(), "The old page's field doesn't take the focus back.");
-
-            SelectDestination(window, "Notifications");
-            await IdleAsync(window);
-            Assert.AreEqual("org/team", field.Text);
-            // As before the page could scroll; hiding a text box collapses a selection, so only the caret is compared.
+            Assert.IsNull(TopLevel.GetTopLevel(focused), "The old page's button left the window with its page.");
+            Assert.AreNotSame(focused, window.FocusManager!.GetFocusedElement(), "The old page's button doesn't take the focus back.");
             return true;
         }
         finally
@@ -310,32 +244,29 @@ public sealed partial class DocumentSurfaceTests
         var (window, page, workspace, _) = HotlistAndTallWindow(api);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
-            var rules = RulesScrollOf(window);
+            await StaleAtMinimum(api, window, page);
+            var hotlist = HotlistScrollOf(window);
             var outer = PageScrollOf(window);
-            field.Focus(NavigationMethod.Tab);
-            field.CaretIndex = 3;
-            Assert.AreSame(field, FocusedIn(window));
-            Assert.AreEqual(3, field.CaretIndex);
+            var focused = HotlistButton(window, "Open PR 1");
+            focused.Focus(NavigationMethod.Tab);
+            Assert.AreSame(focused, FocusedIn(window));
             await IdleAsync(window);
-            // Focusing brings the field into view; both scrollers then start at their tops.
-            rules.Offset = default;
+            // Focusing brings the button into view; both scrollers then start at their tops.
+            hotlist.Offset = default;
             outer.Offset = default;
             await SettleLayout(window);
-            Assert.AreSame(field, FocusedIn(window));
-            Assert.AreEqual(3, field.CaretIndex);
+            Assert.AreSame(focused, FocusedIn(window));
             var before = outer.Offset.Y;
             Assert.AreEqual(0, before, 0.5, $"The page starts at its top, not {before}.");
-            Assert.IsFalse(FullyShown(window, editor.SaveButton), "Save starts out of view.");
+            var target = HotlistButton(window, "Open PR 40");
+            Assert.IsFalse(FullyShown(window, target), "The last Open starts out of view.");
 
-            // The rules scroll to Save at once; the page only follows once this job yields.
-            editor.SaveButton.BringIntoView();
-            Assert.IsTrue(rules.Offset.Y > 0, "The rules handled the request.");
+            // The list scrolls to the last Open at once; the page only follows once this job yields.
+            target.BringIntoView();
+            Assert.IsTrue(hotlist.Offset.Y > 0, "The list handled the request.");
             Assert.AreEqual(0, outer.Offset.Y, 0.5, "The page hasn't moved yet.");
-            QueueLongHotlist(api, 40);
+            // Coming back fails to refresh, so the page keeps its content and still scrolls.
+            FailNextRefresh(api);
             if (meanwhile == "another page")
             {
                 SelectDestination(window, TallDiscoveryProvider.PageName);
@@ -348,30 +279,25 @@ public sealed partial class DocumentSurfaceTests
             }
             if (meanwhile != "stays")
             {
-                // Leaving the page takes the focus from the field, as it did before the page could scroll.
-                Assert.AreNotSame(field, FocusedIn(window), "Leaving the page takes the focus from its field.");
-                Assert.AreEqual(3, field.CaretIndex);
-                Assert.AreEqual("org/team", field.Text);
+                // Leaving the page takes the focus from the button, as it did before the page could scroll.
+                Assert.AreNotSame(focused, FocusedIn(window), "Leaving the page takes the focus from its button.");
             }
             await Settle(window, page);
             await SettleLayout(window);
             await SettleLayout(window);
 
-            Assert.AreSame(field, HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team"),
-                "The rules keep the same field.");
-            Assert.AreEqual(3, field.CaretIndex);
-            Assert.AreEqual("org/team", field.Text);
             if (meanwhile == "stays")
             {
-                Assert.IsTrue(outer.Offset.Y > 0, "The page follows the rules to Save.");
-                AssertFullyShown(window, editor.SaveButton, "Save");
-                Assert.AreSame(field, FocusedIn(window), "The focus stays on the field.");
+                Assert.AreSame(target, HotlistButton(window, "Open PR 40"), "The list keeps the same rows.");
+                Assert.IsTrue(outer.Offset.Y > 0, "The page follows the list to the last Open.");
+                AssertFullyShown(window, target, "last Open");
+                Assert.AreSame(focused, FocusedIn(window), "The focus stays on the first Open.");
             }
             else
             {
                 Assert.AreEqual(meanwhile == "workspace" ? before : 0, outer.Offset.Y, 0.5,
                     "A request from the page's earlier showing doesn't move it.");
-                Assert.AreNotSame(field, FocusedIn(window), "The request doesn't give the field the focus back.");
+                Assert.AreNotSame(focused, FocusedIn(window), "The request doesn't give the button the focus back.");
             }
             return true;
         }
@@ -389,25 +315,23 @@ public sealed partial class DocumentSurfaceTests
         var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
+            await StaleAtMinimum(api, window, page);
             var outer = PageScrollOf(window);
             // The inbox's own scroller sits directly on the page, so the page's presenter handles a request for it.
             var inbox = InboxScrollOf(window);
-            outer.Offset = new(0, outer.Extent.Height);
+            outer.Offset = default;
             await IdleAsync(window);
-            Assert.IsFalse(FullyShown(window, inbox), "The inbox starts above the page's viewport.");
+            Assert.IsFalse(FullyShown(window, inbox), "The inbox starts below the page's viewport.");
 
             inbox.BringIntoView();
             var landed = outer.Offset.Y;
-            Assert.IsTrue(landed < outer.Extent.Height - outer.Viewport.Height - 1, "The page moves to the inbox at once.");
-            // Scrolling on before the request would have settled isn't undone by the request coming round a second time.
-            outer.Offset = new(0, outer.Extent.Height);
-            var end = outer.Offset.Y;
+            Assert.IsTrue(landed > 1, "The page moves to the inbox at once.");
+            // Scrolling back before the request would have settled isn't undone by the request coming round a second time.
+            outer.Offset = default;
             await IdleAsync(window);
             Pump();
             await IdleAsync(window);
-            Assert.AreEqual(end, outer.Offset.Y, 0.5, "The page's own request moves it only once.");
+            Assert.AreEqual(0, outer.Offset.Y, 0.5, "The page's own request moves it only once.");
             return true;
         }
         finally
@@ -433,41 +357,23 @@ public sealed partial class DocumentSurfaceTests
     }
 
     [TestMethod]
-    [DataRow(true, true, DisplayName = "Saving the rules with a query error")]
-    [DataRow(false, true, DisplayName = "Refreshing with a query error")]
-    [DataRow(false, false, DisplayName = "Refreshing with a query that keeps the filter's size")]
-    public Task AReloadLeavesThePageWhereItWas(bool saving, bool error) => s_session.Dispatch(async Task<bool> () =>
+    public Task AReloadWithAQueryErrorLeavesThePageWhereItWas() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         QueueLongHotlist(api, 40);
         var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
+            await MeasureAtMinimum(window, page);
             // Wider than the minimum, so the page can narrow after the reload.
             window.Width = 900;
             await IdleAsync(window);
             var outer = PageScrollOf(window);
-            var editor = window.HotlistEditorForTesting!;
             var filterHeight = PageRow(window, 0).Bounds.Height;
-            // A long error wraps, so the filter's height follows the page's width; "PR" leaves the filter as it was.
-            await TypeQuery(window, error ? "reason:" + new string('q', 160) : "PR");
-            Assert.AreEqual(error, PageRow(window, 0).Bounds.Height > filterHeight + 16, "The query's error shows only for the invalid query.");
-            if (saving || !error)
-                await ExpandHotlistRules(window);
-            if (saving)
-            {
-                await TabTo(window, HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team"));
-                window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
-                window.KeyTextInput("x");
-                await IdleAsync(window);
-                await TabTo(window, editor.SaveButton);
-            }
-            else
-            {
-                outer.Offset = new(0, outer.Extent.Height);
-                await IdleAsync(window);
-            }
+            // A long error wraps, so the filter's height follows the page's width.
+            await TypeQuery(window, "reason:" + new string('q', 160));
+            Assert.IsTrue(PageRow(window, 0).Bounds.Height > filterHeight + 16, "The query's error shows.");
+            outer.Offset = new(0, outer.Extent.Height);
             await SettleLayout(window);
             var at = outer.Offset.Y;
             Assert.IsTrue(at > 0, "The page is scrolled before the reload.");
@@ -480,11 +386,8 @@ public sealed partial class DocumentSurfaceTests
             void Watch(object? sender, EventArgs args) => lowest = Math.Min(lowest, outer.Offset.Y);
             window.LayoutUpdated += Watch;
             outer.ScrollChanged += Watch;
-            QueueLongHotlist(api, saving ? 40 : 41);
-            if (saving)
-                window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
-            else
-                page.Refresh();
+            QueueLongHotlist(api, 41);
+            page.Refresh();
             await Settle(window, page);
             await SettleLayout(window);
             window.LayoutUpdated -= Watch;
@@ -492,11 +395,6 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreNotSame(filter, FilterOf(window), "The reload replaced the page's content.");
             Assert.AreEqual(at, lowest, 1, "The page never moves up while its content is replaced.");
             Assert.AreEqual(at, outer.Offset.Y, 1, "The reload leaves the page where it was.");
-            if (saving)
-            {
-                Assert.AreEqual("Saved.", editor.Status.Text);
-                AssertFullyShown(window, editor.SaveButton, "Save button after saving");
-            }
 
             // The new content's own measurement follows its filter through a narrower and then a wider page.
             foreach (var width in new[] { 780.0, 1100.0 })
@@ -504,12 +402,9 @@ public sealed partial class DocumentSurfaceTests
                 var before = PageRow(window, 0).Bounds.Height;
                 window.Width = width;
                 await SettleLayout(window);
-                if (error)
-                    Assert.AreNotEqual(before, PageRow(window, 0).Bounds.Height, $"The error wraps differently at {width}.");
-                Assert.AreEqual(allowance, ListsAllowance(window), 0.5, $"The lists keep their room under the filter at {width}.");
+                Assert.AreNotEqual(before, PageRow(window, 0).Bounds.Height, $"The error wraps differently at {width}.");
+                Assert.AreEqual(allowance, ListsAllowance(window), 0.5, $"The list keeps its room under the filter at {width}.");
                 Assert.IsTrue(DiscoveryContentOf(window).Bounds.Height >= ((Control)DiscoveryContentOf(window).Content!).MinHeight - 0.5);
-                var hotlist = HotlistScrollOf(window);
-                Assert.IsTrue(hotlist.Viewport.Height > 0 && hotlist.Viewport.Height < hotlist.Extent.Height, $"The hotlist is bounded at {width}.");
             }
             return true;
         }
@@ -518,7 +413,6 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
-
     [TestMethod]
     public Task AReloadStartsAtTheMinimumMeasuredForItsAccountAndQuery() => s_session.Dispatch(async Task<bool> () =>
     {
@@ -527,7 +421,7 @@ public sealed partial class DocumentSurfaceTests
         var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
+            await MeasureAtMinimum(window, page);
             var unfiltered = ((Control)DiscoveryContentOf(window).Content!).MinHeight;
             // "PR" leaves the filter's size as it was, so only the query tells the measurement apart.
             await TypeQuery(window, "PR");
@@ -639,8 +533,7 @@ public sealed partial class DocumentSurfaceTests
         var (window, page, workspace, _) = HotlistAndTallWindow(api);
         try
         {
-            await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
+            await StaleAtMinimum(api, window, page);
             var outer = PageScrollOf(window);
             var inbox = InboxScrollOf(window);
             // The page is scrolled down to the inbox, which only realizes rows where the page shows it.
@@ -674,15 +567,15 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual(rowAt.Top, row.Top, 0.5, $"The notification stays where it was {after}.");
             }
 
-            QueueLongHotlist(api, 40, first: 3);
+            FailNextRefresh(api);
             SelectWorkspace(window, workspace.Id);
             await IdleAsync(window);
             Assert.AreEqual("W", ShownWorkspace(window));
             SelectDestination(window, "Notifications");
             await AssertKept("after a workspace is shown and the page chosen again");
 
-            QueueLongHotlist(api, 40, first: 3);
-            var open = HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            FailNextRefresh(api);
+            var open = ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
                 .First(button => AutomationProperties.GetName(button) == "Open PR 42");
             open.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await WaitFor(() => TargetViewShown(window), window);
@@ -704,7 +597,7 @@ public sealed partial class DocumentSurfaceTests
             await SettleLayout(window);
             Assert.AreEqual(200, outer.Offset.Y, 0.5, "That page keeps its own place after a workspace is shown.");
 
-            QueueLongHotlist(api, 40, first: 3);
+            FailNextRefresh(api);
             SelectDestination(window, "Notifications");
             await Settle(window, page);
             await SettleLayout(window);
@@ -718,7 +611,7 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow("title")]
+    [DataRow("error")]
     [DataRow("field")]
     [DataRow("top")]
     [DataRow("normal")]
@@ -732,25 +625,26 @@ public sealed partial class DocumentSurfaceTests
             if (where == "normal")
                 await ShowNotifications(window, page);
             else
-                await MeasureCollapsedAtMinimum(window, page);
-            await ExpandHotlistRules(window);
+            {
+                // A long query error makes the smallest page scroll.
+                await MeasureAtMinimum(window, page);
+                await TypeQuery(window, "reason:" + new string('q', 160));
+            }
             var outer = PageScrollOf(window);
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
             var message = window.FindControl<SelectableTextBlock>("DiscoveryMessage")!;
             Control? watched = null;
             switch (where)
             {
-                case "title":
-                    outer.Offset = new(0, 40);
+                case "error":
+                    outer.Offset = new(0, outer.Extent.Height);
                     await SettleLayout(window);
-                    watched = HotlistScrollOf(window).GetVisualDescendants().OfType<SelectableTextBlock>()
-                        .FirstOrDefault(text => text.Text?.StartsWith("PR ") == true && FullyShown(window, text));
-                    Assert.IsNotNull(watched, "A hotlist title shows with the page scrolled.");
+                    watched = QueryError(window);
                     break;
                 case "field":
-                    await TabTo(window, field);
-                    watched = field;
+                    outer.Offset = new(0, 20);
+                    await SettleLayout(window);
+                    watched = FilterOf(window);
+                    Assert.AreSame(watched, FocusedIn(window));
                     break;
                 case "normal":
                     AssertPageDoesntScroll(window, "before the poll");
@@ -758,7 +652,7 @@ public sealed partial class DocumentSurfaceTests
             }
             await SettleLayout(window);
             var offset = outer.Offset.Y;
-            Assert.AreEqual(where is "title" or "field", offset > 0, "The page is scrolled only where it should be.");
+            Assert.AreEqual(where is "error" or "field", offset > 0, "The page is scrolled only where it should be.");
             var before = watched is null ? default : InWindow(watched, window);
 
             void AssertStill(string when)
@@ -788,7 +682,7 @@ public sealed partial class DocumentSurfaceTests
             if (where is "top" or "normal")
                 AssertFullyShown(window, message, "refreshing message");
             if (where == "field")
-                Assert.AreSame(field, FocusedIn(window));
+                Assert.AreSame(watched, FocusedIn(window));
 
             held.SetResult(HotlistAnswer(prs));
             await Settle(window, page);
@@ -803,70 +697,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await CloseAsync(window);
         }
-    }, TestContext.CancellationToken);
-    [TestMethod]
-    public Task AQueryErrorKeepsTheHotlistItsRoomAndSettlesThroughResizes() => s_session.Dispatch(async Task<bool> () =>
-    {
-        var api = new FakeNotificationsApi();
-        QueueLongHotlist(api, 40);
-        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
-        try
-        {
-            var baseline = await MeasureCollapsedAtMinimum(window, page);
-            var filterHeight = PageRow(window, 0).Bounds.Height;
-            var outer = PageScrollOf(window);
-            var hotlist = HotlistScrollOf(window);
-            SelectableTextBlock Error() => PageRow(window, 0).GetVisualDescendants().OfType<SelectableTextBlock>()
-                .Single(text => text.IsVisible && text.Text == NotificationQuery.Parse(FilterOf(window).Text ?? "").Error);
-            void AssertHotlistKeepsItsRoom(string when)
-            {
-                Assert.IsFalse(PageRow(window, 2).IsVisible, $"An invalid query hides the inbox {when}.");
-                Assert.IsTrue(hotlist.Viewport.Height >= baseline.Hotlist - 1,
-                    $"The hotlist keeps {hotlist.Viewport.Height} of {baseline.Hotlist} {when}.");
-                Assert.IsTrue(hotlist.Viewport.Height < hotlist.Extent.Height, $"The hotlist is bounded {when}.");
-                Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, $"The page scrolls instead {when}.");
-            }
-
-            await TypeQuery(window, "is:saved");
-            Assert.IsTrue(PageRow(window, 0).Bounds.Height > filterHeight + 16, "The error makes the filter taller.");
-            AssertHotlistKeepsItsRoom("with a short error");
-            await AssertReachable(window, Error(), "short query error");
-
-            // A long error wraps, and the expanded rules make the page scroll, through a resize and back.
-            outer.Offset = default;
-            await IdleAsync(window);
-            await TypeQuery(window, "reason:" + new string('q', 160));
-            await ExpandHotlistRules(window);
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
-            Assert.IsTrue(Error().Bounds.Height > 40, $"The error wraps: {Error().Bounds.Height}.");
-            window.Height = 700;
-            await IdleAsync(window);
-            window.Height = window.MinHeight;
-            await IdleAsync(window);
-            (double, double, double, double, double) Measure() => (DiscoveryContentOf(window).Bounds.Height, PageRow(window, 0).Bounds.Height,
-                outer.Extent.Height, hotlist.Viewport.Height, DiscoveryContentOf(window).Bounds.Width);
-            var settled = Measure();
-            for (var pass = 0; pass < 3; pass++)
-            {
-                Pump();
-                await IdleAsync(window);
-                Assert.AreEqual(settled, Measure(), $"The layout is settled at pass {pass}.");
-            }
-            AssertHotlistKeepsItsRoom("with a long error and the rules expanded");
-            await WheelTo(window, () => LastTitle(hotlist, "PR 40"), hotlist, down: true, "last hotlist title");
-            await WheelTo(window, () => field, RulesScrollOf(window), down: true, "eligibility team");
-            await WheelTo(window, () => editor.SaveButton, RulesScrollOf(window), down: true, "Save button");
-            await WheelTo(window, Error, null, down: false, "long query error");
-            return true;
-        }
-        finally
-        {
-            await CloseAsync(window);
-        }
-    }, TestContext.CancellationToken);
-
-    [TestMethod]
+    }, TestContext.CancellationToken);    [TestMethod]
     public Task InsertionsDontKeepTheNotificationsMinimum() => s_session.Dispatch(async Task<bool> () =>
     {
         var ado = new FakeVs();
@@ -994,23 +825,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public Task AStaleBannerLeavesEverythingReachable(bool expanded) => s_session.Dispatch(async Task<bool> () =>
+    public Task AStaleBannerLeavesEverythingReachable() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         QueueLongHotlist(api, 40);
         var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
         try
         {
-            var baseline = await MeasureCollapsedAtMinimum(window, page);
-            void FailNextRefresh()
-            {
-                api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
-                api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
-                api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
-            }
-            FailNextRefresh();
+            var baseline = await MeasureAtMinimum(window, page);
+            FailNextRefresh(api);
             page.Refresh();
             await Settle(window, page);
             Assert.AreEqual(DiscoveryState.Stale, page.State);
@@ -1018,40 +841,23 @@ public sealed partial class DocumentSurfaceTests
             var retry = window.FindControl<Button>("DiscoveryRetry")!;
             Assert.IsTrue(banner.IsEffectivelyVisible && retry.IsEffectivelyVisible);
             Assert.IsTrue(HotlistTexts(window).Contains("PR 40"), "The earlier hotlist stays.");
+            Assert.IsTrue(HotlistScrollOf(window).Viewport.Height >= baseline.Hotlist - 1, "The banner doesn't take the hotlist's room.");
             Assert.AreEqual(40, InboxScrollOf(window).GetVisualDescendants().OfType<ItemsControl>().First().ItemCount, "The earlier inbox stays.");
-            Assert.IsTrue(HotlistScrollOf(window).Viewport.Height >= baseline.Hotlist - 1
-                && InboxScrollOf(window).Viewport.Height >= baseline.Inbox - 1, "The banner doesn't take the lists' room.");
+            Assert.IsTrue(InboxScrollOf(window).Viewport.Height >= baseline.Inbox - 1, "The banner doesn't take the inbox's room.");
             Assert.IsTrue(InboxScrollOf(window).GetVisualDescendants().OfType<ItemsControl>().First().GetRealizedContainers().Count() < 40);
 
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
-            if (expanded)
-                await ExpandHotlistRules(window);
-
             await WheelTo(window, () => LastTitle(HotlistScrollOf(window), "PR 40"), HotlistScrollOf(window), down: true, "last hotlist title");
+            await WheelTo(window, () => banner, null, down: false, "error banner, back from the hotlist");
             await WheelTo(window, () => InboxScrollOf(window).GetVisualDescendants().OfType<SelectableTextBlock>().LastOrDefault(text => text.Text == "PR 40"),
                 InboxScrollOf(window), down: true, "last inbox title");
-            if (expanded)
-            {
-                await WheelTo(window, () => field, RulesScrollOf(window), down: true, "eligibility team");
-                await WheelTo(window, () => editor.SaveButton, RulesScrollOf(window), down: true, "Save button");
-            }
             await WheelTo(window, () => banner, null, down: false, "error banner");
             await WheelTo(window, () => retry, null, down: false, "Retry");
 
             PageScrollOf(window).Offset = default;
             await IdleAsync(window);
             await TypeQuery(window, "");
-            if (expanded)
-            {
-                await TabTo(window, field);
-                window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
-                window.KeyTextInput("x");
-                await IdleAsync(window);
-                await TabTo(window, editor.SaveButton);
-            }
             await TabTo(window, retry, back: true);
-            FailNextRefresh();
+            FailNextRefresh(api);
             var before = page.CurrentLoad;
             window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
             Assert.AreNotSame(before, page.CurrentLoad, "Enter on Retry refreshes.");
@@ -1077,39 +883,31 @@ public sealed partial class DocumentSurfaceTests
             await ShowNotifications(window, page);
             await TypeQuery(window, query);
             await IdleAsync(window);
-            // An invalid query hides the inbox, so only the hotlist's share of the page applies then.
-            void AssertShares()
+            foreach (var hotlist in new[] { false, true })
             {
-                if (query.Length == 0)
-                    AssertBudget(window);
-                else
+                var view = hotlist ? "hotlist" : "inbox";
+                ShowHotlist(window, hotlist);
+                await IdleAsync(window);
+                AssertPageDoesntScroll(window, $"in the {view}");
+                AssertContentFillsPage(window);
+                if (query.Length > 0)
                 {
-                    Assert.IsFalse(PageRow(window, 2).IsVisible, "An invalid query hides the inbox.");
-                    Assert.IsTrue(HotlistSectionOf(window)!.Bounds.Height <= Remaining(window) / 2 + 1);
+                    Assert.IsFalse(PageRow(window, 1).IsVisible, $"An invalid query hides the {view}.");
+                    continue;
+                }
+                AssertListFits(window);
+                var list = hotlist ? HotlistScrollOf(window) : InboxScrollOf(window);
+                Assert.IsTrue(list.Viewport.Height > 0 && list.Viewport.Height < list.Extent.Height, $"The {view} is bounded and scrolls.");
+                var last = hotlist ? HotlistButton(window, "Open PR 40") : null;
+                await WheelTo(window, () => list.GetVisualDescendants().OfType<SelectableTextBlock>().LastOrDefault(text => text.Text == "PR 40"),
+                    list, down: true, $"last {view} title");
+                AssertPageDoesntScroll(window, $"as the wheel turns in the {view}");
+                if (last is not null)
+                {
+                    await TabTo(window, last);
+                    AssertPageDoesntScroll(window, "as focus moves through the hotlist");
                 }
             }
-            AssertPageDoesntScroll(window, "collapsed");
-            AssertContentFillsPage(window);
-            AssertShares();
-
-            await ExpandHotlistRules(window);
-            AssertPageDoesntScroll(window, "expanded");
-            AssertContentFillsPage(window);
-            AssertShares();
-
-            var editor = window.HotlistEditorForTesting!;
-            var field = HotlistBox(editor, editor.Drafts.Single(ruleSet => ruleSet.Key.Id == 901), "Eligibility team");
-            await TabTo(window, field);
-            window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
-            window.KeyTextInput("x");
-            await IdleAsync(window);
-            Assert.AreEqual("org/teamx", field.Text, "Typing reaches the field.");
-            AssertPageDoesntScroll(window, "while typing");
-            await TabTo(window, editor.SaveButton);
-            AssertPageDoesntScroll(window, "as focus moves through the rules");
-            await WheelTo(window, () => editor.SaveButton, RulesScrollOf(window), down: true, "Save button");
-            AssertPageDoesntScroll(window, "as the wheel turns");
-            Assert.AreSame(editor.SaveButton, FocusedIn(window), "The wheel doesn't move the focus.");
             return true;
         }
         finally
@@ -1117,7 +915,6 @@ public sealed partial class DocumentSurfaceTests
             await CloseAsync(window);
         }
     }, TestContext.CancellationToken);
-
     /// <summary>A page whose content needs more height than a short window has, so the page scrolls.</summary>
     private sealed class TallDiscoveryProvider : DiscoveryProvider<PlaceholderSnapshot>
     {
