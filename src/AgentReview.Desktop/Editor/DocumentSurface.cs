@@ -384,6 +384,14 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         InvalidateVisual();
     }
 
+    /// <summary>Moves the cursor to a line of one side of a diff, reading that side when the diff is split.</summary>
+    internal void RevealLine(DiffBlock block, int line, bool left)
+    {
+        RevealRow(block, block.RowOf(line, left));
+        if (IndexOf(block) >= 0)
+            SwitchReadSide(left ? 0 : 1);
+    }
+
     /// <summary>Moves the cursor to a code row and scrolls it to the middle of the viewport, like Vim's <c>zz</c>.</summary>
     /// <param name="mark">Also highlights the row, as previews do for the line they were asked to show.</param>
     internal void CenterRow(CodeBlock block, int row, bool mark = false)

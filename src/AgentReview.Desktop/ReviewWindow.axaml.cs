@@ -89,6 +89,7 @@ public sealed partial class ReviewWindow : Window
         RegisterItemDrag(WorkspaceRail);
 
         Deactivated += (_, _) => EndItemDrag();
+        AddHandler(GotFocusEvent, (_, args) => _lastFocused = args.Source as Avalonia.Visual, RoutingStrategies.Bubble, handledEventsToo: true);
 
         Diff.HighlightRun = Chat.HighlightRun = OutputView.HighlightRun = GoTo.CodePreview.HighlightRun = _reviews.Run;
         Diff.StatusChanged += message => Status.Text = message;
@@ -100,6 +101,11 @@ public sealed partial class ReviewWindow : Window
                 _inlineCommentsStale = false;
                 UpdateInlineComments(force: true);
             }
+        };
+        Diff.LostFocus += (_, args) =>
+        {
+            if (args.Source == Diff)
+                _composerFocus = null;
         };
         InitializeEditing();
         Closing += BeginClose;
@@ -1044,6 +1050,7 @@ public sealed partial class ReviewWindow : Window
 
     private void DisplayReviewPage(ReviewDocument document, bool updateStatus = true)
     {
+        _composerFocus = null;
         MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
         CancelFileLoad();
@@ -1391,6 +1398,12 @@ public sealed partial class ReviewWindow : Window
         public PullRequestConversation? Conversation { get; set; }
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }
+
+        /// <summary>
+        /// The diff line <see cref="NewComment"/>'s card last showed on, or was asked for before it first showed, which
+        /// places the card while edits await matching and its line can't be mapped.
+        /// </summary>
+        public int? NewCommentShownLine { get; set; }
         public HashSet<string> OpenReplies { get; } = new(StringComparer.Ordinal);
 
         /// <summary>Threads shown otherwise than they start: minimized open ones, and expanded resolved ones.</summary>

@@ -19,8 +19,7 @@ internal sealed record PullRequestConversation(string? Viewer, PendingReview? Pe
     IReadOnlyList<ReviewThread>? Threads, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
 /// <summary>A new review comment being written on <see cref="Page"/> against the diff of <see cref="Head"/>.</summary>
-/// <remarks><see cref="ShownLine"/> is the diff line it shows under, which differs from the target's with uncommitted changes.</remarks>
-internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head, int? ShownLine);
+internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head);
 
 public sealed partial class ReviewWindow
 {
@@ -243,6 +242,10 @@ public sealed partial class ReviewWindow
             ShowOverview(document);
             UpdateInlineComments(force: true);
         }
+
+        // A composer waits for the conversation; a load that failed to bring it leaves nothing to focus later.
+        if (_composerFocus?.Document == document && document.Conversation is null)
+            _composerFocus = null;
     }
 
     private async Task<PullRequestConversation> LoadConversationCoreAsync(ReviewWorkspace workspace, int number,
@@ -312,17 +315,54 @@ public sealed partial class ReviewWindow
         var target = selection is { } selected
             ? ReviewCommentTarget.From(selected.Block, selected.StartRow, selected.EndRow, selected.Side)
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
-        int? shown = null;
-        if (selection is { } range && target.Line is not null && range.EndRow < range.Block.Lines.Count)
-        {
-            var row = range.Block.Lines[range.EndRow];
-            shown = target.Anchor.LeftSide ? row.LeftNumber : row.RightNumber;
-        }
-
-        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head, shown ?? target.Line);
+        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
+        _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
+        document.NewCommentShownLine = selection is { } at && target.Refusal is null ? NewCommentLine(at.Block, target) : null;
         UpdateInlineComments(force: true);
-        if (target.Refusal is null)
-            FocusComposer(DraftKey(document, document.NewComment));
+    }
+
+    /// <summary>
+    /// A new comment whose composer takes focus once it shows, which waits for the conversation to load. Moving focus
+    /// or the page first cancels it, so a slow load doesn't pull focus back.
+    /// </summary>
+    private (ReviewDocument Document, ReviewBrowserItem Page, NewReviewComment Comment, IInputElement? Focused)? _composerFocus;
+
+    /// <summary>
+    /// The new comment's card, reused while what it was built from is unchanged so a reload doesn't replace its
+    /// editor, which would lose its caret, mode, and undo.
+    /// </summary>
+    private (object Signature, ReviewDocument Document, NewReviewComment Comment, Border Card)? _newCommentCard;
+
+    /// <summary>
+    /// What last took focus, which tells whose control left focus nowhere when a write disables it: a new comment's save
+    /// returns focus only when the disabled control was its own.
+    /// </summary>
+    private Avalonia.Visual? _lastFocused;
+
+    private void FocusRequestedComposer(ReviewDocument document)
+    {
+        if (_composerFocus is not { } request || request.Document != document)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_composerFocus != request)
+                return;
+            _composerFocus = null;
+            // Starting the comment rebuilds the thread cards, so focus on one of their buttons is cleared, not moved.
+            var focused = FocusManager?.GetFocusedElement();
+            var unmoved = focused == request.Focused
+                || focused is null && request.Focused is Avalonia.Visual recorded && !recorded.IsAttachedToVisualTree();
+            if (_shownReview == document && document.ActivePage == request.Page && document.NewComment == request.Comment
+                && unmoved && _newCommentCard is { } card
+                && card.Comment == request.Comment && card.Card.IsAttachedToVisualTree()
+                && card.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } box)
+            {
+                // Asking for a comment again, on a draft left in Normal mode, is for typing into it.
+                box.Focus();
+                box.StartInsert();
+            }
+        }, DispatcherPriority.Loaded);
     }
 
     /// <summary>Focuses the diff's inline composer for <paramref name="key"/> once it has been laid out.</summary>
@@ -362,6 +402,8 @@ public sealed partial class ReviewWindow
 
         List<DiffAnnotation> annotations = [];
         List<DiffMark> marks = [];
+        // A card replaced while in use, as when the pending review changes, hands its focus to the one replacing it.
+        var handOff = _newCommentCard is { Card.IsKeyboardFocusWithin: true } ? _newCommentCard : null;
         if (document.Conversation is not null)
         {
             var surface = PullRequestComments(document);
@@ -377,10 +419,22 @@ public sealed partial class ReviewWindow
 
             if (document.NewComment is { } comment && comment.Page == page.Path
                 && NewCommentCard(document, page, surface) is { } card)
-                annotations.Add(new(card, comment.ShownLine, comment.Target.Anchor.LeftSide));
+            {
+                // Lines can't be mapped while edits await a rediff, so the card stays where it showed, or where it was
+                // asked for, until the rediff refreshes it.
+                var line = block.Anchors?.Unavailable is null ? NewCommentLine(block, comment.Target)
+                    : document.NewCommentShownLine ?? NewCommentLine(block, comment.Target);
+                document.NewCommentShownLine = line;
+                annotations.Add(new(card, line, comment.Target.Anchor.LeftSide));
+            }
         }
 
         Diff.SetAnnotations(block, annotations, marks);
+        if (handOff is { } old && _newCommentCard is { } current && current.Card != old.Card
+            && current.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } replacement)
+            replacement.Focus();
+        if (document.Conversation is not null)
+            FocusRequestedComposer(document);
     }
 
     /// <summary>
@@ -391,10 +445,19 @@ public sealed partial class ReviewWindow
     {
         if (thread.IsFileLevel || thread.IsOutdated || thread.Line is not { } line)
             return (null, false);
-        if (thread.IsLeftSide || block.Anchors is not { } anchors)
-            return (line, thread.IsLeftSide);
-        return (anchors.ToLocal(line) ?? anchors.NearestLocal(line), false);
+        return (ShownLine(block, line, thread.IsLeftSide), thread.IsLeftSide);
     }
+
+    /// <summary>The diff line a new comment shows under, or null for a file comment, which shows above the first line.</summary>
+    private static int? NewCommentLine(DiffBlock block, ReviewCommentTarget target) =>
+        target.Line is { } line ? ShownLine(block, line, target.Anchor.LeftSide) : null;
+
+    /// <summary>
+    /// Where a head line, or a base line when <paramref name="left"/>, is in the diff: uncommitted changes move head
+    /// lines, and one changed locally shows at the nearest line after it.
+    /// </summary>
+    private static int ShownLine(DiffBlock block, int line, bool left) =>
+        left || block.Anchors is not { } anchors ? line : anchors.ToLocal(line) ?? anchors.NearestLocal(line);
 
     /// <summary>Set when a refresh was skipped to keep focus in a thread, so it runs once focus returns to the diff.</summary>
     private bool _inlineCommentsStale;
@@ -474,8 +537,21 @@ public sealed partial class ReviewWindow
         var head = document.Diff?.Head ?? document.Details.Head;
         if (document.NewComment is not { } comment || comment.Page != page.Path || comment.Head != head
             || document.SelectedIterations.Count > 0 || !string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+        {
+            _newCommentCard = null;
             return null;
+        }
 
+        var conversation = document.Conversation!;
+        var signature = (document, page, comment, conversation.Pending?.Id, conversation.PendingKnown, head);
+        if (_newCommentCard is not { } card || !Equals(card.Signature, signature))
+            _newCommentCard = card = (signature, document, comment, BuildNewCommentCard(document, page, comment, head, surface));
+        return card.Card;
+    }
+
+    private Border BuildNewCommentCard(ReviewDocument document, ReviewBrowserItem page, NewReviewComment comment, string head,
+        CommentSurface surface)
+    {
         var target = comment.Target;
         if (target.Refusal is { } refusal)
         {
@@ -510,6 +586,7 @@ public sealed partial class ReviewWindow
             return reference is null ? text : $"{reference}\n\n{text}";
         }
         var key = DraftKey(document, comment);
+        Border? own = null;
         List<ComposerAction> actions = [];
         if (conversation.Pending is { } pending)
         {
@@ -534,7 +611,7 @@ public sealed partial class ReviewWindow
             actions.Add(new("Comment now", text => WriteAsync(document, async (directory, repository, token) =>
             {
                 await _reviews.CommentNowAsync(directory, repository, document.Details.Id!, head, target.Anchor, Body(text), token);
-                Finish();
+                Saved();
             }), Tip: "Publish this comment immediately"));
         }
 
@@ -553,12 +630,46 @@ public sealed partial class ReviewWindow
         panel.Children.Add(heading);
         panel.Children.Add(surface.Composer(key, "Write a review comment (Markdown)", actions, note,
             SuggestionBase(page, target.InDiff && !target.Anchor.LeftSide, target.StartLine, target.Line)));
-        return new Border { Classes = { "composer-card" }, Child = panel };
+        own = new Border { Classes = { "composer-card" }, Child = panel };
+        return own;
 
+        // A comment asked for again shares this one's draft and write even when its description differs, so it is done too.
+        // Another document can share the key, so only this document's is. A refusal has no draft or write, so it is only
+        // done when it is this comment.
         void Finish()
         {
-            if (document.NewComment == comment)
+            var mine = DraftKey(document, comment);
+            bool Same(NewReviewComment other) => other == comment
+                || other.Target.Refusal is null && comment.Target.Refusal is null && DraftKey(document, other) == mine;
+            if (document.NewComment is { } current && Same(current))
                 document.NewComment = null;
+            if (_newCommentCard is { } card && card.Document == document && Same(card.Comment))
+                _newCommentCard = null;
+        }
+
+        // Saving returns to the commented line unless focus moved away from the card on screen, which may have replaced
+        // this one. Saving from a button disables it, which leaves focus nowhere rather than somewhere the user chose,
+        // unless the disabled button was another card's.
+        void Saved()
+        {
+            var focused = FocusManager?.GetFocusedElement();
+            var returning = _newCommentCard is { } live && live.Comment.Target.Refusal is null
+                && DraftKey(live.Document, live.Comment) == key && live.Card.IsAttachedToVisualTree()
+                && _shownReview == document && document.ActivePage.Path == comment.Page
+                && (live.Card.IsKeyboardFocusWithin
+                    || focused is null or TopLevel && _lastFocused is { } last && own?.IsVisualAncestorOf(last) == true);
+            Finish();
+            if (!returning)
+                return;
+
+            // Edits awaiting a rediff can't place a head line yet, so they're matched now; failing that, the caret stays.
+            // Base lines don't move with edits.
+            Diff.RediffNow();
+            UpdateInlineComments(force: true);
+            Diff.Focus();
+            if (document.ActivePage.Block is DiffBlock block && (target.Anchor.LeftSide || block.Anchors?.Unavailable is null)
+                && NewCommentLine(block, target) is { } line)
+                Diff.RevealLine(block, line, target.Anchor.LeftSide);
         }
 
         void Dismiss()
@@ -571,7 +682,7 @@ public sealed partial class ReviewWindow
         Task AddThreadAsync(string review, string text) => WriteAsync(document, async (directory, repository, token) =>
         {
             await _reviews.AddReviewThreadAsync(directory, repository, review, target.Anchor, Body(text), token);
-            Finish();
+            Saved();
         });
     }
 

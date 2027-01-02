@@ -470,9 +470,9 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("other.txt", diff.Blocks.Single().Title);
             OpenFile("app.txt");
             var rebuilt = await FindWhileHeld<DraftEditor>(diff, box => box.Placeholder == "Write a review comment (Markdown)");
-            Assert.AreNotSame(original, rebuilt);
+            Assert.AreSame(original, rebuilt, "Returning to the file shows the same composer, keeping its editor.");
             Assert.AreEqual("Why?", rebuilt.Text);
-            Assert.IsTrue(rebuilt.IsReadOnly, "The rebuilt draft must stay read-only during its write.");
+            Assert.IsTrue(rebuilt.IsReadOnly, "The draft must stay read-only during its write.");
             Assert.IsTrue(diff.GetVisualDescendants().OfType<SelectableTextBlock>()
                 .Any(text => text.IsVisible && text.Text == "Posting…"));
             var send = await FindWhileHeld<Button>(diff, button => Equals(button.Content, "Comment now"));
