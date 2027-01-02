@@ -410,12 +410,14 @@ public sealed partial class ReviewWindow
                     annotations.Add(new(ThreadCard(document, page, thread, surface), line, left));
             }
 
+            // The card shown before may be replaced below, as when the pending review changes.
+            var shownCard = _newCommentCard is { } previous && ReferenceEquals(previous.Comment, document.NewComment) ? previous.Card : null;
             if (document.NewComment is { } comment && comment.Page == page.Path
                 && NewCommentCard(document, page, surface) is { } card)
             {
                 // Lines can't be mapped while edits await a rediff, so the card stays put until the rediff refreshes it.
-                var line = block.Anchors?.Unavailable is not null
-                    && block.Annotations.FirstOrDefault(shown => shown.Control == card) is { } placed
+                var line = block.Anchors?.Unavailable is not null && shownCard is not null
+                    && block.Annotations.FirstOrDefault(shown => shown.Control == shownCard) is { } placed
                         ? placed.Line
                         : NewCommentLine(block, comment.Target);
                 annotations.Add(new(card, line, comment.Target.Anchor.LeftSide));

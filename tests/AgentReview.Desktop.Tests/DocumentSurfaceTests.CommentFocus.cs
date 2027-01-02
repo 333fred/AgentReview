@@ -25,6 +25,14 @@ public sealed partial class DocumentSurfaceTests
         /// <summary>A local checkout of the pull request at its head, so the diff's right side is editable.</summary>
         public string? Worktree;
         public const string HeadText = "one\nextra\nkeep\ntwo\nnew\nthree\n";
+
+        /// <summary>Lines after <see cref="HeadText"/> that the pull request doesn't change, beyond its hunk's context.</summary>
+        public string Tail = "";
+
+        /// <summary>While set, every check of which commit the checkout is at waits for it, then fails with <see cref="FailCheckout"/>.</summary>
+        public TaskCompletionSource? CheckoutGate;
+        public readonly TaskCompletionSource CheckoutAsked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool FailCheckout;
         public readonly ConcurrentQueue<GraphQLCall> Writes = [];
         private readonly ConcurrentDictionary<string, (TaskCompletionSource Entered, TaskCompletionSource Release)> _holds = new();
         private bool _resolved;
@@ -117,6 +125,14 @@ public sealed partial class DocumentSurfaceTests
                     case ["worktree", "list", "--porcelain", "-z"]:
                         return $"worktree {worktree}\0HEAD {head}\0\0";
                     case ["rev-parse", "HEAD"]:
+                        if (CheckoutGate is { } gate)
+                        {
+                            CheckoutAsked.TrySetResult();
+                            await gate.Task;
+                        }
+
+                        if (FailCheckout)
+                            throw new CommandException("Git couldn't read the checkout.");
                         return head + "\n";
                     case ["cat-file", "-e", _]:
                         return "";
@@ -131,7 +147,7 @@ public sealed partial class DocumentSurfaceTests
                     case ["ls-files", ..]:
                         return "";
                     case ["show", var file] when file == $"{head}:src/app.txt":
-                        return HeadText;
+                        return HeadText + Tail;
                     case ["diff", ..]:
                         args = ["pr", "diff", "42"];
                         program = "gh";
@@ -665,10 +681,10 @@ public sealed partial class DocumentSurfaceTests
     {
         public string Root { get; } = Directory.CreateTempSubdirectory("comment-focus-").FullName;
 
-        public CommentFocusWorktree()
+        public CommentFocusWorktree(string tail = "")
         {
             Directory.CreateDirectory(Path.Combine(Root, "src"));
-            File.WriteAllText(Path.Combine(Root, "src", "app.txt"), CommentFocusGitHub.HeadText);
+            File.WriteAllText(Path.Combine(Root, "src", "app.txt"), CommentFocusGitHub.HeadText + tail);
             File.WriteAllText(Path.Combine(Root, "other.txt"), "after\n");
         }
 
@@ -726,7 +742,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            review.Window.Close();
+            await CloseAsync(review.Window);
         }
 
         return true;
@@ -777,7 +793,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            review.Window.Close();
+            await CloseAsync(review.Window);
         }
 
         return true;
@@ -843,7 +859,212 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            review.Window.Close();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// A review starting while an edit above the comment awaits matching replaces the comment's card, as when it was
+    /// started on GitHub. The new card shows where the old one did, not at the top, until the match places it, which
+    /// waits for focus to leave the text box.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentCardReplacedWhileAnEditAwaitsMatchingStaysPut() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Soon");
+            Assert.IsTrue(review.HasButton("Start a review"));
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var held = review.CardRow;
+            var matched = block.RowOf(6, false);
+            Assert.IsTrue(held is > 0 && held != matched, "The card shows neither at the top nor at its matched line yet.");
+            box.Focus();
+
+            github.PendingId = "PRR_2";
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            var replacement = review.Composer;
+            Assert.IsTrue(replacement is not null && replacement != box && review.HasButton("Add to review"),
+                "The started review replaces the card.");
+            Assert.AreSame(replacement, review.Focused, "The replacing card's text box takes focus.");
+            Assert.AreEqual("Soon", replacement!.Text);
+            Assert.AreEqual(held, review.CardRow, "The replacing card shows where the card did.");
+
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.AreSame(replacement, review.Focused);
+            Assert.AreEqual(held, review.CardRow, "While focus is in the text box, the card waits to move.");
+
+            review.Diff.Focus();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(matched, review.CardRow, "Leaving the text box moves the card to its line.");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Comments on a line the pull request doesn't change, beyond its hunk, which posts as a file comment naming the
+    /// line, then inserts a line above it on disk.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentOutsideTheDiffFollowsItsLine() => s_session.Dispatch(async Task<bool> () =>
+    {
+        const string tail = "a\nb\nc\nd\ne\n";
+        using var worktree = new CommentFocusWorktree(tail);
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, Tail = tail, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            await WaitFor(() => block.RowOf(10, false) >= 0, review.Window);
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(10, false)));
+            Assert.AreEqual("d", block.Lines[block.RowOf(10, false)].Right);
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            Assert.IsTrue(review.Shows("GitHub only accepts line comments inside the diff's changed hunks, so this is posted as a file comment that links to the lines."),
+                "The line is outside the diff.");
+            KeyInput.Type(box, "Outside");
+
+            review.EditAt(0, "o", "added");
+            await WaitFor(() => !block.NeedsRediff, review.Window);
+            await IdleAsync(review.Window);
+            Assert.AreEqual(11, block.Anchors?.ToLocal(10), "The insert moved the commented line down.");
+            var row = block.RowOf(11, false);
+            Assert.AreEqual("d", block.Lines[row].Right);
+            Assert.AreEqual(row, review.CardRow, "The card moves with its line.");
+
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, row), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+            Assert.AreEqual(1, github.Writes.Count(call => call.Body?.Contains("Outside", StringComparison.Ordinal) == true),
+                "The comment posts.");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Edits the diff while returning to its file re-checks the checkout, which then fails, so the diff stops editing the
+    /// file with the edit still unmatched. Saving can't place the line, so the cursor stays where it is.
+    /// </summary>
+    [TestMethod]
+    public Task SavingAfterTheFileDetachesWithAnUnmatchedEditLeavesTheCursor() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            await WaitFor(() => block.File is not null, review.Window);
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Detached");
+
+            review.OpenFile("other.txt");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "other.txt" }], review.Window);
+            github.CheckoutGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            review.OpenFile("src/app.txt");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "src/app.txt" }], review.Window);
+            await WaitForSignal(github.CheckoutAsked.Task);
+            Assert.AreSame(block, review.Diff.Blocks.Single());
+            Assert.IsNotNull(block.File, "The diff edits the file while the checkout is checked.");
+
+            review.EditAt(block.RowOf(5, false), "o", "below");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            github.FailCheckout = true;
+            github.CheckoutGate.SetResult();
+            await WaitFor(() => block.File is null, review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit can no longer be matched.");
+
+            var before = review.Diff.CursorPosition;
+            Assert.AreNotEqual(0, before.Row);
+            var composer = review.Composer!;
+            composer.Focus();
+            KeyInput.Send(composer, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The comment saved.");
+            Assert.AreSame(review.Diff, review.Focused, "Saving returns focus to the changes pane.");
+            Assert.AreEqual(before, review.Diff.CursorPosition, "The cursor stays rather than jumping to the first line.");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Asks for a comment on another line while an edit above the first awaits matching. The new comment is refused until
+    /// the match, and its card shows at the top, not where the first comment's card was.
+    /// </summary>
+    [TestMethod]
+    public Task AnotherCommentWhileAnEditAwaitsMatchingShowsAtTheTop() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "First");
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            var held = review.CardRow;
+            Assert.IsTrue(held is > 0, "The first comment's card shows under its line.");
+
+            review.Diff.RestoreCursor((0, block.RowOf(3, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            const string refusal = "Still matching your edits to the pull request head. Try again in a moment.";
+            Assert.IsTrue(review.Shows(refusal), "The new comment waits for the match.");
+            review.Window.UpdateLayout();
+            var card = block.Annotations.Single(annotation =>
+                annotation.Control.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == refusal));
+            Assert.AreEqual((null, -1), (card.Line, card.Row), "The refused comment's card shows above the first line.");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
         }
 
         return true;
@@ -918,7 +1139,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            review.Window.Close();
+            await CloseAsync(review.Window);
         }
 
         return true;
@@ -964,7 +1185,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
-            review.Window.Close();
+            await CloseAsync(review.Window);
         }
 
         return true;
@@ -982,6 +1203,12 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Type(box, "Why?");
             KeyInput.Send(box, "<Esc>");
             Assert.AreEqual((VimMode.Normal, 3), (box.Vim.Mode, box.CaretIndex));
+
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Composer, "A reload keeps the draft's text box.");
+            Assert.AreSame(box, review.Focused);
+            Assert.AreEqual((VimMode.Normal, 3), (box.Vim.Mode, box.CaretIndex), "A reload leaves the draft in Normal mode.");
 
             review.StartComment(left: false);
             await CommentFocusReview.Drain();
