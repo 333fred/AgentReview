@@ -1165,6 +1165,91 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
+    /// <summary>
+    /// Asks for a comment while the conversation loads, then edits above it, so the card first shows while the edit
+    /// awaits matching. It shows on the line the comment was asked for, not the top, until the match places it.
+    /// </summary>
+    [TestMethod]
+    [DataRow("stays")]
+    [DataRow("sidebar")]
+    [DataRow("asked again")]
+    public Task NewCommentAskedForBeforeTheConversationLoadsShowsWhereItWasAskedFor(string change) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var load = github.Hold("load");
+        var review = await OpenCommentFocusReviewAsync(github, loaded: false);
+        try
+        {
+            await WaitForSignal(load.Entered);
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { File: not null }], review.Window);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            if (change == "asked again")
+            {
+                review.Diff.RestoreCursor((0, block.RowOf(3, false)));
+                KeyInput.Route(review.Window, review.Diff, "\\ca");
+            }
+
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The composer waits for the conversation.");
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var requested = block.RowOf(5, false);
+            var matched = block.RowOf(6, false);
+            Assert.IsTrue(requested > 1 && requested != matched, "The asked-for row is neither the top nor the matched line.");
+            if (change == "sidebar")
+                review.FocusFiles();
+            var focused = review.Focused;
+
+            load.Release.SetResult();
+            await WaitFor(() => review.Composer is not null, review.Window);
+            await CommentFocusReview.Drain();
+            var box = review.Composer!;
+            Assert.AreEqual(requested, review.CardRow, "The card shows where the comment was asked for.");
+            if (change == "sidebar")
+            {
+                Assert.AreSame(focused, review.Focused, "Focus stays in the sidebar.");
+                review.Diff.RediffNow();
+                await CommentFocusReview.Drain();
+                Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
+                Assert.AreSame(focused, review.Focused, "Focus stays in the sidebar after the match.");
+                return true;
+            }
+
+            Assert.AreSame(box, review.Focused, "The composer takes focus once the conversation loads.");
+            KeyInput.Type(box, "Here");
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Focused);
+            Assert.AreEqual(requested, review.CardRow, "While focus is in the text box, the card waits to move.");
+
+            review.Diff.Focus();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(matched, review.CardRow, "Leaving the text box moves the card to its line.");
+
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The comment saved.");
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, matched), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+        }
+        finally
+        {
+            load.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
     /// <summary>Edits the file above the comment in an editor split off beside the diff, which shares its buffer.</summary>
     [TestMethod]
     public Task SavingAfterAnEditBesideTheDiffReturnsToTheLine() => s_session.Dispatch(async Task<bool> () =>
