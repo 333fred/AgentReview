@@ -243,6 +243,10 @@ public sealed partial class ReviewWindow
             ShowOverview(document);
             UpdateInlineComments(force: true);
         }
+
+        // A composer waits for the conversation; a load that failed to bring it leaves nothing to focus later.
+        if (_composerFocus?.Document == document && document.Conversation is null)
+            _composerFocus = null;
     }
 
     private async Task<PullRequestConversation> LoadConversationCoreAsync(ReviewWorkspace workspace, int number,
@@ -320,9 +324,38 @@ public sealed partial class ReviewWindow
         }
 
         document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head, shown ?? target.Line);
+        _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
         UpdateInlineComments(force: true);
-        if (target.Refusal is null)
-            FocusComposer(DraftKey(document, document.NewComment));
+    }
+
+    /// <summary>
+    /// A new comment whose composer takes focus once it shows, which waits for the conversation to load. Moving focus
+    /// or the page first cancels it, so a slow load doesn't pull focus back.
+    /// </summary>
+    private (ReviewDocument Document, ReviewBrowserItem Page, NewReviewComment Comment, IInputElement? Focused)? _composerFocus;
+
+    /// <summary>
+    /// The new comment's card, reused while what it was built from is unchanged so a reload doesn't replace its
+    /// editor, which would lose its caret, mode, and undo.
+    /// </summary>
+    private (object Signature, NewReviewComment Comment, Border Card)? _newCommentCard;
+
+    private void FocusRequestedComposer(ReviewDocument document)
+    {
+        if (_composerFocus is not { } request || request.Document != document)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_composerFocus != request)
+                return;
+            _composerFocus = null;
+            if (_shownReview == document && document.ActivePage == request.Page && document.NewComment == request.Comment
+                && FocusManager?.GetFocusedElement() == request.Focused && _newCommentCard is { } card
+                && card.Comment == request.Comment && card.Card.IsAttachedToVisualTree()
+                && card.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } box)
+                box.Focus();
+        }, DispatcherPriority.Loaded);
     }
 
     /// <summary>Focuses the diff's inline composer for <paramref name="key"/> once it has been laid out.</summary>
@@ -362,6 +395,8 @@ public sealed partial class ReviewWindow
 
         List<DiffAnnotation> annotations = [];
         List<DiffMark> marks = [];
+        // A card replaced while in use, as when the pending review changes, hands its focus to the one replacing it.
+        var handOff = _newCommentCard is { Card.IsKeyboardFocusWithin: true } ? _newCommentCard : null;
         if (document.Conversation is not null)
         {
             var surface = PullRequestComments(document);
@@ -381,6 +416,11 @@ public sealed partial class ReviewWindow
         }
 
         Diff.SetAnnotations(block, annotations, marks);
+        if (handOff is { } old && _newCommentCard is { } current && current.Card != old.Card && current.Comment == old.Comment
+            && current.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } replacement)
+            replacement.Focus();
+        if (document.Conversation is not null)
+            FocusRequestedComposer(document);
     }
 
     /// <summary>
@@ -474,8 +514,21 @@ public sealed partial class ReviewWindow
         var head = document.Diff?.Head ?? document.Details.Head;
         if (document.NewComment is not { } comment || comment.Page != page.Path || comment.Head != head
             || document.SelectedIterations.Count > 0 || !string.Equals(head, document.Details.Head, StringComparison.OrdinalIgnoreCase))
+        {
+            _newCommentCard = null;
             return null;
+        }
 
+        var conversation = document.Conversation!;
+        var signature = (document, page, comment, conversation.Pending?.Id, conversation.PendingKnown, head);
+        if (_newCommentCard is not { } card || !Equals(card.Signature, signature))
+            _newCommentCard = card = (signature, comment, BuildNewCommentCard(document, page, comment, head, surface));
+        return card.Card;
+    }
+
+    private Border BuildNewCommentCard(ReviewDocument document, ReviewBrowserItem page, NewReviewComment comment, string head,
+        CommentSurface surface)
+    {
         var target = comment.Target;
         if (target.Refusal is { } refusal)
         {
@@ -534,7 +587,7 @@ public sealed partial class ReviewWindow
             actions.Add(new("Comment now", text => WriteAsync(document, async (directory, repository, token) =>
             {
                 await _reviews.CommentNowAsync(directory, repository, document.Details.Id!, head, target.Anchor, Body(text), token);
-                Finish();
+                Saved();
             }), Tip: "Publish this comment immediately"));
         }
 
@@ -559,6 +612,26 @@ public sealed partial class ReviewWindow
         {
             if (document.NewComment == comment)
                 document.NewComment = null;
+            if (_newCommentCard?.Comment == comment)
+                _newCommentCard = null;
+        }
+
+        // Saving returns to the commented line unless focus moved away from the card on screen, which may have replaced
+        // this one. Saving from a button disables it, which leaves focus nowhere rather than somewhere the user chose.
+        void Saved()
+        {
+            var focused = FocusManager?.GetFocusedElement();
+            var returning = _newCommentCard is { } live && live.Comment == comment && live.Card.IsAttachedToVisualTree()
+                && (live.Card.IsKeyboardFocusWithin || focused is null or ScrollViewer or TopLevel)
+                && _shownReview == document && document.ActivePage.Path == comment.Page;
+            Finish();
+            if (!returning)
+                return;
+
+            UpdateInlineComments(force: true);
+            Diff.Focus();
+            if (comment.ShownLine is { } line && document.ActivePage.Block is DiffBlock block)
+                Diff.RevealLine(block, line, target.Anchor.LeftSide);
         }
 
         void Dismiss()
@@ -571,7 +644,7 @@ public sealed partial class ReviewWindow
         Task AddThreadAsync(string review, string text) => WriteAsync(document, async (directory, repository, token) =>
         {
             await _reviews.AddReviewThreadAsync(directory, repository, review, target.Anchor, Body(text), token);
-            Finish();
+            Saved();
         });
     }
 

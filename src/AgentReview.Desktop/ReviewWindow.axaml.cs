@@ -101,6 +101,11 @@ public sealed partial class ReviewWindow : Window
                 UpdateInlineComments(force: true);
             }
         };
+        Diff.LostFocus += (_, args) =>
+        {
+            if (args.Source == Diff)
+                _composerFocus = null;
+        };
         InitializeEditing();
         Closing += BeginClose;
         InitializeCodeServices();
@@ -1044,6 +1049,7 @@ public sealed partial class ReviewWindow : Window
 
     private void DisplayReviewPage(ReviewDocument document, bool updateStatus = true)
     {
+        _composerFocus = null;
         MarkActiveReviewFile();
         _shownDiffHighlight?.Cancel();
         CancelFileLoad();
