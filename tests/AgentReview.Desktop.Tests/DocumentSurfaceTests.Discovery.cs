@@ -287,7 +287,7 @@ public sealed partial class DocumentSurfaceTests
     private static (string Database, Guid Main) SavedCheckoutCatalog(string checkout)
     {
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         return (SeedCatalog(catalog.AddWorkspace(workspace).AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []))),
             workspace.Id);

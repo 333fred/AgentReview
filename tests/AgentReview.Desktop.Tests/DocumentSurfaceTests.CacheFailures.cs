@@ -14,7 +14,7 @@ public sealed partial class DocumentSurfaceTests
         var database = Path.Combine(temporary.FullName, "catalog.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+            new(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();

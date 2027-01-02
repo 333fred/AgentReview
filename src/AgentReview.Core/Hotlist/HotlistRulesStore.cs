@@ -53,7 +53,7 @@ public sealed class HotlistRulesStore(string filePath)
             Version = Version,
             RuleSets = [.. rules.RuleSets.Select(ruleSet => new RuleSetEntry
             {
-                Host = ruleSet.Key.Host,
+                Host = GitHubDotCom.Host,
                 RepositoryId = ruleSet.Key.Id,
                 Repository = ruleSet.Repository,
                 EligibilityTeam = ruleSet.EligibilityTeam.ToString(),

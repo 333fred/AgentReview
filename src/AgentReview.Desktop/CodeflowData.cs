@@ -31,7 +31,7 @@ internal enum RepositoryLocation
 internal sealed record CodeflowPr(string Id, int Number, string Title, CodeflowState State, Uri Url, DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt, DateTimeOffset? ClosedAt, string? BaseBranch, long RepositoryId, string Repository)
 {
-    public GitHubItemTarget Target => new("github.com", RepositoryId, Number, WorkspaceItemKind.PullRequest, Title, Repository, Url);
+    public GitHubItemTarget Target => new(RepositoryId, Number, WorkspaceItemKind.PullRequest, Title, Repository, Url);
 }
 
 /// <summary>One search's pull requests, and whether it returned a full page, so more may exist than it read.</summary>
@@ -295,7 +295,7 @@ internal static partial class CodeflowData
         if (node.TryGetProperty("baseRefName", out var baseRef) && baseRef.ValueKind != JsonValueKind.Null)
             branch = baseRef.ValueKind == JsonValueKind.String ? baseRef.GetString() : throw Unreadable();
         var pr = new CodeflowPr(id, number, title, state, url, created, updated, closed, branch, repositoryId, name);
-        return GitHubItemTarget.TryCreate("github.com", repositoryId, number, WorkspaceItemKind.PullRequest, title, name, url, out _, out _)
+        return GitHubItemTarget.TryCreate(repositoryId, number, WorkspaceItemKind.PullRequest, title, name, url, out _, out _)
             ? pr : throw Unreadable();
     }
 

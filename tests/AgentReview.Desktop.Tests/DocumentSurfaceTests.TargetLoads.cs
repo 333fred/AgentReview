@@ -22,7 +22,7 @@ public sealed partial class DocumentSurfaceTests
         var inner = new IOException($"inner {leak}");
         return kind switch
         {
-            "auth" => new GitHubAuthException("github.com", $"HTTP 401 {leak}", inner),
+            "auth" => new GitHubAuthException($"HTTP 401 {leak}", inner),
             "missing" => new CommandException($"gh: Not Found (HTTP 404) {leak}", inner, 1, $"stderr {leak}"),
             "moved" => new GitHubTargetMismatchException($"moved {leak}"),
             "rate limit" => new CommandException($"API rate limit exceeded {leak}", inner, 1, $"stderr {leak}"),
@@ -53,7 +53,7 @@ public sealed partial class DocumentSurfaceTests
     /// <summary>A workspace holding another repository's issue, so whether it's restored shows in its tabs.</summary>
     private static (WorkspaceCatalog Catalog, WorkspaceRecord Main) MainWithItems()
     {
-        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", GitHubId: 903));
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "third", GitHubId: 903));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForIssue(third.Id, 10)]);
         return (catalog.AddWorkspace(main), main);
     }
@@ -371,15 +371,15 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task TargetSubjectsNameOnlyPlainRepositoriesOnTheViewsHost() => s_session.Dispatch(() =>
+    public Task TargetSubjectsNameOnlyPlainGitHubDotComRepositories() => s_session.Dispatch(() =>
     {
-        Assert.AreEqual("else/renamed#7", ReviewWindow.TargetSubjectLabel("github.com", "github.com/else/renamed", 7, null));
-        Assert.AreEqual("the files of else/renamed", ReviewWindow.TargetSubjectLabel("github.com", "github.com/else/renamed", null, "the files of"));
-        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel("github.com", "other.example.com/else/renamed", 7, null),
-            "A repository on another host isn't named.");
-        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel("github.com", $"github.com/else/{TargetSecret}?x=1", 7, null),
+        Assert.AreEqual("else/renamed#7", ReviewWindow.TargetSubjectLabel("github.com/else/renamed", 7, null));
+        Assert.AreEqual("the files of else/renamed", ReviewWindow.TargetSubjectLabel("github.com/else/renamed", null, "the files of"));
+        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel("other.example.com/else/renamed", 7, null),
+            "A repository off GitHub.com isn't named.");
+        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel($"github.com/else/{TargetSecret}?x=1", 7, null),
             "A name GitHub wouldn't give isn't shown.");
-        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel("github.com", "github.com/el se/renamed", 7, null));
+        Assert.AreEqual("a linked item", ReviewWindow.TargetSubjectLabel("github.com/el se/renamed", 7, null));
         return Task.FromResult(true);
     }, TestContext.CancellationToken);
 

@@ -99,11 +99,11 @@ public sealed class MetadataCacheStoreTests
         var checkout = Path.Combine(directory.Root, "Parser");
         var worktree = Path.Combine(directory.Root, "worktree");
         var removedCheckout = Path.Combine(directory.Root, "removed");
-        var parser = new RepositoryRecord(Guid.NewGuid(), "GitHub.com", "Example", "Parser", checkout, GitHubId: 101)
+        var parser = new RepositoryRecord(Guid.NewGuid(), "Example", "Parser", checkout, GitHubId: 101)
         {
             OtherCheckouts = [worktree],
         };
-        var docs = new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs", GitHubId: 202);
+        var docs = new RepositoryRecord(Guid.NewGuid(), "example", "docs", GitHubId: 202);
         const string parserSlug = "github.com/101";
         const string upstreamSlug = "github.com/303";
         const string removedSlug = "github.com/404";

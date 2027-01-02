@@ -5,10 +5,10 @@ namespace AgentReview.Core.Hotlist;
 
 /// <summary>A GitHub notification thread about a pull request.</summary>
 /// <param name="Reason">GitHub's reason for the notification, such as <c>mention</c>.</param>
-public sealed record HotlistNotification(string ThreadId, string Host, long RepositoryId, int Number,
+public sealed record HotlistNotification(string ThreadId, long RepositoryId, int Number,
     DateTimeOffset UpdatedAt, bool Unread, string? Reason)
 {
-    public HotlistPullRequestKey Key => new(new(Host, RepositoryId), Number);
+    public HotlistPullRequestKey Key => new(new(RepositoryId), Number);
 }
 
 public readonly record struct HotlistPullRequestKey(HotlistRepositoryKey Repository, int Number);
@@ -226,8 +226,6 @@ public static partial class HotlistEvaluator
         var result = right.UpdatedAt.CompareTo(left.UpdatedAt);
         if (result == 0)
             result = left.Key.Number.CompareTo(right.Key.Number);
-        if (result == 0)
-            result = string.CompareOrdinal(left.Key.Repository.Host, right.Key.Repository.Host);
         return result != 0 ? result : left.Key.Repository.Id.CompareTo(right.Key.Repository.Id);
     });
 

@@ -65,7 +65,7 @@ public sealed partial class DocumentSurfaceTests
             });
             var database = Path.Combine(temporary.FullName, "catalog.db");
             var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(
-                Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+                Guid.NewGuid(), "org", "main", root, GitHubId: 101));
             using (var store = new WorkspaceCatalogStore(database))
             {
                 store.Load();
@@ -153,7 +153,7 @@ public sealed partial class DocumentSurfaceTests
             };
             var database = Path.Combine(temporary.FullName, "catalog.db");
             var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(
-                Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+                Guid.NewGuid(), "org", "main", root, GitHubId: 101));
             using (var store = new WorkspaceCatalogStore(database))
             {
                 store.Load();
@@ -229,7 +229,7 @@ public sealed partial class DocumentSurfaceTests
                 Volatile.Read(ref hold) && program == "git" && args is ["rev-parse", "HEAD"]
                     ? FailAsync() : inner.Run(directory, program, args, token));
             var database = Path.Combine(root, "catalog.db");
-            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", root, GitHubId: 101));
             using (var store = new WorkspaceCatalogStore(database))
             {
                 store.Load();
@@ -291,7 +291,7 @@ public sealed partial class DocumentSurfaceTests
                 TrackedFiles = "local.txt\0", StatusPath = "local.txt",
             };
             var database = Path.Combine(root, "catalog.db");
-            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+            var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", root, GitHubId: 101));
             using (var store = new WorkspaceCatalogStore(database))
             {
                 store.Load();

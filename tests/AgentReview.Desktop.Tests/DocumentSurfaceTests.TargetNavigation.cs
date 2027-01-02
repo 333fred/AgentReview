@@ -89,7 +89,7 @@ public sealed partial class DocumentSurfaceTests
     public Task TargetTabMenuHandoffIsWordedForTheTarget(string choice) => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new TargetGitHub();
-        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id)]);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         try
@@ -136,7 +136,7 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub();
         github.Overrides[$"repos/else/renamed/git/trees/{TargetHead}?recursive=1"] =
             () => Task.FromException<string>(new CommandException("dial tcp: no such host", null, 1, ""));
-        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         try
@@ -369,7 +369,7 @@ public sealed partial class DocumentSurfaceTests
         }
         var root = Directory.CreateTempSubdirectory("target-restore-").FullName;
         github.Remotes[root] = "https://github.com/else/third.git";
-        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", root, GitHubId: 903));
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "third", root, GitHubId: 903));
         var withCheckout = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForPullRequest(third.Id, 42)]);
         return (catalog.AddWorkspace(withCheckout), withCheckout, root);
     }
@@ -870,7 +870,7 @@ public sealed partial class DocumentSurfaceTests
         WorkspaceRecord? main = null;
         if (origin == "ordinary")
         {
-            (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+            (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
             main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForIssue(renamed.Id, 9)]);
             catalog = catalog.AddWorkspace(main);
         }
@@ -1007,7 +1007,7 @@ public sealed partial class DocumentSurfaceTests
             (catalog, main) = MainWithItems();
         else
         {
-            (catalog, var renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+            (catalog, var renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
             main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
             catalog = catalog.AddWorkspace(main);
         }
@@ -1080,7 +1080,7 @@ public sealed partial class DocumentSurfaceTests
             +class NewName {}
             """);
         github.Overrides[$"repos/else/renamed/contents/Parser.cs?ref={TargetHead}"] = () => Task.FromException<string>(LeakyFailure(kind));
-        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (catalog, renamed) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(renamed.Id), WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         try
@@ -1209,8 +1209,8 @@ public sealed partial class DocumentSurfaceTests
             """);
         // Until a test says how, the rest of Parser.cs can't be read, so opening the pull request doesn't cache it.
         github.Overrides[ParserContents] = () => Task.FromException<string>(LeakyFailure("other"));
-        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "third", GitHubId: 903));
-        (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (catalog, third) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "third", GitHubId: 903));
+        (catalog, var renamed) = catalog.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(third.Id), WorkspaceItem.ForIssue(third.Id, 10),
             WorkspaceItem.ForPullRequest(renamed.Id, 42)]);
         return (github, catalog.AddWorkspace(main), main);
@@ -1516,6 +1516,8 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             github.Overrides["repositories/901"] = HeldOnce(lookup.Waiting, lookup.Release, """{"id":901,"full_name":"else/renamed"}""",
                 older == "fails" ? LeakyFailure("other") : null);
+            if (claim == "failing create")
+                github.Overrides["repositories/903"] = () => Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)"));
             var opening = window.OpenGitHubTargetAsync(Target(9));
             await WaitForSignal(lookup.Waiting.Task);
             Assert.AreEqual("Opening old/hint#9...", DiscoveryStatusOf(window));
@@ -1524,7 +1526,7 @@ public sealed partial class DocumentSurfaceTests
             Task claiming = claim switch
             {
                 "create" => window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"), TestContext.CancellationToken),
-                "failing create" => window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, host: "ghe.example.com", hint: "else/third"),
+                "failing create" => window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"),
                     TestContext.CancellationToken),
                 "add checkout" => window.AddCheckoutAsync(root),
                 _ => ClickNewWorkspace(),
@@ -1555,7 +1557,7 @@ public sealed partial class DocumentSurfaceTests
                 Assert.AreEqual("Notifications", ShownDestination(window));
                 var failed = await (Task<DiscoveryHandoffResult>)claiming;
                 Assert.AreEqual(DiscoveryHandoffOutcome.Failed, failed.Outcome);
-                StringAssert.Contains(failed.Message, "ghe.example.com isn't a GitHub host you work with yet");
+                StringAssert.Contains(failed.Message, "Couldn't add else/third#10");
                 Assert.AreEqual(0, window.CatalogForTesting.Workspaces.Length);
             }
             else
@@ -1587,11 +1589,13 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
-            var opened = await window.OpenGitHubTargetAsync(Target(9, host: "ghe.example.com"));
-            Assert.AreEqual(TargetOpenOutcome.External, opened.Outcome, opened.Message);
+            github.Overrides["repositories/901"] = () => Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)"));
+            github.Overrides["repositories/903"] = github.Overrides["repositories/901"];
+            var opened = await window.OpenGitHubTargetAsync(Target(9));
+            Assert.AreEqual(TargetOpenOutcome.Failed, opened.Outcome, opened.Message);
             Assert.AreEqual(opened.Message, DiscoveryStatusOf(window));
 
-            var created = await window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, host: "ghe.example.com", hint: "else/third"),
+            var created = await window.CreateWorkspaceFromDiscoveryAsync(Target(10, 903, hint: "else/third"),
                 TestContext.CancellationToken);
             await IdleAsync(window);
 

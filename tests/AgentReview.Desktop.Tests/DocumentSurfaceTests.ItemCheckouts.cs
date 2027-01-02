@@ -22,7 +22,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var created = Path.Combine(root, "pr-42");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", primary, GitHubId: 101));
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var seed = new WorkspaceCatalogStore(database))
@@ -197,7 +197,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var remembered = Directory.CreateDirectory(Path.Combine(root, "remembered")).FullName;
         var path = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", catalogName, primary, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", catalogName, primary, GitHubId: 101));
         if (addsOpenPr || changesCheckout || changedAssignment)
             (catalog, repository) = catalog.AddRepository(repository with { LocalPath = remembered });
         var item = scenario == "start existing issue branch" || scenario.StartsWith("check out open issue", StringComparison.Ordinal)
@@ -946,7 +946,7 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared checkout")).FullName;
         File.WriteAllText(Path.Combine(shared, "SharedOnly.txt"), "shared checkout");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review and triage",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 7)]);
@@ -1162,7 +1162,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42), WorkspaceItem.ForIssue(repository.Id, 7)]);
@@ -1281,8 +1281,8 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "docs shared")).FullName;
         File.WriteAllText(Path.Combine(shared, "SharedOnly.txt"), "shared checkout\n");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", main, GitHubId: 101));
-        (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", docs, GitHubId: 102));
+        var (catalog, mainRepository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", main, GitHubId: 101));
+        (catalog, var docsRepository) = catalog.AddRepository(new(Guid.NewGuid(), "org", "docs", docs, GitHubId: 102));
         (catalog, docsRepository) = catalog.AddRepository(docsRepository with { LocalPath = shared });
         var pinned = searchesFiles ? WorkspaceItem.ForIssue(docsRepository.Id, 7) : WorkspaceItem.ForPullRequest(docsRepository.Id, 9);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(mainRepository.Id),
@@ -1483,7 +1483,7 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", primary, GitHubId: 101));
         (catalog, repository) = catalog.AddRepository(repository with { LocalPath = shared });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 7)]);
@@ -1560,7 +1560,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(primary, "visible.txt"), "visible");
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
-            Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+            Guid.NewGuid(), "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var other = new WorkspaceRecord(Guid.NewGuid(), "Other", []);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1633,7 +1633,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1712,7 +1712,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1838,7 +1838,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -1966,7 +1966,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForIssue(repository.Id, 7) with { Checkout = change == "pin" ? shared : null };
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2083,7 +2083,7 @@ public sealed partial class DocumentSurfaceTests
         var primary = Directory.CreateDirectory(Path.Combine(root, "primary")).FullName;
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = WorkspaceItem.ForPullRequest(repository.Id, 42);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2195,9 +2195,9 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", primary, GitHubId: 101)
+        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "old-name", primary, GitHubId: 101)
             { OtherCheckouts = [shared] });
-        (catalog, var otherRecord) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "other", other, GitHubId: 111));
+        (catalog, var otherRecord) = catalog.AddRepository(new(Guid.NewGuid(), "org", "other", other, GitHubId: 111));
         var primaryWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(record.Id), WorkspaceItem.ForPullRequest(record.Id, 42)]);
         var otherWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(otherRecord.Id)]);

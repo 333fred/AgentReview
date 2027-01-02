@@ -257,8 +257,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (Editor.CommentSurface.IsExpected(error))
         {
-            if (error is GitHubAuthException auth)
-                ShowAuthExpired(auth.Host);
+            if (error is GitHubAuthException)
+                ShowAuthExpired();
             PublishReviewKeyStatus(status, error is System.Text.Json.JsonException
                 ? "GitHub's response couldn't be read, so the update may have been applied. Refresh to check."
                 : OneLine(error.Message));

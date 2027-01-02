@@ -8,11 +8,11 @@ namespace AgentReview.Desktop;
 public sealed partial class ReviewWindow
 {
     private readonly GitHubAuth _auth = new();
-    private string? _authHost;
+    private bool _authExpired;
     private CancellationTokenSource? _authFlow;
     private DeviceLogin? _deviceLogin;
 
-    private async void ShowAuthExpired(string host)
+    private async void ShowAuthExpired()
     {
         using var busy = _work.Begin();
         if (_authFlow is not null)
@@ -20,8 +20,8 @@ public sealed partial class ReviewWindow
             return;
         }
 
-        var alreadyShown = AuthBar.IsVisible && _authHost == host;
-        _authHost = host;
+        var alreadyShown = AuthBar.IsVisible && _authExpired;
+        _authExpired = true;
         AuthBar.IsVisible = true;
         if (alreadyShown)
         {
@@ -29,18 +29,18 @@ public sealed partial class ReviewWindow
         }
 
         SetAuthFlowVisible(false);
-        AuthMessage.Text = $"Your GitHub sign-in for {host} has expired.";
-        var login = await Task.Run(() => _auth.GetActiveLoginAsync(host, CancellationToken.None));
-        if (login is not null && _authHost == host && _authFlow is null)
+        AuthMessage.Text = $"Your GitHub sign-in for {GitHubDotCom.Host} has expired.";
+        var login = await Task.Run(() => _auth.GetActiveLoginAsync(CancellationToken.None));
+        if (login is not null && _authExpired && _authFlow is null)
         {
-            AuthMessage.Text = $"Your GitHub sign-in for {login} on {host} has expired.";
+            AuthMessage.Text = $"Your GitHub sign-in for {login} on {GitHubDotCom.Host} has expired.";
         }
     }
 
     private async void StartAuthRefresh(object? sender, RoutedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (_authHost is not { } host || _authFlow is not null)
+        if (!_authExpired || _authFlow is not null)
         {
             return;
         }
@@ -52,19 +52,19 @@ public sealed partial class ReviewWindow
         AuthMessage.Text = "Starting GitHub sign-in...";
         try
         {
-            await Task.Run(() => _auth.RefreshAsync(host,
+            await Task.Run(() => _auth.RefreshAsync(
                 prompt => Dispatcher.UIThread.Post(() => ShowDevicePrompt(flow, prompt)), flow.Token), flow.Token);
             if (_authFlow == flow)
             {
                 AuthBar.IsVisible = false;
-                _authHost = null;
-                Status.Text = $"GitHub sign-in for {host} refreshed.";
+                _authExpired = false;
+                Status.Text = $"GitHub sign-in for {GitHubDotCom.Host} refreshed.";
                 ReloadAfterSignIn();
             }
         }
         catch (OperationCanceledException) when (flow.IsCancellationRequested)
         {
-            AuthMessage.Text = $"Sign-in canceled. Your GitHub sign-in for {host} is still expired.";
+            AuthMessage.Text = $"Sign-in canceled. Your GitHub sign-in for {GitHubDotCom.Host} is still expired.";
         }
         catch (CommandException error)
         {
@@ -123,14 +123,14 @@ public sealed partial class ReviewWindow
 
     private void CancelAuthRefresh(object? sender, RoutedEventArgs args) => _authFlow?.Cancel();
 
-    /// <summary>Hides the expired-sign-in bar once a GitHub request for its host succeeds again.</summary>
+    /// <summary>Hides the expired-sign-in bar once a request for a GitHub.com repository succeeds again.</summary>
     private void ClearAuthExpired(string repository)
     {
-        if (_authFlow is null && _authHost is { } host
-            && repository.StartsWith(host + "/", StringComparison.OrdinalIgnoreCase))
+        if (_authFlow is null && _authExpired
+            && repository.StartsWith(GitHubDotCom.Host + "/", StringComparison.OrdinalIgnoreCase))
         {
             AuthBar.IsVisible = false;
-            _authHost = null;
+            _authExpired = false;
         }
     }
 

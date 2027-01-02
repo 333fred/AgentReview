@@ -86,7 +86,7 @@ public sealed partial class DocumentSurfaceTests
             return Task.FromResult("""{"data":{"closeIssue":{"issue":{"id":"I_7"}}}}""");
         });
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -314,7 +314,7 @@ public sealed partial class DocumentSurfaceTests
         var review = new MovingPullRequest { Checkout = checkout, Worktree = checkout };
         var inner = review.Service();
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -336,7 +336,7 @@ public sealed partial class DocumentSurfaceTests
                     mutationWaiting.TrySetResult();
                     await releaseMutation.Task.WaitAsync(token);
                     if (authExpired)
-                        throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+                        throw new GitHubAuthException("GitHub authentication expired.");
                     pending = """{"id":"PRR_9","viewerDidAuthor":true,"comments":{"totalCount":0}}""";
                     return """{"data":{"addPullRequestReview":{"pullRequestReview":{"id":"PRR_9"}}}}""";
                 }

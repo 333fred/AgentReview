@@ -76,10 +76,10 @@ public sealed partial class DocumentSurfaceTests
                 "Linked repositories aren't looked up by name: " + string.Join("\n", asked));
 
             var saved = Saved(database);
-            var parent = saved.FindRepositoryByIdentity("github.com", 901)!;
-            var linked = saved.FindRepositoryByIdentity("github.com", 777)!;
+            var parent = saved.FindRepositoryByIdentity(901)!;
+            var linked = saved.FindRepositoryByIdentity(777)!;
             Assert.AreEqual("github.com/org/linked", linked.Slug);
-            Assert.IsNull(saved.FindRepositoryByIdentity("github.com", 888), "Nothing from the reused name is saved.");
+            Assert.IsNull(saved.FindRepositoryByIdentity(888), "Nothing from the reused name is saved.");
             var workspace = saved.Workspaces.Single(entry => entry.Id == (result.Workspace ?? dest.Id));
             var issues = workspace.Items.Where(item => item.Kind == WorkspaceItemKind.Issue).ToArray();
             CollectionAssert.AreEquivalent(Enumerable.Range(1000, 99).ToArray(),

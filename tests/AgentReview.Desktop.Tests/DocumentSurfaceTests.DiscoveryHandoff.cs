@@ -86,7 +86,7 @@ public sealed partial class DocumentSurfaceTests
         $$"""{"number":{{number}},"title":"{{JsonEncodedText.Encode(title)}}","html_url":"https://github.com/{{repository}}/{{(pullRequest ? "pull" : "issues")}}/{{number}}"{{(pullRequest ? ""","pull_request":{}""" : "")}}}""";
 
     private static string Snapshot(WorkspaceCatalog catalog) => string.Join("\n",
-        catalog.Repositories.Select(repository => $"R {repository.Id} {repository.Host}/{repository.GitHubId} {repository.Slug} {repository.LocalPath}")
+        catalog.Repositories.Select(repository => $"R {repository.Id} {repository.GitHubIdentity} {repository.Slug} {repository.LocalPath}")
             .Concat(catalog.Workspaces.Select(workspace => $"W {workspace.Id} {workspace.Name} " + string.Join(",",
                 workspace.Items.Select(item => $"{item.Kind}:{item.RepositoryId}:{item.Number}")))));
 
@@ -100,7 +100,7 @@ public sealed partial class DocumentSurfaceTests
         [.. catalog.Workspaces.Single(entry => entry.Id == workspace).Items.Select(item => (item.Kind, item.RepositoryId, item.Number))];
 
     private static readonly GitHubItemTarget s_destIssue =
-        new("github.com", 113, 3, WorkspaceItemKind.Issue, "Crash", "org/dest");
+        new(113, 3, WorkspaceItemKind.Issue, "Crash", "org/dest");
 
     [TestMethod]
     [DataRow(true)]
@@ -155,7 +155,7 @@ public sealed partial class DocumentSurfaceTests
     public Task ItemChangesSavedButNotShownAreReported(string change) => s_session.Dispatch(async Task<bool> () =>
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "dest", GitHubId: 113));
+            new RepositoryRecord(Guid.NewGuid(), "org", "dest", GitHubId: 113));
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
         var database = SeedCatalog(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [])).AddWorkspace(dest));
         var lookups = new TargetLookups();
@@ -180,7 +180,7 @@ public sealed partial class DocumentSurfaceTests
             {
                 case "create":
                     var created = await window.CreateWorkspaceFromDiscoveryAsync(
-                        new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                        new GitHubItemTarget(113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
                         TestContext.CancellationToken);
                     Assert.AreEqual(DiscoveryHandoffOutcome.Created, created.Outcome);
                     Assert.AreEqual("Created Fix the parser, but the window couldn't be updated: render failed"
@@ -204,7 +204,7 @@ public sealed partial class DocumentSurfaceTests
                     break;
                 default:
                     var pull = await window.AddDiscoveryItemAsync(dest.Id,
-                        new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                        new GitHubItemTarget(113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
                         TestContext.CancellationToken);
                     Assert.AreEqual(new DiscoveryHandoffResult(DiscoveryHandoffOutcome.Added,
                         "Added pull request org/dest#5 to Dest, but the window couldn't be updated: render failed"
@@ -493,7 +493,7 @@ public sealed partial class DocumentSurfaceTests
                 SelectDestination(window, "Notifications");
             var gate = lookups.Hold();
             var creating = window.CreateWorkspaceFromDiscoveryAsync(
-                new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Old title", "org/dest"),
+                new GitHubItemTarget(113, 5, WorkspaceItemKind.PullRequest, "Old title", "org/dest"),
                 TestContext.CancellationToken);
             await WaitForSignal(gate.Waiting.Task);
             if (chosen == "destination")
@@ -535,11 +535,10 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("same name, other id")]
     [DataRow("renamed")]
     [DataRow("renamed, already added")]
-    [DataRow("same id, other host")]
-    public Task DiscoveryMatchesRepositoriesByHostAndId(string identity) => s_session.Dispatch(async Task<bool> () =>
+    public Task DiscoveryMatchesRepositoriesById(string identity) => s_session.Dispatch(async Task<bool> () =>
     {
-        var known = new RepositoryRecord(Guid.NewGuid(), identity == "same id, other host" ? "ghe.example.com" : "github.com",
-            "org", identity.StartsWith("renamed", StringComparison.Ordinal) ? "old" : "main", GitHubId: 101);
+        var known = new RepositoryRecord(Guid.NewGuid(), "org",
+            identity.StartsWith("renamed", StringComparison.Ordinal) ? "old" : "main", GitHubId: 101);
         WorkspaceItem[] items = identity == "renamed"
             ? [WorkspaceItem.ForRepository(known.Id)]
             : [WorkspaceItem.ForRepository(known.Id), WorkspaceItem.ForIssue(known.Id, 3)];
@@ -557,7 +556,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             SelectDestination(window, "Notifications");
-            var target = new GitHubItemTarget("github.com", identity == "same name, other id" ? 202 : 101, 3,
+            var target = new GitHubItemTarget(identity == "same name, other id" ? 202 : 101, 3,
                 WorkspaceItemKind.Issue, "Crash", identity.StartsWith("renamed", StringComparison.Ordinal) ? "org/old" : "org/main");
 
             var result = await window.AddDiscoveryItemAsync(dest.Id, target, TestContext.CancellationToken);
@@ -584,7 +583,7 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.AreEqual(known, saved.Repositories.Single(repository => repository.Id == known.Id));
             var other = saved.Repositories.Single(repository => repository.Id != known.Id);
-            Assert.AreEqual(("github.com", identity == "same name, other id" ? 202L : 101L), (other.Host, other.GitHubId));
+            Assert.AreEqual(202L, other.GitHubId);
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
             {
                 (WorkspaceItemKind.Repository, known.Id, null), (WorkspaceItemKind.Issue, known.Id, 3),
@@ -603,8 +602,6 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("lookup", true)]
     [DataRow("moved", false)]
     [DataRow("moved", true)]
-    [DataRow("host", false)]
-    [DataRow("host", true)]
     [DataRow("save", false)]
     [DataRow("save", true)]
     public Task FailedDiscoveryHandoffsChangeNothing(string failure, bool create) => s_session.Dispatch(async Task<bool> () =>
@@ -618,9 +615,7 @@ public sealed partial class DocumentSurfaceTests
         // org/other is repository 111, so the issue is now in another repository.
         lookups.Answer("repos/org/dest/issues/3", failure == "moved"
             ? ItemJson("org/other", 3, "Crash") : ItemJson("org/dest", 3, "Crash"));
-        var target = failure == "host"
-            ? new GitHubItemTarget("ghe2.example.com", 113, 3, WorkspaceItemKind.Issue, "Crash", "org/dest")
-            : s_destIssue;
+        var target = s_destIssue;
         // The store refuses to save over changes from another connection, so the failing write is set up before it loads.
         if (failure == "save")
         {
@@ -651,10 +646,6 @@ public sealed partial class DocumentSurfaceTests
                     break;
                 case "moved":
                     Assert.AreEqual("Couldn't add org/dest#3: org/dest#3 moved to org/other.", result.Message);
-                    break;
-                case "host":
-                    Assert.AreEqual("Couldn't add ghe2.example.com/org/dest#3: ghe2.example.com isn't a GitHub host you work "
-                        + "with yet. Register a local checkout from ghe2.example.com first.", result.Message);
                     break;
                 default:
                     StringAssert.StartsWith(result.Message,
@@ -899,7 +890,7 @@ public sealed partial class DocumentSurfaceTests
             asked.Clear();
 
             var result = await window.AddDiscoveryItemAsync(workspace.Id,
-                new GitHubItemTarget("github.com", 101, 5, WorkspaceItemKind.PullRequest, "Fix the parser", "org/main"),
+                new GitHubItemTarget(101, 5, WorkspaceItemKind.PullRequest, "Fix the parser", "org/main"),
                 TestContext.CancellationToken);
             await IdleAsync(window);
 
@@ -936,7 +927,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             var result = await window.AddDiscoveryItemAsync(dest.Id,
-                new GitHubItemTarget("github.com", 113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
+                new GitHubItemTarget(113, 5, WorkspaceItemKind.PullRequest, "Fix", "org/dest"),
                 TestContext.CancellationToken);
             await IdleAsync(window);
 
@@ -954,7 +945,7 @@ public sealed partial class DocumentSurfaceTests
     public Task DiscoveryReloadsLinksAReviewKeepsUnderAnOldNameAfterAFileReload() => s_session.Dispatch(async Task<bool> () =>
     {
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var shown = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5)]);
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
@@ -1026,7 +1017,7 @@ public sealed partial class DocumentSurfaceTests
 
             asked.Clear();
             var result = await window.AddDiscoveryItemAsync(dest.Id,
-                new GitHubItemTarget("github.com", 101, 5, WorkspaceItemKind.PullRequest, "Fix", "org/main"),
+                new GitHubItemTarget(101, 5, WorkspaceItemKind.PullRequest, "Fix", "org/main"),
                 TestContext.CancellationToken);
             await IdleAsync(window);
 
@@ -1034,8 +1025,8 @@ public sealed partial class DocumentSurfaceTests
                 result);
             CollectionAssert.AreEqual(new[] { "github.com/org/new" }, asked.ToArray(), "The links are asked for again.");
             var saved = Saved(database);
-            Assert.IsNull(saved.FindRepositoryByIdentity("github.com", 202), "Nothing from the name's new owner is saved.");
-            Assert.IsNull(window.CatalogForTesting.FindRepositoryByIdentity("github.com", 202),
+            Assert.IsNull(saved.FindRepositoryByIdentity(202), "Nothing from the name's new owner is saved.");
+            Assert.IsNull(window.CatalogForTesting.FindRepositoryByIdentity(202),
                 "Nothing from the name's new owner is listed.");
             CollectionAssert.AreEqual(new (WorkspaceItemKind, Guid?, int?)[]
                 { (WorkspaceItemKind.Repository, main.Id, null), (WorkspaceItemKind.PullRequest, main.Id, 5) }, Items(saved, dest.Id));
@@ -1106,7 +1097,7 @@ public sealed partial class DocumentSurfaceTests
             for (var number = 1; number <= titles.Length; number++)
             {
                 var result = await window.CreateWorkspaceFromDiscoveryAsync(
-                    new GitHubItemTarget("github.com", 113, number, WorkspaceItemKind.Issue, null), TestContext.CancellationToken);
+                    new GitHubItemTarget(113, number, WorkspaceItemKind.Issue, null), TestContext.CancellationToken);
                 await IdleAsync(window);
                 Assert.AreEqual(DiscoveryHandoffOutcome.Created, result.Outcome, result.Message);
                 names.Add(Saved(database).Workspaces.Single(workspace => workspace.Id == result.Workspace).Name);

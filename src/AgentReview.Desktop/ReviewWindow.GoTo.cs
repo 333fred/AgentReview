@@ -421,7 +421,7 @@ public sealed partial class ReviewWindow
         catch (CommandException error) when (subject is not null)
         {
             // Previews, symbols and code commands show this message, and in a target view gh's own output mustn't show.
-            throw new IOException(TargetFailureMessage(error, subject.View.Host, subject.Label, "load"), error);
+            throw new IOException(TargetFailureMessage(error, subject.Label, "load"), error);
         }
         return text.Length > WorkspaceFiles.MaximumFileBytes ? throw new IOException("This file is too large to show.") : text;
     }
@@ -514,7 +514,7 @@ public sealed partial class ReviewWindow
         {
             content = new SelectableTextBlock
             {
-                Text = origin.Subject is { } subject ? TargetFailureMessage(error, subject.View.Host, subject.Label, "load")
+                Text = origin.Subject is { } subject ? TargetFailureMessage(error, subject.Label, "load")
                     : $"Couldn't load the description: {OneLine(error.Message)}",
                 Foreground = ThemeBrush("Base03"),
                 TextWrapping = TextWrapping.Wrap,

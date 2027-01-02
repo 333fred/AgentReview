@@ -52,13 +52,13 @@ public static class ReviewThreads
     internal static async Task<IReadOnlyList<ReviewThread>> LoadAsync(
         Func<IReadOnlyList<string>, Task<string>> runGitHub, string repository, int number)
     {
-        var parts = repository.Split('/');
+        var parts = GitHubDotCom.OwnerAndName(repository).Split('/');
         var threads = new List<ReviewThread>();
         string? after = null;
         do
         {
-            List<string> arguments = ["api", "graphql", "--hostname", parts[0], "-F", $"owner={parts[1]}",
-                "-F", $"name={parts[2]}", "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}",
+            List<string> arguments = ["api", "graphql", "--hostname", GitHubDotCom.Host, "-F", $"owner={parts[0]}",
+                "-F", $"name={parts[1]}", "-F", $"number={number.ToString(CultureInfo.InvariantCulture)}",
                 "-f", $"query={Query}"];
             if (after is not null)
             {

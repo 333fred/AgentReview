@@ -50,8 +50,8 @@ public sealed partial class ReviewWindow
                     is { } failure)
             {
                 Status.Text = failure;
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
+                if (error is GitHubAuthException)
+                    ShowAuthExpired();
             }
             return;
         }
@@ -303,10 +303,11 @@ public sealed partial class ReviewWindow
         if (IsActiveIssueRepository(identity))
             return ReviewFor(identity) is { IsLive: true } active ? active : null;
         if (referenceSource is not { IsLive: true } source || source.RepositoryIdentity != identity
-            || identity.Split('/') is not [var host, var id] || !long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var githubId)
-            || source.Repository.Split('/') is not [_, var owner, var name])
+            || identity.Split('/') is not [GitHubDotCom.Host, var id]
+            || !long.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var githubId)
+            || source.Repository.Split('/') is not [GitHubDotCom.Host, var owner, var name])
             return null;
-        var record = new RepositoryRecord(Guid.Empty, host, owner, name, GitHubId: githubId);
+        var record = new RepositoryRecord(Guid.Empty, owner, name, GitHubId: githubId);
         var current = await Task.Run(() => _reviews.ReadRepositoryAsync(record, CancellationToken.None));
         if (IsActiveIssueRepository(identity))
             return ReviewFor(identity) is { IsLive: true } active ? active : null;
@@ -352,6 +353,8 @@ public sealed partial class ReviewWindow
 
     private static string JoinDetails(params string?[] details) => string.Join(" · ", details.OfType<string>());
 
+    internal Func<Uri, Task<bool>>? LaunchIssueUri { get; init; }
+
     /// <param name="origin">Where the issue view was built; a target view's failure keeps only fixed wording.</param>
     private async Task OpenIssueOnGitHubAsync(string identity, int number, ReviewWorkspace? referenceSource, LoadOrigin origin)
     {
@@ -361,7 +364,8 @@ public sealed partial class ReviewWindow
         try
         {
             var repository = await CurrentLiveNameAsync(identity, referenceSource);
-            if (!await Launcher.LaunchUriAsync(new Uri($"https://{repository}/issues/{number}")))
+            var uri = new Uri($"https://{repository}/issues/{number}");
+            if (!await (LaunchIssueUri?.Invoke(uri) ?? Launcher.LaunchUriAsync(uri)))
                 Status.Text = "Couldn't open the issue in your browser.";
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
@@ -370,8 +374,8 @@ public sealed partial class ReviewWindow
                 && (origin.Subject is { } subject ? DescribeTargetFailure(subject, error, "open") : OneLine(error.Message)) is { } failure)
             {
                 Status.Text = failure;
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
+                if (error is GitHubAuthException)
+                    ShowAuthExpired();
             }
         }
     }
@@ -435,8 +439,8 @@ public sealed partial class ReviewWindow
                     is { } failure)
             {
                 Status.Text = failure;
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
+                if (error is GitHubAuthException)
+                    ShowAuthExpired();
             }
         }
     }
@@ -446,15 +450,16 @@ public sealed partial class ReviewWindow
         repository = "";
         number = 0;
         if (string.IsNullOrWhiteSpace(href) || context.Split('/') is not [var host, _, _]
+            || !string.Equals(host, GitHubDotCom.Host, StringComparison.OrdinalIgnoreCase)
             || !Uri.TryCreate(new Uri($"https://{context}/"), href, out var uri)
             || uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.UserInfo.Length != 0
-            || !string.Equals(uri.Host, host, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(uri.Host, GitHubDotCom.Host, StringComparison.Ordinal)
             || uri.AbsolutePath.Trim('/').Split('/') is not [var owner, var name, "issues", var item]
             || !int.TryParse(item, NumberStyles.None, CultureInfo.InvariantCulture, out number) || number <= 0
-            || !new RepositoryRecord(Guid.Empty, uri.Host, owner, name).HasValidName)
+            || !new RepositoryRecord(Guid.Empty, owner, name).HasValidName)
             return false;
 
-        repository = $"{uri.Host}/{owner}/{name}";
+        repository = $"{GitHubDotCom.Host}/{owner}/{name}";
         return true;
     }
 }

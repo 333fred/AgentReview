@@ -387,8 +387,8 @@ public sealed partial class ReviewWindow : Window
             {
                 if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent)
                     Status.Text = $"Couldn't refresh repository: {OneLine(error.Message)}";
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
+                if (error is GitHubAuthException)
+                    ShowAuthExpired();
             });
         }
         finally
@@ -435,8 +435,8 @@ public sealed partial class ReviewWindow : Window
                     : DocumentShown ? (_openingReview?.Checkout ?? _shownReview?.ItemCheckout)?.Notice : null;
                 if (navigation.IsCurrent && status.IsCurrent && statusNavigation.IsCurrent)
                     Status.Text = WithCheckoutNotice(message, notice);
-                if (error is GitHubAuthException auth)
-                    ShowAuthExpired(auth.Host);
+                if (error is GitHubAuthException)
+                    ShowAuthExpired();
             });
         }
     }
@@ -1244,9 +1244,9 @@ public sealed partial class ReviewWindow : Window
                     Status.Text = failure;
                 onErrorStatus?.Invoke(failure);
                 onFailure?.Invoke();
-                if (error is GitHubAuthException auth)
+                if (error is GitHubAuthException)
                 {
-                    ShowAuthExpired(auth.Host);
+                    ShowAuthExpired();
                 }
             });
         }

@@ -28,14 +28,14 @@ public sealed partial class GitHubAuth(RunCommand run, RunInteractiveCommand run
         || message.Contains("gh auth login", StringComparison.Ordinal)
         || message.Contains("gh auth refresh", StringComparison.Ordinal);
 
-    /// <summary>Returns the active account's login for <paramref name="host"/>, or null if it can't be determined.</summary>
-    public async Task<string?> GetActiveLoginAsync(string host, CancellationToken cancellationToken)
+    /// <summary>Returns the active GitHub.com account's login, or null if it can't be determined.</summary>
+    public async Task<string?> GetActiveLoginAsync(CancellationToken cancellationToken)
     {
         string json;
         try
         {
             json = await run(Environment.CurrentDirectory, "gh",
-                ["auth", "status", "--active", "--hostname", host, "--json", "hosts"], cancellationToken)
+                ["auth", "status", "--active", "--hostname", GitHubDotCom.Host, "--json", "hosts"], cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (CommandException)
@@ -46,7 +46,7 @@ public sealed partial class GitHubAuth(RunCommand run, RunInteractiveCommand run
         try
         {
             var status = JsonSerializer.Deserialize(json, GitHubAuthJsonContext.Default.GitHubAuthStatus);
-            var login = status?.Hosts?.GetValueOrDefault(host)?.FirstOrDefault(account => account.Active)?.Login;
+            var login = status?.Hosts?.GetValueOrDefault(GitHubDotCom.Host)?.FirstOrDefault(account => account.Active)?.Login;
             return string.IsNullOrEmpty(login) ? null : login;
         }
         catch (JsonException)
@@ -56,14 +56,14 @@ public sealed partial class GitHubAuth(RunCommand run, RunInteractiveCommand run
     }
 
     /// <summary>
-    /// Runs the browser device flow for the active account on <paramref name="host"/>, keeping its scopes.
+    /// Runs the browser device flow for the active GitHub.com account, keeping its scopes.
     /// <paramref name="onPrompt"/> receives the one-time code once gh is waiting for authorization.
     /// </summary>
-    public async Task RefreshAsync(string host, Action<DeviceLogin> onPrompt, CancellationToken cancellationToken)
+    public async Task RefreshAsync(Action<DeviceLogin> onPrompt, CancellationToken cancellationToken)
     {
         string? code = null;
         var prompted = false;
-        await runInteractive(Environment.CurrentDirectory, "gh", ["auth", "refresh", "--hostname", host], line =>
+        await runInteractive(Environment.CurrentDirectory, "gh", ["auth", "refresh", "--hostname", GitHubDotCom.Host], line =>
         {
             code ??= ParseCode(line);
             if (!prompted && code is not null && ParseUri(line) is { } uri)
