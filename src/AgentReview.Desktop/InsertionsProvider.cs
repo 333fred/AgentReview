@@ -260,9 +260,9 @@ internal sealed class InsertionsProvider : AzureDevOpsDiscoveryProvider<Insertio
     private InsertionsView? _view;
     private event Action? SignInChanged;
 
-    private readonly record struct HandoffKey(long AccountEpoch, string Host, long RepositoryId, WorkspaceItemKind Kind, int Number)
+    private readonly record struct HandoffKey(long AccountEpoch, long RepositoryId, WorkspaceItemKind Kind, int Number)
     {
-        public HandoffKey(long epoch, GitHubItemTarget target) : this(epoch, target.Host, target.RepositoryId, target.Kind, target.Number)
+        public HandoffKey(long epoch, GitHubItemTarget target) : this(epoch, target.RepositoryId, target.Kind, target.Number)
         {
         }
     }

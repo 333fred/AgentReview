@@ -25,14 +25,13 @@ public sealed class GitHubAuthTests
         var workspace = new ReviewWorkspace("checkout", "", "github.com/org/main", [], [], true)
             { RepositoryIdentity = "github.com/101" };
 
-        var error = await Assert.ThrowsExactlyAsync<GitHubAuthException>(() =>
+        await Assert.ThrowsExactlyAsync<GitHubAuthException>(() =>
             service.UseCheckoutAsync(workspace, "checkout", TestContext.CancellationToken));
-        Assert.AreEqual("github.com", error.Host);
         Assert.IsFalse(commands.Any(command => command.StartsWith("git fetch", StringComparison.Ordinal)));
     }
 
     [TestMethod]
-    public async Task CheckoutOnAnotherHostIsRejectedBeforeAskingGitHub()
+    public async Task CheckoutWithARemoteOffGitHubDotComIsRejectedBeforeAskingGitHub()
     {
         var commands = new List<string>();
         var service = new ReviewService((_, program, args, _) =>
@@ -43,29 +42,26 @@ public sealed class GitHubAuthTests
                 ("git", ["rev-parse", "--show-toplevel"]) => Task.FromResult("checkout"),
                 ("git", ["remote"]) => Task.FromResult("origin\n"),
                 ("git", ["remote", "get-url", "origin"]) => Task.FromResult("https://other.example.com/org/main.git\n"),
-                ("gh", ["api", "--hostname", "other.example.com", "repos/org/main"]) =>
-                    Task.FromResult("""{"id":901,"full_name":"org/main"}"""),
                 _ => Task.FromException<string>(new CommandException("Unexpected command")),
             };
         });
         var workspace = new ReviewWorkspace("checkout", "", "github.com/org/main", [], [], true)
             { RepositoryIdentity = "github.com/901" };
 
-        var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+        var error = await Assert.ThrowsAsync<CommandException>(() =>
             service.UseCheckoutAsync(workspace, "checkout", TestContext.CancellationToken));
-        StringAssert.Contains(error.Message, "other.example.com, not github.com");
+        StringAssert.Contains(error.Message, "The 'origin' remote isn't on GitHub.com. AgentReview works with GitHub.com only.");
         Assert.IsFalse(commands.Any(command => command.StartsWith("gh ", StringComparison.Ordinal)), string.Join("; ", commands));
     }
 
     [TestMethod]
-    public async Task ExpiredTokenBecomesAnAuthErrorForTheRepositoryHost()
+    public async Task ExpiredTokenBecomesAnAuthError()
     {
         var service = new ReviewService((_, _, _, _) => throw new CommandException(
             "gh: HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login -h github.com"));
 
-        var error = await Assert.ThrowsExactlyAsync<GitHubAuthException>(() =>
-            service.ListIssuesAsync("checkout", "github.example.com/org/main", TestContext.CancellationToken));
-        Assert.AreEqual("github.example.com", error.Host);
+        await Assert.ThrowsExactlyAsync<GitHubAuthException>(() =>
+            service.ListIssuesAsync("checkout", "github.com/org/main", TestContext.CancellationToken));
     }
 
     [TestMethod]
@@ -93,7 +89,7 @@ public sealed class GitHubAuthTests
             return Task.FromResult("");
         }, () => refreshed++);
 
-        await auth.RefreshAsync("github.com", prompts.Add, TestContext.CancellationToken);
+        await auth.RefreshAsync(prompts.Add, TestContext.CancellationToken);
 
         CollectionAssert.AreEqual(new[] { "auth", "refresh", "--hostname", "github.com" }, arguments!.ToArray());
         Assert.AreEqual(new DeviceLogin("AB12-CD34", new Uri("https://github.com/login/device")), prompts.Single());
@@ -108,7 +104,7 @@ public sealed class GitHubAuthTests
             (_, _, _, _, _) => throw new CommandException("gh: authentication failed"), () => refreshed = true);
 
         await Assert.ThrowsExactlyAsync<CommandException>(
-            () => auth.RefreshAsync("github.com", _ => { }, TestContext.CancellationToken));
+            () => auth.RefreshAsync(_ => { }, TestContext.CancellationToken));
         Assert.IsFalse(refreshed);
     }
 
@@ -147,12 +143,11 @@ public sealed class GitHubAuthTests
     [TestMethod]
     public async Task ActiveLoginComesFromAuthStatus()
     {
-        var auth = new GitHubAuth((_, _, args, _) => Task.FromResult(args.Contains("status")
-            ? """{"hosts":{"github.com":[{"state":"error","active":true,"host":"github.com","login":"333fred"}]}}"""
-            : throw new AssertFailedException("Unexpected command")), (_, _, _, _, _) => Task.FromResult(""));
+        var auth = new GitHubAuth((_, _, args, _) => Task.FromResult(args is ["auth", "status", "--active", "--hostname", "github.com", ..]
+            ? """{"hosts":{"github.com":[{"state":"error","active":true,"host":"github.com","login":"333fred"}],"ghe.example.com":[{"state":"success","active":true,"host":"ghe.example.com","login":"other"}]}}"""
+            : throw new AssertFailedException($"Unexpected command {string.Join(' ', args)}")), (_, _, _, _, _) => Task.FromResult(""));
 
-        Assert.AreEqual("333fred", await auth.GetActiveLoginAsync("github.com", TestContext.CancellationToken));
-        Assert.IsNull(await auth.GetActiveLoginAsync("github.example.com", TestContext.CancellationToken));
+        Assert.AreEqual("333fred", await auth.GetActiveLoginAsync(TestContext.CancellationToken));
     }
 
     public TestContext TestContext { get; set; } = null!;

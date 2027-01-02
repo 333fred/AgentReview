@@ -10,19 +10,15 @@ public sealed class GitHubTargetMismatchException(string message) : CommandExcep
 
 public sealed partial class ReviewService
 {
-    internal Task<RepositoryRecord> ResolveRepositoryAsync(string slug, CancellationToken token)
-    {
-        var slash = slug.IndexOf('/');
-        if (slash < 0)
-            throw new ArgumentException("A GitHub repository needs a host and name.", nameof(slug));
-        return ReadRepositoryAsync(slug[..slash], $"repos/{slug[(slash + 1)..]}", token);
-    }
+    /// <param name="slug">A <c>github.com/owner/name</c> repository.</param>
+    internal Task<RepositoryRecord> ResolveRepositoryAsync(string slug, CancellationToken token) =>
+        ReadRepositoryAsync($"repos/{GitHubDotCom.OwnerAndName(slug)}", token);
 
     internal async Task<RepositoryRecord> ReadRepositoryAsync(RepositoryRecord repository, CancellationToken token)
     {
-        if (repository.Host is not { } host || repository.GitHubId is not { } id)
+        if (repository.GitHubId is not { } id)
             throw new InvalidOperationException("The repository has no GitHub identity.");
-        var resolved = await ReadRepositoryAsync(host, $"repositories/{id.ToString(CultureInfo.InvariantCulture)}", token)
+        var resolved = await ReadRepositoryAsync($"repositories/{id.ToString(CultureInfo.InvariantCulture)}", token)
             .ConfigureAwait(false);
         if (resolved.GitHubId != id)
             throw new JsonException("GitHub returned a different repository ID.");
@@ -36,7 +32,7 @@ public sealed partial class ReviewService
     public async Task<(RepositoryRecord Repository, ResolvedItem Item)> ResolveTargetAsync(GitHubItemTarget target,
         CancellationToken token)
     {
-        var repository = await ReadRepositoryAsync(target.Host,
+        var repository = await ReadRepositoryAsync(
             $"repositories/{target.RepositoryId.ToString(CultureInfo.InvariantCulture)}", token).ConfigureAwait(false);
         if (repository.GitHubId != target.RepositoryId)
             throw new JsonException("GitHub returned a different repository ID.");
@@ -86,7 +82,7 @@ public sealed partial class ReviewService
     {
         // Pages are only capped to stop a server that never finishes; reaching the cap fails rather than dropping links.
         const int MaxPages = 50;
-        if (repository is not { Host: { } host, Owner: { } owner, Name: { } name, GitHubId: { } expected })
+        if (repository is not { Owner: { } owner, Name: { } name, GitHubId: { } expected })
             throw new InvalidOperationException("The repository has no GitHub identity.");
         var issues = new List<(RepositoryRecord, int)>();
         var seen = new HashSet<(long, int)>();
@@ -97,7 +93,7 @@ public sealed partial class ReviewService
             token.ThrowIfCancellationRequested();
             if (page == MaxPages)
                 throw new JsonException("GitHub kept listing more linked issues.");
-            List<string> arguments = ["api", "graphql", "--hostname", host, "-f", $"query={LinkedIssuesQuery}",
+            List<string> arguments = ["api", "graphql", "--hostname", GitHubDotCom.Host, "-f", $"query={LinkedIssuesQuery}",
                 "-f", $"owner={owner}", "-f", $"name={name}"];
             if (cursor is not null)
                 arguments.AddRange(["-f", $"cursor={cursor}"]);
@@ -125,7 +121,7 @@ public sealed partial class ReviewService
                     || Child(linked, "nameWithOwner") is not { ValueKind: JsonValueKind.String } slug
                     || slug.GetString()!.Split('/') is not [var linkedOwner, var linkedName])
                     throw new JsonException("GitHub returned a linked issue without a valid number and repository.");
-                var record = new RepositoryRecord(Guid.NewGuid(), host.ToLowerInvariant(), linkedOwner, linkedName, GitHubId: id);
+                var record = new RepositoryRecord(Guid.NewGuid(), linkedOwner, linkedName, GitHubId: id);
                 if (!record.HasValidIdentity)
                     throw new JsonException("GitHub returned a linked issue without a valid number and repository.");
                 if (seen.Add((id, issue)))
@@ -153,17 +149,17 @@ public sealed partial class ReviewService
                 ? value : null;
     }
 
-    private async Task<RepositoryRecord> ReadRepositoryAsync(string host, string endpoint, CancellationToken token)
+    private async Task<RepositoryRecord> ReadRepositoryAsync(string endpoint, CancellationToken token)
     {
-        var json = await RunGitHubAsync(Path.GetTempPath(), host + "/repository",
-            ["api", "--hostname", host, endpoint], token).ConfigureAwait(false);
+        var json = await RunGitHubAsync(Path.GetTempPath(), null,
+            ["api", "--hostname", GitHubDotCom.Host, endpoint], token).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out var id)
             && id.ValueKind == JsonValueKind.Number && id.TryGetInt64(out var number) && root.TryGetProperty("full_name", out var name)
             && name.ValueKind == JsonValueKind.String && name.GetString()!.Split('/') is [var owner, var repository])
         {
-            var result = new RepositoryRecord(Guid.NewGuid(), host.ToLowerInvariant(), owner, repository, GitHubId: number);
+            var result = new RepositoryRecord(Guid.NewGuid(), owner, repository, GitHubId: number);
             if (result.HasValidIdentity)
                 return result;
         }

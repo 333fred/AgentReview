@@ -521,7 +521,7 @@ public sealed class GitHubNotificationsClientTests
         switch (target)
         {
             case NotificationTarget.Item { Target: var item }:
-                Assert.AreEqual(("github.com", 7L, "octo/repo"), (item.Host, item.RepositoryId, item.RepositoryHint));
+                Assert.AreEqual((7L, "octo/repo"), (item.RepositoryId, item.RepositoryHint));
                 break;
             case NotificationTarget.None none:
                 Assert.AreEqual(new Uri("https://github.com/octo/repo"), none.RepositoryPage);

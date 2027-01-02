@@ -153,9 +153,9 @@ public sealed partial class ReviewWindow
                     is { } failure)
             {
                 Status.Text = failure;
-                if (error is GitHubAuthException auth)
+                if (error is GitHubAuthException)
                 {
-                    ShowAuthExpired(auth.Host);
+                    ShowAuthExpired();
                 }
             }
         }
@@ -229,9 +229,9 @@ public sealed partial class ReviewWindow
                     is { } failure)
             {
                 Status.Text = failure;
-                if (error is GitHubAuthException auth)
+                if (error is GitHubAuthException)
                 {
-                    ShowAuthExpired(auth.Host);
+                    ShowAuthExpired();
                 }
             }
         }

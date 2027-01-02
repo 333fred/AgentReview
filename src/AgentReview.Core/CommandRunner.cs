@@ -14,12 +14,9 @@ public class CommandException(string message, Exception? inner = null, int? exit
     public string? Diagnostics { get; } = diagnostics;
 }
 
-/// <summary>A GitHub CLI command failed because the stored credentials for <see cref="Host"/> are missing or expired.</summary>
-public sealed class GitHubAuthException(string host, string message, Exception? inner = null)
-    : CommandException(message, inner)
-{
-    public string Host { get; } = host;
-}
+/// <summary>A GitHub CLI command failed because the stored GitHub.com credentials are missing or expired.</summary>
+public sealed class GitHubAuthException(string message, Exception? inner = null)
+    : CommandException(message, inner);
 
 internal static class CommandRunner
 {

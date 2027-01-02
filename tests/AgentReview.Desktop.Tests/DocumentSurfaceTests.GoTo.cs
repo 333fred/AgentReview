@@ -18,7 +18,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(checkout, "docs", "readme.md"), "# Read me\n\nSecond line.\n");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -171,7 +171,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("goto-late").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -219,7 +219,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("goto-list-fails").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -266,7 +266,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(checkout, "Parser.cs"), "class Parser { }\n");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {

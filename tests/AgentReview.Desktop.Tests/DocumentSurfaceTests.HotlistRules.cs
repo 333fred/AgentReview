@@ -12,7 +12,7 @@ namespace AgentReview.Desktop.Tests;
 
 public sealed partial class DocumentSurfaceTests
 {
-    private static readonly HotlistRepositoryKey s_mainKey = new("github.com", 101);
+    private static readonly HotlistRepositoryKey s_mainKey = new(101);
 
     [TestMethod]
     public Task HotlistEditorShowsAndSavesEachField() => s_session.Dispatch(() =>
@@ -21,7 +21,7 @@ public sealed partial class DocumentSurfaceTests
         var store = directory.Store();
         store.Save(HotlistRulesOf(HotlistRuleSetOf(101, "org/main", "org/core", ["org/a", "org/b"],
             [new("Bump", HotlistTitleMatch.Prefix), new("Sync ünïcode 😀", HotlistTitleMatch.Whole)])));
-        var (window, editor) = ShowHotlistEditor(store, [HotlistRepository("github.com", "org", "main", 101)]);
+        var (window, editor) = ShowHotlistEditor(store, [HotlistRepository("org", "main", 101)]);
         var draft = editor.Drafts.Single();
 
         Assert.AreEqual("org/main", editor.CardFor(draft).GetLogicalDescendants().OfType<SelectableTextBlock>().First().Text);
@@ -45,7 +45,7 @@ public sealed partial class DocumentSurfaceTests
         Assert.IsTrue(saved.IsAutomatedUpdate("RELEASE ÜNÏCODE 😀"));
         Assert.IsFalse(saved.IsAutomatedUpdate("Sync ünïcode 😀"));
 
-        (window, editor) = ShowHotlistEditor(store, [HotlistRepository("github.com", "org", "main", 101)]);
+        (window, editor) = ShowHotlistEditor(store, [HotlistRepository("org", "main", 101)]);
         Assert.AreEqual("Org/Reviewers", HotlistBox(editor, editor.Drafts.Single(), "Eligibility team").Text);
         Assert.AreEqual(1, HotlistNamed<ComboBox>(editor, editor.Drafts.Single(), "Title 1 match").SelectedIndex);
         window.Close();
@@ -57,13 +57,12 @@ public sealed partial class DocumentSurfaceTests
         using var directory = new HotlistDirectory();
         var store = directory.Store();
         store.Save(HotlistRulesOf(HotlistRuleSetOf(101, "org/main", "org/core", [], [])));
-        RepositoryRecord docs = HotlistRepository("GitHub.com", "org", "docs", 102);
-        RepositoryRecord roslyn = HotlistRepository("github.com", "dotnet", "roslyn", 29078997);
+        RepositoryRecord docs = HotlistRepository("org", "docs", 102);
+        RepositoryRecord roslyn = HotlistRepository("dotnet", "roslyn", 29078997);
         RepositoryRecord[] catalog =
         [
-            HotlistRepository("github.com", "org", "renamed", 101),
-            HotlistRepository("github.com", "org", "main", 103),
-            HotlistRepository("ghe.example.com", "org", "enterprise", 104),
+            HotlistRepository("org", "renamed", 101),
+            HotlistRepository("org", "main", 103),
             new(Guid.NewGuid(), LocalPath: directory.Root),
             docs,
             roslyn,
@@ -128,7 +127,7 @@ public sealed partial class DocumentSurfaceTests
         HotlistClick(HotlistNamed<Button>(editor, editor.Drafts.Single(draft => draft.Key == HotlistRuleSet.Roslyn.Key), "Remove rule set"));
         HotlistClick(editor.SaveButton);
         Assert.IsNull(store.Load().Rules!.Find(HotlistRuleSet.Roslyn.Key), "A removed Roslyn rule set stays removed.");
-        Assert.IsNotNull(store.Load().Rules!.Find(new("github.com", 102)), "Saving keeps the rule set outside the catalog.");
+        Assert.IsNotNull(store.Load().Rules!.Find(new(102)), "Saving keeps the rule set outside the catalog.");
         HotlistClick(HotlistNamed<Button>(editor, docsDraft, "Remove rule set"));
         Assert.AreSame(editor.AddChoicesBox, HotlistFocused(editor), "With no rule sets left, the repository picker takes focus.");
         HotlistClick(editor.SaveButton);
@@ -234,7 +233,7 @@ public sealed partial class DocumentSurfaceTests
         var store = directory.Store();
         Directory.CreateDirectory(Path.GetDirectoryName(store.FilePath)!);
         File.WriteAllText(store.FilePath, json);
-        var (window, editor) = ShowHotlistEditor(store, [HotlistRepository("github.com", "dotnet", "roslyn", 29078997)]);
+        var (window, editor) = ShowHotlistEditor(store, [HotlistRepository("dotnet", "roslyn", 29078997)]);
 
         Assert.IsNotNull(editor.LoadError);
         var shown = editor.GetLogicalDescendants().OfType<SelectableTextBlock>().Single(block => block.IsVisible);
@@ -258,8 +257,8 @@ public sealed partial class DocumentSurfaceTests
     private static HotlistRuleSet HotlistRuleSetOf(long id, string repository, string team, string[] mentions, HotlistTitleEntry[] titles) =>
         HotlistRuleSet.Create("github.com", id, repository, team, mentions, titles, out _)!;
 
-    private static RepositoryRecord HotlistRepository(string host, string owner, string name, long id) =>
-        new(Guid.NewGuid(), host, owner, name, GitHubId: id);
+    private static RepositoryRecord HotlistRepository(string owner, string name, long id) =>
+        new(Guid.NewGuid(), owner, name, GitHubId: id);
 
     private static (Window, HotlistRulesEditor) ShowHotlistEditor(HotlistRulesStore store, IReadOnlyList<RepositoryRecord> catalog)
     {

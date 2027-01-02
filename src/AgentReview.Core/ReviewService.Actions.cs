@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -34,19 +33,20 @@ public sealed record ReactionState(string Content, int Count, bool ViewerHasReac
 /// <summary>Writes to GitHub on the signed-in user's behalf. Every call goes through the GitHub CLI's GraphQL API.</summary>
 public sealed partial class ReviewService
 {
-    private readonly ConcurrentDictionary<string, string> _viewers = new(StringComparer.OrdinalIgnoreCase);
+    // Only GitHub.com is ever asked, so one login is the whole cache. Racing lookups each write a complete login.
+    private volatile string? _viewer;
 
     internal async Task<string> ViewerLoginAsync(string directory, string repository, CancellationToken cancellationToken)
     {
-        var host = repository.Split('/')[0];
-        if (_viewers.TryGetValue(host, out var cached))
+        GitHubDotCom.OwnerAndName(repository);
+        if (_viewer is { } cached)
             return cached;
 
-        var login = (await RunGitHubAsync(directory, repository, ["api", "--hostname", host, "user", "--jq", ".login"],
-            cancellationToken).ConfigureAwait(false)).Trim();
+        var login = (await RunGitHubAsync(directory, repository,
+            ["api", "--hostname", GitHubDotCom.Host, "user", "--jq", ".login"], cancellationToken).ConfigureAwait(false)).Trim();
         if (login.Length == 0)
             throw new JsonException("GitHub CLI returned no signed-in username.");
-        return _viewers[host] = login;
+        return _viewer = login;
     }
 
     /// <summary>Reads each subject's reactions, including whether the signed-in user added them.</summary>
@@ -119,10 +119,10 @@ public sealed partial class ReviewService
     internal async Task<PendingReview?> LoadPendingReviewAsync(string directory, string repository, int number,
         CancellationToken cancellationToken)
     {
-        var parts = repository.Split('/');
+        var parts = GitHubDotCom.OwnerAndName(repository).Split('/');
         var json = await GraphQLAsync(directory, repository,
             "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviews(states: PENDING, first: 20) { nodes { id viewerDidAuthor comments { totalCount } } } } } }",
-            [("-f", $"owner={parts[1]}"), ("-f", $"name={parts[2]}"), ("-F", $"number={number.ToString(CultureInfo.InvariantCulture)}")],
+            [("-f", $"owner={parts[0]}"), ("-f", $"name={parts[1]}"), ("-F", $"number={number.ToString(CultureInfo.InvariantCulture)}")],
             cancellationToken).ConfigureAwait(false);
         var reviews = JsonSerializer.Deserialize(json, GitHubActionJsonContext.Default.PendingResponse)
             ?.Data?.Repository?.PullRequest?.Reviews?.Nodes
@@ -326,7 +326,7 @@ public sealed partial class ReviewService
     private Task<string> GraphQLAsync(string directory, string repository, string query,
         IReadOnlyList<(string Flag, string Value)> variables, CancellationToken cancellationToken)
     {
-        List<string> arguments = ["api", "graphql", "--hostname", repository.Split('/')[0]];
+        List<string> arguments = ["api", "graphql", "--hostname", GitHubDotCom.Host];
         foreach (var (flag, value) in variables)
         {
             arguments.Add(flag);

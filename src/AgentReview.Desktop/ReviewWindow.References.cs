@@ -30,13 +30,6 @@ public sealed partial class ReviewWindow
         if (!ItemReference.TryParse(text, out var reference, out var error))
             return (false, error);
 
-        // gh hands an inherited enterprise token to whatever host a command names, so a pasted address alone mustn't
-        // choose one.
-        var host = reference.Repository[..reference.Repository.IndexOf('/')];
-        if (!IsChosenHost(host))
-            return (false, $"Couldn't add {reference.Display}: {host} isn't a GitHub host you work with yet. "
-                + $"Register a local checkout from {host} first, then add items from it by reference.");
-
         ResolvedItem resolved;
         try
         {
@@ -44,8 +37,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
-                ShowAuthExpired(auth.Host);
+            if (failure is GitHubAuthException && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
+                ShowAuthExpired();
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
@@ -57,8 +50,8 @@ public sealed partial class ReviewWindow
         }
         catch (Exception failure) when (failure is CommandException or IOException or JsonException)
         {
-            if (failure is GitHubAuthException auth && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
-                ShowAuthExpired(auth.Host);
+            if (failure is GitHubAuthException && (canShowAuth?.Invoke() ?? statusAuthority.IsCurrent))
+                ShowAuthExpired();
             return (false, $"Couldn't add {reference.Display}: {OneLine(failure.Message)}");
         }
 
@@ -69,7 +62,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>
     /// Adds a pull request or issue GitHub has resolved, with its repository. A repository the catalog knows by the same
-    /// host and ID keeps its record, whatever it's called now.
+    /// ID keeps its record, whatever it's called now.
     /// </summary>
     /// <param name="workspaceName">
     /// The destination's name when a discovery page asked, to explain its removal since and to name the item if saving
@@ -97,7 +90,7 @@ public sealed partial class ReviewWindow
 
     private ItemTarget TargetFor(RepositoryRecord repository, ResolvedItem resolved, LoadOrigin origin, bool verified = false)
     {
-        if (_catalog.FindRepositoryByIdentity(repository.Host!, repository.GitHubId!.Value) is { } known)
+        if (_catalog.FindRepositoryByIdentity(repository.GitHubId!.Value) is { } known)
             repository = repository with { Id = known.Id };
         var item = resolved.Kind == WorkspaceItemKind.PullRequest
             ? WorkspaceItem.ForPullRequest(repository.Id, resolved.Number)
@@ -108,15 +101,6 @@ public sealed partial class ReviewWindow
         return new ItemTarget(item, repository.Id, label, resolved.Title, origin.For(repository.Slug, resolved.Number), repository,
             repository.Slug, verified ? repository.GitHubId : null);
     }
-
-    /// <summary>
-    /// Whether the user has already chosen to work with this host: GitHub.com, the host gh is set up for, or one a
-    /// cataloged repository comes from.
-    /// </summary>
-    private bool IsChosenHost(string host) =>
-        string.Equals(host, ItemReference.DefaultHost, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(host, Environment.GetEnvironmentVariable("GH_HOST"), StringComparison.OrdinalIgnoreCase)
-        || _catalog.Repositories.Any(repository => string.Equals(repository.Host, host, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A reference typed into the palette, with why it can't be added when it can't.</summary>
     private sealed record GoToReference(string Text, ItemReference? Reference, string? Error);
@@ -132,7 +116,7 @@ public sealed partial class ReviewWindow
         return ItemReference.TryParse(text, out var reference, out var error)
             ? [new(GoToSources.None, $"Add {reference.Display} to {workspace.Name}", "GitHub",
                 new GoToReference(text, reference, null), new GoToIcon("Green", Glyph: "+"))]
-            : [new(GoToSources.None, $"Can't add {text}", error, new GoToReference(text, null, error),
+            : [new(GoToSources.None, "Can't add that reference", error, new GoToReference(text, null, error),
                 new GoToIcon("Red", Glyph: "!"))];
     }
 

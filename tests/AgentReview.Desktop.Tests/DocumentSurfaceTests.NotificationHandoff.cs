@@ -294,8 +294,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("Added pull request org/dest#7 to Dest.", HandoffOf(window, "1")!.Text);
             Assert.AreEqual("Added pull request org/other#7 to Dest.", HandoffOf(window, "2")!.Text);
             var saved = Saved(database);
-            var destRepository = saved.FindRepositoryByIdentity("github.com", 113)!;
-            var otherRepository = saved.FindRepositoryByIdentity("github.com", 111)!;
+            var destRepository = saved.FindRepositoryByIdentity(113)!;
+            var otherRepository = saved.FindRepositoryByIdentity(111)!;
             CollectionAssert.AreEquivalent(new (WorkspaceItemKind, Guid?, int?)[]
             {
                 (WorkspaceItemKind.Repository, destRepository.Id, null), (WorkspaceItemKind.PullRequest, destRepository.Id, 7),
@@ -314,7 +314,7 @@ public sealed partial class DocumentSurfaceTests
     public Task NotificationAlreadyInTheWorkspaceUnderItsOldNameIsNotAddedAgain() => s_session.Dispatch(async Task<bool> () =>
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "other", GitHubId: 111));
+            new RepositoryRecord(Guid.NewGuid(), "org", "other", GitHubId: 111));
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 7)]);
         var database = SeedCatalog(catalog.AddWorkspace(dest));
@@ -362,7 +362,7 @@ public sealed partial class DocumentSurfaceTests
         if (failure == "lookup")
             lookups.Fail("repositories/113", new CommandException("gh: connection reset"));
         else if (failure == "sign-in")
-            lookups.Fail("repositories/113", new GitHubAuthException("github.com", "HTTP 401: Bad credentials"));
+            lookups.Fail("repositories/113", new GitHubAuthException("HTTP 401: Bad credentials"));
         // The store refuses to save over changes from another connection, so the failing write is set up before it loads.
         if (failure.EndsWith("save", StringComparison.Ordinal))
         {
@@ -488,6 +488,67 @@ public sealed partial class DocumentSurfaceTests
             await WaitFor(() => page.State == DiscoveryState.Populated && ShownThreadIds(window) is ["9"] && Rendered(window, "9"),
                 window);
             Assert.IsNull(HandoffOf(window, "9"), "The other account's row didn't ask for it.");
+            Assert.AreEqual(0, Marks(api));
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public Task NotificationHandoffFromAnEarlierAccountIsNotShownOnTheSameThread(bool oldFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var dest = new WorkspaceRecord(Guid.NewGuid(), "Dest", []);
+        var database = SeedCatalog(new WorkspaceCatalog([], [dest]));
+        var lookups = new TargetLookups();
+        lookups.Answer("repositories/113", """{"id":113,"full_name":"org/dest"}""");
+        lookups.Answer("repos/org/dest/issues/7", ItemJson("org/dest", 7, "Fix", pullRequest: true));
+        var api = new FakeNotificationsApi();
+        api.Load("60", [PullThread("5", 113, "org/dest", 7, "Fix")]);
+        var (window, page) = NotificationHandoffWindow(database, api, lookups);
+        try
+        {
+            await ShowNotifications(window, page);
+            var held = lookups.Hold("repositories/113");
+            await AddFromRowAsync(window, "Fix", "Dest");
+            await WaitForSignal(held.Waiting.Task);
+
+            async Task ReleaseAndSave()
+            {
+                held.Release.SetResult();
+                await WaitFor(() => Saved(database) is var saved
+                    && saved.Repositories.SingleOrDefault(known => known.GitHubId == 113) is { } repository
+                    && Items(saved, dest.Id).Contains(((WorkspaceItemKind, Guid?, int?))(WorkspaceItemKind.PullRequest, repository.Id, 7)),
+                    window);
+                await WaitForSignal(window.CatalogEditsForTesting);
+                await IdleAsync(window);
+            }
+
+            if (oldFirst)
+                await ReleaseAndSave();
+
+            // Another account's thread has the same ID and is about the same pull request, so only the account tells them apart.
+            for (var load = 0; load < 2; load++)
+            {
+                api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":2,"login":"other"}"""));
+                api.On(FakeNotificationsApi.Page(1), () => FakeNotificationsApi.Json($"[{PullThread("5", 113, "org/dest", 7, "Fix")}]"));
+            }
+            var users = api.Sent.Count(url => url == "https://api.github.com/user");
+            await AdvanceAsync(window, TimeSpan.FromSeconds(60));
+            await WaitFor(() => api.Sent.Count(url => url == "https://api.github.com/user") > users, window);
+            await page.CurrentLoad;
+            await IdleAsync(window);
+            await WaitFor(() => page.State == DiscoveryState.Populated && ShownThreadIds(window) is ["5"] && Rendered(window, "5"),
+                window);
+
+            if (!oldFirst)
+                await ReleaseAndSave();
+
+            Assert.IsNull(HandoffOf(window, "5"), "The other account's row didn't ask for it.");
             Assert.AreEqual(0, Marks(api));
             return true;
         }

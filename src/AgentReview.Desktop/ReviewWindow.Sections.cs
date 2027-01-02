@@ -135,9 +135,9 @@ public sealed partial class ReviewWindow
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
             failure = error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
-            if (!token.IsCancellationRequested && IsCurrent() && error is GitHubAuthException auth)
+            if (!token.IsCancellationRequested && IsCurrent() && error is GitHubAuthException)
             {
-                ShowAuthExpired(auth.Host);
+                ShowAuthExpired();
             }
         }
 

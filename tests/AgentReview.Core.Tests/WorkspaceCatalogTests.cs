@@ -12,8 +12,8 @@ public sealed class WorkspaceCatalogTests
         using var store = new WorkspaceCatalogStore(Path.Combine(directory.Root, "nested", "catalog.db"));
         store.Load();
         var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
-        (catalog, var local) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "EXAMPLE",
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
+        (catalog, var local) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "EXAMPLE",
             "Parser", Path.Combine(directory.Root, "parser"), GitHubId: 101));
         Assert.AreEqual(parser.Id, local.Id);
         Assert.AreEqual(Path.Combine(directory.Root, "parser"), local.LocalPath);
@@ -50,7 +50,7 @@ public sealed class WorkspaceCatalogTests
         for (var i = 0; i < 20; i++)
         {
             (catalog, var repository) = catalog.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "example", $"repo{i}", GitHubId: i + 1));
+                new RepositoryRecord(Guid.NewGuid(), "example", $"repo{i}", GitHubId: i + 1));
             catalog = catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), $"W{i}",
                 [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForIssue(repository.Id, 1)]));
         }
@@ -120,19 +120,19 @@ public sealed class WorkspaceCatalogTests
     {
         var path = Path.GetFullPath("parser");
         var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "old", path, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "old", path, GitHubId: 101));
         Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "new", path, GitHubId: 202)));
+            new RepositoryRecord(Guid.NewGuid(), "example", "new", path, GitHubId: 202)));
 
         (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: path));
-        (catalog, _) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
+        (catalog, _) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
         Assert.ThrowsExactly<InvalidOperationException>(() => catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", path, GitHubId: 101)));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", path, GitHubId: 101)));
 
         Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", null, Path.GetFullPath("other"))));
+            new RepositoryRecord(Guid.NewGuid(), "example", null, Path.GetFullPath("other"))));
         Assert.ThrowsExactly<ArgumentException>(() => catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "a/b", "c")));
+            new RepositoryRecord(Guid.NewGuid(), "a/b", "c")));
     }
 
     [TestMethod]
@@ -143,10 +143,10 @@ public sealed class WorkspaceCatalogTests
         var tree = Path.Combine(directory.Root, "parser-tree");
         var third = Path.Combine(directory.Root, "parser-third");
         var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", main, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", main, GitHubId: 101));
         (catalog, var attached) = catalog.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "Example", "Parser", tree + Path.DirectorySeparatorChar, GitHubId: 101));
-        (catalog, _) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", third, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "Example", "Parser", tree + Path.DirectorySeparatorChar, GitHubId: 101));
+        (catalog, _) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "example", "parser", third, GitHubId: 101));
         Assert.AreEqual(parser.Id, attached.Id, "Another checkout of a known remote joins its repository.");
         Assert.HasCount(1, catalog.Repositories);
         CollectionAssert.AreEqual(new[] { main, tree, third }, catalog.Repositories[0].Checkouts.ToArray());
@@ -196,7 +196,7 @@ public sealed class WorkspaceCatalogTests
         var main = Path.Combine(directory.Root, "parser");
         var tree = Path.Combine(directory.Root, "parser-tree");
         var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", main, GitHubId: 101) { OtherCheckouts = [tree] });
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", main, GitHubId: 101) { OtherCheckouts = [tree] });
         var issue = WorkspaceItem.ForIssue(parser.Id, 3);
         var request = WorkspaceItem.ForPullRequest(parser.Id, 4);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [issue, request]) { HideFinishedItems = true };
@@ -228,7 +228,7 @@ public sealed class WorkspaceCatalogTests
         using var directory = new TemporaryDirectory();
         var path = Path.Combine(directory.Root, "catalog.db");
         var (catalog, parser) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(path))
         {
             store.Load();
@@ -240,7 +240,7 @@ public sealed class WorkspaceCatalogTests
         {
             catalog = store.Load();
             Assert.IsEmpty(catalog.Workspaces);
-            (catalog, var replacement) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 202));
+            (catalog, var replacement) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 202));
             store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "New", [WorkspaceItem.ForRepository(replacement.Id)])));
         }
 
@@ -253,7 +253,7 @@ public sealed class WorkspaceCatalogTests
     public void SessionsAreIdentifiedBySessionIdAlone()
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Work", []);
         catalog = catalog.AddWorkspace(workspace)
             .AddItem(workspace.Id, WorkspaceItem.ForSession("s1"))
@@ -268,7 +268,7 @@ public sealed class WorkspaceCatalogTests
     public void WorkspacesOpenTheirFirstRepositoryWithACheckout()
     {
         var (catalog, remote) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs", GitHubId: 202));
+            new RepositoryRecord(Guid.NewGuid(), "example", "docs", GitHubId: 202));
         (catalog, var local) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: Path.GetFullPath("parser")));
         var mixed = new WorkspaceRecord(Guid.NewGuid(), "Mixed", [
             WorkspaceItem.ForPullRequest(remote.Id, 1), WorkspaceItem.ForRepository(remote.Id),
@@ -285,7 +285,7 @@ public sealed class WorkspaceCatalogTests
     public void MovedItemsAndWorkspacesKeepTheirOrderAcrossSaves()
     {
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs", GitHubId: 202));
+            new RepositoryRecord(Guid.NewGuid(), "example", "docs", GitHubId: 202));
         var one = WorkspaceItem.ForPullRequest(repository.Id, 1);
         var two = WorkspaceItem.ForPullRequest(repository.Id, 2);
         var three = WorkspaceItem.ForPullRequest(repository.Id, 3);
@@ -316,8 +316,8 @@ public sealed class WorkspaceCatalogTests
     public void RemovingARepositoryRemovesItsItemsButKeepsSessions()
     {
         var (catalog, removed) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "docs", GitHubId: 202));
-        (catalog, var kept) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "docs", GitHubId: 202));
+        (catalog, var kept) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Work", [
             WorkspaceItem.ForRepository(removed.Id), WorkspaceItem.ForPullRequest(removed.Id, 3),
             WorkspaceItem.ForIssue(removed.Id, 4), WorkspaceItem.ForSession("s1", removed.Id),
@@ -360,7 +360,7 @@ public sealed class WorkspaceCatalogTests
         var catalog = WorkspaceCatalog.Empty.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Broken",
             [WorkspaceItem.ForPullRequest(Guid.NewGuid(), 1)]));
         var (withRepository, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", GitHubId: 101));
         var shared = WorkspaceItem.ForIssue(repository.Id, 1);
 
         Assert.ThrowsExactly<InvalidDataException>(() => store.Save(catalog));
@@ -370,7 +370,7 @@ public sealed class WorkspaceCatalogTests
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "One", [shared]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Two", [shared]))));
         Assert.ThrowsExactly<ArgumentException>(() => WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "bücher.example", "o", "n")));
+            new RepositoryRecord(Guid.NewGuid(), "o", "n o")));
         Assert.IsFalse(File.Exists(store.FilePath));
     }
 
@@ -426,12 +426,69 @@ public sealed class WorkspaceCatalogTests
         Assert.ThrowsExactly<InvalidDataException>(() => reopened.Load());
     }
 
+    [TestMethod]
+    public void BaseFormatCatalogsKeepTheirGitHubDotComAndLocalRepositories()
+    {
+        using var directory = new TemporaryDirectory();
+        var local = Path.GetFullPath(Path.Combine(directory.Root, "local"));
+        using (var store = Seeded(directory.Root))
+        {
+            store.ExecuteForTesting("INSERT INTO repositories VALUES (randomblob(16), 'github.com', 42, 'dotnet', 'roslyn', NULL, 1); "
+                + $"INSERT INTO repositories VALUES (randomblob(16), NULL, NULL, NULL, NULL, '{local}', 2)");
+        }
+
+        var database = Path.Combine(directory.Root, "catalog.db");
+        WorkspaceCatalog loaded;
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            loaded = store.Load();
+            Assert.AreEqual("github.com/dotnet/roslyn", loaded.FindRepositoryByIdentity(42)!.Slug);
+            Assert.AreEqual("github.com/example/parser", loaded.FindRepositoryByIdentity(101)!.Slug);
+            var localOnly = loaded.Repositories.Single(repository => repository.LocalPath == local);
+            Assert.IsNull(localOnly.Slug);
+            Assert.IsNull(localOnly.GitHubIdentity);
+            store.Save(loaded.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Added", [WorkspaceItem.ForRepository(localOnly.Id), WorkspaceItem.ForPullRequest(loaded.FindRepositoryByIdentity(42)!.Id, 5)])));
+        }
+
+        using var reopened = new WorkspaceCatalogStore(database);
+        var saved = reopened.Load();
+        CollectionAssert.AreEqual(loaded.Repositories.ToArray(), saved.Repositories.ToArray());
+        Assert.AreEqual("Added", saved.Workspaces[^1].Name);
+    }
+
+    [TestMethod]
+    [DataRow("ghe.example.com")]
+    [DataRow("GITHUB.EXAMPLE.COM")]
+    [DataRow("x:ghp_s3cr3t@ghe.example.com")]
+    public void CatalogsWithARepositoryOffGitHubDotComAreNotLoadedOrOverwritten(string host)
+    {
+        using var directory = new TemporaryDirectory();
+        // The foreign row has the GitHub.com row's ID and name, so mapping it by either would find a repository.
+        using (var store = Seeded(directory.Root))
+            store.ExecuteForTesting($"INSERT INTO repositories VALUES (randomblob(16), '{host}', 101, 'example', 'parser', NULL, 1)");
+        var database = Path.Combine(directory.Root, "catalog.db");
+        var before = File.ReadAllBytes(database);
+
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            var error = Assert.ThrowsExactly<InvalidDataException>(() => store.Load());
+            Assert.AreEqual("Invalid workspace catalog: a repository isn't on GitHub.com. AgentReview works with GitHub.com only.",
+                error.Message);
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.Save(WorkspaceCatalog.Empty));
+            Assert.ThrowsExactly<InvalidOperationException>(() => store.Save(WorkspaceCatalog.Empty.AddWorkspace(
+                new WorkspaceRecord(Guid.NewGuid(), "New", []))));
+        }
+
+        CollectionAssert.AreEqual(before, File.ReadAllBytes(database));
+        Assert.IsFalse(File.Exists(database + "-wal") && new FileInfo(database + "-wal").Length > 0);
+    }
+
     private static WorkspaceCatalogStore Seeded(string root)
     {
         var store = new WorkspaceCatalogStore(Path.Combine(root, "catalog.db"));
         store.Load();
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "example", "parser", Path.Combine(root, "p"), GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "example", "parser", Path.Combine(root, "p"), GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForIssue(repository.Id, 3)]);
         store.Save(catalog.AddWorkspace(workspace));
         return store;

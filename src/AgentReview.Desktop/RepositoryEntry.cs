@@ -21,7 +21,7 @@ public sealed record RepositoryEntry(RepositoryRecord Repository, string[] Works
         { OtherCheckouts.Length: var others } => $"{Repository.LocalPath} · {others} more checkout{(others == 1 ? "" : "s")}",
     };
 
-    public string Usage => $"{Repository.Host ?? "No remote"} · " + (Workspaces.Length == 0
+    public string Usage => $"{(Repository.Slug is null ? "No remote" : GitHubDotCom.Host)} · " + (Workspaces.Length == 0
         ? "not in a workspace"
         : $"in {string.Join(", ", Workspaces)}");
 

@@ -66,7 +66,7 @@ Discovery destinations are compiled-in, typed providers rather than ordinary per
 
 Notifications and Insertions are pinned built-in destinations, not catalog workspaces. They cannot be renamed, removed, hidden, duplicated, or reordered. Existing workspace and catalog behavior remains unchanged.
 
-GitHub PR and issue targets resolve by host and numeric repository ID and map to existing persisted item kinds only when handed to an ordinary workspace. Discovery-only rows use external links or provider-specific targets and do not add persisted item kinds. Service-specific adapters own credentials and report typed failures without changing permissions automatically.
+GitHub.com PR and issue targets resolve by numeric repository ID and map to existing persisted item kinds only when handed to an ordinary workspace. Discovery-only rows use external links or provider-specific targets and do not add persisted item kinds. Service-specific adapters own credentials and report typed failures without changing permissions automatically.
 
 ### Phase 1: catalog persistence
 
@@ -75,7 +75,7 @@ GitHub PR and issue targets resolve by host and numeric repository ID and map to
   - warm loads drop from 5.4 ms to 1.5 ms
   - cold in-process loads drop from 9.5 ms to 7.1 ms
   - typical edits save in 0.6–1.8 ms instead of 55 ms
-- [x] Resolve repository identity (host/owner/name) from a checkout's review remote (`upstream`, else `origin`) when it's added or imported, so remote-only items and local checkouts share one repository record. Conflicting identities are rejected rather than merged. Imported checkouts gain their identity the first time their review loads.
+- [x] Resolve repository identity (GitHub.com owner/name and numeric ID) from a checkout's review remote (`upstream`, else `origin`) when it's added or imported, so remote-only items and local checkouts share one repository record. Conflicting identities are rejected rather than merged. Imported checkouts gain their identity the first time their review loads.
 
 ### Phase 2: switch the app to the catalog
 

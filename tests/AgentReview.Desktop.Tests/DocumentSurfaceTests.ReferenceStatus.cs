@@ -14,7 +14,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("reference-review-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -111,7 +111,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("reference-workspace-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var other = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -205,7 +205,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("reference-same-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -289,7 +289,7 @@ public sealed partial class DocumentSurfaceTests
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
             if (call == 1 && firstAuthFailure)
-                throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+                throw new GitHubAuthException("GitHub authentication expired.");
             return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
         }
     }, TestContext.CancellationToken);
@@ -310,7 +310,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(sessionPath, "workspace.yaml"),
             $"id: topic\ncwd: {checkout}\nbranch: topic\nrepository: org/main\nname: Session topic\n");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
                 WorkspaceItem.ForSession("topic", repository.Id)]);
@@ -340,7 +340,7 @@ public sealed partial class DocumentSurfaceTests
         }, (endpoint, _) => endpoint.ToLowerInvariant() switch
         {
             "repos/org/main" when Volatile.Read(ref failRepository) != 0 =>
-                Task.FromException<string>(new GitHubAuthException("github.com", "GitHub authentication expired.")),
+                Task.FromException<string>(new GitHubAuthException("GitHub authentication expired.")),
             "repositories/101" or "repos/org/main" =>
                 Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             _ => null,
@@ -402,7 +402,7 @@ public sealed partial class DocumentSurfaceTests
             if (outcome == "missing")
                 throw new CommandException("gh: Not Found (HTTP 404)");
             if (outcome == "item auth")
-                throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+                throw new GitHubAuthException("GitHub authentication expired.");
             if (outcome == "repository auth")
                 Volatile.Write(ref failRepository, 1);
             return """{"number":3,"title":"Added","html_url":"https://github.com/org/main/issues/3"}""";
@@ -417,7 +417,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("reference-pane-status-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -510,7 +510,7 @@ public sealed partial class DocumentSurfaceTests
             var root = Directory.CreateTempSubdirectory("picker-reference-status-").FullName;
             var database = Path.Combine(root, "catalog.db");
             var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-                new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+                new(Guid.NewGuid(), "org", "main", GitHubId: 101));
             var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
             using (var store = new WorkspaceCatalogStore(database))
             {
@@ -689,7 +689,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var second = new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForRepository(repository.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -742,7 +742,7 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task.WaitAsync(TestContext.CancellationToken);
-            throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+            throw new GitHubAuthException("GitHub authentication expired.");
         }
     }, TestContext.CancellationToken);
 }

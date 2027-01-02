@@ -279,7 +279,14 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
         db.Query("SELECT id, host, owner, name, local_path, github_id FROM repositories ORDER BY position", statement =>
         {
             var id = db.ReadId(statement, 0);
-            repositories.Add(new(id, db.ReadText(statement, 1), db.ReadText(statement, 2), db.ReadText(statement, 3),
+            // A repository saved from another GitHub host isn't supported, and isn't converted or dropped either.
+            if (db.ReadText(statement, 1) is { } host && !string.Equals(host, GitHubDotCom.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException(
+                    "Invalid workspace catalog: a repository isn't on GitHub.com. " + GitHubDotCom.OnlyMessage);
+            }
+
+            repositories.Add(new(id, db.ReadText(statement, 2), db.ReadText(statement, 3),
                 db.ReadText(statement, 4), db.IsNull(statement, 5) ? null : raw.sqlite3_column_int64(statement, 5))
             {
                 OtherCheckouts = checkouts.Remove(id, out var others) ? [.. others] : [],
@@ -379,7 +386,7 @@ public sealed class WorkspaceCatalogStore(string filePath, string? legacyFilePat
                 _database.Run("""
                     INSERT INTO repositories (id, host, owner, name, local_path, position, github_id)
                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    """, id, repository.Host, repository.Owner, repository.Name, repository.LocalPath, position, repository.GitHubId);
+                    """, id, repository.Slug is null ? null : GitHubDotCom.Host, repository.Owner, repository.Name, repository.LocalPath, position, repository.GitHubId);
                 for (var index = 0; index < repository.OtherCheckouts.Length; index++)
                 {
                     _database.Run("INSERT INTO checkouts (repository_id, position, path) VALUES (?1, ?2, ?3)", id, index,

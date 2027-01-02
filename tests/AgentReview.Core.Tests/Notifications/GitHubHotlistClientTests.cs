@@ -46,7 +46,7 @@ public sealed class GitHubHotlistClientTests
 
     private static NotificationThread PrThread(int number, bool unread = true, int day = 0, string reason = "subscribed") => new(number.ToString(), 7, "octo/repo",
         "PullRequest", $"PR {number}", reason, new DateTimeOffset(2026, 1, 1 + day, 0, 0, 0, TimeSpan.Zero),
-        new NotificationTarget.Item(new GitHubItemTarget("github.com", 7, number, AgentReview.Core.WorkspaceItemKind.PullRequest,
+        new NotificationTarget.Item(new GitHubItemTarget(7, number, AgentReview.Core.WorkspaceItemKind.PullRequest,
             $"PR {number}", "octo/repo", new($"https://github.com/octo/repo/pull/{number}"))), false, unread);
 
     /// <summary>Answers the next batch, with each pull request it asks for and every team as <paramref name="team"/>.</summary>

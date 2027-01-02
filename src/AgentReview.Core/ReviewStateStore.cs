@@ -50,7 +50,7 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
     public static ReviewStateStore CreateDefault() =>
         new(Path.Combine(WorkspaceCatalogStore.DefaultDirectory, "review-state.db"));
 
-    /// <param name="repository">The pull request's repository as host/numeric GitHub ID.</param>
+    /// <param name="repository">The pull request's repository as github.com/numeric GitHub ID.</param>
     public PullRequestReviewState Load(string repository, int number)
     {
         var key = Key(repository, number);
@@ -234,10 +234,10 @@ public sealed class ReviewStateStore(string filePath) : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(number);
         var parts = repository.Split('/');
-        return parts is [var host, var id] && Uri.CheckHostName(host) == UriHostNameType.Dns
+        return parts is [var host, var id] && string.Equals(host, GitHubDotCom.Host, StringComparison.OrdinalIgnoreCase)
             && long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
                 out var repositoryId) && repositoryId > 0 && id[0] != '0'
-            ? $"{host.ToLowerInvariant()}/{id}"
-            : throw new ArgumentException("Repositories are identified as host/numeric GitHub ID.", nameof(repository));
+            ? $"{GitHubDotCom.Host}/{id}"
+            : throw new ArgumentException("Repositories are identified as github.com/numeric GitHub ID.", nameof(repository));
     }
 }

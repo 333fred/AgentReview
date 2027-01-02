@@ -84,7 +84,7 @@ public sealed partial class DocumentSurfaceTests
 
     private static WorkspaceCatalog Cataloged(out RepositoryRecord repository, params WorkspaceRecord[] workspaces)
     {
-        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (catalog, record) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         repository = record;
         foreach (var workspace in workspaces)
             catalog = catalog.AddWorkspace(workspace);

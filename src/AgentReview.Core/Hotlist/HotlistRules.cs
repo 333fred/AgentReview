@@ -7,17 +7,14 @@ namespace AgentReview.Core.Hotlist;
 /// <summary>A GitHub.com repository by its numeric ID, which survives renames and transfers.</summary>
 public readonly record struct HotlistRepositoryKey
 {
-    public HotlistRepositoryKey(string host, long id)
+    public HotlistRepositoryKey(long id)
     {
-        Host = host.ToLowerInvariant();
         Id = id;
     }
 
-    public string Host { get; }
-
     public long Id { get; }
 
-    public override string ToString() => Host + "/" + Id.ToString(CultureInfo.InvariantCulture);
+    public override string ToString() => GitHubDotCom.Host + "/" + Id.ToString(CultureInfo.InvariantCulture);
 }
 
 /// <summary>A GitHub team written as <c>org/slug</c>, compared case-insensitively.</summary>
@@ -76,7 +73,6 @@ public sealed class HotlistRulesValidationException(ImmutableArray<HotlistRuleEr
 /// </summary>
 public sealed partial class HotlistRuleSet
 {
-    public const string GitHubHost = "github.com";
 
     internal const string UnknownMatch = "The entry must match the start of a title or the whole title.";
 
@@ -104,7 +100,7 @@ public sealed partial class HotlistRuleSet
     public ImmutableArray<HotlistTitleEntry> AutomatedTitles { get; }
 
     /// <summary>The rules for dotnet/roslyn.</summary>
-    public static HotlistRuleSet Roslyn { get; } = Create(GitHubHost, 29078997, "dotnet/roslyn", "dotnet/roslyn-compiler",
+    public static HotlistRuleSet Roslyn { get; } = Create(GitHubDotCom.Host, 29078997, "dotnet/roslyn", "dotnet/roslyn-compiler",
         ["dotnet/roslyn-compiler", "dotnet/roslyn-ide"],
         [
             new("Localized file check-in by OneLocBuild Task:", HotlistTitleMatch.Prefix),
@@ -117,12 +113,12 @@ public sealed partial class HotlistRuleSet
         out ImmutableArray<HotlistRuleError> errors)
     {
         var problems = ImmutableArray.CreateBuilder<HotlistRuleError>();
-        if (!string.Equals(host, GitHubHost, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(host, GitHubDotCom.Host, StringComparison.OrdinalIgnoreCase))
             problems.Add(new("Host", "Only github.com repositories are supported."));
         if (repositoryId <= 0)
             problems.Add(new("RepositoryId", "The repository ID must be a positive number."));
         if (repository?.Split('/') is not [var owner, var name] ||
-            !new RepositoryRecord(Guid.Empty, GitHubHost, owner, name).HasValidName)
+            !new RepositoryRecord(Guid.Empty, owner, name).HasValidName)
             problems.Add(new("Repository", "Use the repository's owner/name."));
         if (!HotlistTeam.TryParse(eligibilityTeam, out var eligibility))
             problems.Add(new("EligibilityTeam", "Use a team written as org/team."));
@@ -160,7 +156,7 @@ public sealed partial class HotlistRuleSet
 
         errors = problems.ToImmutable();
         return errors.IsEmpty
-            ? new(new(host!, repositoryId), repository!, eligibility, teams.ToImmutable(), titles.ToImmutable())
+            ? new(new(repositoryId), repository!, eligibility, teams.ToImmutable(), titles.ToImmutable())
             : null;
     }
 

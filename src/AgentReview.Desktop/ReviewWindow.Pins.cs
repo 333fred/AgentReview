@@ -553,8 +553,8 @@ public sealed partial class ReviewWindow
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
                     ?? throw new WorkspaceRemovedException($"{name} was removed.");
                 var matchingTarget = target.Item;
-                if (target.NewRepository is { Host: { } host, GitHubId: { } githubId }
-                    && catalog.FindRepositoryByIdentity(host, githubId) is { } kept)
+                if (target.NewRepository is { GitHubId: { } githubId }
+                    && catalog.FindRepositoryByIdentity(githubId) is { } kept)
                     matchingTarget = matchingTarget with { RepositoryId = kept.Id };
                 var existing = current.Items.FirstOrDefault(item => WorkspaceCatalog.SameTarget(item, matchingTarget));
                 var adding = include ?? existing is null;
