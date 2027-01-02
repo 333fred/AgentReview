@@ -476,6 +476,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("sidebar")]
     [DataRow("sidebar and back")]
     [DataRow("page")]
+    [DataRow("stale first")]
     [DataRow("stale last")]
     [DataRow("failed")]
     public Task NewCommentKeyFocusesTheComposerOnceTheConversationLoadsUnlessFocusMoved(string change) => s_session.Dispatch(async Task<bool> () =>
