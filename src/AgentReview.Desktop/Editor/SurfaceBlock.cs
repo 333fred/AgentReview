@@ -196,6 +196,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     }
 
     private long _fileRevision = -1;
+    private (int Line, long Revision)? _opened;
     private string[] _leftLines = [];
     private HeadAnchors? _headAnchors;
     private bool _headAnchorsKnown;
@@ -245,6 +246,16 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
 
     /// <summary>Stops editing <see cref="File"/>, keeping the rows as they are; attaching a file diffs them again.</summary>
     internal void DetachFile() => File = null;
+
+    /// <summary>
+    /// Keeps a line of <see cref="File"/> and its context out of changed-only folds until the file is edited again, so
+    /// an edit that leaves the line as it was in the base doesn't fold it away under the caret.
+    /// </summary>
+    internal void KeepOpen(int line)
+    {
+        _opened = (line, _fileRevision);
+        Invalidate();
+    }
 
     /// <summary>Whether edits since the last diff await <see cref="Rediff"/>, which pairs changed lines properly.</summary>
     internal bool NeedsRediff { get; private set; }
@@ -452,9 +463,10 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         // A file without changed lines (a pure rename, say) stays whole rather than folding away.
         var fold = View.ChangedOnly && source.Any(line => !IsUnchanged(line));
         var keep = new bool[source.Count];
+        var opened = fold && _opened is { } open && open.Revision == _fileRevision ? open.Line : -1;
         for (var i = 0; i < source.Count; i++)
         {
-            if (!fold || !IsUnchanged(source[i]))
+            if (!fold || !IsUnchanged(source[i]) || source[i].RightNumber == opened)
             {
                 for (var k = Math.Max(0, i - (fold ? DiffViewOptions.Context : 0));
                      k <= Math.Min(source.Count - 1, i + (fold ? DiffViewOptions.Context : 0)); k++)

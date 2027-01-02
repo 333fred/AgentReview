@@ -33,6 +33,7 @@ public sealed partial class DocumentSurface : IKeySink
     private Position _caret;
     private int _caretColumn;
     private VimDocumentBuffer? _editBuffer;
+    private bool _diffEdited;
     private string? _shownMode;
 
     /// <summary>A buffer line: the block and row it shows, and for prose, where the line starts in the block's text.</summary>
@@ -282,11 +283,15 @@ public sealed partial class DocumentSurface : IKeySink
 
     private void SyncFromEngine()
     {
+        var edited = _diffEdited;
+        _diffEdited = false;
         // The surface moved or replaced its blocks since the engine last saw them, as a command that reloads the file
         // does mid-key; the engine catches up on the next key rather than putting back where it was.
         if (_vim is not { } engine || _lines.Count == 0 || _engineStale)
             return;
 
+        if (edited)
+            KeepEditedLineOpen(engine.Cursor.Line);
         (_caret, _caretColumn) = FromVim(engine.Cursor);
         if (engine.Mode == VimMode.VisualLine && SameProse(engine.Anchor, engine.Cursor) is { } prose)
         {
@@ -337,6 +342,21 @@ public sealed partial class DocumentSurface : IKeySink
     {
         var block = _lines[a.Line].Block;
         return _blocks[block] is ProseBlock && _lines[b.Line].Block == block ? block : null;
+    }
+
+    /// <summary>Opens the fold an edit left the caret's line in, as when the edit put the line back as it was in the base.</summary>
+    private void KeepEditedLineOpen(int line)
+    {
+        if (_linesStale)
+            RebuildLines();
+        if (EditableDiff is not { } diff || _lines[Math.Clamp(line, 0, _lines.Count - 1)] is not { Length: FileLine } entry
+            || !diff.Lines[entry.Row].IsHeader)
+            return;
+
+        diff.KeepOpen(entry.Offset + 1);
+        ClearLayouts();
+        RebuildHeights();
+        RebuildLines();
     }
 
     /// <summary>The keyboard selection as Vim sees it, which copies the same text <c>y</c> would.</summary>
@@ -618,6 +638,12 @@ public sealed partial class DocumentSurface : IKeySink
         }
     }
 
+    /// <summary>Where the block caret is drawn, in surface coordinates, or null when its row isn't on screen.</summary>
+    internal Rect? CaretBounds() => CaretRect();
+
+    /// <summary>The row the pointer would hit at a point of the surface.</summary>
+    internal int? RowAt(Point point) => HitTest(point)?.Row;
+
     private double CaretWidth(string text, int column) =>
         column < text.Length && text[column] == '\t' ? TextWrap.TabWidth * _characterWidth : _characterWidth;
 
@@ -688,6 +714,7 @@ public sealed partial class DocumentSurface : IKeySink
             _editBuffer = new VimDocumentBuffer(document);
         // The diff's rows must match the text before each edit patches them; pairing them properly can wait.
         diff?.SyncFile(repair: false);
+        var revision = document.Revision;
         // Widen the horizontal extent for the lines each edit (or undo step) touches, without scanning the file.
         document.Changed += Widen;
         if (diff is not null)
@@ -705,6 +732,7 @@ public sealed partial class DocumentSurface : IKeySink
 
         // The engine is mid-command, so only the line map is rebuilt; resetting the engine would drop its mode.
         _linesStale = true;
+        _diffEdited |= diff is not null && document.Revision != revision;
         // Row layouts are cached by row number, which an edit shifts.
         foreach (var layout in _lineLayouts.Values)
             layout.Dispose();
