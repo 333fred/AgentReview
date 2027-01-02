@@ -27,11 +27,12 @@ internal enum Rival
 
 /// <summary>A point where the placement rule reads a measurement of the change.</summary>
 /// <remarks>
-/// The rule: a run taller than the view (<see cref="Threshold"/>) puts its first row at the scroll margin for that row's
-/// height (<see cref="MarginRow"/>); otherwise a run reaching above a quarter of the view (<see cref="BandTop"/>) or below
-/// three quarters (<see cref="BandBottom"/>) is centered on its middle (<see cref="Midpoint"/>), and any other stays put.
+/// The rule: a run taller than the view (<see cref="Threshold"/>) puts its first row (<see cref="OversizedTop"/>) at the
+/// scroll margin for that row's height (<see cref="MarginRow"/>); otherwise a run reaching above a quarter of the view
+/// (<see cref="BandTop"/>) or below three quarters (<see cref="BandBottom"/>) is centered on its middle
+/// (<see cref="Midpoint"/>), and any other stays put.
 /// </remarks>
-internal enum DecisionPoint { Threshold, BandTop, BandBottom, Midpoint, MarginRow }
+internal enum DecisionPoint { Threshold, BandTop, BandBottom, Midpoint, OversizedTop, MarginRow }
 
 /// <summary>A measurement code could read by mistake in place of the one the rule reads.</summary>
 internal enum Substitute
@@ -75,17 +76,41 @@ internal enum Edge { Top, Bottom, RowHeight }
 /// </list>
 /// Substitutions are required only where they can change the decision:
 /// <list type="bullet">
-/// <item>Not read: BandTop reads only the top, BandBottom only the bottom, MarginRow only the row height and the other
-/// points no row height; the middle is read only when centering, the margin only for a run taller than the view, and
-/// the band only for a run that fits. No decision reads the direction of the jump, so keys don't name it.</item>
+/// <item>Not read: each point reads only the measurements <see cref="Reads"/> lists for it, and a point is read only on
+/// the branches listing it. No decision reads the direction of the jump, so keys don't name it.</item>
 /// <item>Equal by definition: at the threshold, a measurement that shrinks the run leaves a fitting run fitting and one
 /// that grows it leaves a tall run tall; at the band, moving an edge inward leaves a kept run kept and moving it outward
 /// leaves a centered run centered, since the other edge doesn't change. The top of the row after the run is the bottom
-/// with its trailing thread, and the bottom of the row before is the top with the thread before it.</item>
+/// with its trailing thread, and the bottom of the row before is the top with the thread before it. A tall run's first
+/// row and the middle move with any wrong top or bottom, so every substitute for an edge they read is required.</item>
 /// </list>
 /// </remarks>
 internal sealed class PlacementLedger
 {
+    /// <summary>What each branch of <c>DocumentSurface.RevealChange</c> reads, in the order it reads them.</summary>
+    internal static readonly IReadOnlyDictionary<Placement, (DecisionPoint Point, Edge Edge)[]> Reads =
+        new Dictionary<Placement, (DecisionPoint, Edge)[]>
+        {
+            // if (bottom - top > height) Offset = new(Offset.X, top - ScrollMargin(firstHeight));
+            [Placement.OversizedMargin] =
+            [
+                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                (DecisionPoint.OversizedTop, Edge.Top), (DecisionPoint.MarginRow, Edge.RowHeight),
+            ],
+            // else if (top < Offset.Y + height / 4 || bottom > Offset.Y + height * 3 / 4)
+            //     Offset = new(Offset.X, (top + bottom - height) / 2);
+            [Placement.Center] =
+            [
+                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
+                (DecisionPoint.Midpoint, Edge.Top), (DecisionPoint.Midpoint, Edge.Bottom),
+            ],
+            [Placement.Keep] =
+            [
+                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
+            ],
+        };
     private static readonly string[] s_required =
     [
         .. new[]
@@ -138,16 +163,17 @@ internal sealed class PlacementLedger
     private static IEnumerable<string> Required(Substitute substitute)
     {
         var (edge, grows) = Describe(substitute);
-        if (edge == Edge.RowHeight)
+        foreach (var point in Reads.Values.SelectMany(reads => reads).Where(read => read.Edge == edge)
+            .Select(read => read.Point).Distinct())
         {
-            yield return Key(DecisionPoint.MarginRow, substitute, Placement.OversizedMargin);
-            yield break;
+            yield return Key(point, substitute, point switch
+            {
+                DecisionPoint.Threshold => grows ? Placement.Center : Placement.OversizedMargin,
+                DecisionPoint.BandTop or DecisionPoint.BandBottom => grows ? Placement.Keep : Placement.Center,
+                DecisionPoint.Midpoint => Placement.Center,
+                _ => Placement.OversizedMargin,
+            });
         }
-
-        yield return Key(DecisionPoint.Threshold, substitute, grows ? Placement.Center : Placement.OversizedMargin);
-        yield return Key(edge == Edge.Top ? DecisionPoint.BandTop : DecisionPoint.BandBottom, substitute,
-            grows ? Placement.Keep : Placement.Center);
-        yield return Key(DecisionPoint.Midpoint, substitute, Placement.Center);
     }
 
     internal void AssertCovered() =>
@@ -241,7 +267,7 @@ internal sealed class PlacementOracle
 
         if (placement != Placement.NoTarget)
         {
-            Assert.AreEqual(expected, Replay(start, top, bottom, firstHeight).Offset, 0.5,
+            Assert.AreEqual(expected, Replay(start, Measured(top, bottom, firstHeight)).Offset, 0.5,
                 $"The rule as this test reads it places the change as declared {because}.");
             foreach (var (point, substitute, offset) in Substitutions(target, start, top, bottom, firstHeight))
             {
@@ -330,41 +356,58 @@ internal sealed class PlacementOracle
     }
 
     /// <summary>
-    /// Replays the placement rule from the view's <paramref name="start"/>, reading <paramref name="value"/> in place of the
-    /// <paramref name="edge"/> measurement at <paramref name="at"/> only, and returns the branch taken and clamped offset.
+    /// Replays the placement rule from the view's <paramref name="start"/>, taking every measurement from
+    /// <paramref name="measure"/> by the point that reads it, and returns the branch taken and clamped offset. Fails when
+    /// the reads differ from what <see cref="PlacementLedger.Reads"/> lists for that branch.
     /// </summary>
-    private (Placement Branch, double Offset) Replay(double start, double top, double bottom, double firstHeight,
-        DecisionPoint? at = null, Edge edge = Edge.Top, double value = 0)
+    private (Placement Branch, double Offset) Replay(double start, Func<DecisionPoint, Edge, double> measure)
     {
-        double Read(DecisionPoint point, Edge measured, double real) => at == point && edge == measured ? value : real;
+        var reads = new List<(DecisionPoint, Edge)>();
+        double Read(DecisionPoint point, Edge edge)
+        {
+            reads.Add((point, edge));
+            return measure(point, edge);
+        }
 
-        if (Read(DecisionPoint.Threshold, Edge.Bottom, bottom) - Read(DecisionPoint.Threshold, Edge.Top, top) > View)
-            return (Placement.OversizedMargin, Clamp(top - Margin(Read(DecisionPoint.MarginRow, Edge.RowHeight, firstHeight))));
-        if (Read(DecisionPoint.BandTop, Edge.Top, top) < start + View / 4
-            || Read(DecisionPoint.BandBottom, Edge.Bottom, bottom) > start + View * 3 / 4)
-            return (Placement.Center,
-                Clamp((Read(DecisionPoint.Midpoint, Edge.Top, top) + Read(DecisionPoint.Midpoint, Edge.Bottom, bottom) - View) / 2));
-        return (Placement.Keep, Clamp(start));
+        Placement branch;
+        double offset;
+        if (Read(DecisionPoint.Threshold, Edge.Bottom) - Read(DecisionPoint.Threshold, Edge.Top) > View)
+        {
+            branch = Placement.OversizedMargin;
+            offset = Read(DecisionPoint.OversizedTop, Edge.Top) - Margin(Read(DecisionPoint.MarginRow, Edge.RowHeight));
+        }
+        else
+        {
+            var above = Read(DecisionPoint.BandTop, Edge.Top) < start + View / 4;
+            var below = Read(DecisionPoint.BandBottom, Edge.Bottom) > start + View * 3 / 4;
+            (branch, offset) = above || below
+                ? (Placement.Center, (Read(DecisionPoint.Midpoint, Edge.Top) + Read(DecisionPoint.Midpoint, Edge.Bottom) - View) / 2)
+                : (Placement.Keep, start);
+        }
+
+        CollectionAssert.AreEqual(PlacementLedger.Reads[branch], reads, $"The replay reads what the {branch} branch lists.");
+        return (branch, Clamp(offset));
     }
+
+    /// <summary>The rule's own measurements of a run, the same at every point that reads them.</summary>
+    private static Func<DecisionPoint, Edge, double> Measured(double top, double bottom, double firstHeight) =>
+        (_, edge) => edge switch { Edge.Top => top, Edge.Bottom => bottom, _ => firstHeight };
 
     /// <summary>Where the rule would put the view with each substitute read at each point that reads its edge.</summary>
     private IEnumerable<(DecisionPoint Point, Substitute Substitute, double Offset)> Substitutions(
         (int Block, int Row) target, double start, double top, double bottom, double firstHeight)
     {
+        var real = Measured(top, bottom, firstHeight);
         foreach (var (substitute, value) in Measurements(target, top, bottom, firstHeight))
         {
             var edge = PlacementLedger.Describe(substitute).Edge;
-            DecisionPoint[] points = edge switch
-            {
-                Edge.Top => [DecisionPoint.Threshold, DecisionPoint.BandTop, DecisionPoint.Midpoint],
-                Edge.Bottom => [DecisionPoint.Threshold, DecisionPoint.BandBottom, DecisionPoint.Midpoint],
-                _ => [DecisionPoint.MarginRow],
-            };
+            var points = PlacementLedger.Reads.Values.SelectMany(reads => reads).Where(read => read.Edge == edge)
+                .Select(read => read.Point).Distinct();
             foreach (var point in points)
-                yield return (point, substitute, Replay(start, top, bottom, firstHeight, point, edge, value).Offset);
+                yield return (point, substitute,
+                    Replay(start, (at, measured) => at == point && measured == edge ? value : real(at, measured)).Offset);
         }
     }
-
     /// <summary>The wrong measurements of the run starting at <paramref name="target"/> that exist for it.</summary>
     private IEnumerable<(Substitute, double)> Measurements((int Block, int Row) target, double top, double bottom,
         double firstHeight)

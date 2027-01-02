@@ -663,7 +663,7 @@ public sealed partial class DocumentSurfaceTests
         var window = Show(surface);
         try
         {
-            surface.SetAnnotations(file, [ThreadAfter(20, 1)], []);
+            surface.SetAnnotations(file, [ThreadAfter(19, 1), ThreadAfter(20, 1)], []);
             Pump();
             var (tallTop, tallFirst) = surface.RowExtent(0, 20);
             var tall = Bottom(0, 24) - tallTop;
@@ -671,7 +671,7 @@ public sealed partial class DocumentSurfaceTests
             var inner = (int)Math.Round((tall - line - 3 * line) / line);
             surface.SetAnnotations(file,
             [
-                ThreadAfter(20, 1), ThreadAfter(49, 1), ThreadAfter(50, inner),
+                ThreadAfter(19, 1), ThreadAfter(20, 1), ThreadAfter(49, 1), ThreadAfter(50, inner),
                 ThreadAfter(97, inner), ThreadAfter(99, 1),
             ], []);
             Pump();
@@ -684,6 +684,7 @@ public sealed partial class DocumentSurfaceTests
             var (nearTop, nearBottom, endTop, endBottom) = (surface.RowExtent(0, 50).Top, Bottom(0, 52), surface.RowExtent(0, 97).Top, Bottom(0, 99));
             Assert.IsGreaterThan(line, tallFirst, "The tall change's first row wraps.");
             Assert.AreEqual(1, file.AnnotationLines(20), "A review thread sits between the tall change's rows.");
+            Assert.AreEqual(1, file.AnnotationLines(19), "A review thread sits just before the tall change.");
             Assert.IsTrue(tall - view is > 0.5 and < line - 0.5, "The tall change is taller than the view by less than a row.");
             Assert.IsTrue(margin < 5 * line - 0.5 && Math.Abs(margin - (view - line) / 2) > 0.5,
                 "The view is short enough that the scroll margin depends on the height of a row, which isn't one line here.");
@@ -702,6 +703,10 @@ public sealed partial class DocumentSurfaceTests
 
             jumps.Step("\\j", (0, 97), Placement.Center, "to a change a little shorter than the view that ends its file");
             Assert.AreEqual((endTop + endBottom - view) / 2, surface.Offset.Y, 0.5);
+
+            Assert.IsGreaterThan(0.5, tallTop - margin, "The tall change's placement isn't limited by the document's start.");
+            jumps.Step("2\\k", (0, 20), Placement.OversizedMargin, "moving up by a count to a tall change with a thread just before it");
+            Assert.AreEqual(tallTop - margin, surface.Offset.Y, 0.5, "Moving up, the tall change's own first row starts at the margin.");
 
             double Bottom(int block, int row) => surface.RowExtent(block, row) is var (rowTop, height) ? rowTop + height : 0;
         }
