@@ -53,6 +53,7 @@ internal static class KeyInput
         {
             "CR" => Key.Enter,
             "Esc" => Key.Escape,
+            "BS" => Key.Back,
             "Space" => Key.Space,
             "Up" => Key.Up,
             "Down" => Key.Down,
