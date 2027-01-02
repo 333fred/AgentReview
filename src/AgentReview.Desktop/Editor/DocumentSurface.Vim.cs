@@ -283,8 +283,10 @@ public sealed partial class DocumentSurface : IKeySink
 
     private void SyncFromEngine()
     {
-        var edited = _diffEdited;
-        _diffEdited = false;
+        // An edit's caret is final once the engine finishes the key, not when a rediff it triggers syncs mid-command.
+        var edited = _engineDepth == 0 && _diffEdited;
+        if (_engineDepth == 0)
+            _diffEdited = false;
         // The surface moved or replaced its blocks since the engine last saw them, as a command that reloads the file
         // does mid-key; the engine catches up on the next key rather than putting back where it was.
         if (_vim is not { } engine || _lines.Count == 0 || _engineStale)
@@ -344,16 +346,18 @@ public sealed partial class DocumentSurface : IKeySink
         return _blocks[block] is ProseBlock && _lines[b.Line].Block == block ? block : null;
     }
 
-    /// <summary>Opens the fold an edit left the caret's line in, as when the edit put the line back as it was in the base.</summary>
+    /// <summary>
+    /// Keeps the line an edit left the caret on open in changed-only folds, including once a rediff finds the edit put
+    /// it back as it was in the base.
+    /// </summary>
     private void KeepEditedLineOpen(int line)
     {
         if (_linesStale)
             RebuildLines();
         if (EditableDiff is not { } diff || _lines[Math.Clamp(line, 0, _lines.Count - 1)] is not { Length: FileLine } entry
-            || !diff.Lines[entry.Row].IsHeader)
+            || !diff.KeepOpen(entry.Offset + 1))
             return;
 
-        diff.KeepOpen(entry.Offset + 1);
         ClearLayouts();
         RebuildHeights();
         RebuildLines();

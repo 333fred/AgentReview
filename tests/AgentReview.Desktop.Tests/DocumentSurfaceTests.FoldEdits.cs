@@ -25,6 +25,59 @@ public sealed partial class DocumentSurfaceTests
     {
         KeyInput.Send(surface, "90Gxu");
         AssertEditedLineShown(surface, diff, 90);
+
+        KeyInput.Send(surface, "200G");
+        Pump();
+        Assert.IsTrue(diff.Lines[surface.CursorPosition.Row].IsHeader, "Moving into another fold after the edit doesn't open it.");
+        AssertRows(diff, 90, "after moving into another fold");
+    });
+
+    [TestMethod]
+    public Task DeleteThenUndoKeepsTheLineOpenOnceTheRediffFindsItUnchanged() => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
+    {
+        // Until the rediff pairs it with the base again, the restored line shows as changed rather than folded.
+        KeyInput.Send(surface, "90Gddu");
+        AssertEditedLineShown(surface, diff, 90);
+    });
+
+    [TestMethod]
+    public Task UndoThatForcesARediffKeepsTheUndoneLineOpen() => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
+    {
+        KeyInput.Send(surface, "90Gx200G");
+        // Editing past the rediff's deadline diffs again within the next edit, before the engine moves the caret.
+        Thread.Sleep(TimeSpan.FromSeconds(2.2));
+        KeyInput.Send(surface, "u");
+        AssertEditedLineShown(surface, diff, 90);
+    });
+
+    [TestMethod]
+    public Task ReloadedBufferAtTheSameRevisionDoesNotReopenTheLine() => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
+    {
+        KeyInput.Send(surface, "90Gxu");
+        AssertEditedLineShown(surface, diff, 90);
+
+        var reloaded = new CodeBlock(diff.File!.File!);
+        var revision = diff.File.Document.Revision;
+        while (reloaded.Document.Revision < revision)
+        {
+            if (revision - reloaded.Document.Revision >= 2)
+            {
+                reloaded.Document.Replace(0, 0, "a");
+                reloaded.Document.Replace(0, 1, "");
+            }
+            else
+            {
+                reloaded.Document.Replace(0, 1, "l");
+            }
+        }
+
+        Assert.AreEqual(revision, reloaded.Document.Revision);
+        Assert.AreEqual(diff.File.Document.Text, reloaded.Document.Text);
+        diff.AttachFile(reloaded);
+        surface.FilesAttached();
+        Pump();
+        Assert.AreSame(reloaded, diff.File);
+        AssertRows(diff, null, "in the reloaded buffer");
     });
 
     [TestMethod]
@@ -49,20 +102,36 @@ public sealed partial class DocumentSurfaceTests
     });
 
     [TestMethod]
-    public Task LaterEditClosesTheLineAnEditOpened() => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
+    [DataRow("70Gdd")]
+    [DataRow("70GO<Esc>")]
+    public Task LaterEditClosesTheLineAnEditOpened(string edit) => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
     {
         KeyInput.Send(surface, "90Gxu");
         AssertEditedLineShown(surface, diff, 90);
 
-        // Deleting a line above moves the opened line to 89; neither it nor whatever is now line 90 stays open.
-        KeyInput.Send(surface, "70Gdd");
+        // Deleting or adding a line above moves the opened line; only the newly edited line stays open, not the old line
+        // at its new number or whatever is now line 90.
+        KeyInput.Send(surface, edit);
         Pump();
-        AssertCaretOnRowOf(surface, diff, 70, "after deleting a line");
-        AssertRows(diff, null, "after deleting a line");
+        AssertCaretOnRowOf(surface, diff, 70, "after the later edit");
+        AssertRows(diff, 70, "after the later edit");
         surface.RediffNow();
         Pump();
         AssertCaretOnRowOf(surface, diff, 70, "after the rediff");
-        AssertRows(diff, null, "after the rediff");
+        AssertRows(diff, 70, "after the rediff");
+    });
+
+    [TestMethod]
+    public Task EditElsewhereClosesTheLineAnEditOpened() => InFoldedEditableDiff(s_changedOnly, (surface, diff) =>
+    {
+        KeyInput.Send(surface, "90Gxu");
+        AssertEditedLineShown(surface, diff, 90);
+
+        var line = diff.File!.Document.GetLineByNumber(200);
+        diff.File.Document.Replace(line.Offset, 1, "L");
+        surface.BufferEditedElsewhere(diff.File);
+        Pump();
+        AssertRows(diff, null, "after an edit through another view");
     });
 
     [TestMethod]
@@ -87,7 +156,7 @@ public sealed partial class DocumentSurfaceTests
         Pump();
         surface.SetDiffView([diff], s_changedOnly);
         Pump();
-        AssertCaretOnRowOf(surface, diff, 90, "after showing every line and folding again");
+        AssertCaretShown(surface, diff, 90, "after showing every line and folding again");
         AssertRows(diff, 90, "after showing every line and folding again");
     });
 
@@ -103,15 +172,17 @@ public sealed partial class DocumentSurfaceTests
 
         surface.SetDiffView([diff], s_changedOnly);
         Pump();
+        AssertCaretShown(surface, diff, 90, "in split view");
         AssertRows(diff, 90, "in split view");
         surface.SetDiffView([diff], s_changedOnlyInline);
         Pump();
+        AssertCaretShown(surface, diff, 90, "back in inline view");
         AssertRows(diff, 90, "back in inline view");
 
         KeyInput.Send(surface, "60Gx");
         Pump();
         AssertCaretOnRowOf(surface, diff, 60, "after editing a changed line");
-        AssertRows(diff, null, "after editing a changed line");
+        AssertRows(diff, 60, "after editing a changed line");
     });
 
     /// <summary>
@@ -171,12 +242,17 @@ public sealed partial class DocumentSurfaceTests
                 Pump();
             }
 
-            AssertCaretOnRowOf(surface, diff, line, when);
-            var caret = surface.CaretBounds()!.Value;
-            Assert.IsTrue(caret.Top >= 0 && caret.Bottom <= surface.Viewport.Height,
-                $"The caret {caret} is on screen in {surface.Viewport} {when}.");
+            AssertCaretShown(surface, diff, line, when);
             AssertRows(diff, line, when);
         }
+    }
+
+    private static void AssertCaretShown(DocumentSurface surface, DiffBlock diff, int line, string when)
+    {
+        AssertCaretOnRowOf(surface, diff, line, when);
+        var caret = surface.CaretBounds()!.Value;
+        Assert.IsTrue(caret.Top >= 0 && caret.Bottom <= surface.Viewport.Height,
+            $"The caret {caret} is on screen in {surface.Viewport} {when}.");
     }
 
     private static void AssertCaretOnRowOf(DocumentSurface surface, DiffBlock diff, int line, string when)

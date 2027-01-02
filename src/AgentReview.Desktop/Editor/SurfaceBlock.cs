@@ -196,7 +196,7 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
     }
 
     private long _fileRevision = -1;
-    private (int Line, long Revision)? _opened;
+    private (VersionedDocument Document, int Line, long Revision)? _opened;
     private string[] _leftLines = [];
     private HeadAnchors? _headAnchors;
     private bool _headAnchorsKnown;
@@ -223,6 +223,8 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         if (right.Count == document.LineCount && right.Select((text, index) => (text, index)).All(line => line.text == LineText(document, line.index + 1)))
         {
             _fileRevision = document.Revision;
+            // A line kept open in the previous buffer closes, though its revision may match this one's.
+            Invalidate();
             return;
         }
 
@@ -249,12 +251,19 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
 
     /// <summary>
     /// Keeps a line of <see cref="File"/> and its context out of changed-only folds until the file is edited again, so
-    /// an edit that leaves the line as it was in the base doesn't fold it away under the caret.
+    /// an edit that leaves the line as it was in the base doesn't fold it away under the caret. True when rows changed.
     /// </summary>
-    internal void KeepOpen(int line)
+    internal bool KeepOpen(int line)
     {
-        _opened = (line, _fileRevision);
-        Invalidate();
+        _ = Lines;
+        var before = _sources;
+        _opened = (File!.Document, line, _fileRevision);
+        _lines = null;
+        _ = Lines;
+        if (before.AsSpan().SequenceEqual(_sources))
+            return false;
+        _wrapColumns = -1;
+        return true;
     }
 
     /// <summary>Whether edits since the last diff await <see cref="Rediff"/>, which pairs changed lines properly.</summary>
@@ -463,7 +472,9 @@ public sealed class DiffBlock(string title, IReadOnlyList<ProjectedDiffLine> lin
         // A file without changed lines (a pure rename, say) stays whole rather than folding away.
         var fold = View.ChangedOnly && source.Any(line => !IsUnchanged(line));
         var keep = new bool[source.Count];
-        var opened = fold && _opened is { } open && open.Revision == _fileRevision ? open.Line : -1;
+        // A buffer reloaded or attached later restarts its revisions, so the line only stays open in the one it was opened in.
+        var opened = fold && _opened is { } open && open.Revision == _fileRevision && ReferenceEquals(open.Document, File?.Document)
+            ? open.Line : -1;
         for (var i = 0; i < source.Count; i++)
         {
             if (!fold || !IsUnchanged(source[i]) || source[i].RightNumber == opened)
