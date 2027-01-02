@@ -837,6 +837,7 @@ public sealed partial class DocumentSurfaceTests
         using var worktree = new CommentFocusWorktree();
         var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? write = null;
         try
         {
             var block = (DiffBlock)review.Diff.Blocks.Single();
@@ -851,13 +852,13 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
             var rediffs = review.CountRediffs();
             box.Focus();
-            var write = github.Hold("thread");
+            write = github.Hold("thread");
             KeyInput.Send(box, "<C-CR>");
-            await WaitForSignal(write.Entered);
+            await WaitForSignal(write.Value.Entered);
             if (move == "sidebar")
                 review.FocusFiles();
             var before = review.Diff.CursorPosition;
-            write.Release.SetResult();
+            write.Value.Release.SetResult();
             await IdleAsync(review.Window);
             await CommentFocusReview.Drain();
 
@@ -885,6 +886,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            write?.Release.TrySetResult();
             await CloseAsync(review.Window);
         }
 
@@ -1132,6 +1134,7 @@ public sealed partial class DocumentSurfaceTests
         using var worktree = new CommentFocusWorktree();
         var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? load = null;
         try
         {
             var block = (DiffBlock)review.Diff.Blocks.Single();
@@ -1153,15 +1156,15 @@ public sealed partial class DocumentSurfaceTests
 
             if (matchFirst)
             {
-                var load = github.Hold("load");
+                load = github.Hold("load");
                 var reload = review.Reload();
-                await WaitForSignal(load.Entered);
+                await WaitForSignal(load.Value.Entered);
                 review.Diff.Focus();
                 review.Diff.RediffNow();
                 await CommentFocusReview.Drain();
                 Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
                 box.Focus();
-                load.Release.SetResult();
+                load.Value.Release.SetResult();
                 await reload;
                 await CommentFocusReview.Drain();
                 Assert.AreEqual(matched, review.CardRow, "A reload after the match keeps the card on its line.");
@@ -1189,6 +1192,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            load?.Release.TrySetResult();
             await CloseAsync(review.Window);
         }
 
@@ -1633,6 +1637,69 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     /// <summary>
+    /// Saves a comment, then asks for one on another line while it posts, and, in one case, for the first line's again,
+    /// which shows the same draft posting. Asking for the first line's comment after the save gets a new, empty text box
+    /// whose undo can't bring back what was posted.
+    /// </summary>
+    [TestMethod]
+    [DataRow("only another")]
+    [DataRow("back before the save")]
+    public Task NewCommentAskedForAfterAnotherWhileItsDraftPostsStartsEmpty(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Posted");
+            thread = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(thread.Value.Entered);
+
+            review.Diff.Focus();
+            review.Diff.RestoreCursor((0, review.CommentedRow + 1));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            var other = review.Composer;
+            Assert.IsTrue(other is { Text: "", IsReadOnly: false } && other != box && !box.IsAttachedToVisualTree(),
+                "The other line's comment gets its own card.");
+            DraftEditor? again = null;
+            if (order == "back before the save")
+            {
+                review.StartComment(left: false);
+                await CommentFocusReview.Drain();
+                again = review.Composer;
+                Assert.IsTrue(again is { Text: "Posted", IsReadOnly: true } && again != box && review.Posting,
+                    "Asking for the first line's comment again shows its draft posting.");
+            }
+
+            thread.Value.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+            if (again is not null)
+                Assert.IsNull(review.Composer, "Saving closes the card that showed it posting.");
+
+            review.StartComment(left: false);
+            await CommentFocusReview.Drain();
+            var next = review.Composer;
+            Assert.IsTrue(next is not null && next != box && next != again, "The next comment gets a new text box.");
+            Assert.AreEqual("", next.Text);
+            KeyInput.Send(next, "<Esc>u");
+            Assert.AreEqual("", next.Text, "Undo can't bring back the posted comment.");
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
     /// Asks for a comment again on the same line, then saves it while a reload replaces its card. Asking once more after
     /// the save gets a new, empty text box whose undo can't bring back what was posted.
     /// </summary>
@@ -1770,17 +1837,18 @@ public sealed partial class DocumentSurfaceTests
     {
         var github = new CommentFocusGitHub { PendingId = "PRR_1" };
         var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
         try
         {
             review.StartComment(left: false);
             var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             KeyInput.Type(box, "Clicked");
             var add = await FindButton(review.Diff, "Add to review");
-            var thread = github.Hold("thread");
+            thread = github.Hold("thread");
             add.Focus();
             Assert.AreSame(add, review.Focused);
             Click(add);
-            await WaitForSignal(thread.Entered);
+            await WaitForSignal(thread.Value.Entered);
             Assert.IsTrue(review.Focused is null or TopLevel, "The disabled button leaves focus nowhere.");
             var card = box.GetVisualAncestors().OfType<Border>().First(border => border.Classes.Contains("composer-card"));
 
@@ -1797,7 +1865,7 @@ public sealed partial class DocumentSurfaceTests
                 "The rebuilt card shows it's posting.");
             Assert.IsTrue(review.Focused is null or TopLevel, "Focus is still nowhere.");
 
-            thread.Release.SetResult();
+            thread.Value.Release.SetResult();
             await IdleAsync(review.Window);
             await CommentFocusReview.Drain();
             Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
@@ -1805,6 +1873,7 @@ public sealed partial class DocumentSurfaceTests
         }
         finally
         {
+            thread?.Release.TrySetResult();
             await CloseAsync(review.Window);
         }
 

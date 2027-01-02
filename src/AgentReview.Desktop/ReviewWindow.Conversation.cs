@@ -315,9 +315,7 @@ public sealed partial class ReviewWindow
         var target = selection is { } selected
             ? ReviewCommentTarget.From(selected.Block, selected.StartRow, selected.EndRow, selected.Side)
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
-        NewReviewComment requested = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
-        // Asking again for the same comment keeps it, so its card, and any write from that card, stay its own.
-        document.NewComment = document.NewComment == requested ? document.NewComment : requested;
+        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
         _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
         document.NewCommentShownLine = selection is { } at && target.Refusal is null ? NewCommentLine(at.Block, target) : null;
         UpdateInlineComments(force: true);
@@ -333,7 +331,7 @@ public sealed partial class ReviewWindow
     /// The new comment's card, reused while what it was built from is unchanged so a reload doesn't replace its
     /// editor, which would lose its caret, mode, and undo.
     /// </summary>
-    private (object Signature, NewReviewComment Comment, Border Card)? _newCommentCard;
+    private (object Signature, ReviewDocument Document, NewReviewComment Comment, Border Card)? _newCommentCard;
 
     /// <summary>
     /// What last took focus, which tells whose control left focus nowhere when a write disables it: a new comment's save
@@ -547,7 +545,7 @@ public sealed partial class ReviewWindow
         var conversation = document.Conversation!;
         var signature = (document, page, comment, conversation.Pending?.Id, conversation.PendingKnown, head);
         if (_newCommentCard is not { } card || !Equals(card.Signature, signature))
-            _newCommentCard = card = (signature, comment, BuildNewCommentCard(document, page, comment, head, surface));
+            _newCommentCard = card = (signature, document, comment, BuildNewCommentCard(document, page, comment, head, surface));
         return card.Card;
     }
 
@@ -639,8 +637,8 @@ public sealed partial class ReviewWindow
         {
             if (document.NewComment == comment)
                 document.NewComment = null;
-            // An equal comment can be another document's, so only this one's card is forgotten.
-            if (ReferenceEquals(_newCommentCard?.Comment, comment))
+            // Only this document's card, since an equal comment can be another document's.
+            if (_newCommentCard is { } card && card.Document == document && card.Comment == comment)
                 _newCommentCard = null;
         }
 
