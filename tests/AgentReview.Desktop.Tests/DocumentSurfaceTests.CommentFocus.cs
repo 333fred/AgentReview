@@ -21,6 +21,10 @@ public sealed partial class DocumentSurfaceTests
     {
         public string? PendingId;
         public bool FailDetails;
+
+        /// <summary>A local checkout of the pull request at its head, so the diff's right side is editable.</summary>
+        public string? Worktree;
+        public const string HeadText = "one\nextra\nkeep\ntwo\nnew\nthree\n";
         public readonly ConcurrentQueue<GraphQLCall> Writes = [];
         private readonly ConcurrentDictionary<string, (TaskCompletionSource Entered, TaskCompletionSource Release)> _holds = new();
         private bool _resolved;
@@ -105,6 +109,36 @@ public sealed partial class DocumentSurfaceTests
                     throw new CommandException("GitHub is unavailable.");
             }
 
+            if (program == "git" && Worktree is { } worktree)
+            {
+                var head = new string('b', 40);
+                switch (args)
+                {
+                    case ["worktree", "list", "--porcelain", "-z"]:
+                        return $"worktree {worktree}\0HEAD {head}\0\0";
+                    case ["rev-parse", "HEAD"]:
+                        return head + "\n";
+                    case ["cat-file", "-e", _]:
+                        return "";
+                    case ["cat-file", "-t", _]:
+                        return "commit\n";
+                    case ["merge-base", _, _]:
+                        return new string('a', 40);
+                    case ["status", ..]:
+                        return "";
+                    case ["ls-files", "-z", "--cached", ..]:
+                        return "src/app.txt\0other.txt\0";
+                    case ["ls-files", ..]:
+                        return "";
+                    case ["show", var file] when file == $"{head}:src/app.txt":
+                        return HeadText;
+                    case ["diff", ..]:
+                        args = ["pr", "diff", "42"];
+                        program = "gh";
+                        break;
+                }
+            }
+
             return (program, args) switch
             {
                 ("gh", ["pr", "view", "42", ..]) => $$"""
@@ -164,6 +198,50 @@ public sealed partial class DocumentSurfaceTests
         public bool Shows(string text) => Diff.GetVisualDescendants().OfType<TextBlock>().Any(block => block.IsEffectivelyVisible && block.Text == text);
 
         public bool HasButton(string label) => Diff.GetVisualDescendants().OfType<Button>().Any(button => Equals(button.Content, label));
+
+        /// <summary>The diff row the new comment's card shows under, as last laid out.</summary>
+        public int? CardRow
+        {
+            get
+            {
+                window.UpdateLayout();
+                return ((DiffBlock)Diff.Blocks.Single()).Annotations
+                    .SingleOrDefault(annotation => annotation.Control.GetVisualDescendants().OfType<DraftEditor>().Any())?.Row;
+            }
+        }
+
+        /// <summary>
+        /// Keeps an edit in the diff from being matched by the pause timer, as when saving comes sooner than the pause.
+        /// <see cref="DocumentSurface.RediffNow"/>, which the timer runs, still matches it.
+        /// </summary>
+        public void HoldRediffTimer() =>
+            ((DispatcherTimer?)typeof(DocumentSurface).GetField("_rediffTimer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Diff))?.Stop();
+
+        /// <summary>Where the cursor was each time the shown diff was diffed again.</summary>
+        public List<(int Block, int Row)> CountRediffs()
+        {
+            List<(int Block, int Row)> rediffs = [];
+            var block = Block;
+            Diff.DiffRediffed += diff =>
+            {
+                if (diff == block)
+                    rediffs.Add(Diff.CursorPosition);
+            };
+            return rediffs;
+        }
+
+        /// <summary>Edits the diff's right side, the file on disk, with Vim keys from <paramref name="row"/>.</summary>
+        public void EditAt(int row, string keys, string text = "")
+        {
+            ReadSide(left: false);
+            Diff.RestoreCursor((0, row));
+            KeyInput.Send(Diff, keys);
+            if (text.Length > 0)
+            {
+                KeyInput.Type(Diff, text);
+                KeyInput.Send(Diff, "<Esc>");
+            }
+        }
 
         public void OpenFile(string path)
         {
@@ -267,14 +345,15 @@ public sealed partial class DocumentSurfaceTests
         var review = new CommentFocusReview(window);
         window.Show();
         await IdleAsync(window);
-        await OpenFixturePullRequestAsync(window, new("checkout", "origin", "github.com/org/main", [], []),
+        await OpenFixturePullRequestAsync(window, new(github.Worktree ?? "checkout", "origin", "github.com/org/main", [], []),
             new(42, "Fix the build", "author", false));
         await WaitFor(() => review.Files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "src/app.txt"), window);
         review.OpenFile("src/app.txt");
         if (loaded)
             await IdleAsync(window);
         await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "src/app.txt" }], window);
-        Assert.IsTrue(review.CommentedRow is not (5 or 7 or < 0), "The commented row's index differs from its line numbers.");
+        Assert.IsTrue(github.Worktree is not null || review.CommentedRow is not (5 or 7 or < 0),
+            "The commented row's index differs from its line numbers.");
         return review;
     }
 
@@ -573,6 +652,400 @@ public sealed partial class DocumentSurfaceTests
             var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             await CommentFocusReview.Drain();
             Assert.AreSame(box, review.Focused, "\\ca from a thread's card focuses the new comment's text box.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    private sealed class CommentFocusWorktree : IDisposable
+    {
+        public string Root { get; } = Directory.CreateTempSubdirectory("comment-focus-").FullName;
+
+        public CommentFocusWorktree()
+        {
+            Directory.CreateDirectory(Path.Combine(Root, "src"));
+            File.WriteAllText(Path.Combine(Root, "src", "app.txt"), CommentFocusGitHub.HeadText);
+            File.WriteAllText(Path.Combine(Root, "other.txt"), "after\n");
+        }
+
+        public void Dispose() => Directory.Delete(Root, recursive: true);
+    }
+
+    /// <summary>
+    /// Comments on old line 6 or new line 5 of a checkout at the head, optionally with the line above too, then inserts a
+    /// line at the top of the file on disk, which moves the new side's lines but not the old side's.
+    /// </summary>
+    [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public Task NewCommentFollowsItsLineWhenUncommittedChangesMoveIt(bool left, bool upward) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            var line = left ? 6 : 5;
+            review.ReadSide(left);
+            review.Diff.RestoreCursor((0, block.RowOf(line, left)));
+            if (upward)
+                KeyInput.Route(review.Window, review.Diff, "Vk");
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Moved");
+
+            review.EditAt(0, "o", "added");
+            await WaitFor(() => !block.NeedsRediff, review.Window);
+            await IdleAsync(review.Window);
+            if (!left)
+                Assert.AreEqual(6, block.Anchors?.ToLocal(line), "The insert moved the new side's commented line down.");
+            else
+                Assert.AreNotEqual(line, block.Anchors?.ToLocal(line), "Mapping the old side's line as a head line would move it.");
+            var row = block.RowOf(left ? line : 6, left);
+            Assert.AreEqual(left ? "two" : "new", left ? block.Lines[row].Left : block.Lines[row].Right);
+            Assert.AreEqual(row, review.CardRow, "The card moves with its line.");
+
+            var rediffs = review.CountRediffs();
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(0, rediffs.Count, "Saving doesn't diff an already matched edit again.");
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, row), review.Diff.CursorPosition, "Saving returns to where the card showed.");
+            Assert.AreEqual(left ? 0 : 1, review.Diff.DiffSelection?.Side);
+            var thread = github.Written("addPullRequestReviewThread").Single();
+            Assert.AreEqual(line.ToString(System.Globalization.CultureInfo.InvariantCulture), thread.Variables["line"]);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Deletes the commented line on disk, after inserting one above it so its nearest surviving line isn't at its old
+    /// number, or deletes the file's last line.
+    /// </summary>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task NewCommentOnADeletedLineShowsAndReturnsToTheNextLine(bool last) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            var line = last ? 6 : 4;
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(line, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Gone");
+
+            if (!last)
+                review.EditAt(0, "o", "added");
+            review.EditAt(block.RowOf(last ? line : line + 1, false), "dd");
+            await WaitFor(() => !block.NeedsRediff, review.Window);
+            await IdleAsync(review.Window);
+            Assert.IsNull(block.Anchors!.ToLocal(line), "The commented line was deleted on disk.");
+            var nearest = block.Anchors.NearestLocal(line);
+            Assert.AreEqual(5, nearest);
+            Assert.IsTrue(last || nearest != line, "The nearest line isn't at the commented line's number.");
+            var row = block.RowOf(nearest, false);
+            Assert.AreEqual("new", block.Lines[row].Right);
+            Assert.AreEqual(row, review.CardRow, "The card shows under the nearest line.");
+
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, row), review.Diff.CursorPosition, "Saving returns to where the card showed.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Saves after an edit above the comment, sooner than the pause that matches the edit to the head, staying in the
+    /// composer or moving to the sidebar while the comment posts.
+    /// </summary>
+    [TestMethod]
+    [DataRow("stay")]
+    [DataRow("sidebar")]
+    public Task SavingBeforeAnEditIsMatchedMatchesItToReturnToTheLine(string move) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Soon");
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var rediffs = review.CountRediffs();
+            box.Focus();
+            var write = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(write.Entered);
+            if (move == "sidebar")
+                review.FocusFiles();
+            var before = review.Diff.CursorPosition;
+            write.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+
+            if (move == "sidebar")
+            {
+                Assert.IsTrue(review.Files.IsKeyboardFocusWithin, "Focus stays where the user moved it.");
+                Assert.AreEqual(0, rediffs.Count, "Saving after the user moved on doesn't match the edit.");
+                Assert.IsTrue(block.NeedsRediff);
+                Assert.AreEqual(before, review.Diff.CursorPosition, "The diff's cursor stays.");
+                return true;
+            }
+
+            var row = block.RowOf(6, false);
+            Assert.AreEqual("new", block.Lines[row].Right, "Matching the edit moved the commented line down.");
+            Assert.AreEqual(1, rediffs.Count, "Saving matches the edit once.");
+            Assert.AreNotEqual((0, row), rediffs[0], "The edit is matched before the cursor returns.");
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, row), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side, "Saving reads the commented side.");
+            Assert.IsNull(review.Composer, "The composer closes.");
+
+            // The pause's timer runs this, and finds nothing left to match.
+            review.Diff.RediffNow();
+            Assert.AreEqual(1, rediffs.Count, "The pause doesn't match the edit again.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Reloads the conversation while an edit above the comment awaits matching, before or after the edit is matched.
+    /// The card stays where it shows until the match places it, and its text box keeps focus, caret, and mode.
+    /// </summary>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task NewCommentCardWaitsForAnEditToBeMatched(bool matchFirst) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Soon");
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var held = review.CardRow;
+            var matched = block.RowOf(6, false);
+            Assert.AreNotEqual(matched, held, "Matching the edit moves the card.");
+            box.Focus();
+            KeyInput.Send(box, "<Left><Left>");
+            var caret = (box.Vim.Mode, box.CaretIndex);
+
+            if (matchFirst)
+            {
+                var load = github.Hold("load");
+                var reload = review.Reload();
+                await WaitForSignal(load.Entered);
+                review.Diff.Focus();
+                review.Diff.RediffNow();
+                await CommentFocusReview.Drain();
+                Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
+                box.Focus();
+                load.Release.SetResult();
+                await reload;
+                await CommentFocusReview.Drain();
+                Assert.AreEqual(matched, review.CardRow, "A reload after the match keeps the card on its line.");
+            }
+            else
+            {
+                await review.Reload();
+                await CommentFocusReview.Drain();
+                Assert.AreEqual(held, review.CardRow, "A reload before the match leaves the card where it shows.");
+                Assert.AreSame(box, review.Composer);
+                Assert.AreSame(box, review.Focused);
+                Assert.AreEqual(caret, (box.Vim.Mode, box.CaretIndex));
+                review.Diff.Focus();
+                review.Diff.RediffNow();
+                await CommentFocusReview.Drain();
+                Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
+                box.Focus();
+            }
+
+            Assert.AreSame(box, review.Composer);
+            Assert.AreSame(box, review.Focused);
+            Assert.AreEqual(caret, (box.Vim.Mode, box.CaretIndex));
+            KeyInput.Type(box, "X");
+            Assert.AreEqual("SoXon", box.Text);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>Edits the file above the comment in an editor split off beside the diff, which shares its buffer.</summary>
+    [TestMethod]
+    public Task SavingAfterAnEditBesideTheDiffReturnsToTheLine() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Beside");
+
+            review.Diff.Focus();
+            KeyInput.Route(review.Window, review.Diff, ":vsplit<CR>");
+            await WaitFor(() => review.Focused is DocumentSurface surface && surface != review.Diff, review.Window);
+            var beside = (DocumentSurface)review.Focused!;
+            Assert.IsTrue(beside.Blocks is [CodeBlock code] && ReferenceEquals(code, block.File), "The editor shares the diff's buffer.");
+            var rediffs = review.CountRediffs();
+            KeyInput.Send(beside, "ggOadded<Esc>");
+            Assert.AreEqual(1, rediffs.Count, "The diff matches an edit made beside it right away.");
+            Assert.IsFalse(block.NeedsRediff);
+            Assert.AreEqual(6, block.Anchors?.ToLocal(5));
+
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, rediffs.Count, "Saving doesn't diff the matched edit again.");
+            var row = block.RowOf(6, false);
+            Assert.AreEqual("new", block.Lines[row].Right);
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, row), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task NewCommentKeyOnADraftInNormalModeTypesIntoIt() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Why?");
+            KeyInput.Send(box, "<Esc>");
+            Assert.AreEqual((VimMode.Normal, 3), (box.Vim.Mode, box.CaretIndex));
+
+            review.StartComment(left: false);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Composer, "Asking again for the same comment keeps its draft.");
+            Assert.AreSame(box, review.Focused);
+            Assert.AreEqual((VimMode.Insert, 3), (box.Vim.Mode, box.CaretIndex));
+            KeyInput.Type(box, "X");
+            Assert.AreEqual("WhyX?", box.Text);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SavingAReopenedPullRequestsEarlierCommentLeavesTheNewComposerInCharge() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var first = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            var earlier = CurrentReviewDocument(review.Window);
+            KeyInput.Type(first, "First");
+            var write = github.Hold("thread");
+            KeyInput.Send(first, "<C-CR>");
+            await WaitForSignal(write.Entered);
+
+            await OpenFixturePullRequestAsync(review.Window, new("checkout", "origin", "github.com/org/main", [], []),
+                new(42, "Fix the build", "author", false));
+            await WaitFor(() => review.Files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "src/app.txt"), review.Window);
+            review.OpenFile("src/app.txt");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "src/app.txt" }], review.Window);
+            Assert.AreNotSame(earlier, CurrentReviewDocument(review.Window), "Reopening the pull request makes a new document.");
+            Assert.IsFalse(write.Release.Task.IsCompleted, "The earlier comment's write is still held.");
+
+            review.StartComment(left: false);
+            await WaitFor(() => review.Composer is not null, review.Window);
+            var box = review.Composer!;
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Focused);
+            Assert.IsTrue(box is { Text: "First", IsReadOnly: true } && review.Posting, "The reopened composer shows the earlier write.");
+
+            write.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Focused, "Saving the earlier comment doesn't take focus from the new one.");
+            Assert.AreEqual("", box.Text);
+            KeyInput.Type(box, "Second");
+
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Composer, "A reload keeps the new comment's composer.");
+            Assert.AreSame(box, review.Focused, "A reload keeps focus in the new comment's composer.");
+
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            CollectionAssert.AreEqual(new[] { "First", "Second" }, github.Written("addPullRequestReviewThread").Select(call => call.Body).ToArray());
+            review.AssertOnCommentedLine(left: false, "after saving the new comment");
         }
         finally
         {

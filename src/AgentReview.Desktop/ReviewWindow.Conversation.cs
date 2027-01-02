@@ -19,8 +19,7 @@ internal sealed record PullRequestConversation(string? Viewer, PendingReview? Pe
     IReadOnlyList<ReviewThread>? Threads, IReadOnlyDictionary<string, IReadOnlyList<ReactionState>>? Reactions);
 
 /// <summary>A new review comment being written on <see cref="Page"/> against the diff of <see cref="Head"/>.</summary>
-/// <remarks><see cref="ShownLine"/> is the diff line it shows under, which differs from the target's with uncommitted changes.</remarks>
-internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head, int? ShownLine);
+internal sealed record NewReviewComment(ReviewCommentTarget Target, string Page, string Head);
 
 public sealed partial class ReviewWindow
 {
@@ -316,14 +315,7 @@ public sealed partial class ReviewWindow
         var target = selection is { } selected
             ? ReviewCommentTarget.From(selected.Block, selected.StartRow, selected.EndRow, selected.Side)
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
-        int? shown = null;
-        if (selection is { } range && target.Line is not null && range.EndRow < range.Block.Lines.Count)
-        {
-            var row = range.Block.Lines[range.EndRow];
-            shown = target.Anchor.LeftSide ? row.LeftNumber : row.RightNumber;
-        }
-
-        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head, shown ?? target.Line);
+        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
         _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
         UpdateInlineComments(force: true);
     }
@@ -358,7 +350,11 @@ public sealed partial class ReviewWindow
                 && unmoved && _newCommentCard is { } card
                 && card.Comment == request.Comment && card.Card.IsAttachedToVisualTree()
                 && card.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } box)
+            {
+                // Asking for a comment again, on a draft left in Normal mode, is for typing into it.
                 box.Focus();
+                box.StartInsert();
+            }
         }, DispatcherPriority.Loaded);
     }
 
@@ -416,7 +412,14 @@ public sealed partial class ReviewWindow
 
             if (document.NewComment is { } comment && comment.Page == page.Path
                 && NewCommentCard(document, page, surface) is { } card)
-                annotations.Add(new(card, comment.ShownLine, comment.Target.Anchor.LeftSide));
+            {
+                // Lines can't be mapped while edits await a rediff, so the card stays put until the rediff refreshes it.
+                var line = block.Anchors?.Unavailable is not null
+                    && block.Annotations.FirstOrDefault(shown => shown.Control == card) is { } placed
+                        ? placed.Line
+                        : NewCommentLine(block, comment.Target);
+                annotations.Add(new(card, line, comment.Target.Anchor.LeftSide));
+            }
         }
 
         Diff.SetAnnotations(block, annotations, marks);
@@ -435,10 +438,19 @@ public sealed partial class ReviewWindow
     {
         if (thread.IsFileLevel || thread.IsOutdated || thread.Line is not { } line)
             return (null, false);
-        if (thread.IsLeftSide || block.Anchors is not { } anchors)
-            return (line, thread.IsLeftSide);
-        return (anchors.ToLocal(line) ?? anchors.NearestLocal(line), false);
+        return (ShownLine(block, line, thread.IsLeftSide), thread.IsLeftSide);
     }
+
+    /// <summary>The diff line a new comment shows under, or null for a file comment, which shows above the first line.</summary>
+    private static int? NewCommentLine(DiffBlock block, ReviewCommentTarget target) =>
+        target.Line is { } line ? ShownLine(block, line, target.Anchor.LeftSide) : null;
+
+    /// <summary>
+    /// Where a head line, or a base line when <paramref name="left"/>, is in the diff: uncommitted changes move head
+    /// lines, and one changed locally shows at the nearest line after it.
+    /// </summary>
+    private static int ShownLine(DiffBlock block, int line, bool left) =>
+        left || block.Anchors is not { } anchors ? line : anchors.ToLocal(line) ?? anchors.NearestLocal(line);
 
     /// <summary>Set when a refresh was skipped to keep focus in a thread, so it runs once focus returns to the diff.</summary>
     private bool _inlineCommentsStale;
@@ -616,7 +628,8 @@ public sealed partial class ReviewWindow
         {
             if (document.NewComment == comment)
                 document.NewComment = null;
-            if (_newCommentCard?.Comment == comment)
+            // An equal comment can be another document's, so only this one's card is forgotten.
+            if (ReferenceEquals(_newCommentCard?.Comment, comment))
                 _newCommentCard = null;
         }
 
@@ -632,9 +645,12 @@ public sealed partial class ReviewWindow
             if (!returning)
                 return;
 
+            // Edits awaiting a rediff can't place the line yet, so they're matched now; failing that, the caret stays.
+            Diff.RediffNow();
             UpdateInlineComments(force: true);
             Diff.Focus();
-            if (comment.ShownLine is { } line && document.ActivePage.Block is DiffBlock block)
+            if (document.ActivePage.Block is DiffBlock block && block.Anchors?.Unavailable is null
+                && NewCommentLine(block, target) is { } line)
                 Diff.RevealLine(block, line, target.Anchor.LeftSide);
         }
 
