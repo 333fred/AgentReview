@@ -1429,9 +1429,9 @@ public sealed partial class DocumentSurfaceTests
             Second = new() { Worktree = _second.Root, Listed = true, Number = 43, Repository = "org/other", PendingId = "PRR_2" };
             _database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
             var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", _first.Root, GitHubId: 101));
+                new RepositoryRecord(Guid.NewGuid(), "org", "main", _first.Root, GitHubId: 101));
             (catalog, var other) = catalog.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "other", _second.Root, GitHubId: 111));
+                new RepositoryRecord(Guid.NewGuid(), "org", "other", _second.Root, GitHubId: 111));
             using (var store = new WorkspaceCatalogStore(_database))
             {
                 store.Load();
@@ -2608,7 +2608,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("comment-focus-workspace-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
