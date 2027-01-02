@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace AgentReview.Core;
 
@@ -307,10 +308,7 @@ public sealed partial class ReviewService(RunCommand run)
                     $"repos/{parts[1]}/{parts[2]}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (CommandException error) when (error is not GitHubAuthException
-            && (error.Message.Contains("(HTTP 404)", StringComparison.Ordinal)
-                || error.Message is "gh: HTTP 404"
-                || error.Message.StartsWith("gh: HTTP 404:", StringComparison.Ordinal)))
+        catch (CommandException error) when (error is not GitHubAuthException && IsMissingReference(error.Message))
         {
             throw new CommandException(
                 $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
@@ -403,6 +401,18 @@ public sealed partial class ReviewService(RunCommand run)
                 throw new IOException($"The worktree destination already exists: {path}");
         }
     }
+
+    private static bool IsMissingReference(string message)
+    {
+        // The server's error text can itself start with a status. Prefer the suffix gh appends.
+        var status = ReferenceStatusSuffix().Match(message);
+        return status.Success
+            ? status.Groups[1].ValueSpan.SequenceEqual("404")
+            : message is "gh: HTTP 404" || message.StartsWith("gh: HTTP 404:", StringComparison.Ordinal);
+    }
+
+    [GeneratedRegex(@"\(HTTP ([0-9]{3})\)\z")]
+    private static partial Regex ReferenceStatusSuffix();
 
     private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)

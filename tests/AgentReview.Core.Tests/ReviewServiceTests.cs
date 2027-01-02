@@ -321,6 +321,7 @@ public sealed class ReviewServiceTests
     [DataRow("gh: HTTP 500: https://example.com/repos/org/repo/issues/404")]
     [DataRow("gh: HTTP 4040")]
     [DataRow("gh: Get \"https://example.com/HTTP 404/repos/org/repo/issues/404\": request failed")]
+    [DataRow("gh: HTTP 404: upstream route not found (HTTP 502)")]
     public async Task OtherReferenceErrorsAreNotReportedAsMissing(string diagnostic)
     {
         var failure = new CommandException(diagnostic);
