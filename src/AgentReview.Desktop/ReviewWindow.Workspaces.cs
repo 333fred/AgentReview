@@ -16,6 +16,8 @@ public sealed partial class ReviewWindow
     private CancellationTokenSource? _sessionLoad;
     private WorkspaceCatalog _catalog = WorkspaceCatalog.Empty;
     private WorkspaceEntry[] _savedWorkspaces = [];
+    // The workspace page shows only a workspace whose layout and items have been switched to, not one still deferred.
+    private bool _workspaceSwitchedTo;
     private Guid? _activeWorkspaceId;
     private WorkspaceEntry? _activeWorkspace => _activeWorkspaceId is { } id
         && _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == id) is { } workspace
@@ -25,6 +27,7 @@ public sealed partial class ReviewWindow
     private WorkspaceEntry? _deferredWorkspace;
     private bool _settingsReady;
     private bool _updatingLists;
+    private bool _catalogLoadSettled;
 
     private async Task InitializeWorkspacesAsync(string? checkout, TaskCompletionSource startup)
     {
@@ -39,7 +42,10 @@ public sealed partial class ReviewWindow
                 return;
             Track(PruneCacheAsync());
             _settingsReady = true;
+            _catalogLoadSettled = true;
             var first = catalog.Workspaces.FirstOrDefault()?.Id;
+            // Both rails stay disabled until now, so nothing the user chose can be overridden here.
+            SetDiscovery(first is null ? _discoveryPages.FirstOrDefault() : null);
             SetWorkspaceLists(catalog, first, first);
             WelcomeMessage.Text = "Add a local Git checkout in Settings to start reviewing pull requests.";
         }
@@ -48,6 +54,8 @@ public sealed partial class ReviewWindow
         {
             WelcomeMessage.Text = "Saved workspaces couldn't be loaded. See Settings for details.";
             SettingsStatus.Text = $"Couldn't load workspace settings from {_store.FilePath}: {error.Message}";
+            _catalogLoadSettled = true;
+            UpdateSettingsActions();
             return;
         }
         finally
@@ -85,12 +93,16 @@ public sealed partial class ReviewWindow
     private void SetWorkspaceLists(WorkspaceCatalog catalog, Guid? active, Guid? selected, bool keepName = false,
         StatusAuthority? reloadStatusAuthority = null, Func<bool>? switchMayPublish = null)
     {
+        // A create or add that took the selection from the shown target replaces it.
+        if (_discovery is null)
+            LeaveTarget(restore: false);
         var previous = _activeWorkspace;
         var previousSelection = SavedWorkspaces.SelectedItem as WorkspaceEntry;
-        _catalog = catalog;
+        ReplaceCatalog(catalog);
         var nextActive = catalog.Workspaces.Any(workspace => workspace.Id == active)
             ? active : catalog.Workspaces.FirstOrDefault()?.Id;
-        _activeWorkspaceId = nextActive;
+        // A target view has no active workspace; leaving it picks the workspace to return to.
+        _activeWorkspaceId = _target is null ? nextActive : null;
         PrunePinnedDetails();
         var workspaces = WorkspaceEntry.From(catalog);
         _savedWorkspaces = workspaces;
@@ -98,7 +110,9 @@ public sealed partial class ReviewWindow
         try
         {
             WorkspaceRail.ItemsSource = workspaces;
-            WorkspaceRail.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId);
+            WorkspaceRail.SelectedItem = _discovery is null
+                ? workspaces.FirstOrDefault(workspace => workspace.Id == _activeWorkspaceId) : null;
+            DiscoveryRail.SelectedItem = _discovery;
             SavedWorkspaces.ItemsSource = workspaces;
             SavedWorkspaces.SelectedItem = workspaces.FirstOrDefault(workspace => workspace.Id == selected);
             SavedWorkspacesHint.IsVisible = workspaces.Length == 0;
@@ -108,6 +122,7 @@ public sealed partial class ReviewWindow
         {
             _updatingLists = false;
         }
+        UpdateDestinationVisibility();
 
         if (keepName || previousSelection?.Id == selected && selected is not null)
         {
@@ -178,18 +193,53 @@ public sealed partial class ReviewWindow
         _workspaceSwitchDeferred = false;
         ReconcileWorkspace(previous, initial);
     }
+    private void DiscoverySelectionChanged(object? sender, SelectionChangedEventArgs args)
+    {
+        if (_updatingLists || DiscoveryRail.SelectedItem is not DiscoveryDestination destination)
+            return;
+        // Choosing a destination is a selection, so a workspace being created or added doesn't take it over.
+        var changed = _discovery != destination;
+        if (changed)
+            _workspaceSelectionVersion++;
+        SetDiscovery(destination);
+        SetRailSelection(WorkspaceRail, null);
+        ShowSettings(false);
+        if (changed)
+            LeaveTarget(restore: true);
+        UpdateDestinationVisibility();
+    }
+
+    private void SetRailSelection(ListBox rail, object? item)
+    {
+        _updatingLists = true;
+        try
+        {
+            rail.SelectedItem = item;
+        }
+        finally
+        {
+            _updatingLists = false;
+        }
+    }
+
     private async void WorkspaceSelectionChanged(object? sender, SelectionChangedEventArgs args)
     {
         using var busy = _work.Begin();
         if (!_updatingLists && WorkspaceRail.SelectedItem is WorkspaceEntry target)
         {
+            var leavingDiscovery = _discovery is not null;
+            LeaveTarget(restore: false);
+            SetDiscovery(null);
+            SetRailSelection(DiscoveryRail, null);
             ShowSettings(false);
             var previous = _activeWorkspace;
-            if (_activeWorkspaceId != target.Id)
+            // Returning from a destination to the active workspace is still a choice that a pending create must respect.
+            if (leavingDiscovery || _activeWorkspaceId != target.Id)
             {
                 _activeWorkspaceId = target.Id;
                 _workspaceSelectionVersion++;
             }
+            UpdateDestinationVisibility();
             if (_closing || _startupWorkspacePending)
             {
                 ReconcileWorkspace(previous);
@@ -222,6 +272,8 @@ public sealed partial class ReviewWindow
         SettingsButton.IsChecked = visible;
         SettingsPage.IsVisible = visible;
         ReviewPage.IsVisible = !visible;
+        // Settings covers the destination, so its load stops until the destination is shown again.
+        RunDiscovery();
         UpdateSidebarVisibility();
         if (visible && SavedWorkspaces.SelectedItem is null)
         {
@@ -234,8 +286,23 @@ public sealed partial class ReviewWindow
 
     private void UpdateSidebarVisibility()
     {
-        Sidebar.IsVisible = _activeWorkspace is not null;
+        Sidebar.IsVisible = _activeWorkspace is not null || _target is not null;
         SidebarToggle.IsChecked = !Dock.Layout.IsClosed(Panes.Items);
+    }
+
+    // The workspace page hides its panes without making them unavailable, so the dock keeps a maximized group.
+    private void UpdateDestinationVisibility()
+    {
+        var workspaceWasShown = WorkspacePage.IsVisible;
+        var targetShown = _target is not null;
+        DiscoveryPage.IsVisible = _discovery is not null && !targetShown;
+        RenderDiscovery();
+        WorkspacePage.IsVisible = targetShown || _discovery is null && _workspaceSwitchedTo;
+        Welcome.IsVisible = !targetShown && _discovery is null && !_workspaceSwitchedTo;
+        AddWorkspaceItemsButton.IsVisible = HideFinishedItems.IsVisible = !targetShown;
+        UpdateSidebarVisibility();
+        if (!workspaceWasShown && WorkspacePage.IsVisible)
+            QueueCurrentVisit();
     }
 
     private static void FocusList(ListBox list)
@@ -386,11 +453,13 @@ public sealed partial class ReviewWindow
 
     internal async Task AddCheckoutAsync(string path)
     {
-        var selectionVersion = _workspaceSelectionVersion;
+        // Adding a checkout can show a workspace, so asking for it is a rail choice that older requests yield to.
+        var selectionVersion = ++_workspaceSelectionVersion;
+        YieldPendingTargetOpen();
         var repository = await IdentifyCheckoutAsync(path);
         var id = Guid.NewGuid();
         var itemId = Guid.NewGuid();
-        await EditCatalogAsync(catalog =>
+        await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
         {
             var known = catalog.FindRepositoryByPath(repository.LocalPath!);
             var (updated, added) = known is not null ? (catalog, known) : catalog.AddRepository(repository);
@@ -405,12 +474,22 @@ public sealed partial class ReviewWindow
             return (updated.AddWorkspace(workspace), (id, $"Added {workspace.Name}."));
         }, result =>
         {
-            if (selectionVersion == _workspaceSelectionVersion && _activeWorkspaceId != result.Item1)
+            if (selectionVersion == _workspaceSelectionVersion
+                && (_discovery is not null || _activeWorkspaceId != result.Item1))
+            {
+                SetDiscovery(null);
                 SetWorkspaceLists(_catalog, result.Item1, result.Item1);
+            }
             SettingsStatus.Text = result.Item2;
-        }, result => selectionVersion == _workspaceSelectionVersion
-            ? (result.Item1, result.Item1)
-            : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id));
+        }, result =>
+        {
+            if (selectionVersion == _workspaceSelectionVersion)
+            {
+                SetDiscovery(null);
+                return (result.Item1, result.Item1);
+            }
+            return (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
+        });
     }
 
     private async void RenameWorkspace(object? sender, RoutedEventArgs args)
@@ -424,7 +503,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var existing = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == selected.Id)
                     ?? throw new InvalidOperationException("The workspace was removed.");
@@ -447,7 +526,7 @@ public sealed partial class ReviewWindow
 
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 if (catalog.Workspaces.All(workspace => workspace.Id != selected.Id))
                     throw new InvalidOperationException("The workspace was removed.");
@@ -460,7 +539,7 @@ public sealed partial class ReviewWindow
                 SettingsStatus.Text = $"Removed {selected.Name} from the app. Its checkout was not changed.";
             }, result =>
             {
-                var active = (WorkspaceRail.SelectedItem as WorkspaceEntry)?.Id;
+                var active = _activeWorkspaceId;
                 if (active == result.Removed)
                     active = result.Fallback;
                 var selectedWorkspace = (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id;
@@ -482,7 +561,7 @@ public sealed partial class ReviewWindow
             await beforeSave();
         await ReportSettingsErrorsAsync(async () =>
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.FindRepository(id);
                 if (current is null || current.GitHubIdentity != review.RepositoryIdentity)
@@ -532,6 +611,7 @@ public sealed partial class ReviewWindow
         var canChange = _settingsReady && !_catalogEditsSealed;
         var selected = SavedWorkspaces.SelectedItem as WorkspaceEntry;
         WorkspaceRail.IsEnabled = canChange;
+        DiscoveryRail.IsEnabled = _catalogLoadSettled && !_catalogEditsSealed;
         HideFinishedItems.IsEnabled = canChange;
         CreateWorkspaceButton.IsEnabled = AddCheckoutButton.IsEnabled = NewWorkspaceButton.IsEnabled = canChange;
         RemoveWorkspaceButton.IsEnabled = canChange && selected is not null;

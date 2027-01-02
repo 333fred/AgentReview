@@ -113,6 +113,10 @@ public sealed partial class ReviewWindow
                 roots.Add((root, repository.Name ?? Path.GetFileName(root.TrimEnd('\\', '/')), repository.GitHubIdentity));
         }
 
+        // A GitHub-only target's directory is only a temporary working directory, not a checkout.
+        if (_target?.Source is { HasCheckout: true } target && seen.Add(target.Directory))
+            roots.Add((target.Directory, ShortRepository(target.Repository), target.RepositoryIdentity));
+
         return roots;
     }
 
@@ -407,8 +411,18 @@ public sealed partial class ReviewWindow
             return code.Document.Text;
 
         review = CurrentLive(review);
-        var text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(review, diff, file.Path, cancellationToken),
-            cancellationToken);
+        var subject = document.Origin.For(review.Repository, null, "a file of").Subject;
+        string text;
+        try
+        {
+            text = await Task.Run(() => _reviews.ReadPullRequestFileAsync(review, diff, file.Path, cancellationToken),
+                cancellationToken);
+        }
+        catch (CommandException error) when (subject is not null)
+        {
+            // Previews, symbols and code commands show this message, and in a target view gh's own output mustn't show.
+            throw new IOException(TargetFailureMessage(error, subject.View.Host, subject.Label, "load"), error);
+        }
         return text.Length > WorkspaceFiles.MaximumFileBytes ? throw new IOException("This file is too large to show.") : text;
     }
 
@@ -468,6 +482,7 @@ public sealed partial class ReviewWindow
     {
         var slug = repository ?? _workspace?.Repository;
         var label = $"{ShortRepository(slug)} {(pullRequest ? "pull request" : "issue")} #{number}";
+        var origin = OriginHere(slug, number);
         return new(label, () =>
         {
             var body = new StackPanel { Spacing = 8 };
@@ -479,12 +494,12 @@ public sealed partial class ReviewWindow
             if (!_goToBodies.TryGetValue((identity, pullRequest, number), out var load) || load.IsFaulted || load.IsCanceled)
                 _goToBodies[(identity, pullRequest, number)] = load = Task.Run(() =>
                     _reviews.LoadBodyAsync(review.Directory, review.Repository, pullRequest, number, _goToLifetime.Token));
-            Track(ShowBodyAsync(load, body));
+            Track(ShowBodyAsync(load, body, origin));
             return card;
         });
     }
 
-    private async Task ShowBodyAsync(Task<string> load, StackPanel host)
+    private async Task ShowBodyAsync(Task<string> load, StackPanel host, LoadOrigin origin)
     {
         Control content;
         try
@@ -499,7 +514,8 @@ public sealed partial class ReviewWindow
         {
             content = new SelectableTextBlock
             {
-                Text = $"Couldn't load the description: {OneLine(error.Message)}",
+                Text = origin.Subject is { } subject ? TargetFailureMessage(error, subject.View.Host, subject.Label, "load")
+                    : $"Couldn't load the description: {OneLine(error.Message)}",
                 Foreground = ThemeBrush("Base03"),
                 TextWrapping = TextWrapping.Wrap,
             };
@@ -585,7 +601,10 @@ public sealed partial class ReviewWindow
 
     private async Task OpenGoToFileAsync(GoToFile file, int? line)
     {
-        var navigation = ReserveNavigation();
+        // In a target view, a checkout file chosen for an editor beside the document leaves the status with whatever holds
+        // it until the file shows or fails to read, as one opened beside does.
+        var editor = EditorOf(ActiveEditor);
+        var navigation = ReserveNavigation(paneSwitch: _target is not null && editor is not null && file.Root is not null);
         var statusNavigation = _statusNavigation.Capture();
         var status = _itemChangeStatus.Capture();
         if (file.Root is null)
@@ -595,12 +614,13 @@ public sealed partial class ReviewWindow
         }
 
         // From an editor beside the document, files open in that editor, as in the current Vim window.
-        if (EditorOf(ActiveEditor) is { } editor)
+        if (editor is not null)
         {
             await ShowInEditorAsync(editor, file, line);
             return;
         }
 
+        var choice = _target is null ? 0 : ++_targetChoices;
         SurfaceBlock block;
         string? notice = null;
         try
@@ -617,7 +637,7 @@ public sealed partial class ReviewWindow
         {
             if (navigation.IsCurrent)
             {
-                if (status.IsCurrent && statusNavigation.IsCurrent)
+                if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
                     Status.Text = $"Couldn't open {file.Path}: {OneLine(error.Message)}";
                 FocusPane(Panes.Document);
             }
@@ -628,6 +648,7 @@ public sealed partial class ReviewWindow
         if (!navigation.IsCurrent)
             return;
 
+        ClaimTargetNavigation();
         CancelLoad();
         SetLoading(_primary.IsRunning || _issueLoad.IsRunning);
         ClearPullRequest();
@@ -644,7 +665,7 @@ public sealed partial class ReviewWindow
         Diff.IsReadOnly = false;
         Diff.SetBlocks([block]);
         UpdateItemMenuButton();
-        if (status.IsCurrent && statusNavigation.IsCurrent)
+        if (status.IsCurrent && statusNavigation.IsCurrent && TakeTargetStatus(choice))
             Status.Text = WithCheckoutNotice(notice ?? (block is CodeBlock { File.HasMixedNewLines: true } mixed
                 ? $"{file.Path} mixes line endings; saving uses {(mixed.File.NewLine == "\r\n" ? "CRLF" : mixed.File.NewLine == "\n" ? "LF" : "CR")} throughout."
                 : Path.Combine(file.Root!, file.Path)), RepositoryCheckoutNotice(_catalog.FindRepositoryByPath(file.Root!)));
@@ -739,6 +760,9 @@ public sealed partial class ReviewWindow
         private bool _documentStarted;
 
         public event Action<GoToSources>? Changed;
+
+        /// <summary>The target view the palette was opened in, whose leaving closes it.</summary>
+        public TargetView? Target { get; } = window._target;
 
         public string? DocumentStatus { get; private set; }
 

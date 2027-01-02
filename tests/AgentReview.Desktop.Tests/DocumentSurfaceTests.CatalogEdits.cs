@@ -57,7 +57,7 @@ public sealed partial class DocumentSurfaceTests
                 blocker.ExecuteForTesting("BEGIN IMMEDIATE");
                 transaction = true;
                 var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForIssue(repository.Id, 7), repository.Id,
-                    "issue #7", "Issue");
+                    "issue #7", "Issue", ReviewWindow.LoadOrigin.Ordinary);
                 pin = window.SetWorkspaceItemAsync(workspace.Id, target, include: true, pin: true);
                 Assert.IsFalse(pin.IsCompleted);
             }
@@ -674,7 +674,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
             transaction = true;
-            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat");
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat", ReviewWindow.LoadOrigin.Ordinary);
             var first = window.SetWorkspaceItemAsync(workspace.Id, target, include: true, pin: true);
             Assert.IsFalse(first.IsCompleted);
             Task<string?>? duplicate = null;
@@ -732,9 +732,9 @@ public sealed partial class DocumentSurfaceTests
             transaction = true;
             var repositoryId = workspace.Items.Single().RepositoryId;
             var chatA = new ReviewWindow.ItemTarget(
-                WorkspaceItem.ForSession("chat-a", repositoryId), repositoryId, "chat a", "Chat A");
+                WorkspaceItem.ForSession("chat-a", repositoryId), repositoryId, "chat a", "Chat A", ReviewWindow.LoadOrigin.Ordinary);
             var chatB = new ReviewWindow.ItemTarget(
-                WorkspaceItem.ForSession("chat-b", repositoryId), repositoryId, "chat b", "Chat B");
+                WorkspaceItem.ForSession("chat-b", repositoryId), repositoryId, "chat b", "Chat B", ReviewWindow.LoadOrigin.Ordinary);
             var pinA = window.SetWorkspaceItemAsync(workspace.Id, chatA, include: true, pin: true);
             var unpinB = window.SetWorkspaceItemAsync(workspace.Id, chatB, include: false, pin: true);
             var pinB = window.SetWorkspaceItemAsync(workspace.Id, chatB, include: true, pin: true);
@@ -1132,7 +1132,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await IdleAsync(window);
             var target = new ReviewWindow.ItemTarget(
-                WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "From issue");
+                WorkspaceItem.ForIssue(repository.Id, 3), repository.Id, "issue #3", "From issue", ReviewWindow.LoadOrigin.Ordinary);
             var createdId = await window.CreateWorkspaceAsync(target);
             Assert.IsNotNull(createdId);
             await WaitForSignal(window.PrimaryListingTask!);
@@ -1614,11 +1614,11 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             blocker.ExecuteForTesting("BEGIN IMMEDIATE");
             transaction = true;
-            var acceptedTarget = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat");
+            var acceptedTarget = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat", ReviewWindow.LoadOrigin.Ordinary);
             var accepted = window.SetWorkspaceItemAsync(workspace.Id, acceptedTarget, include: true);
             Assert.IsFalse(accepted.IsCompleted);
             var lateTarget = new ReviewWindow.ItemTarget(WorkspaceItem.ForPullRequest(repository.Id, 7), repository.Id,
-                "pull request #7", "Review");
+                "pull request #7", "Review", ReviewWindow.LoadOrigin.Ordinary);
             var late = window.SetWorkspaceItemAsync(workspace.Id, lateTarget, include: true);
             await WaitForSignal(linksWaiting.Task);
             var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1681,7 +1681,7 @@ public sealed partial class DocumentSurfaceTests
             var third = reverse
                 ? window.MoveWorkspaceAsync(entries["B"], entries["D"], after: false)
                 : window.MoveWorkspaceAsync(entries["C"], entries["B"], after: false);
-            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat");
+            var target = new ReviewWindow.ItemTarget(WorkspaceItem.ForSession("fixture-chat"), null, "chat", "Chat", ReviewWindow.LoadOrigin.Ordinary);
             var pin = window.SetWorkspaceItemAsync(workspaces[0].Id, target, include: true, pin: true);
             Assert.IsFalse(first.IsCompleted);
             Assert.IsFalse(second.IsCompleted);

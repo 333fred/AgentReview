@@ -298,6 +298,223 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    public void GitHubItemTargetsNormalizeTheHostAndShareTheCatalogIdentity()
+    {
+        var target = new GitHubItemTarget("GitHub.Example.COM", 1234567, 5, WorkspaceItemKind.PullRequest, null, "org/main",
+            new Uri("https://github.example.com/org/main/pull/5"));
+        Assert.AreEqual("github.example.com", target.Host);
+        Assert.AreEqual("", target.Title);
+        Assert.AreEqual(new RepositoryRecord(Guid.NewGuid(), "github.example.com", "org", "main", GitHubId: 1234567).GitHubIdentity,
+            target.RepositoryIdentity);
+    }
+
+    [TestMethod]
+    [DataRow("github.com:443", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("me@github.com", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com/org", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("gïthub.com", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("", 1L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 0L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 1L, 0, WorkspaceItemKind.Issue, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Repository, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Session, null)]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "https://evil.example/org/main/issues/1")]
+    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "file://github.com/org/main/issues/1")]
+    public void InvalidGitHubItemTargetsAreRejected(string host, long repositoryId, int number, WorkspaceItemKind kind, string? url)
+    {
+        var web = url is null ? null : new Uri(url);
+        Assert.IsFalse(GitHubItemTarget.TryCreate(host, repositoryId, number, kind, "Title", null, web, out var target, out var error));
+        Assert.IsNull(target);
+        Assert.AreNotEqual("", error);
+        Assert.ThrowsExactly<ArgumentException>(() => new GitHubItemTarget(host, repositoryId, number, kind, "Title", null, web));
+    }
+
+    [TestMethod]
+    public async Task TargetsResolveByRepositoryIdNotByTheirHint()
+    {
+        var renamedBetweenLookups = false;
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(renamedBetweenLookups
+                ? """{"number":3,"title":"Bug","html_url":"https://github.com/org/renamed/issues/3"}"""
+                : """{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/renamed"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/renamed"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+        var target = new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Old title", "org/old");
+        var token = TestContext.CancellationToken;
+
+        var (repository, item) = await service.ResolveTargetAsync(target, token);
+        Assert.AreEqual(("github.com/org/main", 101L), (repository.Slug, repository.GitHubId), "The hint is never looked up.");
+        Assert.AreEqual(new ResolvedItem("github.com/org/main", 3, WorkspaceItemKind.Issue, "Bug"), item);
+
+        renamedBetweenLookups = true;
+        (repository, _) = await service.ResolveTargetAsync(target, token);
+        Assert.AreEqual(("github.com/org/renamed", 101L), (repository.Slug, repository.GitHubId),
+            "A rename between the lookups is the same repository.");
+    }
+
+    [TestMethod]
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/other/issues/3"}""", 101, "org/main#3 moved to org/other.")]
+    [DataRow("""{"number":9,"title":"Bug","html_url":"https://github.com/org/main/issues/9"}""", 101, "org/main#3 isn't the issue that was found.")]
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/pull/3","pull_request":{}}""", 101,
+        "org/main#3 isn't the issue that was found.")]
+    // Repository 101 was renamed and 202 took its name between the repository and item lookups.
+    [DataRow("""{"number":3,"title":"Bug","html_url":"https://github.com/org/main/issues/3"}""", 202,
+        "org/main#3 now belongs to a different repository with that name.")]
+    public async Task TargetsThatMovedOrChangedAreMismatches(string issue, long mainId, string message)
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main/issues/3"]) => Task.FromResult(issue),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/main"]) =>
+                Task.FromResult($$"""{"id":{{mainId}},"full_name":"org/main"}"""),
+            ("gh", ["api", "--hostname", "github.com", "repos/org/other"]) =>
+                Task.FromResult("""{"id":303,"full_name":"org/other"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<GitHubTargetMismatchException>(() => service.ResolveTargetAsync(
+            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+        Assert.AreEqual(message, error.Message);
+    }
+
+    [TestMethod]
+    public async Task TargetsRejectAnotherRepositoryAnsweringForTheirId()
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "github.com", "repositories/101"]) =>
+                Task.FromResult("""{"id":202,"full_name":"org/main"}"""),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        await Assert.ThrowsExactlyAsync<System.Text.Json.JsonException>(() => service.ResolveTargetAsync(
+            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+    }
+
+    private static readonly RepositoryRecord s_verified = new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101);
+
+    private static string LinkedPage(string nodes, string pageInfo = """{"hasNextPage":false,"endCursor":null}""",
+        long repositoryId = 101, int number = 5) =>
+        """{"data":{"repository":{"databaseId":""" + repositoryId + ""","pullRequest":{"number":""" + number
+        + ""","closingIssuesReferences":{"nodes":[""" + nodes + """],"pageInfo":""" + pageInfo + "}}}}}";
+
+    private static string LinkedNode(long repositoryId, string slug, int number) =>
+        """{"number":""" + number + ""","repository":{"databaseId":""" + repositoryId + ""","nameWithOwner":""" + "\"" + slug + "\"}}";
+
+    /// <summary>Answers the verified linked-issue query with a page per cursor, the first under null.</summary>
+    private static ReviewService LinkedIssuesService(Func<string?, string> page, List<string?>? cursors = null) =>
+        new((_, program, args, _) =>
+        {
+            if (program != "gh" || args is not ["api", "graphql", "--hostname", "github.com", "-f", var query, "-f", "owner=org", "-f", "name=main", .., "-F", "number=5"]
+                || !query.Contains("closingIssuesReferences", StringComparison.Ordinal))
+                throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}");
+            var cursor = args.Count == 14 ? args[11]["cursor=".Length..] : null;
+            cursors?.Add(cursor);
+            return Task.FromResult(page(cursor));
+        });
+
+    [TestMethod]
+    public async Task VerifiedLinkedIssuesFollowEveryPageAndKeepEachRepositorysId()
+    {
+        var cursors = new List<string?>();
+        var service = LinkedIssuesService(cursor => cursor switch
+        {
+            null => LinkedPage(string.Join(",", Enumerable.Range(1, 99).Select(issue => LinkedNode(101, "org/main", issue)))
+                + "," + LinkedNode(777, "other/linked", 5), """{"hasNextPage":true,"endCursor":"c1"}"""),
+            "c1" => LinkedPage(LinkedNode(777, "other/linked", 6) + "," + LinkedNode(777, "other/linked", 5)),
+            _ => throw new AssertFailedException(cursor),
+        }, cursors);
+
+        var issues = await service.LoadVerifiedLinkedIssuesAsync(Path.GetTempPath(), s_verified, 5, TestContext.CancellationToken);
+
+        CollectionAssert.AreEqual(new string?[] { null, "c1" }, cursors);
+        Assert.HasCount(101, issues, "Links on both pages are kept, once each.");
+        var linked = issues.Where(issue => issue.Repository.GitHubId == 777).ToArray();
+        CollectionAssert.AreEqual(new[] { 5, 6 }, linked.Select(issue => issue.Number).ToArray());
+        Assert.IsTrue(linked.All(issue => issue.Repository.Slug == "github.com/other/linked"));
+        Assert.IsTrue(issues.All(issue => issue.Repository.Host == "github.com"));
+    }
+
+    [TestMethod]
+    [DataRow("other repository", true)]
+    [DataRow("other repository", false)]
+    [DataRow("other pull request", true)]
+    [DataRow("other pull request", false)]
+    [DataRow("errors", true)]
+    [DataRow("errors", false)]
+    [DataRow("no data", false)]
+    [DataRow("no pull request", false)]
+    [DataRow("no page info", false)]
+    [DataRow("null next page", false)]
+    [DataRow("no cursor", false)]
+    [DataRow("empty cursor", false)]
+    [DataRow("repeated cursor", false)]
+    [DataRow("null node", false)]
+    [DataRow("issue zero", false)]
+    [DataRow("negative repository", false)]
+    [DataRow("no repository", false)]
+    [DataRow("three-part name", false)]
+    [DataRow("one-part name", false)]
+    [DataRow("empty owner", false)]
+    [DataRow("invalid name", false)]
+    [DataRow("failed", false)]
+    [DataRow("never ends", false)]
+    public async Task VerifiedLinkedIssuesFailUnlessEveryPageConfirmsThePullRequest(string answer, bool firstPage)
+    {
+        var valid = LinkedNode(101, "org/main", 1);
+        var pages = 0;
+        var service = LinkedIssuesService(cursor =>
+        {
+            pages++;
+            if (firstPage == (cursor is null) || answer == "never ends")
+            {
+                var next = """{"hasNextPage":true,"endCursor":"c""" + pages + "\"}";
+                return answer switch
+                {
+                    "other repository" => LinkedPage(valid, next, repositoryId: 202),
+                    "other pull request" => LinkedPage(valid, next, number: 6),
+                    "errors" => LinkedPage(valid, next)[..^1] + ""","errors":[{"message":"partial"}]}""",
+                    "no data" => """{"data":null}""",
+                    "no pull request" => """{"data":{"repository":{"databaseId":101,"pullRequest":null}}}""",
+                    "no page info" => LinkedPage(valid).Replace(""","pageInfo":{"hasNextPage":false,"endCursor":null}""", ""),
+                    "null next page" => LinkedPage(valid, """{"hasNextPage":null,"endCursor":"c9"}"""),
+                    "no cursor" => LinkedPage(valid, """{"hasNextPage":true,"endCursor":null}"""),
+                    "empty cursor" => LinkedPage(valid, """{"hasNextPage":true,"endCursor":""}"""),
+                    "repeated cursor" => LinkedPage(valid, """{"hasNextPage":true,"endCursor":"c1"}"""),
+                    "null node" => LinkedPage("null"),
+                    "issue zero" => LinkedPage(LinkedNode(101, "org/main", 0)),
+                    "negative repository" => LinkedPage(LinkedNode(-5, "org/main", 1)),
+                    "no repository" => LinkedPage("""{"number":1,"repository":null}"""),
+                    "three-part name" => LinkedPage(LinkedNode(101, "org/main/extra", 1)),
+                    "one-part name" => LinkedPage(LinkedNode(101, "main", 1)),
+                    "empty owner" => LinkedPage(LinkedNode(101, "/main", 1)),
+                    "invalid name" => LinkedPage(LinkedNode(101, "org/ma in", 1)),
+                    "never ends" => LinkedPage(valid, next),
+                    _ => throw new CommandException("gh: HTTP 502"),
+                };
+            }
+            return LinkedPage(valid, """{"hasNextPage":true,"endCursor":"c1"}""");
+        });
+
+        var error = await Assert.ThrowsAsync<Exception>(() =>
+            service.LoadVerifiedLinkedIssuesAsync(Path.GetTempPath(), s_verified, 5, TestContext.CancellationToken));
+        Assert.IsTrue(error is CommandException or System.Text.Json.JsonException, error.ToString());
+        if (answer is "other repository" or "other pull request")
+            Assert.IsInstanceOfType<GitHubTargetMismatchException>(error);
+        if (answer == "never ends")
+            Assert.AreEqual(50, pages, "Only a server that never finishes reaches the cap.");
+    }
+
+    [TestMethod]
     public async Task IterationsComeFromCommitsAndNonadjacentSelectionsDiffEachRun()
     {
         string Sha(char c) => new(c, 40);

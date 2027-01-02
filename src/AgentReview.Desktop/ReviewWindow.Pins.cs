@@ -239,7 +239,7 @@ public sealed partial class ReviewWindow
                 AddRemoteItems(repository.Id, source);
         var byId = _listedSessions.ToDictionary(session => session.Id, StringComparer.Ordinal);
         var workspace = ShownWorkspaceRecord;
-        var tabs = (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
+        var tabs = _target is { } view ? new List<object> { view.Item } : (workspace?.Items ?? []).Select(Resolve).OfType<object>().ToList();
         var hideFinished = workspace?.HideFinishedItems == true;
         var hidden = hideFinished ? tabs.RemoveAll(IsFinished) : 0;
         UpdateFinishedItemFilter(hideFinished, hidden);
@@ -247,7 +247,7 @@ public sealed partial class ReviewWindow
         {
             var focused = ItemTabs.IsKeyboardFocusWithin;
             ItemTabs.ItemsSource = tabs;
-            ItemTabs.SelectedItem = tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
+            ItemTabs.SelectedItem = _target?.Item ?? tabs.FirstOrDefault(row => MatchesTab(row, selected ?? _activeItemTab));
             if (focused)
                 RestoreFocus(ItemTabs);
         }
@@ -303,7 +303,7 @@ public sealed partial class ReviewWindow
         var hide = HideFinishedItems.IsChecked == true;
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id)
                     ?? throw new InvalidOperationException($"{shown.Name} was removed.");
@@ -339,7 +339,7 @@ public sealed partial class ReviewWindow
     private void SelectItemTab(object item)
     {
         _activeItemTab = DescribeItem(item)?.Item;
-        ItemTabs.SelectedItem = ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
+        ItemTabs.SelectedItem = _target?.Item ?? ItemTabs.Items.Cast<object>().FirstOrDefault(row => MatchesTab(row, _activeItemTab));
         foreach (var row in ItemTabs.GetVisualDescendants().OfType<ListBoxItem>())
             MarkActiveTab(row, row.DataContext);
     }
@@ -352,15 +352,21 @@ public sealed partial class ReviewWindow
             await OpenItemTabAsync(row.DataContext);
     }
 
-    private Task OpenItemTabAsync(object? item) => item switch
+    private Task OpenItemTabAsync(object? item)
     {
-        PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace => OpenPullRequestAsync(workspace, request),
-        Issue issue => OpenIssueAsync(issue),
-        CopilotSession session => OpenSessionAsync(session),
-        _ => Task.CompletedTask,
-    };
+        ClaimTargetNavigation();
+        return item switch
+        {
+            PullRequest request when ReviewFor(request.RepositoryIdentity) is { } workspace =>
+                OpenPullRequestAsync(workspace, request, OriginHere(workspace.Repository, request.Number)),
+            Issue issue => OpenIssueAsync(issue),
+            CopilotSession session => OpenSessionAsync(session),
+            _ => Task.CompletedTask,
+        };
+    }
 
     /// <summary>A sidebar or settings entry as a workspace item, with the repository it belongs to.</summary>
+    /// <param name="Origin">Where the entry was chosen, which a failure to add or open it is worded for.</param>
     /// <param name="NewRepository">
     /// A repository the catalog doesn't know yet, which <paramref name="Repository"/> names; adding the item adds it.
     /// </param>
@@ -368,20 +374,26 @@ public sealed partial class ReviewWindow
     /// The slug GitHub now gives the item's repository when the catalog still knows it by its name from before a rename,
     /// so linked items GitHub lists under that name join the same record.
     /// </param>
+    /// <param name="VerifiedRepositoryId">
+    /// The ID a discovery handoff verified <paramref name="NewRepository"/>'s name against, whose linked issues are then
+    /// listed in answers that confirm it again.
+    /// </param>
     internal sealed record ItemTarget(WorkspaceItem Item, Guid? Repository, string Label, string WorkspaceName,
-        RepositoryRecord? NewRepository = null, string? CurrentName = null);
+        LoadOrigin Origin, RepositoryRecord? NewRepository = null, string? CurrentName = null, long? VerifiedRepositoryId = null);
 
     internal ItemTarget? DescribeItem(object item)
     {
         return item switch
         {
             PullRequest request when RepositoryIdFor(request.RepositoryIdentity) is { } id => new(
-                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title),
+                WorkspaceItem.ForPullRequest(id, request.Number), id, $"pull request #{request.Number}", request.Title,
+                OriginHere(request.Repository, request.Number)),
             Issue issue when RepositoryIdFor(issue.RepositoryIdentity) is { } id => new(WorkspaceItem.ForIssue(id, issue.Number), id,
-                $"issue #{issue.Number}", issue.Title),
+                $"issue #{issue.Number}", issue.Title, OriginHere(issue.Repository, issue.Number)),
             CopilotSession session when SessionRepository(session) is var repository => new(
-                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title),
-            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title),
+                WorkspaceItem.ForSession(session.Id, repository), repository, session.Title, session.Title, OriginHere(null, null)),
+            RepositoryEntry entry => new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title,
+                OriginHere(null, null)),
             _ => null,
         };
     }
@@ -401,18 +413,27 @@ public sealed partial class ReviewWindow
         }
 
         var owner = source.GetSelfAndVisualAncestors().OfType<Control>().FirstOrDefault(control => control.ContextMenu is not null);
-        if (owner is not { ContextMenu: { } menu, DataContext: { } item } || DescribeItem(item) is not { } target)
+        if (owner is not { ContextMenu: { } menu, DataContext: { } item })
         {
             return;
         }
 
         menu.Items.Clear();
-        foreach (var entry in BuildItemMenu(target, pinnable: item is not RepositoryEntry, item))
+        foreach (var entry in ItemMenuEntries(item))
         {
             menu.Items.Add(entry);
         }
     }
-    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null)
+
+    private List<Control> ItemMenuEntries(object item)
+    {
+        var view = TargetMenuView(item);
+        return DescribeItem(item) is { } target ? BuildItemMenu(target, pinnable: item is not RepositoryEntry, item, view)
+            : view is not null ? [TargetAddMenu(view, null)] : [];
+    }
+
+    /// <param name="view">The target view the item is the verified subject of, whose choices go by its repository ID.</param>
+    internal List<Control> BuildItemMenu(ItemTarget target, bool pinnable, object? item = null, TargetView? view = null)
     {
         var menu = new List<Control>([.. LinkMenuEntries(item), .. CheckoutMenuEntries(item)]);
         if (ShownWorkspaceRecord is { } workspace && UnassignedWorktreeItem(target) is { } unassigned)
@@ -437,8 +458,8 @@ public sealed partial class ReviewWindow
         }
 
         var others = _catalog.Workspaces.Where(workspace => !pinnable || workspace.Id != shown?.Id).ToArray();
-        var add = new MenuItem { Header = "Add to workspace" };
-        foreach (var choice in (List<Control>)
+        var add = view is not null ? TargetAddMenu(view, target) : new MenuItem { Header = "Add to workspace" };
+        foreach (var choice in view is not null ? [] : (List<Control>)
         [
             .. others.Select(workspace =>
             {
@@ -500,7 +521,7 @@ public sealed partial class ReviewWindow
 
     private async Task<(bool Changed, string? Message)> SetWorkspaceItemResultAsync(Guid workspaceId, ItemTarget target,
         bool? include, bool pin, CancellationToken cancellationToken, StatusAuthority? statusAuthority = null,
-        LatestOnly.Stamp? capturedStatusNavigation = null)
+        LatestOnly.Stamp? capturedStatusNavigation = null, bool nameItemInFailure = false)
     {
         var name = _catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)?.Name ?? "the workspace";
         var operationStatusAuthority = statusAuthority ?? CaptureStatus();
@@ -526,10 +547,11 @@ public sealed partial class ReviewWindow
                 _pendingItemRemovals.Add(reservation);
                 reserved = true;
             }
-            await EditCatalogAsync(catalog =>
+            Exception? updateError = null;
+            var saved = await EditCatalogAsync(target.Origin, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == workspaceId)
-                    ?? throw new InvalidOperationException($"{name} was removed.");
+                    ?? throw new WorkspaceRemovedException($"{name} was removed.");
                 var matchingTarget = target.Item;
                 if (target.NewRepository is { Host: { } host, GitHubId: { } githubId }
                     && catalog.FindRepositoryByIdentity(host, githubId) is { } kept)
@@ -557,25 +579,44 @@ public sealed partial class ReviewWindow
             {
                 if (outcome is not { } added)
                     return;
-                message = ((added, pin) switch
-                {
-                    (true, true) => $"Pinned {target.Label} to {name}.",
-                    (false, true) => $"Unpinned {target.Label} from {name}.",
-                    (true, false) => $"Added {target.Label} to {name}.",
-                    (false, false) => $"Removed {target.Label} from {name}.",
-                }) + (added ? prepared?.Warning : null);
+                message = Outcome(added) + "." + (added ? prepared?.Warning : null);
                 PublishItemChange(message, workspaceId, status, statusNavigation, statusMayFollowSwitch, operationStatusAuthority,
                     reloadStatusAuthority);
             }, switchMayPublish: () =>
                 statusMayFollowSwitch = _activeWorkspaceId == workspaceId && status is { IsCurrent: true }
                     && statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange,
-            reloadStatusAuthorityFactory: () => reloadStatusAuthority);
+            reloadStatusAuthorityFactory: () => reloadStatusAuthority, updateFailed: error => updateError = error,
+            cancellationToken: cancellationToken);
+            // The change is saved even though the window couldn't show it, so it isn't reported as nothing to change.
+            if (saved is { } savedAdd && updateError is not null)
+            {
+                message = $"{Outcome(savedAdd)}, but the window couldn't be updated"
+                    + (target.Origin.Subject is null ? $": {updateError.Message}" : ".")
+                    + (savedAdd ? prepared?.Warning : null);
+                if (target.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
+                if (statusNavigation.IsCurrent && operationStatusAuthority.IsCurrentExceptItemChange)
+                    Status.Text = message;
+            }
+
+            string Outcome(bool added) => (added, pin) switch
+            {
+                (true, true) => $"Pinned {target.Label} to {name}",
+                (false, true) => $"Unpinned {target.Label} from {name}",
+                (true, false) => $"Added {target.Label} to {name}",
+                (false, false) => $"Removed {target.Label} from {name}",
+            };
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            var failure = $"Couldn't update {name}: {error.Message}";
+            // The removal message names only the workspace, so it needs none of the guarding gh's text does.
+            var safe = error is WorkspaceRemovedException ? null : TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? (!nameItemInFailure || include != true ? $"Couldn't update {name}: {error.Message}"
+                // Removal is reported the same whether it landed before or after the caller's own check.
+                : error is WorkspaceRemovedException ? $"Couldn't add {target.Label}: {error.Message}"
+                : $"Couldn't add {target.Label} to {name}: {error.Message}");
             if ((status is null || status.Value.IsCurrent) && statusNavigation.IsCurrent
                 && operationStatusAuthority.IsCurrent)
             {
@@ -743,19 +784,40 @@ public sealed partial class ReviewWindow
     }
 
     /// <summary>Creates a workspace, empty or holding one item and its repository, and shows it.</summary>
-    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target)
+    internal async Task<Guid?> CreateWorkspaceAsync(ItemTarget? target) => (await CreateWorkspaceResultAsync(target)).Id;
+
+    /// <param name="selectionVersion">
+    /// The rail selection version this request claimed when the user asked, if that was before this call, such as
+    /// before looking the item up. A later choice or request keeps the window where it is, and the new workspace is
+    /// only listed.
+    /// </param>
+    /// <param name="statusAuthority">The status this request may still report in, if it claimed one when the user asked.</param>
+    /// <param name="ownsView">
+    /// Whether the view the request was made in is still shown, when it was made in one. Once the view ends, the new
+    /// workspace is only listed and its outcome is only returned.
+    /// </param>
+    private async Task<(Guid? Id, string Message)> CreateWorkspaceResultAsync(ItemTarget? target, long? selectionVersion = null,
+        CancellationToken cancellationToken = default, StatusAuthority? statusAuthority = null, Func<bool>? ownsView = null)
     {
         var id = Guid.NewGuid();
+        // Asking for a workspace is itself a rail choice, so only the latest request shows its workspace or its outcome.
+        var ownSelection = selectionVersion ?? ++_workspaceSelectionVersion;
+        if (selectionVersion is null)
+            YieldPendingTargetOpen();
+        // A discovery page shows the returned message itself, so its outcome may give way to a newer choice. Other
+        // callers drop the message, so the status bar is the only place a failure can show.
+        bool MayShowOutcome() => (selectionVersion is null || ownSelection == _workspaceSelectionVersion)
+            && (statusAuthority?.IsCurrentExceptItemChange ?? true) && (ownsView?.Invoke() ?? true);
         try
         {
-            var selectionVersion = _workspaceSelectionVersion;
-            var prepared = target is not null ? await PrepareItemAsync(target) : null;
+            var prepared = target is not null ? await PrepareItemAsync(target, cancellationToken) : null;
+            cancellationToken.ThrowIfCancellationRequested();
             var creationOwnsSelection = false;
-            await EditCatalogAsync(catalog =>
+            string? message = null;
+            Exception? updateError = null;
+            var created = await EditCatalogAsync(target?.Origin ?? LoadOrigin.Ordinary, catalog =>
             {
-                var name = UniqueWorkspaceName(catalog, target?.WorkspaceName is { Length: > 0 } title
-                    ? title.Length > 40 ? title[..40].TrimEnd() + "…" : title
-                    : "New workspace");
+                var name = UniqueWorkspaceName(catalog, WorkspaceNameFor(target?.WorkspaceName));
                 var workspace = new WorkspaceRecord(id, name, []);
                 catalog = catalog.AddWorkspace(workspace);
                 if (target is not null)
@@ -763,25 +825,51 @@ public sealed partial class ReviewWindow
                 return (catalog, name);
             }, name =>
             {
-                var message = $"Created {name}." + prepared?.Warning;
+                message = $"Created {name}." + prepared?.Warning;
                 SettingsStatus.Text = message;
                 if (creationOwnsSelection && _activeWorkspaceId == id)
                     Status.Text = message;
             }, _ =>
             {
-                creationOwnsSelection = selectionVersion == _workspaceSelectionVersion;
+                creationOwnsSelection = ownSelection == _workspaceSelectionVersion && (ownsView?.Invoke() ?? true);
+                if (creationOwnsSelection)
+                    SetDiscovery(null);
                 return creationOwnsSelection
                     ? (id, id) : (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
-            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id);
-            return id;
+            }, switchMayPublish: () => creationOwnsSelection && _activeWorkspaceId == id,
+            updateFailed: error => updateError = error, cancellationToken: cancellationToken);
+            if (message is null)
+            {
+                message = $"Created {created}, but the window couldn't be updated"
+                    + (target?.Origin.Subject is null ? $": {updateError?.Message}" : ".") + prepared?.Warning;
+                if (target?.Origin.Subject is not null)
+                    SettingsStatus.Text = message;
+                // A creation that took the window has left the view it came from, but its outcome is still the window's.
+                if (creationOwnsSelection || MayShowOutcome())
+                    Status.Text = message;
+            }
+            return (id, message);
         }
         catch (Exception error) when (error is CommandException or IOException or UnauthorizedAccessException
             or NotSupportedException or InvalidDataException or InvalidOperationException or ArgumentException)
         {
-            SettingsStatus.Text = error.Message;
-            Status.Text = $"Couldn't create a workspace: {error.Message}";
-            return null;
+            var safe = TargetHandoffFailure(target, error);
+            SettingsStatus.Text = safe ?? error.Message;
+            var failure = safe ?? $"Couldn't create a workspace: {error.Message}";
+            if (MayShowOutcome())
+                Status.Text = failure;
+            return (null, failure);
         }
+    }
+
+    /// <summary>A workspace name from an item's title, which may be blank or hold text a name can't.</summary>
+    private static string WorkspaceNameFor(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title) || title.Contains('\0'))
+            return "New workspace";
+        var text = new System.Globalization.StringInfo(title.Trim());
+        // Cutting between text elements would split a surrogate pair or a combining sequence.
+        return text.LengthInTextElements > 40 ? text.SubstringByTextElements(0, 40).TrimEnd() + "…" : text.String;
     }
 
     private static string UniqueWorkspaceName(WorkspaceCatalog catalog, string name)

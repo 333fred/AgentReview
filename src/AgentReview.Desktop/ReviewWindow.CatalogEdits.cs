@@ -7,6 +7,11 @@ public sealed partial class ReviewWindow
 {
     private Task _catalogEdits = Task.CompletedTask;
     internal Task CatalogEditsForTesting => _catalogEdits;
+    internal WorkspaceCatalog CatalogForTesting => _catalog;
+    /// <summary>Runs after a catalog edit is saved, before the window shows it.</summary>
+    internal Action? WorkspaceListsUpdatingForTesting { get; set; }
+    /// <summary>Runs when a changed catalog starts saving, after the edit can no longer be given up.</summary>
+    internal Func<Task>? BeforeCatalogSaveForTesting { get; set; }
     internal Task BackgroundWritesForTesting => _backgroundWrites;
     private bool _catalogEditsSealed;
     private int _catalogEditFailures;
@@ -64,6 +69,7 @@ public sealed partial class ReviewWindow
 
         IsEnabled = false;
         Volatile.Write(ref _closed, true);
+        CloseDiscovery();
         CancelLoad();
         CancelPrimaryRefresh();
         await Task.Run(() =>
@@ -93,14 +99,18 @@ public sealed partial class ReviewWindow
             Status.Text = error;
     }
 
+    /// <param name="origin">Where the edit started; a failure keeps only fixed wording for a target view.</param>
     private Task<T> EditCatalogAsync<T>(
+        LoadOrigin origin,
         Func<WorkspaceCatalog, (WorkspaceCatalog Next, T Result)> edit,
         Action<T>? committed = null,
         Func<T, (Guid? Active, Guid? Selected)>? selection = null,
         bool keepName = false,
         StatusAuthority? reloadStatusAuthority = null,
         Func<bool>? switchMayPublish = null,
-        Func<StatusAuthority?>? reloadStatusAuthorityFactory = null)
+        Func<StatusAuthority?>? reloadStatusAuthorityFactory = null,
+        Action<Exception>? updateFailed = null,
+        CancellationToken cancellationToken = default)
     {
         if (!_settingsReady || _catalogEditsSealed)
             throw new InvalidOperationException("Workspace settings are not available for editing.");
@@ -116,6 +126,8 @@ public sealed partial class ReviewWindow
             try
             {
                 await previous;
+                // A request given up while earlier edits saved changes nothing, and isn't a failure to save.
+                cancellationToken.ThrowIfCancellationRequested();
                 WorkspaceCatalog next;
                 T result;
                 bool changed;
@@ -124,12 +136,17 @@ public sealed partial class ReviewWindow
                     (next, result) = edit(_catalog);
                     changed = !SameCatalog(next, _catalog);
                     if (changed)
+                    {
+                        if (BeforeCatalogSaveForTesting is { } beforeSave)
+                            await beforeSave();
                         await Task.Run(() => _store.Save(next));
+                    }
                 }
                 catch (Exception error)
                 {
                     _catalogEditFailures++;
-                    _catalogEditFailure = $"Couldn't save workspace settings: {error.Message}";
+                    _catalogEditFailure = origin.Subject is null
+                        ? $"Couldn't save workspace settings: {error.Message}" : "Couldn't save workspace settings.";
                     throw;
                 }
 
@@ -139,6 +156,7 @@ public sealed partial class ReviewWindow
                 {
                     if (changed)
                     {
+                        WorkspaceListsUpdatingForTesting?.Invoke();
                         var chosen = selection?.Invoke(result)
                             ?? (_activeWorkspaceId, (SavedWorkspaces.SelectedItem as WorkspaceEntry)?.Id);
                         SetWorkspaceLists(next, chosen.Item1, chosen.Item2, keepName,
@@ -151,13 +169,17 @@ public sealed partial class ReviewWindow
                 {
                     if (changed)
                     {
-                        _catalog = next;
-                        if (!_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
+                        ReplaceCatalog(next);
+                        // A target view has no active workspace, and choosing one would act on it behind the target.
+                        if (_target is null && !_catalog.Workspaces.Any(workspace => workspace.Id == _activeWorkspaceId))
                             _activeWorkspaceId = _catalog.Workspaces.FirstOrDefault()?.Id;
                     }
+                    var detail = origin.Subject is null ? $": {error.Message}" : ".";
                     SettingsStatus.Text = changed
-                        ? $"Workspace settings were saved, but the window couldn't be updated: {error.Message}"
-                        : $"The window couldn't be updated: {error.Message}";
+                        ? $"Workspace settings were saved, but the window couldn't be updated{detail}"
+                        : $"The window couldn't be updated{detail}";
+                    if (changed)
+                        updateFailed?.Invoke(error);
                 }
                 return result;
             }

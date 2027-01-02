@@ -339,11 +339,27 @@
     <Grid ColumnDefinitions="60,Auto,*">
       <!-- Workspace rail -->
       <Border Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
-        <Grid RowDefinitions="*,Auto,Auto" Margin="6,12">
-          <Button x:Name="CreateWorkspaceButton" Grid.Row="1" Classes="ghost" Content="+" FontSize="22" Width="44" Height="40"
+        <Grid RowDefinitions="Auto,*,Auto,Auto" Margin="6,12">
+          <!-- Built-in destinations sit outside the workspace list so they stay on screen while workspaces scroll. -->
+          <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,0,0,6" Margin="0,0,0,6">
+            <ListBox x:Name="DiscoveryRail" Classes="rail" SelectionChanged="DiscoverySelectionChanged"
+                     Tapped="DiscoveryTapped" IsEnabled="False"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Discovery">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="desktop:IDiscoveryDestination">
+                  <Border Classes="badge" ToolTip.Tip="{Binding Name}" ToolTip.Placement="Right"
+                          AutomationProperties.Name="{Binding Name}">
+                    <TextBlock Text="{Binding Icon}" />
+                  </Border>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </Border>
+          <Button x:Name="CreateWorkspaceButton" Grid.Row="2" Classes="ghost" Content="+" FontSize="22" Width="44" Height="40"
                   HorizontalAlignment="Center" HorizontalContentAlignment="Center" Click="CreateFromRail"
                   ToolTip.Tip="Create workspace" AutomationProperties.Name="Create workspace" />
-          <ListBox x:Name="WorkspaceRail" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
+          <ListBox x:Name="WorkspaceRail" Grid.Row="1" Classes="rail" SelectionChanged="WorkspaceSelectionChanged"
                    Tapped="WorkspaceTapped"
                    ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Workspaces">
             <ListBox.ItemTemplate>
@@ -355,7 +371,7 @@
               </DataTemplate>
             </ListBox.ItemTemplate>
           </ListBox>
-          <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="2" Click="ToggleSettings" Width="44" Height="40"
+          <ToggleButton x:Name="SettingsButton" Classes="ghost" Grid.Row="3" Click="ToggleSettings" Width="44" Height="40"
                         HorizontalAlignment="Center" HorizontalContentAlignment="Center"
                         ToolTip.Tip="Workspace settings" ToolTip.Placement="Right"
                         AutomationProperties.Name="Workspace settings">
@@ -377,6 +393,36 @@
 
       <!-- Main content -->
       <Grid Grid.Column="1" Grid.ColumnSpan="2" x:Name="ReviewPage">
+        <!-- A short window scrolls the whole page; the content still gets a set height, so its lists stay bounded and scroll. -->
+        <Border x:Name="DiscoveryPage" Classes="card" Padding="30" Margin="24" MaxWidth="900" IsVisible="False">
+          <ScrollViewer x:Name="DiscoveryScroll" HorizontalScrollBarVisibility="Disabled">
+            <DockPanel x:Name="DiscoveryLayout">
+              <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto">
+                <SelectableTextBlock x:Name="DiscoveryTitle" FontSize="26" FontWeight="SemiBold" Foreground="{StaticResource Base06}" />
+                <Button x:Name="DiscoveryRefresh" Grid.Column="1" Classes="ghost" Content="Refresh" VerticalAlignment="Center"
+                        Click="RefreshDiscovery" />
+              </Grid>
+              <SelectableTextBlock x:Name="DiscoveryMessage" DockPanel.Dock="Top" Margin="0,12,0,0" Classes="muted"
+                                   TextWrapping="Wrap" />
+              <SelectableTextBlock x:Name="DiscoveryStatus" DockPanel.Dock="Top" Margin="0,12,0,0" TextWrapping="Wrap"
+                                   Foreground="{StaticResource Base05}" AutomationProperties.LiveSetting="Polite"
+                                   IsVisible="{Binding Text, RelativeSource={RelativeSource Self}, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+              <Border x:Name="DiscoveryError" DockPanel.Dock="Top" Margin="0,12,0,0" IsVisible="False"
+                      BorderBrush="{StaticResource Red}" BorderThickness="1" CornerRadius="6" Padding="10">
+                <StackPanel Spacing="8">
+                  <SelectableTextBlock x:Name="DiscoveryErrorText" Foreground="{StaticResource Red}" TextWrapping="Wrap" />
+                  <Button x:Name="DiscoveryRetry" Content="Retry" HorizontalAlignment="Left" Click="RefreshDiscovery" />
+                </StackPanel>
+              </Border>
+              <!-- Collapsed until wanted, so the page's list keeps its height; the rules scroll on their own. -->
+              <Expander x:Name="HotlistRulesSection" DockPanel.Dock="Bottom" Margin="0,16,0,0" IsVisible="False"
+                        HorizontalAlignment="Stretch" Header="Hotlist rules">
+                <ScrollViewer x:Name="HotlistRulesScroll" MaxHeight="360" HorizontalScrollBarVisibility="Disabled" />
+              </Expander>
+              <ContentControl x:Name="DiscoveryContent" Margin="0,12,0,0" />
+            </DockPanel>
+          </ScrollViewer>
+        </Border>
         <Border x:Name="Welcome" Classes="card" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440">
           <StackPanel Spacing="12">
             <TextBlock Classes="eyebrow" Text="GET STARTED" />

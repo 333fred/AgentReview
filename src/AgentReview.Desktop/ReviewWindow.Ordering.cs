@@ -37,7 +37,7 @@ public sealed partial class ReviewWindow
     {
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 if (workspace.Id == target.Id || catalog.Workspaces.All(existing => existing.Id != workspace.Id)
                     || catalog.Workspaces.All(existing => existing.Id != target.Id))
@@ -74,7 +74,7 @@ public sealed partial class ReviewWindow
         var visible = list.Items.OfType<object>().Where(IsPinned).Select(DescribeItem).OfType<ItemTarget>().ToArray();
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id);
                 var ordered = current?.Items.Where(existing =>
@@ -111,7 +111,7 @@ public sealed partial class ReviewWindow
 
         try
         {
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var current = catalog.Workspaces.FirstOrDefault(workspace => workspace.Id == shown.Id);
                 var from = current?.Items.FirstOrDefault(existing => WorkspaceCatalog.SameTarget(existing, moving.Item));

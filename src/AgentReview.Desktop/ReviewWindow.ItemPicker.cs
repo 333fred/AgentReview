@@ -19,7 +19,8 @@ public sealed partial class ReviewWindow
     private async void CreateFromRail(object? sender, RoutedEventArgs args)
     {
         using var busy = _work.Begin();
-        if (await CreateWorkspaceAsync(null) is { } workspaceId && _activeWorkspaceId == workspaceId)
+        // A destination chosen while the workspace was saved keeps the window, even if the new workspace became active.
+        if (await CreateWorkspaceAsync(null) is { } workspaceId && _activeWorkspaceId == workspaceId && _discovery is null)
         {
             ShowSettings(false);
             await ShowItemPickerAsync(workspaceId);
@@ -45,7 +46,8 @@ public sealed partial class ReviewWindow
                 : target.NewRepository;
         var identity = knownRepository?.GitHubIdentity;
         var live = identity is null ? null : ReviewFor(identity);
-        var repository = live is { IsLive: true } ? live.Repository : null;
+        // A name GitHub just verified by ID beats the open review's, which may predate a rename and the old name's reuse.
+        var repository = target.CurrentName ?? (live is { IsLive: true } ? live.Repository : null);
         var itemId = Guid.NewGuid();
         var repositoryItemId = Guid.NewGuid();
         string? remembered = null;
@@ -63,15 +65,28 @@ public sealed partial class ReviewWindow
         var preparedItem = ApplyRememberedCheckout(target.Item, knownRepository, remembered);
         try
         {
+            var directory = preparedItem.ResolveCheckout(knownRepository) ?? Path.GetTempPath();
+            // A handoff verified the repository's name by ID, which its links are confirmed against in the same answers.
+            if (target is { VerifiedRepositoryId: { } verifiedId, NewRepository: { } verified } && verified.GitHubId == verifiedId)
+            {
+                var links = await Task.Run(() => _reviews.LoadVerifiedLinkedIssuesAsync(directory, verified, number,
+                    cancellationToken), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return new(itemId, repositoryItemId, identity, remembered,
+                    [.. links.Select(link => new PreparedLink(link.Repository, link.Number, Guid.NewGuid(), Guid.NewGuid()))], null);
+            }
+
             repository ??= (await _reviews.ReadRepositoryAsync(knownRepository, cancellationToken)).Slug
                 ?? throw new InvalidOperationException("The repository has no GitHub name.");
-            var linked = _shownReview is { } review && review.Request.Number == number
+            // The open review's links name repositories as they were when its details loaded, which a rename since may
+            // have handed to another repository, so an item GitHub just verified asks for them again.
+            var linked = target.CurrentName is null && _shownReview is { } review && review.Request.Number == number
                 && review.Workspace?.RepositoryIdentity == identity
                 && review.Details.LinkedIssues is { } known
                 ? known
-                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(
-                    knownRepository is { } source ? preparedItem.ResolveCheckout(source) ?? Path.GetTempPath() : Path.GetTempPath(),
-                    repository, number, cancellationToken), cancellationToken);
+                : await Task.Run(() => _reviews.LoadLinkedIssuesAsync(directory, repository, number, cancellationToken),
+                    cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             var issues = new List<PreparedLink>();
             foreach (var reference in linked)
                 if (TryIssueReference(reference.Url, repository, out var slug, out var issue))
@@ -83,10 +98,13 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or UnauthorizedAccessException)
         {
+            // A handoff cancelled by leaving its page reports nothing, including a sign-in GitHub asked for meanwhile.
+            cancellationToken.ThrowIfCancellationRequested();
             if (error is GitHubAuthException auth)
                 ShowAuthExpired(auth.Host);
-            return new(itemId, repositoryItemId, identity, remembered, [],
-                $" Couldn't add linked issues: {OneLine(error.Message)}");
+            return new(itemId, repositoryItemId, identity, remembered, [], target.Origin.Subject is not null
+                ? $" Couldn't load linked issues from {knownRepository.Host}."
+                : $" Couldn't add linked issues: {OneLine(error.Message)}");
         }
     }
 
@@ -166,7 +184,7 @@ public sealed partial class ReviewWindow
         {
             var prepared = unassignedItem is null && !alreadyAdded ? await PrepareItemAsync(target, token) : null;
             token.ThrowIfCancellationRequested();
-            await EditCatalogAsync(catalog =>
+            await EditCatalogAsync(LoadOrigin.Ordinary, catalog =>
             {
                 var workspace = catalog.Workspaces.FirstOrDefault(entry => entry.Id == workspaceId)
                     ?? throw new InvalidOperationException("The workspace was removed.");
@@ -335,13 +353,13 @@ public sealed partial class ReviewWindow
                     {
                         var sessionRepository = _catalog.FindRepositoryByPath(session.Directory)?.Id;
                         return new PickerRow(session.Directory,
-                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title), session);
+                            new(WorkspaceItem.ForSession(session.Id, sessionRepository), sessionRepository, session.Title, session.Title, LoadOrigin.Ordinary), session);
                     })];
                 }
                 else if (selectedKind == WorkspaceItemKind.Repository)
                 {
                     candidates = [.. repositories.Select(entry => new PickerRow(entry.Repository.Slug ?? entry.Repository.LocalPath ?? "",
-                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title), entry.Repository))];
+                        new(WorkspaceItem.ForRepository(entry.Id), entry.Id, entry.Title, entry.Title, LoadOrigin.Ordinary), entry.Repository))];
                 }
                 else if (selected is { GitHubIdentity: not null })
                 {
@@ -354,9 +372,9 @@ public sealed partial class ReviewWindow
                     candidates = selectedKind == WorkspaceItemKind.PullRequest
                         ? [.. listing.PullRequests.Select(WithPushNotice).Select(pr => new PickerRow(
                             pr.PushNotice is { } notice ? $"{notice} · {pr.Summary}" : pr.Summary,
-                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title), pr, listing))]
+                            new(WorkspaceItem.ForPullRequest(selected.Id, pr.Number), selected.Id, $"pull request #{pr.Number}", pr.Title, LoadOrigin.Ordinary), pr, listing))]
                         : [.. listing.Issues.Select(issue => new PickerRow(issue.Summary,
-                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title), issue, listing))];
+                            new(WorkspaceItem.ForIssue(selected.Id, issue.Number), selected.Id, $"issue #{issue.Number}", issue.Title, LoadOrigin.Ordinary), issue, listing))];
                 }
                 Hint(candidates.Length != 0 ? "" : selectedKind switch
                 {
@@ -510,7 +528,7 @@ public sealed partial class ReviewWindow
             StartCopilotChat(directory, id);
             _startingChats.Add(id, new CopilotSession(id, "New chat", directory, null, DateTimeOffset.UtcNow, true));
             Guid? repositoryId = _catalog.FindRepositoryByPath(directory)?.Id;
-            var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat");
+            var target = new ItemTarget(WorkspaceItem.ForSession(id, repositoryId), repositoryId, "new chat", "New chat", LoadOrigin.Ordinary);
             await SetWorkspaceItemAsync(workspaceId, target, include: true);
             hint.Text = Contains(Current(), target.Item)
                 ? "Chat opened in your terminal. Refresh chats after Copilot finishes starting."

@@ -1,10 +1,12 @@
 using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Automation;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using AgentReview.Core;
+using AgentReview.Core.Hotlist;
 using AgentReview.Core.Layout;
 using AgentReview.Desktop.Editor;
 
@@ -39,15 +41,25 @@ public sealed partial class ReviewWindow : Window
     }
 
     public ReviewWindow(string? checkout)
+        : this(checkout, HotlistRulesStore.CreateDefault())
+    {
+    }
+
+    // The editor and the hotlist share one store, so a save is what the next load reads.
+    private ReviewWindow(string? checkout, HotlistRulesStore hotlistRules)
         : this(checkout, new ReviewService(), WorkspaceCatalogStore.CreateDefault(), ReviewStateStore.CreateDefault(),
-            MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault())
+            MetadataCacheStore.CreateDefault(), layouts: WorkspaceLayoutStore.CreateDefault(),
+            discovery: [NotificationsProvider.Create(TimeProvider.System, hotlistRules), new InsertionsProvider(InsertionProducts.CreateDefault())],
+            hotlistRules: hotlistRules)
     {
     }
 
     internal ReviewWindow(string? checkout, ReviewService reviews, WorkspaceCatalogStore store,
         ReviewStateStore? reviewState = null, MetadataCacheStore? metadataCache = null, SessionCatalog? sessions = null,
-        WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null)
+        WorkspaceLayoutStore? layouts = null, Core.FileWatching.FileWatchService? watchers = null, TimeProvider? time = null,
+        IReadOnlyList<IDiscoveryProvider>? discovery = null, HotlistRulesStore? hotlistRules = null)
     {
+        _hotlistRules = hotlistRules ?? new HotlistRulesStore(Path.ChangeExtension(store.FilePath, ".hotlist-rules.json"));
         _reviews = reviews;
         _watchers = watchers ?? Core.FileWatching.FileWatchService.Shared;
         _time = time ?? TimeProvider.System;
@@ -60,6 +72,7 @@ public sealed partial class ReviewWindow : Window
         ReserveItemChange();
         InitializeComponent();
         InitializeDocking();
+        InitializeDiscovery(discovery ?? PlaceholderDiscoveryProvider.BuiltIn);
         InitializeEditors();
         DiffRuler.Surface = Diff;
         WorkspaceName.TextChanged += (_, _) => UpdateSettingsActions();
@@ -103,6 +116,7 @@ public sealed partial class ReviewWindow : Window
             _conversationLoad?.Cancel();
             CancelPrimaryRefresh();
             _navigation.Invalidate();
+            _targetOpen.Invalidate();
             _itemChangeStatus.Invalidate();
             _authFlow?.Cancel();
             _sessionLoad?.Cancel();
@@ -195,9 +209,8 @@ public sealed partial class ReviewWindow : Window
         UpdateDocumentPane();
         LoadLayout(target?.Id);
         UpdateFinishedItemFilter(ShownWorkspaceRecord?.HideFinishedItems == true);
-        WorkspacePage.IsVisible = target is not null;
-        Welcome.IsVisible = target is null;
-        UpdateSidebarVisibility();
+        _workspaceSwitchedTo = target is not null;
+        UpdateDestinationVisibility();
         if (target is null)
         {
             _sessionLoad?.Cancel();
@@ -266,7 +279,7 @@ public sealed partial class ReviewWindow : Window
                 }
                 else if (document.Current.Loaded && (!document.Current.Expanded || !document.Highlighted))
                 {
-                    await RunLoadAsync("Highlighting diff...", (load, authority) =>
+                    await RunLoadAsync("Highlighting diff...", document.Origin, (load, authority) =>
                         FinishFileSetAsync(document, document.Current, load.Token, authority),
                         statusAuthority: CaptureStatus(CanPublishResumedStatus));
                 }
@@ -502,9 +515,10 @@ public sealed partial class ReviewWindow : Window
     private OpeningReview? _openingReview;
     private string? _reviewLoadStatus;
 
-    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, bool activate = true,
-        bool foreground = true, StatusAuthority? statusAuthority = null)
+    internal async Task OpenPullRequestAsync(ReviewWorkspace workspace, PullRequest request, LoadOrigin origin,
+        bool activate = true, bool foreground = true, StatusAuthority? statusAuthority = null)
     {
+        var subject = origin.Subject;
         if (request.RepositoryIdentity != workspace.RepositoryIdentity
             || ReviewFor(workspace.RepositoryIdentity) is not { IsLive: true } current)
         {
@@ -541,7 +555,7 @@ public sealed partial class ReviewWindow : Window
             SelectItemTab(request);
             Diff.Focus();
         }
-        await RunLoadAsync(loading, async (load, authority) =>
+        await RunLoadAsync(loading, origin, async (load, authority) =>
         {
             var (applied, document) = await FetchAsync(load, async token =>
             {
@@ -558,10 +572,18 @@ public sealed partial class ReviewWindow : Window
                     _ => workspace,
                 };
                 var details = await _reviews.LoadPullRequestDetailsAsync(source, request.Number, token);
-                return new ReviewDocument(title, request, details) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
+                // A target's tab starts as the page listed it, so it takes the pull request's state from its details.
+                var shown = subject is null ? request : request with { State = details.State, IsDraft = details.IsDraft };
+                return new ReviewDocument(title, shown, details, origin) { Workspace = source, ItemCheckout = checkout, CheckoutDirectory = checkoutDirectory };
             }, document =>
             {
                 DisplayPullRequest(document, _reviewStatusAuthority.IsCurrent);
+                if (subject?.View is { Item: PullRequest listed } view && _target == view
+                    && listed.Number == request.Number && listed.RepositoryIdentity == request.RepositoryIdentity)
+                {
+                    view.Item = document.Request;
+                    DisplayItemTabs();
+                }
                 if (document.Workspace!.RepositoryIdentity is { } identity)
                 {
                     if (ReviewVisible)
@@ -591,7 +613,7 @@ public sealed partial class ReviewWindow : Window
             showStatus: () => DocumentShown, onErrorStatus: failure =>
             {
                 _reviewLoadStatus = failure;
-            }, statusAuthority: statusAuthority);
+            }, statusAuthority: statusAuthority, itemLoad: true);
         // A failed open keeps its request, so choosing a working checkout for it tries again.
         if (ReferenceEquals(_openingReview, opening) && _shownReview is not null)
             _openingReview = null;
@@ -1168,13 +1190,15 @@ public sealed partial class ReviewWindow : Window
     /// Loads an item in the background and displays it unless something newer replaced the load. Issues load in their
     /// own slot, since their pane can sit beside the pull request's, so neither cancels the other.
     /// </summary>
-    private async Task RunLoadAsync(string message, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
+    private async Task RunLoadAsync(string message, LoadOrigin origin, Func<LatestOnly.Lease, LatestOnly.Stamp, Task> run,
         Action? onFailure = null, bool issueSlot = false,
         string? checkoutNotice = null, Func<bool>? showStatus = null, Action<string>? onErrorStatus = null,
-        StatusAuthority? statusAuthority = null)
+        StatusAuthority? statusAuthority = null, bool itemLoad = false)
     {
         var slot = issueSlot ? _issueLoad : _load;
         using var load = slot.Begin();
+        var subject = origin.Subject;
+        var navigation = _targetNavigation;
         var authority = slot.Capture();
         var status = statusAuthority ?? CaptureStatus();
         if (!issueSlot)
@@ -1201,8 +1225,14 @@ public sealed partial class ReviewWindow : Window
         {
             load.TryApply(() =>
             {
-                var failure = WithCheckoutNotice(error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message),
-                    checkoutNotice);
+                // A load in a target view is described only by its subject, and not at all once that view is gone.
+                var described = subject is not null ? DescribeTargetFailure(subject, error)
+                    : error is GitHubAuthException ? "GitHub sign-in expired." : OneLine(error.Message);
+                if (described is null)
+                    return;
+                if (subject is not null && itemLoad)
+                    _targetLoadFailure = (subject.View, navigation, described);
+                var failure = WithCheckoutNotice(described, checkoutNotice);
                 if (status.IsCurrent && showStatus?.Invoke() != false)
                     Status.Text = failure;
                 onErrorStatus?.Invoke(failure);
@@ -1313,9 +1343,11 @@ public sealed partial class ReviewWindow : Window
         _issueLoad.Invalidate();
     }
 
-    private sealed class ReviewDocument(string title, PullRequest request, PullRequestDetails details)
+    private sealed class ReviewDocument(string title, PullRequest request, PullRequestDetails details, LoadOrigin origin)
     {
         public string Title { get; } = title;
+        /// <summary>Where the pull request was opened, which its later loads are worded for.</summary>
+        public LoadOrigin Origin { get; } = origin;
         public PullRequest Request { get; } = request;
         /// <summary>The latest details; replaced when a write refreshes the conversation.</summary>
         public PullRequestDetails Details

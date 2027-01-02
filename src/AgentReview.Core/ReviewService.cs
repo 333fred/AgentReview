@@ -178,6 +178,11 @@ public sealed partial class ReviewService(RunCommand run)
         try
         {
             var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
+            // gh hands an inherited token to whatever host it's asked about, and a remote on another host can't match.
+            var remoteHost = repository[..repository.IndexOf('/')];
+            if (workspace.RepositoryIdentity is { } identity && identity.LastIndexOf('/') is var slash and > 0
+                && !string.Equals(identity[..slash], remoteHost, StringComparison.OrdinalIgnoreCase))
+                throw new CommandException($"The '{remote}' remote is on {remoteHost}, not {identity[..slash]}.");
             var found = await ResolveRepositoryAsync(repository, token).ConfigureAwait(false);
             if (workspace.RepositoryIdentity is null ||
                 !string.Equals(found.GitHubIdentity, workspace.RepositoryIdentity, StringComparison.Ordinal))
@@ -262,9 +267,13 @@ public sealed partial class ReviewService(RunCommand run)
                 "--json", "body"],
             cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
-        return document.RootElement.TryGetProperty("body", out var body) && body.ValueKind == JsonValueKind.String
-            ? body.GetString() ?? ""
-            : "";
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new JsonException("GitHub CLI returned no pull request or issue.");
+        if (!root.TryGetProperty("body", out var body) || body.ValueKind == JsonValueKind.Null)
+            return "";
+        return body.ValueKind == JsonValueKind.String ? body.GetString() ?? ""
+            : throw new JsonException("GitHub CLI returned a description that isn't text.");
     }
 
     /// <summary>Loads one issue in any state, for pinned items that the open list doesn't include.</summary>
@@ -308,7 +317,7 @@ public sealed partial class ReviewService(RunCommand run)
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("number", out var number)
-            || !number.TryGetInt32(out var found))
+            || number.ValueKind != JsonValueKind.Number || !number.TryGetInt32(out var found))
             throw new JsonException("GitHub CLI returned no pull request or issue.");
 
         var kind = root.TryGetProperty("pull_request", out var pull) && pull.ValueKind == JsonValueKind.Object
@@ -318,7 +327,9 @@ public sealed partial class ReviewService(RunCommand run)
             && ItemReference.TryParse(url.GetString(), out var canonical, out _)
             && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
-        return new(repository, found, kind, title);
+        var author = root.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object
+            && user.TryGetProperty("login", out var login) && login.ValueKind == JsonValueKind.String ? login.GetString() : null;
+        return new(repository, found, kind, title, string.IsNullOrEmpty(author) ? null : author);
     }
 
     internal async Task<GitHubIssue> LoadIssueDocumentAsync(
@@ -475,7 +486,9 @@ public sealed partial class ReviewService(RunCommand run)
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository, "--json", "headRefOid"],
             cancellationToken).ConfigureAwait(false);
         using var document = JsonDocument.Parse(json);
-        return document.RootElement.TryGetProperty("headRefOid", out var head) && head.GetString() is { } oid && IsObjectId(oid)
+        var root = document.RootElement;
+        return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("headRefOid", out var head)
+            && head.ValueKind == JsonValueKind.String && head.GetString() is { } oid && IsObjectId(oid)
             ? oid
             : throw new JsonException("GitHub did not return a valid pull request head.");
     }
@@ -486,7 +499,7 @@ public sealed partial class ReviewService(RunCommand run)
         var observation = NextHeadObservation();
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
             ["pr", "view", number.ToString(CultureInfo.InvariantCulture), "--repo", workspace.Repository,
-                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
+                "--json", "id,baseRefOid,headRefOid,baseRefName,headRefName,isCrossRepository,isDraft,state,body,labels,comments,reviews,latestReviews,reviewDecision,statusCheckRollup,commits,closingIssuesReferences,createdAt,url"],
             cancellationToken).ConfigureAwait(false);
         var details = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.PullRequestDetails);
         if (details is null || !IsObjectId(details.Base) || !IsObjectId(details.Head))
@@ -633,9 +646,10 @@ public sealed partial class ReviewService(RunCommand run)
             ["api", "--hostname", workspace.Repository[..slash],
                 $"repos/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
             cancellationToken).ConfigureAwait(false);
-        var tree = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree)
-            ?? throw new JsonException("GitHub returned no file tree.");
-        return (tree.Entries.Where(entry => entry.Type == "blob").Select(entry => entry.Path).ToArray(), tree.Truncated);
+        if (JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree) is not { Entries: { } entries } tree
+            || entries.Any(entry => entry?.Path is null))
+            throw new JsonException("GitHub returned no file tree.");
+        return (entries.Where(entry => entry.Type == "blob").Select(entry => entry.Path).ToArray(), tree.Truncated);
     }
 
     private static bool IsObjectId(string? value) =>
@@ -773,6 +787,9 @@ internal sealed record PullRequestDetails(
     /// <summary>Whether the head branch is in a fork, where its name doesn't identify a local branch.</summary>
     [JsonPropertyName("isCrossRepository")]
     public bool IsCrossRepository { get; init; }
+
+    [JsonPropertyName("isDraft")]
+    public bool IsDraft { get; init; }
 
     [JsonPropertyName("createdAt")]
     public DateTimeOffset? CreatedAt { get; init; }
