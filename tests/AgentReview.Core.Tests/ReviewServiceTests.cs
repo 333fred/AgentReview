@@ -303,6 +303,10 @@ public sealed class ReviewServiceTests
     [DataRow("github.com", "org/repo#1", "gh: Not Found (HTTP 404)")]
     [DataRow("example.com", "example.com/org/repo#1", "gh: Not Found (HTTP 404)")]
     [DataRow("example.com", "example.com/org/repo#1", "gh: HTTP 404: Not Found")]
+    [DataRow("example.com", "example.com/org/repo#1",
+        "gh: Not Found (HTTP 404)\nAuthorize in your web browser: https://example.com/orgs/org/sso")]
+    [DataRow("example.com", "example.com/org/repo#1",
+        "gh: HTTP 404\r\nAuthorize in your web browser: https://example.com/orgs/org/sso")]
     public async Task MissingReferenceReportsTheRequestedHost(string host, string display, string diagnostic)
     {
         var service = new ReviewService((_, program, args, _) => (program, args) switch

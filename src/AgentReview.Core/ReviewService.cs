@@ -404,11 +404,14 @@ public sealed partial class ReviewService(RunCommand run)
 
     private static bool IsMissingReference(string message)
     {
-        // The server's error text can itself start with a status. Prefer the suffix gh appends.
-        var status = ReferenceStatusSuffix().Match(message);
+        // gh can add guidance after its first line. The server's text can itself start with a status, so prefer the
+        // suffix gh appends.
+        var newline = message.IndexOf('\n');
+        var line = (newline < 0 ? message : message[..newline]).TrimEnd('\r');
+        var status = ReferenceStatusSuffix().Match(line);
         return status.Success
             ? status.Groups[1].ValueSpan.SequenceEqual("404")
-            : message is "gh: HTTP 404" || message.StartsWith("gh: HTTP 404:", StringComparison.Ordinal);
+            : line is "gh: HTTP 404" || line.StartsWith("gh: HTTP 404:", StringComparison.Ordinal);
     }
 
     [GeneratedRegex(@"\(HTTP ([0-9]{3})\)\z")]
