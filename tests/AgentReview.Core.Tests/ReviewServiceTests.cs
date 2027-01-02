@@ -298,6 +298,45 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
+    [DataRow("github.com", "org/repo#1", "gh: HTTP 404")]
+    [DataRow("example.com", "example.com/org/repo#1", "gh: HTTP 404")]
+    [DataRow("github.com", "org/repo#1", "gh: Not Found (HTTP 404)")]
+    [DataRow("example.com", "example.com/org/repo#1", "gh: Not Found (HTTP 404)")]
+    [DataRow("example.com", "example.com/org/repo#1", "gh: HTTP 404: Not Found")]
+    public async Task MissingReferenceReportsTheRequestedHost(string host, string display, string diagnostic)
+    {
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", var requestedHost, "repos/org/repo/issues/1"]) when requestedHost == host =>
+                Task.FromException<string>(new CommandException(diagnostic)),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            service.ResolveReferenceAsync(new($"{host}/org/repo", 1, null), TestContext.CancellationToken));
+        Assert.AreEqual($"{display} doesn't exist on {host}, or you don't have access to it.", error.Message);
+    }
+
+    [TestMethod]
+    [DataRow("gh: HTTP 500: https://example.com/repos/org/repo/issues/404")]
+    [DataRow("gh: HTTP 4040")]
+    [DataRow("gh: Get \"https://example.com/HTTP 404/repos/org/repo/issues/404\": request failed")]
+    public async Task OtherReferenceErrorsAreNotReportedAsMissing(string diagnostic)
+    {
+        var failure = new CommandException(diagnostic);
+        var service = new ReviewService((_, program, args, _) => (program, args) switch
+        {
+            ("gh", ["api", "--hostname", "example.com", "repos/org/repo/issues/404"]) =>
+                Task.FromException<string>(failure),
+            _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
+        });
+
+        var error = await Assert.ThrowsExactlyAsync<CommandException>(() =>
+            service.ResolveReferenceAsync(new("example.com/org/repo", 404, null), TestContext.CancellationToken));
+        Assert.AreSame(failure, error);
+    }
+
+    [TestMethod]
     public void GitHubItemTargetsNormalizeTheHostAndShareTheCatalogIdentity()
     {
         var target = new GitHubItemTarget("GitHub.Example.COM", 1234567, 5, WorkspaceItemKind.PullRequest, null, "org/main",

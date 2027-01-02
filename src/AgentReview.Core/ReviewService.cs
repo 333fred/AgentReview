@@ -308,7 +308,9 @@ public sealed partial class ReviewService(RunCommand run)
                 cancellationToken).ConfigureAwait(false);
         }
         catch (CommandException error) when (error is not GitHubAuthException
-            && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
+            && (error.Message.Contains("(HTTP 404)", StringComparison.Ordinal)
+                || error.Message is "gh: HTTP 404"
+                || error.Message.StartsWith("gh: HTTP 404:", StringComparison.Ordinal)))
         {
             throw new CommandException(
                 $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
