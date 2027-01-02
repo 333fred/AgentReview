@@ -25,22 +25,15 @@ public sealed partial class DocumentSurfaceTests
 
     /// <summary>
     /// Whether all of <paramref name="control"/> is laid out where it can be seen: in the window, in the page's viewport, and
-    /// in the viewport of every scroller it's inside. Something taller than the room those leave is shown as much as it can be
-    /// when it fills that room.
+    /// in the viewport of every scroller it's inside.
     /// </summary>
     private static bool FullyShown(ReviewWindow window, Control control)
     {
         if (!control.IsEffectivelyVisible || control.Bounds.Height <= 0)
             return false;
         var shown = InWindow(control, window);
-        var ports = control.GetVisualAncestors().OfType<ScrollViewer>().Select(scroll => InWindow(scroll, window)).ToArray();
-        var top = ports.Select(port => port.Top).Append(0).Max();
-        var bottom = ports.Select(port => port.Bottom).Append(window.ClientSize.Height).Min();
-        // Scrollers that don't overlap leave no room, and nothing outside the room that's left is shown.
-        if (bottom <= top || shown.Bottom <= top || shown.Top >= bottom)
-            return false;
-        return shown.Top >= top - 1 && shown.Bottom <= bottom + 1
-            || shown.Height > bottom - top && shown.Top <= top + 1 && shown.Bottom >= bottom - 1;
+        return shown.Top >= -1 && shown.Bottom <= window.ClientSize.Height + 1
+            && control.GetVisualAncestors().OfType<ScrollViewer>().All(scroll => Inside(shown, InWindow(scroll, window)));
     }
 
     private static void AssertFullyShown(ReviewWindow window, Control control, string what) =>

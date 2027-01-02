@@ -329,7 +329,9 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task ARuleFieldIsntShownWhileSettingsScrollTheRulesOutOfView() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(0, DisplayName = "Rules below Settings' view")]
+    [DataRow(4, DisplayName = "4px of the field in Settings' view")]
+    public Task ARuleFieldIsntShownWhileSettingsScrollTheRulesOutOfView(int visible) => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         QueueLongHotlist(api, 3);
@@ -345,14 +347,19 @@ public sealed partial class DocumentSurfaceTests
             var editor = window.HotlistEditorForTesting!;
             var field = HotlistBox(editor, editor.Drafts[0], "Eligibility team");
 
-            // The field at the top of the rules' view, and the rules below all of Settings' view.
+            // The field at the top of the rules' view, and the rules' top that far above the bottom of Settings' view.
             settings.Offset = default;
             rules.Offset = new(0, field.TranslatePoint(default, (Visual)rules.Content!)!.Value.Y);
             await IdleAsync(window);
-            Assert.IsTrue(InWindow(rules, window).Top >= InWindow(settings, window).Bottom,
-                $"The rules at {InWindow(rules, window)} are below Settings' view at {InWindow(settings, window)}.");
+            var below = InWindow(rules, window).Top - InWindow(settings, window).Bottom;
+            Assert.IsGreaterThan(visible, below, "Settings starts with the rules out of view.");
+            settings.Offset = new(0, below + visible);
+            await IdleAsync(window);
+            Assert.AreEqual(InWindow(settings, window).Bottom - visible, InWindow(rules, window).Top, 1,
+                $"The rules at {InWindow(rules, window)} start {visible}px above the bottom of Settings' view at {InWindow(settings, window)}.");
             Assert.AreEqual(InWindow(rules, window).Top, InWindow(field, window).Top, 1, "The field is at the top of the rules' view.");
-            Assert.IsFalse(FullyShown(window, field), "A field whose scroller is out of view isn't shown.");
+            Assert.IsGreaterThan(visible + 2, field.Bounds.Height, "Most of the field is out of view.");
+            Assert.IsFalse(FullyShown(window, field), "A field mostly out of Settings' view isn't shown.");
 
             await AssertReachable(window, field, "rule field brought into view");
             return true;
