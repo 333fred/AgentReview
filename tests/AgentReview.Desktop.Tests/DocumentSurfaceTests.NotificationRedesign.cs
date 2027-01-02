@@ -121,7 +121,7 @@ public sealed partial class DocumentSurfaceTests
         QueueSplitLoad(api, unread, all, () => Task.FromResult(HotlistAnswer(prs)));
         var (window, page, _) = HotlistWindow(api);
         string[] Counts() => [.. ContentTexts(window).Where(text => text.EndsWith(" notifications", StringComparison.Ordinal)
-            || text.EndsWith(" notification", StringComparison.Ordinal) || text.Contains(" need", StringComparison.Ordinal))];
+            || text.EndsWith(" notification", StringComparison.Ordinal) || text.EndsWith(" pull request", StringComparison.Ordinal) || text.EndsWith(" pull requests", StringComparison.Ordinal))];
         try
         {
             await ShowNotifications(window, page);
@@ -135,11 +135,11 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(HotlistViewShown(window));
             CollectionAssert.IsSubsetOf(new[] { "Gamma fix" }, HotlistTexts(window));
             Assert.DoesNotContain("Shared fix", HotlistTexts(window));
-            CollectionAssert.AreEqual(new[] { "1 pull request needs you" }, Counts());
+            CollectionAssert.AreEqual(new[] { "1 pull request" }, Counts());
 
             await TypeQuery(window, "fix");
             CollectionAssert.IsSubsetOf(new[] { "Gamma fix", "Shared fix" }, HotlistTexts(window));
-            CollectionAssert.AreEqual(new[] { "2 pull requests need you" }, Counts());
+            CollectionAssert.AreEqual(new[] { "2 pull requests" }, Counts());
             ShowHotlist(window, false);
             Assert.IsTrue(InboxViewShown(window));
             CollectionAssert.AreEqual(new[] { "1", "11" }, ShownThreadIds(window));
@@ -170,7 +170,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(HotlistViewShown(window));
             Assert.AreEqual("Gamma", QueryInput(window).Text);
             CollectionAssert.IsSubsetOf(new[] { "Gamma fix", "Gamma later" }, HotlistTexts(window));
-            CollectionAssert.AreEqual(new[] { "2 pull requests need you" }, Counts());
+            CollectionAssert.AreEqual(new[] { "2 pull requests" }, Counts());
             return true;
         }
         finally
@@ -340,7 +340,7 @@ public sealed partial class DocumentSurfaceTests
         string[] threads = [HotlistThread("11", "Fix parser"), HotlistThread("12", "Docs", Pr43)];
         QueueHotlistLoad(api, prs, threads);
         var (window, page, _) = HotlistWindow(api);
-        string[] Counts() => [.. ContentTexts(window).Where(text => text.Contains(" need", StringComparison.Ordinal))];
+        string[] Counts() => [.. ContentTexts(window).Where(text => text.EndsWith(" pull request", StringComparison.Ordinal) || text.EndsWith(" pull requests", StringComparison.Ordinal))];
         try
         {
             await ShowNotifications(window, page);
@@ -348,7 +348,7 @@ public sealed partial class DocumentSurfaceTests
             await TypeQuery(window, "fix");
             Assert.Contains("Fix parser", HotlistTexts(window));
             Assert.DoesNotContain("Docs", HotlistTexts(window));
-            CollectionAssert.AreEqual(new[] { "1 pull request needs you" }, Counts());
+            CollectionAssert.AreEqual(new[] { "1 pull request" }, Counts());
 
             var content = DiscoveryContentOf(window).Content;
             QueueHotlistLoad(api, prs + $",\"p44\":{HotlistPr(44)},\"p45\":{HotlistPr(45)}",
@@ -369,7 +369,7 @@ public sealed partial class DocumentSurfaceTests
             CollectionAssert.IsSubsetOf(new[] { "Fix parser", "Fix lexer" }, texts, "The new match is shown.");
             Assert.DoesNotContain("Docs", texts);
             Assert.DoesNotContain("Readme", texts, "The new pull request that doesn't match stays filtered out.");
-            CollectionAssert.AreEqual(new[] { "2 pull requests need you" }, Counts());
+            CollectionAssert.AreEqual(new[] { "2 pull requests" }, Counts());
             return true;
         }
         finally

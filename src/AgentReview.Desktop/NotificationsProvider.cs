@@ -409,8 +409,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 var rows = ShowHotlistRows(part, hotlist!.Session);
                 body.Content = hotlistView;
                 header.IsVisible = rows > 0;
-                count.Text = rows == 1 ? "1 pull request needs you"
-                    : $"{rows.ToString("N0", CultureInfo.CurrentCulture)} pull requests need you";
+                count.Text = rows == 1 ? "1 pull request" : $"{rows.ToString("N0", CultureInfo.CurrentCulture)} pull requests";
                 return;
             }
             body.Content = items.Count > 0 ? list : query.IsEmpty ? empty : noMatch;

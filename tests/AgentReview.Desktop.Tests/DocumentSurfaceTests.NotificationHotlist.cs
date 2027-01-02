@@ -160,7 +160,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var texts = HotlistTexts(window);
-            Assert.Contains("2 pull requests need you", ContentTexts(window));
+            Assert.Contains("2 pull requests", ContentTexts(window), "The count is of the rows shown, the undecided one too, without saying it needs you.");
             CollectionAssert.IsSubsetOf(new[] { "Newest", "Hidden",
                 "Can't tell yet whether this needs you. GitHub didn't allow reading this pull request's activity." }, texts);
             Assert.DoesNotContain("Oldest", texts, "A pull request's threads are one row, shown by its newest.");
