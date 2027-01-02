@@ -633,12 +633,14 @@ public sealed partial class ReviewWindow
         own = new Border { Classes = { "composer-card" }, Child = panel };
         return own;
 
+        // A comment asked for again shares this one's draft and write even when its description differs, so it is done too.
+        // Another document can share the key, so only this document's is.
         void Finish()
         {
-            if (document.NewComment == comment)
+            var mine = DraftKey(document, comment);
+            if (document.NewComment is { } current && DraftKey(document, current) == mine)
                 document.NewComment = null;
-            // Only this document's card, since an equal comment can be another document's.
-            if (_newCommentCard is { } card && card.Document == document && card.Comment == comment)
+            if (_newCommentCard is { } card && card.Document == document && DraftKey(card.Document, card.Comment) == mine)
                 _newCommentCard = null;
         }
 
@@ -648,7 +650,7 @@ public sealed partial class ReviewWindow
         void Saved()
         {
             var focused = FocusManager?.GetFocusedElement();
-            var returning = _newCommentCard is { } live && live.Comment == comment && live.Card.IsAttachedToVisualTree()
+            var returning = _newCommentCard is { } live && DraftKey(live.Document, live.Comment) == key && live.Card.IsAttachedToVisualTree()
                 && _shownReview == document && document.ActivePage.Path == comment.Page
                 && (live.Card.IsKeyboardFocusWithin
                     || focused is null or TopLevel && _lastFocused is { } last && own?.IsVisualAncestorOf(last) == true);

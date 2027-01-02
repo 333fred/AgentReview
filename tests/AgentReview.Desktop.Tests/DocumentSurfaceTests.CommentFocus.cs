@@ -1702,6 +1702,77 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     /// <summary>
+    /// Saves a comment, then, while it posts, matches an edit above it and asks for the same line's comment where the
+    /// line now is. On the added side that describes it as a line at the pull request head, so it isn't equal to the
+    /// first, but it shares its draft and shows it posting. Saving returns to the line and closes it; asking again
+    /// afterward gets a new, empty text box whose undo can't bring back what was posted.
+    /// </summary>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task NewCommentAskedForWhereAnEditMovedItWhileItsDraftPostsStartsEmpty(bool left) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            int Row(int right) => left ? block.RowOf(7, true) : block.RowOf(right, false);
+            object? Comment() => CurrentReviewDocument(review.Window).GetType().GetProperty("NewComment")!.GetValue(CurrentReviewDocument(review.Window));
+            review.ReadSide(left);
+            review.Diff.RestoreCursor((0, Row(5)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            var first = Comment();
+            KeyInput.Type(box, "Posted");
+            thread = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(thread.Value.Entered);
+
+            review.EditAt(0, "o", "added");
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(!block.NeedsRediff && block.Anchors is { Unavailable: null } && block.Anchors.ToLocal(5) == 6,
+                "The matched edit moved head line 5 to line 6.");
+            review.ReadSide(left);
+            review.Diff.RestoreCursor((0, Row(6)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            var again = review.Composer;
+            Assert.IsTrue(again is { Text: "Posted", IsReadOnly: true } && (left || again != box) && Equals(again.Tag, box.Tag) && review.Posting,
+                "Asking for the line's comment again shows its draft posting.");
+            Assert.AreSame(again, review.Focused);
+            Assert.AreEqual(left, Equals(first, Comment()), "Only the added side's line is described at the pull request head.");
+
+            thread.Value.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+            Assert.IsNull(review.Composer, "Saving closes the card that showed it posting.");
+            Assert.AreSame(review.Diff, review.Focused, "Saving returns to the changes pane.");
+            Assert.AreEqual((0, Row(6)), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(left ? 0 : 1, review.Diff.DiffSelection?.Side);
+
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            var next = review.Composer;
+            Assert.IsTrue(next is not null && next != box && next != again, "The next comment gets a new text box.");
+            Assert.AreEqual("", next.Text);
+            KeyInput.Send(next, "<Esc>u");
+            Assert.AreEqual("", next.Text, "Undo can't bring back the posted comment.");
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
     /// Asks for a comment again on the same line, then saves it while a reload replaces its card. Asking once more after
     /// the save gets a new, empty text box whose undo can't bring back what was posted.
     /// </summary>
