@@ -42,7 +42,7 @@ public sealed partial class DocumentSurfaceTests
     }
 
     private static SelectableTextBlock? QueryError(ReviewWindow window) =>
-        QueryInput(window).GetVisualParent()!.GetVisualChildren().OfType<SelectableTextBlock>()
+        QueryInput(window).GetVisualAncestors().OfType<StackPanel>().First().GetVisualChildren().OfType<SelectableTextBlock>()
             .SingleOrDefault(text => text.IsEffectivelyVisible && text.Text != NotificationQuery.Help);
 
     /// <summary>Checks the list's count says how many rows it shows, and that a list too short to scroll realizes each.</summary>

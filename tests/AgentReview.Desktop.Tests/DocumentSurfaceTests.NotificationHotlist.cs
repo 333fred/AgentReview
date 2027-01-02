@@ -81,27 +81,60 @@ public sealed partial class DocumentSurfaceTests
         return (window, Page(window, "Notifications"), workspace);
     }
 
-    /// <summary>The hotlist section, which the page puts between its filter and list.</summary>
-    private static Control? HotlistSectionOf(ReviewWindow window) =>
-        window.FindControl<ContentControl>("DiscoveryContent")!.Content is Grid page
-            ? page.Children.FirstOrDefault(child => Grid.GetRow(child) == 1) : null;
+    /// <summary>The "Show hotlist" checkbox beside the filter, when the page offers a hotlist.</summary>
+    private static CheckBox? HotlistToggle(ReviewWindow window) =>
+        window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<CheckBox>()
+            .SingleOrDefault(box => AutomationProperties.GetName(box) == "Show hotlist" && box.IsEffectivelyVisible);
+
+    /// <summary>Checks or clears the "Show hotlist" checkbox, switching what the list shows.</summary>
+    private static void ShowHotlist(ReviewWindow window, bool shown = true)
+    {
+        HotlistToggle(window)!.IsChecked = shown;
+        Pump();
+    }
+
+    /// <summary>The list showing the hotlist, switched to with its checkbox when the inbox is shown.</summary>
+    private static Control? ShownHotlist(ReviewWindow window)
+    {
+        if (HotlistToggle(window) is not { } toggle)
+            return null;
+        if (toggle.IsChecked != true)
+            ShowHotlist(window);
+        return window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<Control>()
+            .Single(control => control.Classes.Contains("hotlistView"));
+    }
+
+    /// <summary>Edits and saves the hotlist rules where the app offers them, in Settings, then returns to the page.</summary>
+    private static void SaveHotlistRules(ReviewWindow window, Action<HotlistRulesEditor>? edit = null)
+    {
+        var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+        settings.IsChecked = true;
+        settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.IsTrue(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+        var editor = window.HotlistEditorForTesting!;
+        edit?.Invoke(editor);
+        editor.Save();
+        settings.IsChecked = false;
+        settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.IsFalse(window.FindControl<Grid>("SettingsPage")!.IsVisible);
+    }
 
     private static string[] HotlistTexts(ReviewWindow window) =>
-        HotlistSectionOf(window) is { } section
+        ShownHotlist(window) is { } section
             ? [.. section.GetVisualDescendants().OfType<SelectableTextBlock>().Where(text => text.IsEffectivelyVisible).Select(text => text.Text ?? "")]
             : [];
 
     private static int HotlistDots(ReviewWindow window) =>
-        HotlistSectionOf(window)!.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Count(dot => dot.IsVisible);
+        ShownHotlist(window)!.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Count(dot => dot.IsVisible);
 
     /// <summary>Whether the hotlist row titled <paramref name="title"/> shows the unread dot.</summary>
     private static bool HotlistRowDot(ReviewWindow window, string title) =>
-        HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Text == title)
+        ShownHotlist(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Single(text => text.Text == title)
             .GetVisualAncestors().OfType<Grid>().First(grid => grid.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Any())
             .GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>().Single().IsVisible;
 
     private static void ClickHotlist(ReviewWindow window, string name) =>
-        HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name)
+        ShownHotlist(window)!.GetVisualDescendants().OfType<Button>().Single(button => AutomationProperties.GetName(button) == name)
             .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
     private static async Task Settle(ReviewWindow window, DiscoveryDestination page)
@@ -127,7 +160,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             var texts = HotlistTexts(window);
-            Assert.AreEqual("Hotlist", texts[0]);
+            Assert.Contains("2 pull requests", ContentTexts(window), "The count is of the rows shown, the undecided one too, without saying it needs you.");
             CollectionAssert.IsSubsetOf(new[] { "Newest", "Hidden",
                 "Can't tell yet whether this needs you. GitHub didn't allow reading this pull request's activity." }, texts);
             Assert.DoesNotContain("Oldest", texts, "A pull request's threads are one row, shown by its newest.");
@@ -141,7 +174,7 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
             Assert.IsTrue(HotlistRowDot(window, "Newest"), "A failed mark leaves the thread unread, so its row still says so.");
-            Assert.IsNotNull(HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            Assert.IsNotNull(ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
                 .SingleOrDefault(button => AutomationProperties.GetName(button) == "Retry marking Newest as read"));
 
             api.On(MarkUrl("11"), () => new HttpResponseMessage(HttpStatusCode.ResetContent));
@@ -274,7 +307,7 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, page);
-            Button OpenButton() => HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            Button OpenButton() => ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
                 .Single(button => AutomationProperties.GetName(button) == "Open Newest");
             Button? open = null;
             for (var attempt = 0; attempt < 2; attempt++)
@@ -310,8 +343,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.Contains("Change", HotlistTexts(window));
 
             QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
-            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
-            window.HotlistEditorForTesting.Save();
+            SaveHotlistRules(window, editor => editor.Drafts[0].EligibilityTeam = "org/b");
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
             await Settle(window, page);
             var texts = HotlistTexts(window);
@@ -466,19 +498,20 @@ public sealed partial class DocumentSurfaceTests
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
             api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
-            var editor = window.HotlistEditorForTesting!;
-            if (save == "changed")
-                editor.Drafts[0].EligibilityTeam = "org/b";
-            else if (save == "removed")
-                editor.Remove(editor.Drafts[0]);
             var before = page.CurrentLoad;
-            editor.Save();
+            SaveHotlistRules(window, editor =>
+            {
+                if (save == "changed")
+                    editor.Drafts[0].EligibilityTeam = "org/b";
+                else if (save == "removed")
+                    editor.Remove(editor.Drafts[0]);
+            });
             Assert.AreNotSame(before, page.CurrentLoad, "Saving refreshes the page.");
             await Settle(window, page);
             Assert.AreEqual(DiscoveryState.Stale, page.State);
             Assert.Contains("GitHub returned HTTP 502.", window.FindControl<SelectableTextBlock>("DiscoveryErrorText")!.Text ?? "");
 
-            string[] buttons = [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
+            string[] buttons = [.. ShownHotlist(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
                 .Select(button => AutomationProperties.GetName(button) ?? "")];
             if (save == "unchanged")
             {
@@ -523,20 +556,18 @@ public sealed partial class DocumentSurfaceTests
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
             api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
         }
-        string[] Buttons() => [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+        string[] Buttons() => [.. ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
             .Where(button => button.IsEffectivelyVisible).Select(button => AutomationProperties.GetName(button) ?? "")];
         try
         {
             await ShowNotifications(window, page);
             Assert.Contains("Change", HotlistTexts(window));
-            var editor = window.HotlistEditorForTesting!;
             ScrollViewer Inbox() => window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ScrollViewer>()
                 .Single(scroller => scroller.Content is ItemsControl);
 
             FailInbox();
-            editor.Drafts[0].EligibilityTeam = "org/b";
             var before = page.CurrentLoad;
-            editor.Save();
+            SaveHotlistRules(window, editor => editor.Drafts[0].EligibilityTeam = "org/b");
             Assert.AreNotSame(before, page.CurrentLoad);
             await Settle(window, page);
             Assert.Contains(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
@@ -546,9 +577,8 @@ public sealed partial class DocumentSurfaceTests
                 QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", threads);
             else
                 FailInbox();
-            editor.Drafts[0].EligibilityTeam = "org/team";
             before = page.CurrentLoad;
-            editor.Save();
+            SaveHotlistRules(window, editor => editor.Drafts[0].EligibilityTeam = "org/team");
             Assert.AreNotSame(before, page.CurrentLoad, "Saving the original rules refreshes the page.");
             await Settle(window, page);
 
@@ -561,6 +591,7 @@ public sealed partial class DocumentSurfaceTests
                 return true;
 
             // With no save since, a refresh finding the same keeps the page as it was.
+            ShowHotlist(window, false);
             var content = window.FindControl<ContentControl>("DiscoveryContent")!.Content;
             Inbox().Offset = new(0, 600);
             await IdleAsync(window);
@@ -607,7 +638,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.Contains(title, HotlistTexts(window), because);
             Assert.DoesNotContain("Old", HotlistTexts(window), because);
             Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window), because);
-            string[] buttons = [.. HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
+            string[] buttons = [.. ShownHotlist(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible)
                 .Select(button => AutomationProperties.GetName(button) ?? "")];
             Assert.Contains($"Open {title}", buttons, because);
             Assert.DoesNotContain("Open Old", buttons, because);
@@ -616,7 +647,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)}", HotlistThread("11", "Change"));
-            window.HotlistEditorForTesting!.Save();
+            SaveHotlistRules(window);
             await Settle(window, page);
             AssertShown("Saving the same rules keeps the results.", "Change");
 
@@ -650,7 +681,7 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             AssertShown("The results kept are from the rules on disk.");
             Assert.IsTrue(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist; showing results from", StringComparison.Ordinal)));
-            Assert.IsTrue(HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            Assert.IsTrue(ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
                 .Any(button => button.IsEffectivelyVisible && AutomationProperties.GetName(button) == "Retry loading the hotlist"));
             return true;
         }
@@ -686,8 +717,7 @@ public sealed partial class DocumentSurfaceTests
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
             api.On("https://api.github.com/user", () => FakeNotificationsApi.Json("""{"id":1,"login":"octo"}"""));
             api.On(FakeNotificationsApi.Page(1), () => new HttpResponseMessage(HttpStatusCode.BadGateway));
-            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
-            window.HotlistEditorForTesting.Save();
+            SaveHotlistRules(window, editor => editor.Drafts[0].EligibilityTeam = "org/b");
             await Settle(window, page);
             Assert.Contains(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
 
@@ -701,7 +731,7 @@ public sealed partial class DocumentSurfaceTests
 
             Assert.AreEqual(DiscoveryState.Populated, page.State);
             Assert.Contains("Change", HotlistTexts(window), "Loaded under the rules on disk, which no save in the app replaced since.");
-            Assert.Contains("Open Change", HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>()
+            Assert.Contains("Open Change", ShownHotlist(window)!.GetVisualDescendants().OfType<Button>()
                 .Where(button => button.IsEffectivelyVisible).Select(button => AutomationProperties.GetName(button) ?? "").ToArray());
             Assert.DoesNotContain(NotificationsProvider.RulesChangedMessage, HotlistTexts(window));
             Assert.DoesNotContain("No pull requests need you.", HotlistTexts(window));
@@ -731,8 +761,7 @@ public sealed partial class DocumentSurfaceTests
 
             // Under the saved rules both approvers are on the team, so it's settled.
             var saved = HoldHotlistLoad(api, threads);
-            window.HotlistEditorForTesting!.Drafts[0].EligibilityTeam = "org/b";
-            window.HotlistEditorForTesting.Save();
+            SaveHotlistRules(window, editor => editor.Drafts[0].EligibilityTeam = "org/b");
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == 2, window);
             var savedLoad = page.CurrentLoad;
             Assert.AreNotSame(oldLoad, savedLoad, "Saving started a load of its own.");
@@ -860,7 +889,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.Contains("Couldn't mark as read. GitHub returned HTTP 502.", texts);
             Assert.DoesNotContain("Marking as read...", texts);
             Assert.IsTrue(HotlistRowDot(window, "Change"), "A failed mark leaves the thread unread.");
-            var buttons = HotlistSectionOf(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible).ToArray();
+            var buttons = ShownHotlist(window)!.GetVisualDescendants().OfType<Button>().Where(button => button.IsEffectivelyVisible).ToArray();
             Assert.IsTrue(buttons.Single(button => AutomationProperties.GetName(button) == "Open Change").IsEnabled);
             Assert.ContainsSingle(buttons.Where(button => AutomationProperties.GetName(button) == "Retry marking Change as read"));
             return true;
