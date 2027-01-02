@@ -20,6 +20,15 @@ public sealed partial class DocumentSurfaceTests
     private sealed class CommentFocusGitHub
     {
         public string? PendingId;
+
+        /// <summary>
+        /// The pull request's number, and the repository it's in, which a workspace lists it from while
+        /// <see cref="Listed"/>.
+        /// </summary>
+        public int Number = 42;
+        public string Repository = "org/main";
+        public bool Listed;
+        private string NumberText => Number.ToString(System.Globalization.CultureInfo.InvariantCulture);
         public bool FailDetails;
         public bool FailPending;
 
@@ -59,7 +68,9 @@ public sealed partial class DocumentSurfaceTests
             }
         }
 
-        public ReviewService Service() => FixtureService(async (_, program, args, _) =>
+        public ReviewService Service() => FixtureService(Run);
+
+        public async Task<string> Run(string directory, string program, IReadOnlyList<string> args, CancellationToken token)
         {
             if (GraphQLCall.From(args) is { } call)
             {
@@ -119,7 +130,7 @@ public sealed partial class DocumentSurfaceTests
                 }
             }
 
-            if (program == "gh" && args is ["pr", "view", "42", ..])
+            if (program == "gh" && args is ["pr", "view", var viewed, ..] && viewed == NumberText)
             {
                 await Step("details");
                 if (FailDetails)
@@ -158,7 +169,7 @@ public sealed partial class DocumentSurfaceTests
                     case ["show", var file] when file == $"{head}:src/app.txt":
                         return HeadText + Tail;
                     case ["diff", ..]:
-                        args = ["pr", "diff", "42"];
+                        args = ["pr", "diff", NumberText];
                         program = "gh";
                         break;
                 }
@@ -166,11 +177,12 @@ public sealed partial class DocumentSurfaceTests
 
             return (program, args) switch
             {
-                ("gh", ["pr", "view", "42", ..]) => $$"""
-                    {"id":"PR_42","baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
+                ("gh", ["pr", "view", var shown, ..]) when shown == NumberText => $$"""
+                    {"id":"PR_{{NumberText}}","number":{{NumberText}},"title":"Fix the build","author":{"login":"author"},"isDraft":false,
+                     "baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
                      "baseRefName":"main","headRefName":"topic","state":"OPEN","body":"Fix."}
                     """,
-                ("gh", ["pr", "diff", "42", ..]) => """
+                ("gh", ["pr", "diff", var diffed, ..]) when diffed == NumberText => """
                     diff --git a/src/app.txt b/src/app.txt
                     index 1111111..2222222 100644
                     --- a/src/app.txt
@@ -197,11 +209,15 @@ public sealed partial class DocumentSurfaceTests
                 ("gh", ["issue", "view", "7", ..]) => """
                     {"number":7,"id":"I_7","title":"Rendering bug","author":{"login":"reporter"},"state":"OPEN","body":"Broken.","comments":[]}
                     """,
+                ("gh", ["pr", "list", ..]) when Listed => $$"""[{"number":{{NumberText}},"title":"Fix the build","author":{"login":"author"},"headRefOid":"{{new string('b', 40)}}"}]""",
                 ("gh", ["pr" or "issue", "list", ..]) => "[]",
+                ("git", ["rev-parse", "--show-toplevel"]) when Listed && Worktree is not null => Worktree + "\n",
+                ("git", ["remote"]) when Listed => "origin\n",
+                ("git", ["remote", "get-url", "origin"]) when Listed => $"https://github.com/{Repository}.git\n",
                 ("gh", ["api", "--hostname", "github.com", "user", "--jq", ".login"]) => "dev",
                 _ => throw new CommandException($"Unexpected command: {program} {string.Join(' ', args)}"),
             };
-        });
+        }
     }
 
     private sealed class CommentFocusReview(ReviewWindow window)
@@ -1166,6 +1182,53 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     /// <summary>
+    /// Matches one edit above the comment, moving its card off the line it was asked for, then reloads while a second
+    /// edit awaits matching. The card stays where it last showed rather than going back to where it was asked for.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentCardMovedByAMatchStaysThereWhileTheNextEditAwaitsMatching() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Moved");
+
+            review.EditAt(0, "o", "first");
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(block.RowOf(6, false), review.CardRow, "Matching the edit moves the card to its line.");
+
+            review.EditAt(0, "o", "second");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var held = review.CardRow;
+            Assert.AreNotEqual(block.RowOf(5, false), held, "The card no longer shows where it was asked for.");
+
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(held, review.CardRow, "A reload before the match leaves the card where it shows.");
+            Assert.AreEqual("Moved", review.Composer?.Text);
+
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(block.RowOf(7, false), review.CardRow, "Matching the edit moves the card to its line.");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
     /// Asks for a comment while the conversation loads, then edits above it, so the card first shows while the edit
     /// awaits matching. It shows on the line the comment was asked for, not the top, until the match places it.
     /// </summary>
@@ -1245,6 +1308,303 @@ public sealed partial class DocumentSurfaceTests
         {
             load.Release.TrySetResult();
             await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Asks for a comment while the conversation loads, after an edit above it was matched, so the line it's on differs
+    /// from its line at the head; then edits above it again. The card shows on the line the comment was asked for.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentAskedForAfterAMatchedEditShowsOnItsLocalLine() => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var load = github.Hold("load");
+        var review = await OpenCommentFocusReviewAsync(github, loaded: false);
+        try
+        {
+            await WaitForSignal(load.Entered);
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { File: not null }], review.Window);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.EditAt(0, "o", "first");
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(!block.NeedsRediff && block.Anchors is { Unavailable: null } && block.Anchors.ToLocal(5) == 6,
+                "The matched edit moved head line 5 to line 6.");
+
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(6, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The composer waits for the conversation.");
+
+            review.EditAt(0, "o", "second");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The second edit awaits matching.");
+            var requested = block.RowOf(6, false);
+            var matched = block.RowOf(7, false);
+            Assert.IsTrue(requested > 1 && requested != block.RowOf(5, false) && requested != matched,
+                "The asked-for row is neither the top, the head line's row, nor the matched line.");
+
+            load.Release.SetResult();
+            await WaitFor(() => review.Composer is not null, review.Window);
+            await CommentFocusReview.Drain();
+            var box = review.Composer!;
+            Assert.AreEqual(requested, review.CardRow, "The card shows on the line the comment was asked for.");
+            Assert.AreSame(box, review.Focused);
+            KeyInput.Type(box, "Here");
+
+            review.Diff.RediffNow();
+            review.Diff.Focus();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
+
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The comment saved.");
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, matched), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+        }
+        finally
+        {
+            load.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Two workspaces, each reviewing a pull request at the same head of a different repository checked out at it, so
+    /// comments on the same line of each are equal.
+    /// </summary>
+    private sealed class CommentFocusWorkspaces : IAsyncDisposable
+    {
+        private readonly CommentFocusWorktree _first = new();
+        private readonly CommentFocusWorktree _second = new();
+        private readonly string _database;
+        public CommentFocusGitHub First { get; }
+        public CommentFocusGitHub Second { get; }
+        public CommentFocusReview Review { get; }
+        private ReviewWindow Window => Review.Window;
+
+        public CommentFocusWorkspaces(Func<ReviewService, WorkspaceCatalogStore, ReviewWindow> create)
+        {
+            First = new() { Worktree = _first.Root, Listed = true, PendingId = "PRR_1" };
+            Second = new() { Worktree = _second.Root, Listed = true, Number = 43, Repository = "org/other", PendingId = "PRR_2" };
+            _database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
+            var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", _first.Root, GitHubId: 101));
+            (catalog, var other) = catalog.AddRepository(
+                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "other", _second.Root, GitHubId: 111));
+            using (var store = new WorkspaceCatalogStore(_database))
+            {
+                store.Load();
+                store.Save(catalog
+                    .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "First",
+                        [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                    .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Second",
+                        [WorkspaceItem.ForRepository(other.Id), WorkspaceItem.ForPullRequest(other.Id, 43)])));
+            }
+
+            var second = _second.Root;
+            var service = FixtureService((directory, program, args, token) =>
+                (directory.StartsWith(second, StringComparison.OrdinalIgnoreCase) ? Second : First).Run(directory, program, args, token));
+            Review = new(create(service, new WorkspaceCatalogStore(_database)));
+
+        }
+
+        /// <summary>Shows workspace <paramref name="index"/>, opening its pull request's <c>src/app.txt</c> the first time.</summary>
+        public async Task ShowAsync(int index, bool open)
+        {
+            var rail = Window.FindControl<ListBox>("WorkspaceRail")!;
+            var name = index == 0 ? "First" : "Second";
+            rail.SelectedIndex = index;
+            await WaitFor(() => Window.FindControl<TextBlock>("WorkspaceTitle")!.Text == name, Window);
+            var github = index == 0 ? First : Second;
+            if (open)
+            {
+                // A repository's pull requests open only once it has listed them.
+                await WaitFor(() => Window.FindControl<TextBlock>("Status")!.Text?.Contains("open pull requests", StringComparison.Ordinal) == true
+                    && Window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Any(), Window);
+                await OpenFixturePullRequestAsync(Window,
+                    new(github.Worktree!, "origin", $"github.com/{github.Repository}", [], []),
+                    Window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single());
+                await WaitFor(() => Review.Files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "src/app.txt"), Window,
+                    TimeSpan.FromSeconds(40));
+                Review.OpenFile("src/app.txt");
+            }
+
+            await WaitFor(() => Review.Diff.Blocks is [DiffBlock { Title: "src/app.txt", File: not null }], Window);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await CloseAsync(Window);
+            _first.Dispose();
+            _second.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Asks for a comment in one workspace while its conversation loads, then in another workspace, then returns and
+    /// edits above the first comment before its conversation loads. The second comment's card doesn't take away where
+    /// the first was asked for.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentAskedForInAnotherWorkspaceLeavesWhereTheFirstWasAskedFor() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var workspaces = OpenCommentFocusWorkspaces();
+        var review = workspaces.Review;
+        var load = workspaces.First.Hold("load");
+        (Task Entered, TaskCompletionSource Release)? resumed = null;
+        try
+        {
+            review.Window.Show();
+            await IdleAsync(review.Window);
+            await workspaces.ShowAsync(0, open: true);
+            await WaitForSignal(load.Entered);
+            var first = CurrentReviewDocument(review.Window);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The composer waits for the conversation.");
+
+            await workspaces.ShowAsync(1, open: true);
+            var other = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, other.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await WaitFor(() => review.Composer is { } box && box.IsAttachedToVisualTree(), review.Window);
+            Assert.AreNotSame(first, CurrentReviewDocument(review.Window));
+            Assert.IsFalse(load.Release.Task.IsCompleted, "The first workspace's conversation is still loading.");
+
+            resumed = workspaces.First.Hold("load");
+            await workspaces.ShowAsync(0, open: false);
+            Assert.AreSame(first, CurrentReviewDocument(review.Window), "Returning shows the first document again.");
+            await WaitForSignal(resumed.Value.Entered);
+            block = (DiffBlock)review.Diff.Blocks.Single();
+            Assert.IsNull(review.Composer, "The first comment waits for its conversation.");
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var requested = block.RowOf(5, false);
+            Assert.IsTrue(requested > 1 && requested != block.RowOf(6, false));
+
+            load.Release.SetResult();
+            resumed.Value.Release.SetResult();
+            await WaitFor(() => review.Composer is not null, review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(requested, review.CardRow, "The first comment's card shows where it was asked for.");
+        }
+        finally
+        {
+            load.Release.TrySetResult();
+            resumed?.Release.TrySetResult();
+            await workspaces.DisposeAsync();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    private CommentFocusWorkspaces OpenCommentFocusWorkspaces() => new((service, store) =>
+        new ReviewWindow(null, service, store, sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 });
+
+    private static NewReviewComment? NewCommentOf(object document) =>
+        (NewReviewComment?)document.GetType().GetProperty("NewComment")!.GetValue(document);
+
+    /// <summary>
+    /// Shows a comment's card in one workspace, then asks for an equal comment in another while its conversation loads and
+    /// edits above it. The second comment gets its own card, where it was asked for, and saves to its own pull request.
+    /// </summary>
+    [TestMethod]
+    public Task EqualNewCommentInAnotherWorkspaceGetsItsOwnCard() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var workspaces = OpenCommentFocusWorkspaces();
+        var review = workspaces.Review;
+        (Task Entered, TaskCompletionSource Release)? load = null;
+        try
+        {
+            review.Window.Show();
+            await IdleAsync(review.Window);
+            await workspaces.ShowAsync(0, open: true);
+            await IdleAsync(review.Window);
+            var first = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, first.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var firstBox = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(firstBox, "From first");
+            var firstComment = NewCommentOf(CurrentReviewDocument(review.Window));
+            var firstRow = review.CardRow;
+
+            load = workspaces.Second.Hold("load");
+            await workspaces.ShowAsync(1, open: true);
+            await WaitForSignal(load.Value.Entered);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The composer waits for the conversation.");
+            var secondComment = NewCommentOf(CurrentReviewDocument(review.Window));
+            Assert.IsTrue(secondComment is not null && secondComment == firstComment && !ReferenceEquals(secondComment, firstComment),
+                "The comments are equal but distinct.");
+            var cached = typeof(ReviewWindow).GetField("_newCommentCard", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(review.Window) as System.Runtime.CompilerServices.ITuple;
+            Assert.IsTrue(cached?[^1] is Avalonia.Visual card && card.GetVisualDescendants().Contains(firstBox),
+                "The first comment's card is still cached.");
+
+            review.EditAt(0, "o", "added");
+            review.HoldRediffTimer();
+            Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
+            var requested = block.RowOf(5, false);
+            var matched = block.RowOf(6, false);
+            Assert.IsTrue(requested > 1 && requested != matched);
+
+            load.Value.Release.SetResult();
+            await WaitFor(() => review.Composer is not null, review.Window);
+            await CommentFocusReview.Drain();
+            var box = review.Composer!;
+            Assert.AreNotSame(firstBox, box, "The second comment gets its own composer.");
+            Assert.AreEqual(requested, review.CardRow, "The second comment's card shows where it was asked for.");
+            Assert.AreSame(box, review.Focused);
+            KeyInput.Type(box, "From second");
+
+            review.Diff.RediffNow();
+            review.Diff.Focus();
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(matched, review.CardRow, "Matching the edit moves the card to its line.");
+            box.Focus();
+            KeyInput.Send(box, "<C-CR>");
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The comment saved.");
+            Assert.AreSame(review.Diff, review.Focused);
+            Assert.AreEqual((0, matched), review.Diff.CursorPosition, "Saving returns to the commented line.");
+            Assert.AreEqual(1, review.Diff.DiffSelection?.Side);
+            Assert.AreEqual(1, workspaces.Second.Writes.Count(call => call.Body?.Contains("From second", StringComparison.Ordinal) == true),
+                "The comment posts to its own pull request.");
+            Assert.IsFalse(workspaces.First.Writes.Any(), "Nothing posts to the other pull request.");
+
+            await workspaces.ShowAsync(0, open: false);
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual("From first", review.Composer?.Text, "The first comment keeps its draft.");
+            Assert.AreEqual(firstRow, review.CardRow, "The first comment's card stays on its line.");
+        }
+        finally
+        {
+            load?.Release.TrySetResult();
+            await workspaces.DisposeAsync();
         }
 
         return true;

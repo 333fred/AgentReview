@@ -317,16 +317,9 @@ public sealed partial class ReviewWindow
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
         document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
         _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
-        _requestedCommentLine = selection is { } at && target.Refusal is null && NewCommentLine(at.Block, target) is { } line
-            ? (document, document.NewComment, line) : null;
+        document.NewCommentShownLine = selection is { } at && target.Refusal is null ? NewCommentLine(at.Block, target) : null;
         UpdateInlineComments(force: true);
     }
-
-    /// <summary>
-    /// The diff line a new comment was asked for on, which places its first card when an edit made before the
-    /// conversation loaded still awaits matching.
-    /// </summary>
-    private (ReviewDocument Document, NewReviewComment Comment, int Line)? _requestedCommentLine;
 
     /// <summary>
     /// A new comment whose composer takes focus once it shows, which waits for the conversation to load. Moving focus
@@ -418,22 +411,14 @@ public sealed partial class ReviewWindow
                     annotations.Add(new(ThreadCard(document, page, thread, surface), line, left));
             }
 
-            // The card shown before may be replaced below, as when the pending review changes. Asking again for the same
-            // comment keeps its card, so it's matched as the card cache matches it.
-            var shownCard = _newCommentCard is { } previous && previous.Comment == document.NewComment ? previous.Card : null;
             if (document.NewComment is { } comment && comment.Page == page.Path
                 && NewCommentCard(document, page, surface) is { } card)
             {
-                // Lines can't be mapped while edits await a rediff, so the card stays put until the rediff refreshes it,
-                // or shows first where it was asked for.
+                // Lines can't be mapped while edits await a rediff, so the card stays where it showed, or where it was
+                // asked for, until the rediff refreshes it.
                 var line = block.Anchors?.Unavailable is null ? NewCommentLine(block, comment.Target)
-                    : shownCard is not null
-                        ? block.Annotations.FirstOrDefault(shown => shown.Control == shownCard)?.Line ?? NewCommentLine(block, comment.Target)
-                    : _requestedCommentLine is { } requested && requested.Document == document
-                        && ReferenceEquals(requested.Comment, comment)
-                        ? requested.Line
-                        : NewCommentLine(block, comment.Target);
-                _requestedCommentLine = null;
+                    : document.NewCommentShownLine ?? NewCommentLine(block, comment.Target);
+                document.NewCommentShownLine = line;
                 annotations.Add(new(card, line, comment.Target.Anchor.LeftSide));
             }
         }

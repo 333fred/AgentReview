@@ -1397,6 +1397,12 @@ public sealed partial class ReviewWindow : Window
         public PullRequestConversation? Conversation { get; set; }
         public string? ConversationError { get; set; }
         public NewReviewComment? NewComment { get; set; }
+
+        /// <summary>
+        /// The diff line <see cref="NewComment"/>'s card last showed on, or was asked for before it first showed, which
+        /// places the card while edits await matching and its line can't be mapped.
+        /// </summary>
+        public int? NewCommentShownLine { get; set; }
         public HashSet<string> OpenReplies { get; } = new(StringComparer.Ordinal);
 
         /// <summary>Threads shown otherwise than they start: minimized open ones, and expanded resolved ones.</summary>
