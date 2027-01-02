@@ -81,16 +81,19 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         }
         DiscoveryScroll.AddHandler(RequestBringIntoViewEvent, BringNestedIntoView, RoutingStrategies.Bubble, handledEventsToo: true);
         // While the page is scrolled, a message or banner coming and going above keeps what's shown below it still.
-        DiscoveryScroll.TemplateApplied += (_, _) =>
+        DiscoveryScroll.TemplateApplied += (_, _) => DiscoveryScroll.RegisterAnchorCandidate(DiscoveryContent);
+        // Settings fills its viewport, but below its minimum it scrolls rather than squeezing its lists and rules.
+        SettingsScroll.PropertyChanged += (_, args) =>
         {
-            DiscoveryScroll.RegisterAnchorCandidate(DiscoveryContent);
-            DiscoveryScroll.RegisterAnchorCandidate(HotlistRulesSection);
+            if (args.Property == ScrollViewer.ViewportProperty)
+                SettingsBody.Height = Math.Max(SettingsScroll.Viewport.Height, SettingsBody.MinHeight);
         };
+        SettingsScroll.AddHandler(RequestBringIntoViewEvent, BringSettingsIntoView, RoutingStrategies.Bubble, handledEventsToo: true);
         Closed += (_, _) => CloseDiscovery();
     }
 
     /// <summary>
-    /// Scrolls the page to what a list or the rules scrolled to, which they don't pass on once they've handled the request.
+    /// Scrolls the page to what a list scrolled to, which it doesn't pass on once it has handled the request.
     /// </summary>
     /// <remarks>
     /// A request the page's own presenter handles is left to it. The page moves once the inner scroller has arranged at its
@@ -113,8 +116,27 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
         }, DispatcherPriority.Loaded);
     }
 
+    /// <summary>How many times Settings has been shown, so a request from an earlier showing is ignored.</summary>
+    private long _settingsShowings;
+
+    /// <summary>Scrolls Settings to what the rules' own scroller brought into view, which it doesn't pass on.</summary>
+    private void BringSettingsIntoView(object? sender, RequestBringIntoViewEventArgs args)
+    {
+        if (args.TargetObject is not { } target || SettingsScroll.Presenter is not ScrollContentPresenter outer
+            || target.GetVisualAncestors().OfType<ScrollContentPresenter>().FirstOrDefault() is not { } inner || inner == outer)
+            return;
+
+        var rect = args.TargetRect;
+        var showing = _settingsShowings;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (showing == _settingsShowings && SettingsPage.IsVisible && SettingsScroll.IsVisualAncestorOf(target)
+                && outer.Extent.Height > outer.Viewport.Height)
+                outer.BringDescendantIntoView(target, rect);
+        }, DispatcherPriority.Loaded);
+    }
     /// <summary>
-    /// Gives the page's content the height its header and the rules leave in the page's viewport, but never less than the
+    /// Gives the page's content the height its header leaves in the page's viewport, but never less than the
     /// content's own minimum; past that, the page scrolls.
     /// </summary>
     /// <remarks>
@@ -245,21 +267,24 @@ public sealed partial class ReviewWindow : IDiscoveryOpener, IDiscoveryWorkspace
                 content.PropertyChanged += DiscoveryContentMinHeightChanged;
             FitDiscoveryContent();
         }
+    }
 
-        // The editor belongs to the window rather than the page's content, which each load can replace.
-        var notifications = page.Kind == "notifications";
-        if (notifications && _hotlistEditor is null)
+    /// <summary>
+    /// Creates the hotlist rules editor the first time Settings is shown. It stays for the window, so an edit not yet
+    /// saved is still there when Settings is shown again.
+    /// </summary>
+    private void EnsureHotlistEditor()
+    {
+        if (_hotlistEditor is not null)
+            return;
+        HotlistRulesScroll.Content = _hotlistEditor = new HotlistRulesEditor(_hotlistRules, _catalog.Repositories);
+        // A load started under the old rules is superseded rather than shown, and what's shown stops offering them.
+        _hotlistEditor.Saved += () =>
         {
-            HotlistRulesScroll.Content = _hotlistEditor = new HotlistRulesEditor(_hotlistRules, _catalog.Repositories);
-            // A load started under the old rules is superseded rather than shown, and what's shown stops offering them.
-            _hotlistEditor.Saved += () =>
-            {
-                var hotlistPage = _discoveryPages.FirstOrDefault(destination => destination.Kind == "notifications");
-                (hotlistPage?.Provider as NotificationsProvider)?.HotlistRulesSaved();
-                hotlistPage?.Refresh();
-            };
-        }
-        HotlistRulesSection.IsVisible = notifications;
+            var hotlistPage = _discoveryPages.FirstOrDefault(destination => destination.Kind == "notifications");
+            (hotlistPage?.Provider as NotificationsProvider)?.HotlistRulesSaved();
+            hotlistPage?.Refresh();
+        };
     }
 
     /// <summary>The only way the catalog changes, so the hotlist editor offers the repositories it has.</summary>

@@ -10,7 +10,7 @@ namespace AgentReview.Desktop.Tests;
 public sealed partial class DocumentSurfaceTests
 {
     [TestMethod]
-    public Task NotificationsPageEditsHotlistRulesForTheWindowCatalog() => s_session.Dispatch(async Task<bool> () =>
+    public Task SettingsEditHotlistRulesForTheWindowCatalog() => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Path.Combine(Path.GetTempPath(), $"hotlist-{Guid.NewGuid():N}");
         Directory.CreateDirectory(Path.Combine(root, "docs"));
@@ -36,11 +36,12 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             await ShowNotifications(window, Page(window, "Notifications"));
-            await ExpandHotlistRules(window);
+            CollectionAssert.Contains(ContentTexts(window), "First");
+            await ShowSettingsPage(window, true);
             var editor = window.HotlistEditorForTesting!;
             Assert.IsTrue(editor.IsEffectivelyVisible);
-            Assert.IsTrue(editor.Bounds.Height > 0, "The expanded rules are laid out on the page.");
-            CollectionAssert.Contains(ContentTexts(window), "First", "The notifications and the rules are both on the page.");
+            Assert.IsTrue(editor.Bounds.Height > 0, "The rules are laid out in Settings.");
+            Assert.AreSame(editor, RulesScrollOf(window).Content);
 
             // A repository added to the catalog after the window opened can be given rules.
             await window.AddRepositoryAsync(Path.Combine(root, "docs"));
@@ -53,18 +54,21 @@ public sealed partial class DocumentSurfaceTests
             HotlistClick(editor.SaveButton);
             HotlistBox(editor, draft, "Eligibility team").Text = "org/unsaved";
 
-            // A newer list of notifications replaces the page's content but not the editor or its edits.
+            // Leaving Settings, and a newer list of notifications, replace the page's content but not the editor or its edits.
             var shown = window.FindControl<ContentControl>("DiscoveryContent")!.Content;
             api.Load(null, [FakeNotificationsApi.Thread("1", title: "First"), FakeNotificationsApi.Thread("2", title: "Second")]);
             var page = Page(window, "Notifications");
-            page.Refresh();
+            await ShowSettingsPage(window, false);
             await page.CurrentLoad;
             await IdleAsync(window);
             CollectionAssert.Contains(ContentTexts(window), "Second");
             Assert.AreNotSame(shown, window.FindControl<ContentControl>("DiscoveryContent")!.Content);
+            await ShowSettingsPage(window, true);
             Assert.AreSame(editor, window.HotlistEditorForTesting);
-            Assert.AreSame(editor, window.FindControl<ScrollViewer>("HotlistRulesScroll")!.Content);
+            Assert.AreSame(editor, RulesScrollOf(window).Content);
             Assert.AreEqual("org/unsaved", HotlistBox(editor, draft, "Eligibility team").Text);
+            Assert.IsTrue(editor.IsDirty, "The unsaved edit is still unsaved.");
+            Assert.IsTrue(editor.SaveButton.IsEnabled);
 
             // The saved rule set stays listed once its repository leaves the catalog.
             var repositories = window.FindControl<ListBox>("RepositoryList")!;
@@ -88,8 +92,7 @@ public sealed partial class DocumentSurfaceTests
         window.Show();
         try
         {
-            await ShowNotifications(window, Page(window, "Notifications"));
-            await ExpandHotlistRules(window);
+            await ShowSettingsPage(window, true);
             var saved = window.HotlistEditorForTesting!.Drafts.Single(ruleSet => ruleSet.Key.Id == 102);
             Assert.AreEqual("org/docs-team", HotlistBox(window.HotlistEditorForTesting!, saved, "Eligibility team").Text);
         }
@@ -103,7 +106,7 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task HotlistRulesShowOnlyOnNotificationsEvenWhenTheyFailToLoad() => s_session.Dispatch(async Task<bool> () =>
+    public Task SettingsOfferHotlistRulesWhenNotificationsFailToLoad() => s_session.Dispatch(async Task<bool> () =>
     {
         var api = new FakeNotificationsApi();
         var database = SeedCatalog(new WorkspaceCatalog([], [new WorkspaceRecord(Guid.NewGuid(), "W", [])]));
@@ -116,18 +119,11 @@ public sealed partial class DocumentSurfaceTests
             var page = Page(window, "Notifications");
             await ShowNotifications(window, page);
             Assert.AreEqual(DiscoveryState.Failed, page.State);
-            var section = window.FindControl<Expander>("HotlistRulesSection")!;
-            Assert.IsTrue(section.IsEffectivelyVisible);
-            Assert.IsNotNull(window.HotlistEditorForTesting);
 
-            SelectDestination(window, "Insertions and flows");
-            await IdleAsync(window);
-            Assert.IsTrue(window.FindControl<Border>("DiscoveryPage")!.IsVisible);
-            Assert.IsFalse(section.IsEffectivelyVisible);
-
-            SelectDestination(window, "Notifications");
-            await IdleAsync(window);
-            Assert.IsTrue(section.IsEffectivelyVisible);
+            await ShowSettingsPage(window, true);
+            var editor = window.HotlistEditorForTesting!;
+            Assert.IsTrue(editor.IsEffectivelyVisible);
+            Assert.IsTrue(editor.AddButton.IsEffectivelyVisible, "The rules can be edited though notifications failed.");
         }
         finally
         {
@@ -137,9 +133,13 @@ public sealed partial class DocumentSurfaceTests
         return true;
     }, TestContext.CancellationToken);
 
-    private static async Task ExpandHotlistRules(ReviewWindow window)
+    /// <summary>Shows or leaves Settings, where the hotlist rules are edited, as its button does.</summary>
+    private static async Task ShowSettingsPage(ReviewWindow window, bool shown)
     {
-        window.FindControl<Expander>("HotlistRulesSection")!.IsExpanded = true;
+        var settings = window.FindControl<Avalonia.Controls.Primitives.ToggleButton>("SettingsButton")!;
+        settings.IsChecked = shown;
+        settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await IdleAsync(window);
+        Assert.AreEqual(shown, window.FindControl<Grid>("SettingsPage")!.IsVisible);
     }
 }
