@@ -622,8 +622,8 @@ public sealed partial class ReviewWindow
         {
             var focused = FocusManager?.GetFocusedElement();
             var returning = _newCommentCard is { } live && live.Comment == comment && live.Card.IsAttachedToVisualTree()
-                && (live.Card.IsKeyboardFocusWithin || focused is null or ScrollViewer or TopLevel)
-                && _shownReview == document && document.ActivePage.Path == comment.Page;
+                && (live.Card.IsKeyboardFocusWithin || focused is null or TopLevel || focused == DiffScroll)
+                && DiffPane.IsVisible && _shownReview == document && document.ActivePage.Path == comment.Page;
             Finish();
             if (!returning)
                 return;
