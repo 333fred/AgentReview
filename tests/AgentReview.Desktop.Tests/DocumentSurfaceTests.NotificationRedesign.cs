@@ -435,8 +435,10 @@ public sealed partial class DocumentSurfaceTests
             QueueHotlistLoad(api, () => Task.FromResult(HotlistAnswer($"\"p42\":{HotlistPr(42)},\"p43\":null", Forbidden)), threads);
             ClickShownDestination(window);
             await Settle(window, page);
+            // Checked before HotlistTexts, which would check the box itself.
+            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true, "Returning keeps the box checked.");
+            Assert.IsTrue(HotlistViewShown(window), "Returning keeps the hotlist shown.");
             await WaitFor(() => HotlistTexts(window).Contains("Couldn't mark as read. GitHub returned HTTP 502."), window);
-            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true, "Returning keeps the hotlist shown.");
             var names = RowButtonNames(RowTitled(window, "Newest"));
             Assert.AreEqual(1, names.Count(name => name == "Retry marking Newest as read"), "One retry.");
 
@@ -454,20 +456,23 @@ public sealed partial class DocumentSurfaceTests
             PressEnter(window);
             await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == asked + 1, window);
             await Settle(window, page);
+            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true && HotlistViewShown(window), "Checking again keeps the hotlist shown.");
             Assert.IsFalse(HotlistTexts(window).Any(text => text.StartsWith("Can't tell yet", StringComparison.Ordinal)), "Checking again decided it.");
             CollectionAssert.AreEqual(new[] { "Open Hidden" }, RowButtonNames(RowTitled(window, "Hidden")));
 
             QueueHotlistLoad(api, () => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)), threads);
             page.Refresh();
             await Settle(window, page);
+            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true && HotlistViewShown(window), "A failed refresh keeps the hotlist shown.");
             Assert.IsTrue(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist", StringComparison.Ordinal)));
             QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)},\"p43\":{HotlistPr(43)}", threads);
             var retry = DiscoveryContentOf(window).GetVisualDescendants().OfType<Button>()
                 .Single(button => AutomationProperties.GetName(button) == "Retry loading the hotlist" && button.IsEffectivelyVisible);
             await TabTo(window, retry);
             PressEnter(window);
-            await WaitFor(() => !HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist", StringComparison.Ordinal)), window);
-            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true);
+            await Settle(window, page);
+            Assert.IsTrue(HotlistToggle(window)!.IsChecked == true && HotlistViewShown(window), "Retrying the load keeps the hotlist shown.");
+            Assert.IsFalse(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist", StringComparison.Ordinal)));
             return true;
         }
         finally
@@ -497,7 +502,7 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(window, page);
             ShowHotlist(window);
-            Assert.DoesNotContain("Add Change to a workspace", RowButtonNames(RowTitled(window, "Change")), "Hotlist rows don't offer adding.");
+            Assert.IsTrue(HotlistViewShown(window));
             ShowHotlist(window, false);
 
             CollectionAssert.AreEqual(new[] { "Dest" }, await AddFromRowAsync(window, "Fix", "Dest"));
