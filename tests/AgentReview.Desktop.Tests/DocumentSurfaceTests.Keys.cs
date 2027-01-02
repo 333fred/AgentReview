@@ -313,6 +313,8 @@ public sealed partial class DocumentSurfaceTests
         JumpAcrossFiles(ledger);
         JumpAcrossAFileBoundary(ledger);
         JumpToChangesNearTheViewsSize(ledger);
+        JumpAcrossTheEdgesOfTheMiddle(ledger);
+        JumpToChangesAroundTheViewsHeight(ledger);
         ledger.AssertCovered();
     }, TestContext.CancellationToken);
 
@@ -478,8 +480,10 @@ public sealed partial class DocumentSurfaceTests
             var firstBottom = Bottom(0, 29);
             var secondTop = surface.RowExtent(1, 0).Top;
             Assert.IsGreaterThan(firstBottom + 0.5, secondTop, "The next file's header lies between the two changes.");
-            Assert.IsGreaterThan(1.0, Math.Abs((firstTop + Bottom(1, 0)) / 2 - (firstTop + firstBottom) / 2),
-                "Running on into the next file would move the first change's middle.");
+            Assert.IsTrue(PlacementOracle.IsChanged(second.Lines[0]) && PlacementOracle.IsChanged(second.Lines[1])
+                && !PlacementOracle.IsChanged(second.Lines[2]), "The next file starts with a change two rows long.");
+            Assert.IsGreaterThan(1.0, Math.Abs((firstTop + Bottom(1, 1)) / 2 - (firstTop + firstBottom) / 2),
+                "Running on through the next file's first change would move the first change's middle.");
 
             jumps.Step("\\j", (0, 28), Placement.Center, "at the end of the first file");
             Assert.AreEqual((firstTop + firstBottom - surface.Viewport.Height) / 2, surface.Offset.Y, 0.5);
@@ -567,4 +571,153 @@ public sealed partial class DocumentSurfaceTests
             window.Close();
         }
     }
+
+    private static void JumpAcrossTheEdgesOfTheMiddle(PlacementLedger ledger)
+    {
+        const double line = 21;
+        var wrapped = string.Join(" ", Enumerable.Repeat("wrapping", 8));
+        bool IsChanged(int row) => row is (>= 40 and <= 42) or 80 or 81 or 120 or 121 or 198 or 199;
+        var file = new DiffBlock("a.cs", [.. Enumerable.Range(0, 200).Select(row => Line(row == 41 ? wrapped : $"{row}", row, IsChanged(row)))]);
+        var next = new DiffBlock("b.cs", [.. Enumerable.Range(0, 60).Select(row => Line($"b {row}", row, row < 2))]);
+        var surface = new DocumentSurface();
+        surface.SetBlocks([file, next]);
+        var window = Show(surface);
+        try
+        {
+            surface.SetAnnotations(file,
+                [ThreadAfter(39, 1), ThreadAfter(41, 3), ThreadAfter(79, 1), ThreadAfter(121, 1)], []);
+            Pump();
+            surface.Focus();
+            var jumps = new PlacementOracle(surface, ledger);
+            var view = surface.Viewport.Height;
+            var (top, firstHeight) = surface.RowExtent(0, 40);
+            var lastTop = surface.RowExtent(0, 42).Top;
+            var bottom = Bottom(0, 42);
+            Assert.IsGreaterThan(line, surface.RowExtent(0, 41).Height, "The change's middle row wraps.");
+            Assert.AreEqual(3, file.AnnotationLines(41), "A review thread sits between the change's rows.");
+            Assert.AreEqual(1, file.AnnotationLines(39), "A review thread sits just before the change.");
+
+            surface.Offset = new(0, lastTop + 10 - view * 3 / 4);
+            var start = surface.Offset.Y;
+            Assert.IsTrue(top - start > view / 4 + 0.5 && top + firstHeight - start < view * 3 / 4 - 0.5
+                && lastTop - start < view * 3 / 4 - 0.5 && bottom - start > view * 3 / 4 + 0.5,
+                "The change's first row is inside the middle of the view, but its last row crosses the middle's lower edge.");
+            jumps.Step("\\j", (0, 40), Placement.Center, "to a change whose first row is in the middle but whose last isn't");
+            Assert.AreEqual((top + bottom - view) / 2, surface.Offset.Y, 0.5);
+
+            var upperTop = surface.RowExtent(0, 80).Top;
+            surface.Offset = new(0, upperTop - view / 4 - 10);
+            start = surface.Offset.Y;
+            Assert.AreEqual(1, file.AnnotationLines(79), "A review thread sits just before the next change.");
+            Assert.IsTrue(upperTop - start > view / 4 + 0.5 && upperTop - start < view / 4 + line - 0.5
+                && Bottom(0, 81) - start < view * 3 / 4 - 0.5,
+                "The next change is inside the middle, less than a row below its upper edge.");
+            jumps.Step("\\j", (0, 80), Placement.Keep, "to a change just inside the middle's upper edge");
+            Assert.AreEqual(start, surface.Offset.Y, 0.5);
+
+            surface.Offset = new(0, lastTop - view / 4 - 10);
+            start = surface.Offset.Y;
+            Assert.IsTrue(top - start < view / 4 - 0.5 && lastTop - start > view / 4 + 0.5 && bottom - start < view * 3 / 4 - 0.5,
+                "The change's last row is inside the middle of the view, but its first row crosses the middle's upper edge.");
+            jumps.Step("\\k", (0, 40), Placement.Center, "moving up to a change whose last row is in the middle but whose first isn't");
+            Assert.AreEqual((top + bottom - view) / 2, surface.Offset.Y, 0.5);
+
+            jumps.Step("\\j", (0, 80), Placement.Center, "back down to a change below the view");
+
+            var lowerBottom = Bottom(0, 121);
+            surface.Offset = new(0, lowerBottom - view * 3 / 4 + 10);
+            start = surface.Offset.Y;
+            Assert.AreEqual(1, file.AnnotationLines(121), "A review thread follows the next change.");
+            Assert.IsTrue(view * 3 / 4 - (lowerBottom - start) is > 0.5 and < line - 0.5
+                && surface.RowExtent(0, 120).Top - start > view / 4 + 0.5,
+                "The next change is inside the middle, less than a row above its lower edge.");
+            jumps.Step("\\j", (0, 120), Placement.Keep, "to a change just inside the middle's lower edge");
+            Assert.AreEqual(start, surface.Offset.Y, 0.5);
+
+            var endBottom = Bottom(0, 199);
+            surface.Offset = new(0, endBottom - view * 3 / 4 + 10);
+            start = surface.Offset.Y;
+            Assert.IsTrue(view * 3 / 4 - (endBottom - start) is > 0.5 and < line - 0.5
+                && surface.RowExtent(0, 198).Top - start > view / 4 + 0.5 && Bottom(1, 1) - start > view * 3 / 4 + 0.5,
+                "The change ending the file is inside the middle, but the next file's first change is below it.");
+            jumps.Step("\\j", (0, 198), Placement.Keep, "to a change ending its file just inside the middle's lower edge");
+            Assert.AreEqual(start, surface.Offset.Y, 0.5);
+
+            double Bottom(int block, int row) => surface.RowExtent(block, row) is var (rowTop, height) ? rowTop + height : 0;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static void JumpToChangesAroundTheViewsHeight(PlacementLedger ledger)
+    {
+        const double line = 21;
+        var wrapped = string.Join(" ", Enumerable.Repeat("wrapping", 8));
+        bool IsChanged(int row) => row is (>= 20 and <= 24) or (>= 50 and <= 52) or >= 97;
+        var file = new DiffBlock("a.cs", [.. Enumerable.Range(0, 100).Select(row => Line(row == 20 ? wrapped : $"{row}", row, IsChanged(row)))]);
+        var next = new DiffBlock("b.cs", [.. Enumerable.Range(0, 60).Select(row => Line($"b {row}", row, row < 2))]);
+        var surface = new DocumentSurface();
+        surface.SetBlocks([file, next]);
+        var window = Show(surface);
+        try
+        {
+            surface.SetAnnotations(file, [ThreadAfter(20, 1)], []);
+            Pump();
+            var (tallTop, tallFirst) = surface.RowExtent(0, 20);
+            var tall = Bottom(0, 24) - tallTop;
+            // The shorter changes have three rows, with a thread between the first two bringing them a row short of the tall one.
+            var inner = (int)Math.Round((tall - line - 3 * line) / line);
+            surface.SetAnnotations(file,
+            [
+                ThreadAfter(20, 1), ThreadAfter(49, 1), ThreadAfter(50, inner),
+                ThreadAfter(97, inner), ThreadAfter(99, 1),
+            ], []);
+            Pump();
+            window.Height += tall - line / 2 - surface.Viewport.Height;
+            Pump();
+            surface.Focus();
+            var jumps = new PlacementOracle(surface, ledger);
+            var view = surface.Viewport.Height;
+            var margin = (view - tallFirst) / 2;
+            var (nearTop, nearBottom, endTop, endBottom) = (surface.RowExtent(0, 50).Top, Bottom(0, 52), surface.RowExtent(0, 97).Top, Bottom(0, 99));
+            Assert.IsGreaterThan(line, tallFirst, "The tall change's first row wraps.");
+            Assert.AreEqual(1, file.AnnotationLines(20), "A review thread sits between the tall change's rows.");
+            Assert.IsTrue(tall - view is > 0.5 and < line - 0.5, "The tall change is taller than the view by less than a row.");
+            Assert.IsTrue(margin < 5 * line - 0.5 && Math.Abs(margin - (view - line) / 2) > 0.5,
+                "The view is short enough that the scroll margin depends on the height of a row, which isn't one line here.");
+            Assert.IsTrue(view - (nearBottom - nearTop) is > 0.5 and < line - 0.5 && view - (endBottom - endTop) is > 0.5 and < line - 0.5,
+                "Both shorter changes fit the view with less than a row to spare.");
+            Assert.AreEqual(1, file.AnnotationLines(49), "A review thread sits just before the first shorter change.");
+            Assert.AreEqual(1, file.AnnotationLines(99), "A review thread follows the change ending the file.");
+            Assert.IsTrue(PlacementOracle.IsChanged(next.Lines[0]) && !PlacementOracle.IsChanged(next.Lines[2]),
+                "The next file starts with a change.");
+
+            jumps.Step("\\j", (0, 20), Placement.OversizedMargin, "to a change a little taller than a short view, whose first row wraps");
+            Assert.AreEqual(tallTop - margin, surface.Offset.Y, 0.5, "The wrapped first row starts at the margin for its own height.");
+
+            jumps.Step("\\j", (0, 50), Placement.Center, "to a change a little shorter than the view");
+            Assert.AreEqual((nearTop + nearBottom - view) / 2, surface.Offset.Y, 0.5);
+
+            jumps.Step("\\j", (0, 97), Placement.Center, "to a change a little shorter than the view that ends its file");
+            Assert.AreEqual((endTop + endBottom - view) / 2, surface.Offset.Y, 0.5);
+
+            double Bottom(int block, int row) => surface.RowExtent(block, row) is var (rowTop, height) ? rowTop + height : 0;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static ProjectedDiffLine Line(string text, int row, bool changed) => changed
+        ? new(text, text, row + 1, row + 1, DiffKind.Added, DiffKind.Added)
+        : new(text, text, row + 1, row + 1, DiffKind.Context, DiffKind.Context);
+
+    /// <summary>
+    /// A review thread below <paramref name="row"/>, as made by <see cref="Line"/>, taking up <paramref name="lines"/> lines
+    /// once the surface adds its gap around it.
+    /// </summary>
+    private static DiffAnnotation ThreadAfter(int row, int lines) => new(new Border { Height = lines * 21 - 12 }, row + 1, false);
 }

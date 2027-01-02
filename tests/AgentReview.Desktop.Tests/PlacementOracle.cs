@@ -25,19 +25,63 @@ internal enum Rival
     StopsInFoldedFile,
 }
 
+/// <summary>A point where the placement rule reads a measurement of the change.</summary>
+/// <remarks>
+/// The rule: a run taller than the view (<see cref="Threshold"/>) puts its first row at the scroll margin for that row's
+/// height (<see cref="MarginRow"/>); otherwise a run reaching above a quarter of the view (<see cref="BandTop"/>) or below
+/// three quarters (<see cref="BandBottom"/>) is centered on its middle (<see cref="Midpoint"/>), and any other stays put.
+/// </remarks>
+internal enum DecisionPoint { Threshold, BandTop, BandBottom, Midpoint, MarginRow }
+
+/// <summary>A measurement code could read by mistake in place of the one the rule reads.</summary>
+internal enum Substitute
+{
+    TopAtLastRow,
+    TopAtRowBefore,
+    TopWithThreadBefore,
+    TopInLogicalRows,
+    BottomAtFirstRow,
+    BottomAtLastRowTop,
+    BottomAtRowBeforeLast,
+    BottomInLogicalRows,
+    BottomWithoutThreadsBetween,
+    BottomAtRowAfter,
+    BottomWithTrailingThread,
+    BottomIntoNextFile,
+    MarginForLineHeight,
+    MarginForLastRow,
+    MarginForWholeRun,
+}
+
+/// <summary>The measurement of a run that a substitute stands in for.</summary>
+internal enum Edge { Top, Bottom, RowHeight }
+
 /// <summary>
 /// Records which rivals some jump told apart from its declared placement, so fixtures that can't catch a wrong rule fail.
 /// </summary>
 /// <remarks>
-/// Pairs left out of the requirement, and why:
+/// Named rivals left out of the requirement, and why:
 /// <list type="bullet">
-/// <item>Oversized × Keep: a run taller than the view is never fully shown, so a rule that leaves shown runs alone can't keep it.</item>
-/// <item>Oversized × ThenScrolloff: its first row already sits at the scroll margin, so the cursor's reveal leaves it there.</item>
-/// <item>Oversized or Keep × the centering variants: neither placement centers, so how an extent is measured doesn't reach them.</item>
-/// <item>Clamps × the centering variants and ThenScrolloff: each also stops at the same end of the document.</item>
-/// <item>NoTarget × target rivals: there is no new target; only the current change's reveals are plausible.</item>
-/// <item>Keep, Oversized or clamps × StaysInFile and StopsInFoldedFile: the jumps between files these fixtures make all center.</item>
-/// <item>A rival required in one direction only: the wrong rule doesn't depend on direction, so one direction's step shows it.</item>
+/// <item>Oversized × Keep: a run taller than the view is never fully shown, so no step offers leaving it alone.</item>
+/// <item>Oversized × ThenScrolloff: the cursor's reveal leaves a row sitting exactly at its scroll margin where it is.</item>
+/// <item>Keep, Oversized or clamps × the centering variants: Keep and Oversized don't read the middle, and a clamp only
+/// limits the decision under it; where those wrong extents reach other decisions, the substitutions below require them.</item>
+/// <item>Clamps × ThenScrolloff: the extra reveal doesn't read which placement came before it, and Center and Keep
+/// steps require it.</item>
+/// <item>NoTarget × target rivals: there is no new target to measure.</item>
+/// <item>Keep, Oversized or clamps × StaysInFile and StopsInFoldedFile: the search picks the target before the placement
+/// runs, so the placement that follows doesn't change which target a wrong search picks.</item>
+/// <item>A rival required in one direction only: the rule it breaks doesn't read the direction of the jump.</item>
+/// </list>
+/// Substitutions are required only where they can change the decision:
+/// <list type="bullet">
+/// <item>Not read: BandTop reads only the top, BandBottom only the bottom, MarginRow only the row height and the other
+/// points no row height; the middle is read only when centering, the margin only for a run taller than the view, and
+/// the band only for a run that fits. No decision reads the direction of the jump, so keys don't name it.</item>
+/// <item>Equal by definition: at the threshold, a measurement that shrinks the run leaves a fitting run fitting and one
+/// that grows it leaves a tall run tall; at the band, moving an edge inward leaves a kept run kept and moving it outward
+/// leaves a centered run centered, since the other edge doesn't change. The top of the row after the run is the bottom
+/// with its trailing thread, and the bottom of the row before is the top with the thread before it.</item>
 /// </list>
 /// </remarks>
 internal sealed class PlacementLedger
@@ -66,13 +110,45 @@ internal sealed class PlacementLedger
         Key(Placement.NoTarget, down: true, Rival.ScrolloffCurrentRow),
         Key(Placement.NoTarget, down: false, Rival.RevealCurrentChange),
         Key(Placement.NoTarget, down: false, Rival.ScrolloffCurrentRow),
+        .. Enum.GetValues<Substitute>().SelectMany(Required),
     ];
 
     private readonly HashSet<string> _covered = [];
 
     internal void Add(Placement placement, bool down, Rival rival) => _covered.Add(Key(placement, down, rival));
 
+    internal void Add(DecisionPoint point, Substitute substitute, Placement branch) =>
+        _covered.Add(Key(point, substitute, branch));
+
     internal static string Key(Placement placement, bool down, Rival rival) => $"{placement}{(down ? "↓" : "↑")}×{rival}";
+
+    internal static string Key(DecisionPoint point, Substitute substitute, Placement branch) =>
+        $"{point}×{substitute}@{branch}";
+
+    /// <summary>Which edge a substitute replaces, and whether it can only make the run larger rather than smaller.</summary>
+    internal static (Edge Edge, bool Grows) Describe(Substitute substitute) => substitute switch
+    {
+        Substitute.TopAtLastRow => (Edge.Top, false),
+        Substitute.TopAtRowBefore or Substitute.TopWithThreadBefore or Substitute.TopInLogicalRows => (Edge.Top, true),
+        Substitute.BottomAtRowAfter or Substitute.BottomWithTrailingThread or Substitute.BottomIntoNextFile => (Edge.Bottom, true),
+        Substitute.MarginForLineHeight or Substitute.MarginForLastRow or Substitute.MarginForWholeRun => (Edge.RowHeight, false),
+        _ => (Edge.Bottom, false),
+    };
+
+    private static IEnumerable<string> Required(Substitute substitute)
+    {
+        var (edge, grows) = Describe(substitute);
+        if (edge == Edge.RowHeight)
+        {
+            yield return Key(DecisionPoint.MarginRow, substitute, Placement.OversizedMargin);
+            yield break;
+        }
+
+        yield return Key(DecisionPoint.Threshold, substitute, grows ? Placement.Center : Placement.OversizedMargin);
+        yield return Key(edge == Edge.Top ? DecisionPoint.BandTop : DecisionPoint.BandBottom, substitute,
+            grows ? Placement.Keep : Placement.Center);
+        yield return Key(DecisionPoint.Midpoint, substitute, Placement.Center);
+    }
 
     internal void AssertCovered() =>
         Assert.AreEqual("", string.Join(", ", s_required.Where(key => !_covered.Contains(key))),
@@ -111,8 +187,6 @@ internal sealed class PlacementOracle
     public double Step(string keys, (int Block, int Row) target, Placement placement, string because,
         Placement under = Placement.Center, (int Block, int Row)? firstCountTarget = null)
     {
-        Assert.AreEqual(0, Clamp(-1));
-        Assert.AreEqual(Max, Clamp(Max + 1));
         var start = _surface.Offset.Y;
         var from = _surface.CursorPosition;
         var down = keys.EndsWith('j');
@@ -155,12 +229,26 @@ internal sealed class PlacementOracle
         if (placement == Placement.ClampEnd)
             Assert.IsGreaterThan(Max + 0.5, unclamped, $"The placement would go below the document {because}.");
 
-        var rivals = Rivals().Select(rival => (Rival: rival.Item1, Target: target, Offset: rival.Item2))
+        var named = Rivals().Select(rival => (Rival: rival.Item1, Target: target, Offset: rival.Item2))
             .Concat(TargetRivals()).ToList();
-        foreach (var rival in rivals)
+        foreach (var rival in named)
         {
             if (rival.Target != target || Math.Abs(Clamp(rival.Offset) - expected) > 0.5)
                 _ledger.Add(placement, down, rival.Rival);
+        }
+
+        var rivals = named.Select(rival => (Name: rival.Rival.ToString(), rival.Target, rival.Offset)).ToList();
+
+        if (placement != Placement.NoTarget)
+        {
+            Assert.AreEqual(expected, Replay(start, top, bottom, firstHeight).Offset, 0.5,
+                $"The rule as this test reads it places the change as declared {because}.");
+            foreach (var (point, substitute, offset) in Substitutions(target, start, top, bottom, firstHeight))
+            {
+                rivals.Add(($"{point}×{substitute}", target, offset));
+                if (Math.Abs(offset - expected) > 0.5)
+                    _ledger.Add(point, substitute, underlying);
+            }
         }
 
         _status = null;
@@ -169,7 +257,7 @@ internal sealed class PlacementOracle
         var actual = _surface.Offset.Y;
         var matching = string.Join(", ", rivals
             .Where(r => r.Target == cursor && Math.Abs(Clamp(r.Offset) - actual) <= 0.5)
-            .Select(r => r.Rival));
+            .Select(r => r.Name));
         var step = $"a {placement}{(down ? "↓" : "↑")} step; placed as: {(matching.Length > 0 ? matching : "no known rule")}";
         Assert.AreEqual(target, cursor, $"The cursor moves {because} ({step}).");
         Assert.AreEqual(expected, actual, 0.5, $"The view is placed {because} ({step}).");
@@ -230,10 +318,8 @@ internal sealed class PlacementOracle
                     yield return (Rival.CenterWithoutThreadsBetween, center - threadsBetween / 2);
                 if (diff.AnnotationLines(last) is > 0 and var trailing)
                     yield return (Rival.CenterWithTrailingThread, center + trailing * Line / 2);
-                if (last == diff.Lines.Count - 1 && target.Block + 1 < _surface.Blocks.Count
-                    && _surface.Blocks[target.Block + 1] is DiffBlock { IsCollapsed: false } next
-                    && next.Lines.Count > 0 && IsChanged(next.Lines[0]))
-                    yield return (Rival.RunIntoNextFile, (top + Run((target.Block + 1, 0)).Bottom - View) / 2);
+                if (NextFileRun(target.Block, last) is { } nextBottom)
+                    yield return (Rival.RunIntoNextFile, (top + nextBottom - View) / 2);
                 if (placement == Placement.Center && firstCountTarget is { } first)
                     yield return (Rival.CenterFirstCountTarget, Run(first) is var (firstTop, firstBottom)
                         ? (firstTop + firstBottom - View) / 2 : 0);
@@ -242,6 +328,88 @@ internal sealed class PlacementOracle
             yield return (Rival.ThenScrolloff, Scrolloff(target, Clamp(expected)));
         }
     }
+
+    /// <summary>
+    /// Replays the placement rule from the view's <paramref name="start"/>, reading <paramref name="value"/> in place of the
+    /// <paramref name="edge"/> measurement at <paramref name="at"/> only, and returns the branch taken and clamped offset.
+    /// </summary>
+    private (Placement Branch, double Offset) Replay(double start, double top, double bottom, double firstHeight,
+        DecisionPoint? at = null, Edge edge = Edge.Top, double value = 0)
+    {
+        double Read(DecisionPoint point, Edge measured, double real) => at == point && edge == measured ? value : real;
+
+        if (Read(DecisionPoint.Threshold, Edge.Bottom, bottom) - Read(DecisionPoint.Threshold, Edge.Top, top) > View)
+            return (Placement.OversizedMargin, Clamp(top - Margin(Read(DecisionPoint.MarginRow, Edge.RowHeight, firstHeight))));
+        if (Read(DecisionPoint.BandTop, Edge.Top, top) < start + View / 4
+            || Read(DecisionPoint.BandBottom, Edge.Bottom, bottom) > start + View * 3 / 4)
+            return (Placement.Center,
+                Clamp((Read(DecisionPoint.Midpoint, Edge.Top, top) + Read(DecisionPoint.Midpoint, Edge.Bottom, bottom) - View) / 2));
+        return (Placement.Keep, Clamp(start));
+    }
+
+    /// <summary>Where the rule would put the view with each substitute read at each point that reads its edge.</summary>
+    private IEnumerable<(DecisionPoint Point, Substitute Substitute, double Offset)> Substitutions(
+        (int Block, int Row) target, double start, double top, double bottom, double firstHeight)
+    {
+        foreach (var (substitute, value) in Measurements(target, top, bottom, firstHeight))
+        {
+            var edge = PlacementLedger.Describe(substitute).Edge;
+            DecisionPoint[] points = edge switch
+            {
+                Edge.Top => [DecisionPoint.Threshold, DecisionPoint.BandTop, DecisionPoint.Midpoint],
+                Edge.Bottom => [DecisionPoint.Threshold, DecisionPoint.BandBottom, DecisionPoint.Midpoint],
+                _ => [DecisionPoint.MarginRow],
+            };
+            foreach (var point in points)
+                yield return (point, substitute, Replay(start, top, bottom, firstHeight, point, edge, value).Offset);
+        }
+    }
+
+    /// <summary>The wrong measurements of the run starting at <paramref name="target"/> that exist for it.</summary>
+    private IEnumerable<(Substitute, double)> Measurements((int Block, int Row) target, double top, double bottom,
+        double firstHeight)
+    {
+        var diff = (DiffBlock)_surface.Blocks[target.Block];
+        var last = RunEnd(diff, target.Row);
+        var (lastTop, lastHeight) = _surface.RowExtent(target.Block, last);
+        yield return (Substitute.TopAtLastRow, lastTop);
+        if (target.Row > 0)
+        {
+            var (beforeTop, beforeHeight) = _surface.RowExtent(target.Block, target.Row - 1);
+            yield return (Substitute.TopAtRowBefore, beforeTop);
+            yield return (Substitute.TopWithThreadBefore, beforeTop + beforeHeight);
+        }
+
+        yield return (Substitute.TopInLogicalRows, _surface.RowExtent(target.Block, 0).Top + target.Row * Line);
+        yield return (Substitute.BottomAtFirstRow, top + firstHeight);
+        yield return (Substitute.BottomAtLastRowTop, lastTop);
+        if (last > target.Row)
+            yield return (Substitute.BottomAtRowBeforeLast, RowBottom(target.Block, last - 1));
+        yield return (Substitute.BottomInLogicalRows, top + (last - target.Row + 1) * Line);
+        yield return (Substitute.BottomWithoutThreadsBetween,
+            bottom - Enumerable.Range(target.Row, last - target.Row).Sum(diff.AnnotationLines) * Line);
+        if (last + 1 < diff.Lines.Count)
+            yield return (Substitute.BottomAtRowAfter, RowBottom(target.Block, last + 1));
+        yield return (Substitute.BottomWithTrailingThread, bottom + diff.AnnotationLines(last) * Line);
+        if (NextFileRun(target.Block, last) is { } next)
+            yield return (Substitute.BottomIntoNextFile, next);
+        yield return (Substitute.MarginForLineHeight, Line);
+        yield return (Substitute.MarginForLastRow, lastHeight);
+        yield return (Substitute.MarginForWholeRun, bottom - top);
+    }
+
+    /// <summary>
+    /// The bottom of the changed rows starting the next file, when the run ends its file and the next file, shown, starts
+    /// with a change.
+    /// </summary>
+    private double? NextFileRun(int block, int last) =>
+        last == ((DiffBlock)_surface.Blocks[block]).Lines.Count - 1 && block + 1 < _surface.Blocks.Count
+        && _surface.Blocks[block + 1] is DiffBlock { IsCollapsed: false } next && next.Lines.Count > 0
+        && IsChanged(next.Lines[0])
+            ? Run((block + 1, 0)).Bottom
+            : null;
+
+    private double RowBottom(int block, int row) => _surface.RowExtent(block, row) is var (top, height) ? top + height : 0;
 
     /// <summary>Where the cursor's usual reveal would move the view from <paramref name="offset"/>.</summary>
     private double Scrolloff((int Block, int Row) row, double offset)
