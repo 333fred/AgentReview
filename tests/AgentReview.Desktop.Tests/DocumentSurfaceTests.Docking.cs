@@ -111,7 +111,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("dock-checkout").FullName;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         seed = seed.AddWorkspace(workspace);
         using (var store = new WorkspaceCatalogStore(database))

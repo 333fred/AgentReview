@@ -57,7 +57,7 @@ public sealed class ReviewServiceTests
     [DataRow("origin\nupstream\n", "upstream", "git@github.com:org/main.git", "github.com/org/main")]
     [DataRow("origin\n", "origin", "https://github.com/me/fork.git", "github.com/me/fork")]
     [DataRow("origin\nupstream\n", "upstream", "ssh://git@ssh.github.com:443/org/main.git", "github.com/org/main")]
-    [DataRow("origin\n", "origin", "ssh://git@github.example.com/core/main.git", "github.example.com/core/main")]
+    [DataRow("origin\n", "origin", "ssh://git@github.com/core/main.git", "github.com/core/main")]
     public async Task ListAndDiffUseTheSameRemote(string remotes, string remote, string url, string repository)
     {
         var service = new ReviewService((directory, program, args, _) =>
@@ -160,8 +160,7 @@ public sealed class ReviewServiceTests
 
         var repository = await service.IdentifyRepositoryAsync("checkout/src", TestContext.CancellationToken);
 
-        Assert.AreEqual(("github.com", "dotnet", "roslyn", root),
-            (repository.Host, repository.Owner, repository.Name, repository.LocalPath));
+        Assert.AreEqual(("github.com/dotnet/roslyn", root), (repository.Slug, repository.LocalPath));
         Assert.AreEqual(101, repository.GitHubId);
     }
 
@@ -185,7 +184,7 @@ public sealed class ReviewServiceTests
                 _ => throw new AssertFailedException($"Unexpected command: {program} {string.Join(' ', args)}"),
             };
         });
-        var repository = new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "parser", checkout, GitHubId: 101);
+        var repository = new RepositoryRecord(Guid.NewGuid(), "org", "parser", checkout, GitHubId: 101);
 
         var error = await Assert.ThrowsExactlyAsync<CommandException>(
             () => service.OpenRepositoryAsync(repository, checkout, TestContext.CancellationToken));
@@ -212,7 +211,7 @@ public sealed class ReviewServiceTests
             commands.Add($"{program} {string.Join(' ', args)}");
             return Task.FromException<string>(new CommandException("repository lookup failed"));
         });
-        var repository = new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "old-name", GitHubId: 101);
+        var repository = new RepositoryRecord(Guid.NewGuid(), "org", "old-name", GitHubId: 101);
 
         var error = await Assert.ThrowsExactlyAsync<CommandException>(
             () => service.OpenRepositoryAsync(repository, null, TestContext.CancellationToken));
@@ -222,7 +221,8 @@ public sealed class ReviewServiceTests
 
     [TestMethod]
     [DataRow("org/repo#12", "github.com/org/repo", 12, null)]
-    [DataRow("  github.example.com/Org/repo.js#3 ", "github.example.com/Org/repo.js", 3, null)]
+    [DataRow("  GitHub.com/Org/repo.js#3 ", "github.com/Org/repo.js", 3, null)]
+    [DataRow("https://github.com/org/repo/pull/12?token=s3cr3t#t=s3cr3t", "github.com/org/repo", 12, WorkspaceItemKind.PullRequest)]
     [DataRow("https://github.com/org/repo/pull/12/files?w=1#r9", "github.com/org/repo", 12, WorkspaceItemKind.PullRequest)]
     [DataRow("http://GitHub.com/org/repo/issues/7#issuecomment-1", "github.com/org/repo", 7, WorkspaceItemKind.Issue)]
     [DataRow("github.com/org/repo/pull/5", "github.com/org/repo", 5, WorkspaceItemKind.PullRequest)]
@@ -239,9 +239,9 @@ public sealed class ReviewServiceTests
     [DataRow("org/repo", "isn't a reference")]
     [DataRow("#12", "needs a repository before the number")]
     [DataRow("org/repo#", "needs a pull request or issue number")]
-    [DataRow("org/repo#0", "'0' isn't a pull request or issue number")]
-    [DataRow("org/repo#-1", "'-1' isn't a pull request or issue number")]
-    [DataRow("org/repo#12a", "'12a' isn't a pull request or issue number")]
+    [DataRow("org/repo#0", "isn't a pull request or issue number")]
+    [DataRow("org/repo#-1", "isn't a pull request or issue number")]
+    [DataRow("org/repo#12a", "isn't a pull request or issue number")]
     [DataRow("a/b/c/d#1", "isn't a repository")]
     [DataRow("org/re po#1", "isn't a valid GitHub repository name")]
     [DataRow("org/..#1", "isn't a valid GitHub repository name")]
@@ -249,11 +249,59 @@ public sealed class ReviewServiceTests
     [DataRow("https://github.com/org/repo/commit/abc", "doesn't point at a pull request or issue")]
     [DataRow("https://github.com:8443/org/repo/pull/1", "don't have a user name or port")]
     [DataRow("https://me@github.com/org/repo/pull/1", "don't have a user name or port")]
-    [DataRow("https://github.com/org/repo/pull/x", "'x' isn't a pull request or issue number")]
-    public void BadReferencesSayWhy(string text, string reason)
+    [DataRow("https://github.com/org/repo/pull/x", "isn't a pull request or issue number")]
+    [DataRow("https://github.example.com/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://api.github.com/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://gïthub.com/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("github.example.com/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("ghe.example.com/org/repo#1", "AgentReview works with GitHub.com only")]
+    [DataRow("github.com.evil.example/org/repo#1", "AgentReview works with GitHub.com only")]
+    [DataRow("evilgithub.com/org/repo#1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://github.com@evil.example/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://github.com./org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://www.github.com/org/repo/pull/1", "AgentReview works with GitHub.com only")]
+    [DataRow("https://x:s3cr3t@github.example.com/org/repo/pull/1?token=s3cr3t#s3cr3t", "AgentReview works with GitHub.com only")]
+    [DataRow("https://x:s3cr3t@github.com/org/repo/pull/1", "don't have a user name or port")]
+    [DataRow("https://github.com/s3cr3t/repo/commit/1?token=s3cr3t", "doesn't point at a pull request or issue")]
+    [DataRow("org/re po#s3cr3t", "isn't a valid GitHub repository name")]
+    [DataRow("org/repo#s3cr3t", "isn't a pull request or issue number")]
+    public void BadReferencesSayWhyWithoutRepeatingThem(string text, string reason)
     {
         Assert.IsFalse(ItemReference.TryParse(text, out _, out var error));
         StringAssert.Contains(error, reason);
+        Assert.DoesNotContain("s3cr3t", error);
+        Assert.DoesNotContain("example", error);
+    }
+
+    [TestMethod]
+    [DataRow("https://github.com/org/main.git", "github.com/org/main")]
+    [DataRow("https://GitHub.COM/org/main", "github.com/org/main")]
+    [DataRow("https://x:s3cr3t@github.com/org/main.git", "github.com/org/main")]
+    [DataRow("git@github.com:org/main.git", "github.com/org/main")]
+    [DataRow("ssh://git@github.com/org/main.git", "github.com/org/main")]
+    [DataRow("ssh://git@ssh.github.com:443/org/main.git", "github.com/org/main")]
+    [DataRow("git@ssh.github.com:org/main.git", "github.com/org/main")]
+    public void GitHubDotComRemotesAreRead(string url, string repository) =>
+        Assert.AreEqual(repository, GitHubRepository.ParseRemote("origin", url));
+
+    [TestMethod]
+    [DataRow("https://github.example.com/org/main.git", true)]
+    [DataRow("git@ghe.example.com:org/main.git", true)]
+    [DataRow("ssh://git@gïthub.com/org/main.git", true)]
+    [DataRow("https://ssh.github.com/org/main.git", true)]
+    [DataRow("https://api.github.com/org/main.git", true)]
+    [DataRow("https://x:s3cr3t@ghe.example.com/org/main.git", true)]
+    [DataRow("https://x:s3cr3t@github.com:8443/org/main.git", false)]
+    [DataRow("https://github.com/org/main.git?token=s3cr3t", false)]
+    [DataRow("https://github.com/org/main.git#s3cr3t", false)]
+    [DataRow("/local/s3cr3t/repo.git", false)]
+    public void RemotesOffGitHubDotComAreRejectedWithoutRepeatingThem(string url, bool otherHost)
+    {
+        var error = Assert.ThrowsExactly<NoReviewRemoteException>(() => GitHubRepository.ParseRemote("upstream", url));
+        StringAssert.Contains(error.Message, "'upstream'");
+        StringAssert.Contains(error.Message, otherHost ? "isn't on GitHub.com" : "doesn't identify a GitHub repository");
+        Assert.DoesNotContain("s3cr3t", error.Message);
+        Assert.DoesNotContain("example", error.Message);
     }
 
     [TestMethod]
@@ -271,8 +319,8 @@ public sealed class ReviewServiceTests
             ("gh", ["api", "--hostname", "github.com", "repos/org/old/issues/12"]) => Task.FromResult("""
                 {"number":12,"title":"Fix parser","html_url":"https://github.com/org/new/pull/12","pull_request":{"url":"x"}}
                 """),
-            ("gh", ["api", "--hostname", "github.example.com", "repos/core/main/issues/7"]) => Task.FromResult("""
-                {"number":7,"title":"Crash","html_url":"https://github.example.com/core/main/issues/7","pull_request":null}
+            ("gh", ["api", "--hostname", "github.com", "repos/core/main/issues/7"]) => Task.FromResult("""
+                {"number":7,"title":"Crash","html_url":"https://github.com/core/main/issues/7","pull_request":null}
                 """),
             ("gh", ["api", "--hostname", "github.com", "repos/org/new/issues/99"]) =>
                 Task.FromException<string>(new CommandException("gh: Not Found (HTTP 404)")),
@@ -289,8 +337,8 @@ public sealed class ReviewServiceTests
         Assert.AreEqual(new ResolvedItem("github.com/org/destination", 34, WorkspaceItemKind.Issue, "Moved"),
             await service.ResolveReferenceAsync(new("github.com/org/source", 12, null), token),
             "A transferred issue resolves to where it is now.");
-        Assert.AreEqual(new ResolvedItem("github.example.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
-            await service.ResolveReferenceAsync(new("github.example.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
+        Assert.AreEqual(new ResolvedItem("github.com/core/main", 7, WorkspaceItemKind.Issue, "Crash"),
+            await service.ResolveReferenceAsync(new("github.com/core/main", 7, WorkspaceItemKind.PullRequest), token),
             "GitHub's answer decides the kind, whatever the URL said.");
         var missing = await Assert.ThrowsExactlyAsync<CommandException>(
             () => service.ResolveReferenceAsync(new("github.com/org/new", 99, null), token));
@@ -298,35 +346,32 @@ public sealed class ReviewServiceTests
     }
 
     [TestMethod]
-    public void GitHubItemTargetsNormalizeTheHostAndShareTheCatalogIdentity()
+    public void GitHubItemTargetsShareTheCatalogIdentity()
     {
-        var target = new GitHubItemTarget("GitHub.Example.COM", 1234567, 5, WorkspaceItemKind.PullRequest, null, "org/main",
-            new Uri("https://github.example.com/org/main/pull/5"));
-        Assert.AreEqual("github.example.com", target.Host);
+        var target = new GitHubItemTarget(1234567, 5, WorkspaceItemKind.PullRequest, null, "org/main",
+            new Uri("https://GitHub.COM/org/main/pull/5"));
         Assert.AreEqual("", target.Title);
-        Assert.AreEqual(new RepositoryRecord(Guid.NewGuid(), "github.example.com", "org", "main", GitHubId: 1234567).GitHubIdentity,
+        Assert.AreEqual(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 1234567).GitHubIdentity,
             target.RepositoryIdentity);
     }
 
     [TestMethod]
-    [DataRow("github.com:443", 1L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("me@github.com", 1L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("github.com/org", 1L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("gïthub.com", 1L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("", 1L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("github.com", 0L, 1, WorkspaceItemKind.Issue, null)]
-    [DataRow("github.com", 1L, 0, WorkspaceItemKind.Issue, null)]
-    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Repository, null)]
-    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Session, null)]
-    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "https://evil.example/org/main/issues/1")]
-    [DataRow("github.com", 1L, 1, WorkspaceItemKind.Issue, "file://github.com/org/main/issues/1")]
-    public void InvalidGitHubItemTargetsAreRejected(string host, long repositoryId, int number, WorkspaceItemKind kind, string? url)
+    [DataRow(0L, 1, WorkspaceItemKind.Issue, null)]
+    [DataRow(1L, 0, WorkspaceItemKind.Issue, null)]
+    [DataRow(1L, 1, WorkspaceItemKind.Repository, null)]
+    [DataRow(1L, 1, WorkspaceItemKind.Session, null)]
+    [DataRow(1L, 1, WorkspaceItemKind.Issue, "https://evil.example/org/main/issues/1")]
+    [DataRow(1L, 1, WorkspaceItemKind.Issue, "https://github.example.com/org/main/issues/1")]
+    [DataRow(1L, 1, WorkspaceItemKind.Issue, "https://api.github.com/org/main/issues/1")]
+    [DataRow(1L, 1, WorkspaceItemKind.Issue, "https://gïthub.com/org/main/issues/1")]
+    [DataRow(1L, 1, WorkspaceItemKind.Issue, "file://github.com/org/main/issues/1")]
+    public void InvalidGitHubItemTargetsAreRejected(long repositoryId, int number, WorkspaceItemKind kind, string? url)
     {
         var web = url is null ? null : new Uri(url);
-        Assert.IsFalse(GitHubItemTarget.TryCreate(host, repositoryId, number, kind, "Title", null, web, out var target, out var error));
+        Assert.IsFalse(GitHubItemTarget.TryCreate(repositoryId, number, kind, "Title", null, web, out var target, out var error));
         Assert.IsNull(target);
         Assert.AreNotEqual("", error);
-        Assert.ThrowsExactly<ArgumentException>(() => new GitHubItemTarget(host, repositoryId, number, kind, "Title", null, web));
+        Assert.ThrowsExactly<ArgumentException>(() => new GitHubItemTarget(repositoryId, number, kind, "Title", null, web));
     }
 
     [TestMethod]
@@ -346,7 +391,7 @@ public sealed class ReviewServiceTests
                 Task.FromResult("""{"id":101,"full_name":"org/main"}"""),
             _ => throw new AssertFailedException($"Unexpected {program} {string.Join(' ', args)}"),
         });
-        var target = new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Old title", "org/old");
+        var target = new GitHubItemTarget(101, 3, WorkspaceItemKind.Issue, "Old title", "org/old");
         var token = TestContext.CancellationToken;
 
         var (repository, item) = await service.ResolveTargetAsync(target, token);
@@ -382,7 +427,7 @@ public sealed class ReviewServiceTests
         });
 
         var error = await Assert.ThrowsExactlyAsync<GitHubTargetMismatchException>(() => service.ResolveTargetAsync(
-            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+            new GitHubItemTarget(101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
         Assert.AreEqual(message, error.Message);
     }
 
@@ -397,10 +442,10 @@ public sealed class ReviewServiceTests
         });
 
         await Assert.ThrowsExactlyAsync<System.Text.Json.JsonException>(() => service.ResolveTargetAsync(
-            new GitHubItemTarget("github.com", 101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
+            new GitHubItemTarget(101, 3, WorkspaceItemKind.Issue, "Bug"), TestContext.CancellationToken));
     }
 
-    private static readonly RepositoryRecord s_verified = new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101);
+    private static readonly RepositoryRecord s_verified = new(Guid.NewGuid(), "org", "main", GitHubId: 101);
 
     private static string LinkedPage(string nodes, string pageInfo = """{"hasNextPage":false,"endCursor":null}""",
         long repositoryId = 101, int number = 5) =>
@@ -441,7 +486,6 @@ public sealed class ReviewServiceTests
         var linked = issues.Where(issue => issue.Repository.GitHubId == 777).ToArray();
         CollectionAssert.AreEqual(new[] { 5, 6 }, linked.Select(issue => issue.Number).ToArray());
         Assert.IsTrue(linked.All(issue => issue.Repository.Slug == "github.com/other/linked"));
-        Assert.IsTrue(issues.All(issue => issue.Repository.Host == "github.com"));
     }
 
     [TestMethod]

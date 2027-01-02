@@ -15,7 +15,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Path.Combine(Path.GetTempPath(), $"hotlist-{Guid.NewGuid():N}");
         Directory.CreateDirectory(Path.Combine(root, "docs"));
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "W", [WorkspaceItem.ForRepository(main.Id)]);
         var database = SeedCatalog(catalog.AddWorkspace(workspace));
         var service = FixtureService((directory, program, args, _) => (program, args) switch
@@ -48,7 +48,7 @@ public sealed partial class DocumentSurfaceTests
             var docs = editor.AddChoices.Single(choice => choice.GitHubId == 102);
             editor.AddChoicesBox.SelectedIndex = editor.AddChoices.ToList().IndexOf(docs);
             HotlistClick(editor.AddButton);
-            var draft = editor.Drafts.Single(ruleSet => ruleSet.Key == new HotlistRepositoryKey("github.com", 102));
+            var draft = editor.Drafts.Single(ruleSet => ruleSet.Key == new HotlistRepositoryKey(102));
             HotlistBox(editor, draft, "Eligibility team").Text = "org/docs-team";
             HotlistClick(editor.SaveButton);
             HotlistBox(editor, draft, "Eligibility team").Text = "org/unsaved";

@@ -33,7 +33,7 @@ internal static partial class NotificationTargets
             case ("PullRequest", "pulls") or ("Issue", "issues")
                 when id[0] != '0' && int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var number):
                 var pullRequest = subjectType == "PullRequest";
-                return new NotificationTarget.Item(new GitHubItemTarget("github.com", repositoryId, number,
+                return new NotificationTarget.Item(new GitHubItemTarget(repositoryId, number,
                     pullRequest ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue, title, fullName,
                     new Uri($"{page}/{(pullRequest ? "pull" : "issues")}/{number.ToString(CultureInfo.InvariantCulture)}")));
             case ("Commit", "commits") when CommitPattern().IsMatch(id):

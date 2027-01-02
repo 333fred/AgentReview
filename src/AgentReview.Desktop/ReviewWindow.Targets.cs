@@ -29,7 +29,6 @@ public sealed partial class ReviewWindow
         /// <summary>The item that workspace had open, to reopen if the workspace still has it.</summary>
         public WorkspaceItem? ReturnItem { get; } = returnItem;
         public GitHubItemTarget Handoff { get; } = handoff;
-        public string Host => Handoff.Host;
         public string Label { get; } = label;
         /// <summary>The add and create requests its menus started that haven't finished, which leaving the view gives up.</summary>
         public List<CancellationTokenSource> Handoffs { get; } = [];
@@ -55,7 +54,7 @@ public sealed partial class ReviewWindow
 
         /// <summary>The same origin for another subject in its view, named only from validated values.</summary>
         public LoadOrigin For(string? repository, int? number, string? noun = null) => Subject is { View: var view }
-            ? InTarget(new(view, TargetSubjectLabel(view.Host, repository, number, noun))) : this;
+            ? InTarget(new(view, TargetSubjectLabel(repository, number, noun))) : this;
     }
 
     private readonly LatestOnly _targetOpen = new();
@@ -73,11 +72,6 @@ public sealed partial class ReviewWindow
         if (BeginTargetOpen() is not { } open)
             return new(TargetOpenOutcome.Failed, $"Couldn't open {label}: no discovery page is shown.");
         using var lease = open.Lease;
-        // gh hands an inherited enterprise token to whatever host a command names, so only a host already chosen is asked.
-        if (!IsChosenHost(target.Host))
-            return await LaunchTargetAsync(open, target.Host, target.WebUrl, label,
-                $"{target.Host} isn't a GitHub host you work with yet");
-
         ShowTargetOutcome(open, $"Opening {label}...");
         RepositoryRecord repository;
         ResolvedItem item;
@@ -87,7 +81,7 @@ public sealed partial class ReviewWindow
         }
         catch (Exception error) when (error is CommandException or IOException or JsonException or OperationCanceledException)
         {
-            return TargetFailed(open, error, target.Host, label);
+            return TargetFailed(open, error, label);
         }
         if (!open.IsCurrent)
             return Superseded(open);
@@ -97,8 +91,8 @@ public sealed partial class ReviewWindow
             RepositoryIdentity = repository.GitHubIdentity,
             IsLive = true,
         };
-        // Only a cataloged repository with the same host and ID lends its checkout, and only once its remote is verified.
-        if (_catalog.FindRepositoryByIdentity(repository.Host!, repository.GitHubId!.Value)?.LocalPath is { } checkout)
+        // Only a cataloged repository with the same ID lends its checkout, and only once its remote is verified.
+        if (_catalog.FindRepositoryByIdentity(repository.GitHubId!.Value)?.LocalPath is { } checkout)
         {
             try
             {
@@ -108,7 +102,7 @@ public sealed partial class ReviewWindow
             {
                 // A checkout that fails for any other reason leaves the target GitHub-only.
                 if (!open.IsCurrent || error is OperationCanceledException or GitHubAuthException)
-                    return TargetFailed(open, error, target.Host, label);
+                    return TargetFailed(open, error, label);
             }
             if (!open.IsCurrent)
                 return Superseded(open);
@@ -119,10 +113,10 @@ public sealed partial class ReviewWindow
         object shown = item.Kind == WorkspaceItemKind.PullRequest
             ? new PullRequest(item.Number, item.Title, author, false) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity }
             : new Issue(item.Number, item.Title, author, []) { Repository = source.Repository, RepositoryIdentity = source.RepositoryIdentity };
-        var verified = TargetSubjectLabel(target.Host, source.Repository, item.Number, null);
+        var verified = TargetSubjectLabel(source.Repository, item.Number, null);
         if (verified != LinkedItem)
             label = verified;
-        var handoff = new GitHubItemTarget(repository.Host!, repository.GitHubId!.Value, item.Number, item.Kind, null);
+        var handoff = new GitHubItemTarget(repository.GitHubId!.Value, item.Number, item.Kind, null);
         var view = new TargetView(open.Destination, source, shown, _activeWorkspaceId, _activeItemTab, handoff, label);
         var previous = _activeWorkspace;
         if (!lease.TryApply(() =>
@@ -258,32 +252,32 @@ public sealed partial class ReviewWindow
             : ShowTargetOutcome(open, $"Couldn't open {label} in your browser.", TargetOpenOutcome.Failed);
     }
 
-    private TargetOpenResult TargetFailed(TargetOpen open, Exception error, string host, string label)
+    private TargetOpenResult TargetFailed(TargetOpen open, Exception error, string label)
     {
         if (!open.IsCurrent || error is OperationCanceledException)
             return Superseded(open);
-        if (error is GitHubAuthException auth)
-            ShowAuthExpired(auth.Host);
-        return ShowTargetOutcome(open, TargetFailureMessage(error, host, label, "open"), TargetOpenOutcome.Failed);
+        if (error is GitHubAuthException)
+            ShowAuthExpired();
+        return ShowTargetOutcome(open, TargetFailureMessage(error, label, "open"), TargetOpenOutcome.Failed);
     }
 
     private const string LinkedItem = "a linked item";
 
     /// <summary>
     /// What failed, from a closed set of sentences. The exception is read only to pick one, so gh's own output, which
-    /// can name tokens or internal hosts, never shows; the host and label come from validated values.
+    /// can name tokens or internal hosts, never shows; the label comes from validated values.
     /// </summary>
-    private static string TargetFailureMessage(Exception error, string host, string label, string verb)
+    private static string TargetFailureMessage(Exception error, string label, string verb)
     {
         return error switch
         {
-            GitHubAuthException => $"Sign in to {host} again to {verb} {label}.",
+            GitHubAuthException => $"Sign in to {GitHubDotCom.Host} again to {verb} {label}.",
             GitHubTargetMismatchException => $"{label} has moved or isn't the item this page listed.",
             JsonException => $"GitHub gave an unexpected answer for {label}.",
             _ when Mentions(error, "rate limit") => $"Couldn't {verb} {label}: GitHub's rate limit was reached. Try again later.",
             _ when Mentions(error, "(HTTP 404)") || Mentions(error, "Could not resolve to") =>
                 $"{label} doesn't exist, or you don't have access to it.",
-            _ => $"Couldn't {verb} {label} from {host}.",
+            _ => $"Couldn't {verb} {label} from {GitHubDotCom.Host}.",
         };
 
         static bool Mentions(Exception? error, string text) =>
@@ -292,7 +286,7 @@ public sealed partial class ReviewWindow
 
     /// <summary>The origin of a load or handoff starting now, in whichever view is shown.</summary>
     private LoadOrigin OriginHere(string? repository, int? number, string? noun = null) => _target is { } view
-        ? LoadOrigin.InTarget(new(view, TargetSubjectLabel(view.Host, repository, number, noun))) : LoadOrigin.Ordinary;
+        ? LoadOrigin.InTarget(new(view, TargetSubjectLabel(repository, number, noun))) : LoadOrigin.Ordinary;
 
     /// <summary>
     /// How to word any failure of a handoff a target view started, or null to keep the ordinary wording. Local errors can
@@ -300,7 +294,7 @@ public sealed partial class ReviewWindow
     /// </summary>
     private static string? TargetHandoffFailure(ItemTarget? target, Exception? error) =>
         target?.Origin.Subject is { } subject && error is not null
-            ? TargetFailureMessage(error, subject.View.Host, subject.Label, "add") : null;
+            ? TargetFailureMessage(error, subject.Label, "add") : null;
 
     /// <summary>
     /// Claims the target view for a choice made in it: before an item load awaits anything, or once a file read succeeds.
@@ -308,13 +302,13 @@ public sealed partial class ReviewWindow
     private void ClaimTargetNavigation() => _targetNavigation++;
 
     /// <summary>
-    /// <c>owner/name#number</c>, or the noun applied to <c>owner/name</c>, when the repository is on the view's host and
-    /// its name is plainly GitHub's; anything else is described without naming it.
+    /// <c>owner/name#number</c>, or the noun applied to <c>owner/name</c>, when the repository is on GitHub.com and its
+    /// name is plainly GitHub's; anything else is described without naming it.
     /// </summary>
-    internal static string TargetSubjectLabel(string host, string? repository, int? number, string? noun)
+    internal static string TargetSubjectLabel(string? repository, int? number, string? noun)
     {
         if (repository?.Split('/') is not [var on, var owner, var name]
-            || !string.Equals(on, host, StringComparison.OrdinalIgnoreCase) || !IsPlainName(owner) || !IsPlainName(name))
+            || !string.Equals(on, GitHubDotCom.Host, StringComparison.OrdinalIgnoreCase) || !IsPlainName(owner) || !IsPlainName(name))
             return LinkedItem;
         return noun is not null ? $"{noun} {owner}/{name}" : number is { } item ? $"{owner}/{name}#{item}" : $"{owner}/{name}";
     }
@@ -326,7 +320,7 @@ public sealed partial class ReviewWindow
     /// The failure to show for a load in a target view, or null to drop it because the view it was for is gone.
     /// </summary>
     private string? DescribeTargetFailure(TargetSubject subject, Exception error, string verb = "load") =>
-        _target == subject.View ? TargetFailureMessage(error, subject.View.Host, subject.Label, verb) : null;
+        _target == subject.View ? TargetFailureMessage(error, subject.Label, verb) : null;
 
     private TargetOpenResult ShowTargetOutcome(TargetOpen open, string message,
         TargetOpenOutcome outcome = TargetOpenOutcome.Opened)

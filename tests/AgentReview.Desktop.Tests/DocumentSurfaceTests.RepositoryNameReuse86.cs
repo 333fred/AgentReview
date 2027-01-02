@@ -23,7 +23,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory($"settings-{path}-{responseKind}-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", root, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -97,7 +97,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("cached-pr-same-document-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -252,11 +252,11 @@ public sealed partial class DocumentSurfaceTests
         var docsCheckout = Directory.CreateTempSubdirectory("cached-pr-secondary-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         RepositoryRecord? docs = null;
         if (repositoryKind == "secondary")
             (catalog, docs) = catalog.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", docsCheckout, GitHubId: 102));
+                new RepositoryRecord(Guid.NewGuid(), "org", "docs", docsCheckout, GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -415,7 +415,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("issue-identity-auth-").FullName;
         var database = Path.Combine(root, "catalog.db");
         await File.WriteAllTextAsync(Path.Combine(root, "newer.txt"), "newer");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -481,7 +481,7 @@ public sealed partial class DocumentSurfaceTests
         {
             waiting.TrySetResult();
             await release.Task;
-            throw new GitHubAuthException("github.com", "GitHub authentication expired.");
+            throw new GitHubAuthException("GitHub authentication expired.");
         }
     }, TestContext.CancellationToken);
 
@@ -495,7 +495,7 @@ public sealed partial class DocumentSurfaceTests
         var shared = Directory.CreateDirectory(Path.Combine(root, "shared")).FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
-            Guid.NewGuid(), "github.com", "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
+            Guid.NewGuid(), "org", "main", primary, GitHubId: 101) { OtherCheckouts = [shared] });
         var item = issue ? WorkspaceItem.ForIssue(repository.Id, 7) : WorkspaceItem.ForPullRequest(repository.Id, 42);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(repository.Id), item]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -574,8 +574,8 @@ public sealed partial class DocumentSurfaceTests
     {
         var root = Directory.CreateTempSubdirectory("off-workspace-issue-").FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
-        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", GitHubId: 101));
+        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -658,8 +658,8 @@ public sealed partial class DocumentSurfaceTests
         var oldCheckout = Directory.CreateDirectory(Path.Combine(root, "old")).FullName;
         var newCheckout = Directory.CreateDirectory(Path.Combine(root, "new")).FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", mainCheckout, GitHubId: 101));
-        (catalog, var docs) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", oldCheckout, GitHubId: 102)
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", mainCheckout, GitHubId: 101));
+        (catalog, var docs) = catalog.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", oldCheckout, GitHubId: 102)
             { OtherCheckouts = [newCheckout] });
         var secondary = WorkspaceItem.ForRepository(docs.Id);
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review", [WorkspaceItem.ForRepository(main.Id), secondary]);
@@ -733,7 +733,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var root = Directory.CreateTempSubdirectory("loose-review-").FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -797,7 +797,7 @@ public sealed partial class DocumentSurfaceTests
     {
         var root = Directory.CreateTempSubdirectory("review-rename-").FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", root, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -872,8 +872,8 @@ public sealed partial class DocumentSurfaceTests
         const string slug = "github.com/org/shared";
         var root = Directory.CreateTempSubdirectory("goto-identity-").FullName;
         var database = Path.Combine(root, "catalog.db");
-        var (catalog, first) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "shared", GitHubId: 101));
-        (catalog, var second) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "shared", GitHubId: 202));
+        var (catalog, first) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "shared", GitHubId: 101));
+        (catalog, var second) = catalog.AddRepository(new(Guid.NewGuid(), "org", "shared", GitHubId: 202));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1021,7 +1021,7 @@ public sealed partial class DocumentSurfaceTests
             await IdleAsync(window);
             using var store = new WorkspaceCatalogStore(database);
             var saved = store.Load();
-            var linked = saved.FindRepositoryByIdentity("github.com", 102)!;
+            var linked = saved.FindRepositoryByIdentity(102)!;
             Assert.IsTrue(saved.Workspaces.Single().Items.Any(item =>
                 item.Kind == WorkspaceItemKind.Issue && item.Number == 7 && item.RepositoryId == linked.Id));
         }
@@ -1039,7 +1039,7 @@ public sealed partial class DocumentSurfaceTests
         var root = Directory.CreateTempSubdirectory("cached-identity-").FullName;
         var database = Path.Combine(root, "catalog.db");
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new(Guid.NewGuid(), "github.com", "org", "main", root, GitHubId: 101));
+            new(Guid.NewGuid(), "org", "main", root, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1126,7 +1126,7 @@ public sealed partial class DocumentSurfaceTests
         var cachePath = Path.ChangeExtension(database, ".cache.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
         var (catalog, original) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "parser", GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "parser", GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Review",
             [WorkspaceItem.ForRepository(original.Id), WorkspaceItem.ForPullRequest(original.Id, 42),
                 WorkspaceItem.ForIssue(original.Id, 7)]);
@@ -1274,8 +1274,8 @@ public sealed partial class DocumentSurfaceTests
         {
             using var store = new WorkspaceCatalogStore(database);
             var saved = store.Load();
-            var first = saved.FindRepositoryByIdentity("github.com", 101)!;
-            var second = saved.FindRepositoryByIdentity("github.com", 202)!;
+            var first = saved.FindRepositoryByIdentity(101)!;
+            var second = saved.FindRepositoryByIdentity(202)!;
             Assert.AreEqual(original.Id, first.Id);
             Assert.AreNotEqual(first.Id, second.Id);
             Assert.AreEqual(newName, first.Slug);

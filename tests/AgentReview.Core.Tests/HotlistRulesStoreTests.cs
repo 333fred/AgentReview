@@ -28,6 +28,21 @@ public sealed class HotlistRulesStoreTests
         $"[{string.Join(",", set.AutomatedTitles.Select(title => $"{title.Match}:{title.Text}"))}]"));
 
     [TestMethod]
+    public void BaseFormatRulesStillLoadAndSaveUnderGitHubDotCom()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        File.WriteAllText(FilePath, """{"version":1,"ruleSets":[{"host":"GitHub.com","repositoryId":42,"repository":"o/r","eligibilityTeam":"o/t","mentionAuthorTeams":["o/m"],"automatedTitles":[{"text":"Bump","match":"prefix"}]}]}""");
+
+        var loaded = new HotlistRulesStore(FilePath).Load();
+        Assert.IsNull(loaded.Error);
+        Assert.AreEqual("github.com/42 o/r o/t [o/m] [Prefix:Bump]", Describe(loaded.Rules));
+        new HotlistRulesStore(FilePath).Save(loaded.Rules!);
+
+        Assert.AreEqual(Describe(loaded.Rules), Describe(new HotlistRulesStore(FilePath).Load().Rules));
+        StringAssert.Contains(File.ReadAllText(FilePath), "\"host\": \"github.com\"");
+    }
+
+    [TestMethod]
     public void MissingFileLoadsDefaultsWithoutCreatingIt()
     {
         var load = new HotlistRulesStore(FilePath).Load();
@@ -106,8 +121,8 @@ public sealed class HotlistRulesStoreTests
     {
         var notifications = new[]
         {
-            new HotlistNotification("1", "github.com", 29078997, 1, DateTimeOffset.UnixEpoch.AddDays(1), true, null),
-            new HotlistNotification("2", "github.com", 29078997, 2, DateTimeOffset.UnixEpoch.AddDays(2), true, null),
+            new HotlistNotification("1", 29078997, 1, DateTimeOffset.UnixEpoch.AddDays(1), true, null),
+            new HotlistNotification("2", 29078997, 2, DateTimeOffset.UnixEpoch.AddDays(2), true, null),
         };
         var activity = new Dictionary<int, HotlistActivity>
         {

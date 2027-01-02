@@ -16,7 +16,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("settings-force-push-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -99,7 +99,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("hidden-observed-head-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -178,7 +178,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateTempSubdirectory("force-push-visit-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -314,7 +314,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"latest-cache-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
-        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", checkout, GitHubId: 102));
+        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", checkout, GitHubId: 102));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -420,7 +420,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"latest-listing-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
-        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", checkout, GitHubId: 102));
+        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", checkout, GitHubId: 102));
         catalog = catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -530,7 +530,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/docs";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"listing-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", checkout, GitHubId: 102));
+        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", checkout, GitHubId: 102));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(docs.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -610,7 +610,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/docs";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"document-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", checkout, GitHubId: 102));
+        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", checkout, GitHubId: 102));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(docs.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -672,7 +672,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"document-success-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -749,7 +749,7 @@ public sealed partial class DocumentSurfaceTests
         var file = Path.Combine(checkout, "target.txt");
         File.WriteAllText(file, "target");
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -820,7 +820,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"goto-iteration-{Guid.NewGuid():N}")).FullName;
         File.WriteAllText(Path.Combine(checkout, "target.txt"), "target");
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -890,7 +890,7 @@ public sealed partial class DocumentSurfaceTests
         var file = Path.Combine(checkout, "target.txt");
         File.WriteAllText(file, "target");
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -939,7 +939,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"review-lookup-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -997,7 +997,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"goto-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1058,7 +1058,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1136,7 +1136,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"review-after-issue-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1230,7 +1230,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-after-review-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1314,7 +1314,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-return-notice-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1397,7 +1397,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-pin-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1455,7 +1455,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-pane-pin-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1522,7 +1522,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-pin-return-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1604,7 +1604,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"visit-read-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1690,7 +1690,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pane-review-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1765,7 +1765,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"state-error-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1846,7 +1846,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("state-read-return-notice-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -1910,7 +1910,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("stale-state-read-return-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -1979,7 +1979,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-state-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]);
@@ -2095,7 +2095,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-listing-notice-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2146,7 +2146,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-highlight-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
@@ -2245,7 +2245,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-resume-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
@@ -2351,7 +2351,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"manual-refresh-cache-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
@@ -2404,7 +2404,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"startup-refresh-cache-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", []);
@@ -2477,8 +2477,8 @@ public sealed partial class DocumentSurfaceTests
         var mainCheckout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"cached-main-{Guid.NewGuid():N}")).FullName;
         var betaCheckout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"opening-beta-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(mainCheckout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", mainCheckout, GitHubId: 101));
-        (catalog, var beta) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "org", "beta", betaCheckout, GitHubId: 110));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", mainCheckout, GitHubId: 101));
+        (catalog, var beta) = catalog.AddRepository(new(Guid.NewGuid(), "org", "beta", betaCheckout, GitHubId: 110));
         var mainWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         var betaWorkspace = new WorkspaceRecord(Guid.NewGuid(), "Beta", [WorkspaceItem.ForRepository(beta.Id)]);
@@ -2562,7 +2562,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"failed-refresh-status-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2616,7 +2616,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"issue-return-after-pin-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -2693,7 +2693,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/docs";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pin-navigation-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "docs", checkout, GitHubId: 102));
+        var (catalog, docs) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "docs", checkout, GitHubId: 102));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Docs", [WorkspaceItem.ForRepository(docs.Id)]);
         catalog = catalog.AddWorkspace(workspace);
         using (var store = new WorkspaceCatalogStore(database))
@@ -2783,7 +2783,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("overview-no-op-status-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -2852,7 +2852,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("review-refresh-return-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -2925,7 +2925,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("iteration-refresh-status-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -2980,7 +2980,7 @@ public sealed partial class DocumentSurfaceTests
         var file = Path.Combine(checkout, "target.txt");
         File.WriteAllText(file, "target");
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -3034,7 +3034,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"pin-status-authority-{Guid.NewGuid():N}")).FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]);
         using (var store = new WorkspaceCatalogStore(database))
@@ -3099,7 +3099,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("pin-new-repository-status-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspace = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -3165,7 +3165,7 @@ public sealed partial class DocumentSurfaceTests
         const string repository = "github.com/org/main";
         var checkout = Directory.CreateTempSubdirectory("queued-pin-status-").FullName;
         var database = Path.Combine(checkout, "catalog.db");
-        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var primary = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]);
         var pins = new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForRepository(main.Id)]);
         using (var store = new WorkspaceCatalogStore(database))

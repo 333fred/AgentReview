@@ -29,7 +29,7 @@ public sealed class HotlistEvaluatorTests
             string? reason = null, long repository = Roslyn, string? thread = null)
         {
             var notification = new HotlistNotification(thread ?? $"{repository}-{number}-{Notifications.Count}",
-                "github.com", repository, number, Start.AddDays(day), unread, reason);
+                repository, number, Start.AddDays(day), unread, reason);
             Notifications.Add(notification);
             activity ??= Activity.GetValueOrDefault(notification.Key) ?? Pr();
             Activity[notification.Key] = activity;
@@ -203,7 +203,7 @@ public sealed class HotlistEvaluatorTests
         var fixture = new Fixture();
         fixture.Add(1, 3, unread: false, thread: "c");
         fixture.Add(1, 1, unread: true, reason: "mention", thread: "a");
-        fixture.Notifications.Add(new("b", "GitHub.com", Roslyn, 1, Start.AddDays(2), false, null));
+        fixture.Notifications.Add(new("b", Roslyn, 1, Start.AddDays(2), false, null));
         fixture.Add(2, 4);
 
         var groups = HotlistEvaluator.Group(fixture.Notifications);
@@ -229,7 +229,7 @@ public sealed class HotlistEvaluatorTests
         fixture.Add(5, 2, Pr("teammate:Approved,reviewer:Approved"), repository: 2);
 
         var entry = Assert.ContainsSingle(fixture.Run().Entries);
-        Assert.AreEqual(new HotlistPullRequestKey(new("github.com", 2), 5), entry.Group.Key);
+        Assert.AreEqual(new HotlistPullRequestKey(new(2), 5), entry.Group.Key);
     }
 
     [TestMethod]

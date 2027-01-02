@@ -49,7 +49,7 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub();
         var dest = new WorkspaceRecord(Guid.NewGuid(), "Destination", []);
         // A cataloged repository also has the shown pull request's links to issue 7, loaded under the name 902 took since.
-        var (known, record) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", GitHubId: 901));
+        var (known, record) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", GitHubId: 901));
         var home = new WorkspaceRecord(Guid.NewGuid(), "Home", [WorkspaceItem.ForRepository(record.Id)]);
         var seeded = cataloged ? known.AddWorkspace(home) : WorkspaceCatalog.Empty;
         var (window, database) = TargetWindow(github, create ? seeded : seeded.AddWorkspace(dest));
@@ -59,7 +59,7 @@ public sealed partial class DocumentSurfaceTests
             SelectDestination(window, "Notifications");
             await IdleAsync(window);
             var before = StoreBytes(database);
-            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42, host: "GITHUB.COM"))).Outcome);
+            Assert.AreEqual(TargetOpenOutcome.Opened, (await window.OpenGitHubTargetAsync(Target(42))).Outcome);
             await IdleAsync(window);
             Assert.AreEqual(before, StoreBytes(database), "Opening the target doesn't save it.");
 

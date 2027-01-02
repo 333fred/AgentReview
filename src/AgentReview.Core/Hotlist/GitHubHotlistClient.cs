@@ -55,10 +55,10 @@ public sealed class GitHubHotlistClient(GitHubNotificationsClient client)
         foreach (var thread in threads)
         {
             if (thread.Target is NotificationTarget.Item { Target: { Kind: WorkspaceItemKind.PullRequest } target }
-                && rules.Find(new(target.Host, target.RepositoryId)) is not null)
+                && rules.Find(new(target.RepositoryId)) is not null)
             {
                 byId[thread.Id] = thread;
-                notifications.Add(new(thread.Id, target.Host, target.RepositoryId, target.Number, thread.UpdatedAt, thread.Unread,
+                notifications.Add(new(thread.Id, target.RepositoryId, target.Number, thread.UpdatedAt, thread.Unread,
                     thread.Reason));
             }
         }

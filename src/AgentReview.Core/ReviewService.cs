@@ -13,7 +13,7 @@ public sealed record PullRequest(int Number, string Title, string Author, bool I
     /// <summary>Whether the shown workspace pins this pull request rather than listing it as an open suggestion.</summary>
     public bool IsPinned { get; init; }
 
-    /// <summary>The <c>host/owner/name</c> repository the pull request belongs to.</summary>
+    /// <summary>The <c>github.com/owner/name</c> repository the pull request belongs to.</summary>
     public string? Repository { get; init; }
 
     /// <summary>The branch the pull request merges from.</summary>
@@ -66,7 +66,7 @@ public sealed record Issue(int Number, string Title, string Author, IReadOnlyLis
 
     internal long StateObservation { get; init; }
 
-    /// <summary>The <c>host/owner/name</c> repository the issue belongs to.</summary>
+    /// <summary>The <c>github.com/owner/name</c> repository the issue belongs to.</summary>
     public string? Repository { get; init; }
 
     public string Summary => (Labels.Count == 0
@@ -178,11 +178,6 @@ public sealed partial class ReviewService(RunCommand run)
         try
         {
             var (root, remote, repository) = await ResolveRemoteAsync(directory, token).ConfigureAwait(false);
-            // gh hands an inherited token to whatever host it's asked about, and a remote on another host can't match.
-            var remoteHost = repository[..repository.IndexOf('/')];
-            if (workspace.RepositoryIdentity is { } identity && identity.LastIndexOf('/') is var slash and > 0
-                && !string.Equals(identity[..slash], remoteHost, StringComparison.OrdinalIgnoreCase))
-                throw new CommandException($"The '{remote}' remote is on {remoteHost}, not {identity[..slash]}.");
             var found = await ResolveRepositoryAsync(repository, token).ConfigureAwait(false);
             if (workspace.RepositoryIdentity is null ||
                 !string.Equals(found.GitHubIdentity, workspace.RepositoryIdentity, StringComparison.Ordinal))
@@ -298,20 +293,20 @@ public sealed partial class ReviewService(RunCommand run)
     /// </summary>
     public async Task<ResolvedItem> ResolveReferenceAsync(ItemReference reference, CancellationToken cancellationToken)
     {
-        var parts = reference.Repository.Split('/');
+        var ownerAndName = GitHubDotCom.OwnerAndName(reference.Repository);
         string json;
         try
         {
             json = await RunGitHubAsync(Path.GetTempPath(), reference.Repository,
-                ["api", "--hostname", parts[0],
-                    $"repos/{parts[1]}/{parts[2]}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
+                ["api", "--hostname", GitHubDotCom.Host,
+                    $"repos/{ownerAndName}/issues/{reference.Number.ToString(CultureInfo.InvariantCulture)}"],
                 cancellationToken).ConfigureAwait(false);
         }
         catch (CommandException error) when (error is not GitHubAuthException
             && error.Message.Contains("(HTTP 404)", StringComparison.Ordinal))
         {
             throw new CommandException(
-                $"{reference.Display} doesn't exist on {parts[0]}, or you don't have access to it.", error);
+                $"{reference.Display} doesn't exist on github.com, or you don't have access to it.", error);
         }
 
         using var document = JsonDocument.Parse(json);
@@ -325,7 +320,6 @@ public sealed partial class ReviewService(RunCommand run)
         var title = root.TryGetProperty("title", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
         var repository = root.TryGetProperty("html_url", out var url) && url.ValueKind == JsonValueKind.String
             && ItemReference.TryParse(url.GetString(), out var canonical, out _)
-            && string.Equals(canonical.Repository.Split('/')[0], parts[0], StringComparison.OrdinalIgnoreCase)
                 ? canonical.Repository : reference.Repository;
         var author = root.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object
             && user.TryGetProperty("login", out var login) && login.ValueKind == JsonValueKind.String ? login.GetString() : null;
@@ -351,9 +345,8 @@ public sealed partial class ReviewService(RunCommand run)
         if (reviews.Length == 0)
             return null;
 
-        var host = workspace.Repository.Split('/')[0];
         var output = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["api", "--hostname", host, "user", "--jq", ".login"], cancellationToken).ConfigureAwait(false);
+            ["api", "--hostname", GitHubDotCom.Host, "user", "--jq", ".login"], cancellationToken).ConfigureAwait(false);
         var login = output.Trim();
         if (login.Length == 0)
             throw new JsonException("GitHub CLI returned no signed-in username.");
@@ -402,16 +395,20 @@ public sealed partial class ReviewService(RunCommand run)
         }
     }
 
-    private async Task<string> RunGitHubAsync(string directory, string repository, IReadOnlyList<string> arguments,
+    /// <param name="repository">The <c>github.com/owner/name</c> repository the command is about, or null for none.</param>
+    /// <exception cref="ArgumentException">The repository isn't on GitHub.com, so gh isn't run.</exception>
+    private async Task<string> RunGitHubAsync(string directory, string? repository, IReadOnlyList<string> arguments,
         CancellationToken cancellationToken)
     {
+        if (repository is not null)
+            GitHubDotCom.OwnerAndName(repository);
         try
         {
             return await run(directory, "gh", arguments, cancellationToken).ConfigureAwait(false);
         }
         catch (CommandException error) when (error is not GitHubAuthException && GitHubAuth.IsAuthFailure(error.Message))
         {
-            throw new GitHubAuthException(repository[..repository.IndexOf('/')], error.Message, error);
+            throw new GitHubAuthException(error.Message, error);
         }
     }
 
@@ -468,10 +465,10 @@ public sealed partial class ReviewService(RunCommand run)
 
         Task<string> CompareAsync(PullRequestDetails details)
         {
-            var slash = workspace.Repository.IndexOf('/');
+            var ownerAndName = GitHubDotCom.OwnerAndName(workspace.Repository);
             return RunGitHubAsync(workspace.Directory, workspace.Repository,
-                ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
-                    $"repos/{workspace.Repository[(slash + 1)..]}/compare/{details.Base}...{details.Head}"],
+                ["api", "--hostname", GitHubDotCom.Host, "-H", "Accept: application/vnd.github.diff",
+                    $"repos/{ownerAndName}/compare/{details.Base}...{details.Head}"],
                 cancellationToken);
         }
 
@@ -604,11 +601,11 @@ public sealed partial class ReviewService(RunCommand run)
             }
         }
 
-        var slash = workspace.Repository.IndexOf('/');
+        var ownerAndName = GitHubDotCom.OwnerAndName(workspace.Repository);
         var encoded = string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
         return await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.raw",
-                $"repos/{workspace.Repository[(slash + 1)..]}/contents/{encoded}?ref={diff.Head}"],
+            ["api", "--hostname", GitHubDotCom.Host, "-H", "Accept: application/vnd.github.raw",
+                $"repos/{ownerAndName}/contents/{encoded}?ref={diff.Head}"],
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -641,10 +638,10 @@ public sealed partial class ReviewService(RunCommand run)
             }
         }
 
-        var slash = workspace.Repository.IndexOf('/');
+        var ownerAndName = GitHubDotCom.OwnerAndName(workspace.Repository);
         var json = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["api", "--hostname", workspace.Repository[..slash],
-                $"repos/{workspace.Repository[(slash + 1)..]}/git/trees/{diff.Head}?recursive=1"],
+            ["api", "--hostname", GitHubDotCom.Host,
+                $"repos/{ownerAndName}/git/trees/{diff.Head}?recursive=1"],
             cancellationToken).ConfigureAwait(false);
         if (JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubTree) is not { Entries: { } entries } tree
             || entries.Any(entry => entry?.Path is null))
@@ -703,10 +700,10 @@ public sealed partial class ReviewService(RunCommand run)
             }
         }
 
-        var slash = workspace.Repository.IndexOf('/');
+        var ownerAndName = GitHubDotCom.OwnerAndName(workspace.Repository);
         var diff = await RunGitHubAsync(workspace.Directory, workspace.Repository,
-            ["api", "--hostname", workspace.Repository[..slash], "-H", "Accept: application/vnd.github.diff",
-                $"repos/{workspace.Repository[(slash + 1)..]}/compare/{range.From}...{range.To}"],
+            ["api", "--hostname", GitHubDotCom.Host, "-H", "Accept: application/vnd.github.diff",
+                $"repos/{ownerAndName}/compare/{range.From}...{range.To}"],
             cancellationToken).ConfigureAwait(false);
         return DiffProjection.Parse(diff, cancellationToken);
     }

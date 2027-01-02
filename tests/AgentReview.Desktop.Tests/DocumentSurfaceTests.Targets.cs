@@ -127,9 +127,9 @@ public sealed partial class DocumentSurfaceTests
         }
     }
 
-    private static GitHubItemTarget Target(int number = 9, long id = 901, string host = "github.com", string hint = "old/hint") =>
-        new(host, id, number, number == 42 ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue, "Listed",
-            hint, new Uri($"https://{host}/{hint}/issues/{number}"));
+    private static GitHubItemTarget Target(int number = 9, long id = 901, string hint = "old/hint") =>
+        new(id, number, number == 42 ? WorkspaceItemKind.PullRequest : WorkspaceItemKind.Issue, "Listed",
+            hint, new Uri($"https://github.com/{hint}/issues/{number}"));
 
     /// <summary>The bytes of every store opening a target mustn't write: the catalog, layouts and listing cache.</summary>
     private static string StoreBytes(string database) => string.Join(",", new[] { "", ".layouts", ".cache" }
@@ -230,7 +230,7 @@ public sealed partial class DocumentSurfaceTests
             await release.Task;
             throw failure.Length == 0 ? new IOException("The folder is gone.") : new CommandException(failure);
         };
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, database) = TargetWindow(github, catalog);
         try
         {
@@ -261,18 +261,16 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task TargetReusesOnlyTheCheckoutWithItsHostAndId() => s_session.Dispatch(async Task<bool> () =>
+    public Task TargetReusesOnlyTheCheckoutWithItsId() => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-identity-").FullName;
-        var (renamed, sameName, otherHost) = (Path.Combine(root, "renamed"), Path.Combine(root, "same-name"), Path.Combine(root, "other-host"));
+        var (renamed, sameName) = (Path.Combine(root, "renamed"), Path.Combine(root, "same-name"));
         var github = new TargetGitHub();
         github.Remotes[renamed] = "https://github.com/else/renamed.git";
         github.Remotes[sameName] = "https://github.com/else/renamed.git";
-        github.Remotes[otherHost] = "https://ghe.example.com/else/renamed.git";
-        // The other host's record comes first, so a lookup that ignored the host would find it.
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "ghe.example.com", "else", "renamed", otherHost, GitHubId: 901));
-        (catalog, var old) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "old-name", renamed, GitHubId: 901));
-        (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", sameName, GitHubId: 902));
+        // The same-name record comes first, so a lookup by name would find it.
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", sameName, GitHubId: 902));
+        (catalog, var old) = catalog.AddRepository(new(Guid.NewGuid(), "else", "old-name", renamed, GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(old.Id)]);
         var (window, database) = TargetWindow(github, catalog.AddWorkspace(main));
         try
@@ -290,8 +288,8 @@ public sealed partial class DocumentSurfaceTests
             var commands = github.Commands.ToArray();
             Assert.IsTrue(commands.Any(command => command.StartsWith(renamed + "|gh issue view 9 --repo github.com/else/renamed",
                 StringComparison.OrdinalIgnoreCase)), "The renamed record's checkout loads the issue.");
-            Assert.IsFalse(commands.Any(command => command.StartsWith(sameName + "|", StringComparison.OrdinalIgnoreCase)
-                || command.StartsWith(otherHost + "|", StringComparison.OrdinalIgnoreCase)), "Other records' checkouts aren't used.");
+            Assert.IsFalse(commands.Any(command => command.StartsWith(sameName + "|", StringComparison.OrdinalIgnoreCase)),
+                "The other record's checkout isn't used.");
             Assert.AreEqual(before, StoreBytes(database), "The renamed record isn't renamed by opening.");
 
             // Choosing the workspace again is an ordinary switch away from the target.
@@ -320,7 +318,7 @@ public sealed partial class DocumentSurfaceTests
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var catalog = WorkspaceCatalog.Empty;
         if (checkout)
-            (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+            (catalog, _) = catalog.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", []);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         try
@@ -384,7 +382,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var issue = (Waiting: Signal(), Release: Signal());
         var read = (Waiting: Signal(), Release: Signal());
@@ -474,7 +472,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var issue = (Waiting: Signal(), Release: Signal());
         var read = (Waiting: Signal(), Release: Signal());
@@ -588,7 +586,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var issue = (Waiting: Signal(), Release: Signal());
         try
@@ -669,7 +667,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Other.cs"), "class Other {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
         var reopen = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)LeakyFailure("other"));
@@ -778,7 +776,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Other.cs"), "class Other {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
         var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
@@ -887,7 +885,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Side.cs"), "class Side {}\n");
         var github = new TargetGitHub { Worktree = root };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var read = (Waiting: Signal(), Release: Signal());
         try
@@ -960,7 +958,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var nextLoad = (Waiting: Signal(), Release: Signal());
         var sideRead = (Waiting: Signal(), Release: Signal());
@@ -1095,7 +1093,7 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub { Worktree = number == 42 ? root : null };
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var mainId = Guid.NewGuid();
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(mainId, "Main", [])));
         var fails = load.StartsWith("fails", StringComparison.Ordinal);
         var first = (Waiting: Signal(), Release: Signal(), Failure: fails ? LeakyFailure("other") : null);
@@ -1246,7 +1244,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
         var github = new TargetGitHub { Worktree = root };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal());
         var stateRead = (Waiting: Signal(), Release: Signal());
@@ -1381,7 +1379,7 @@ public sealed partial class DocumentSurfaceTests
         var issue = owner == "issue load";
         var github = new TargetGitHub { Worktree = issue ? null : root };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: issue && fails ? LeakyFailure("other") : null);
         var reload = (Waiting: Signal(), Release: Signal());
@@ -1502,7 +1500,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal());
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -1608,7 +1606,7 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var mainId = Guid.NewGuid();
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(mainId, "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -1712,7 +1710,7 @@ public sealed partial class DocumentSurfaceTests
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -1815,7 +1813,7 @@ public sealed partial class DocumentSurfaceTests
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: loadFails ? LeakyFailure("other") : null);
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
@@ -1948,7 +1946,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Checkout.cs"), "class Checkout {}\n");
         var github = new TargetGitHub { Worktree = root };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
         var stateRead = (Waiting: Signal(), Release: Signal());
@@ -2058,7 +2056,7 @@ public sealed partial class DocumentSurfaceTests
         var items = new List<WorkspaceItem>();
         if (where != "review file")
         {
-            (catalog, var repository) = catalog.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+            (catalog, var repository) = catalog.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
             if (where == "workspace side editor")
                 items.Add(WorkspaceItem.ForRepository(repository.Id));
         }
@@ -2165,7 +2163,7 @@ public sealed partial class DocumentSurfaceTests
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub { Worktree = root, LinkedIssues = """[{"url":"https://github.com/else/third/issues/7"}]""" };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var lookup = (Waiting: Signal(), Release: Signal());
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -2255,7 +2253,7 @@ public sealed partial class DocumentSurfaceTests
         // The linked issue is in a repository the window doesn't know, so it's read before the issue loads.
         var github = new TargetGitHub { Worktree = root, LinkedIssues = """[{"url":"https://github.com/else/third/issues/7"}]""" };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var lookup = (Waiting: Signal(), Release: Signal());
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -2347,7 +2345,7 @@ public sealed partial class DocumentSurfaceTests
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
         var mainId = Guid.NewGuid();
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(mainId, "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: (Exception?)null);
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
@@ -2510,7 +2508,7 @@ public sealed partial class DocumentSurfaceTests
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var first = (Waiting: Signal(), Release: Signal(), Failure: loadFails ? LeakyFailure("other") : null);
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
@@ -2594,7 +2592,7 @@ public sealed partial class DocumentSurfaceTests
             File.WriteAllText(Path.Combine(root, name), $"class {Path.GetFileNameWithoutExtension(name)} {{}}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var main = new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(repository.Id)]);
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(main));
         var heldRead = (Waiting: Signal(), Release: Signal());
@@ -2657,7 +2655,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "Seed.cs"), "class Seed {}\n");
         var github = new TargetGitHub();
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var issue = (Waiting: Signal(), Release: Signal());
         var reads = new[] { (Waiting: Signal(), Release: Signal()), (Waiting: Signal(), Release: Signal()) };
@@ -2738,7 +2736,7 @@ public sealed partial class DocumentSurfaceTests
         File.WriteAllText(Path.Combine(root, "app.txt"), "3\n");
         var github = new TargetGitHub { Worktree = root };
         github.Remotes[root] = "https://github.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, _) = TargetWindow(github, catalog.AddWorkspace(new(Guid.NewGuid(), "Main", [])));
         var anchors = (Waiting: Signal(), Release: Signal());
         try
@@ -2822,8 +2820,6 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("different id", "Failed", "unexpected answer")]
     [DataRow("moved", "Failed", "has moved")]
     [DataRow("wrong kind", "Failed", "has moved or isn't the item this page listed")]
-    [DataRow("unchosen host", "External", "in your browser because unknown.example.com isn't a GitHub host")]
-    [DataRow("unchosen host without link", "Failed", "no link on unknown.example.com")]
     [DataRow("unsupported refused", "Failed", "Couldn't open else/renamed discussion 3 in your browser")]
     [DataRow("unsupported", "External", "in your browser because it can't be shown in the app")]
     [DataRow("unsupported http", "Failed", "no link on github.com")]
@@ -2845,7 +2841,7 @@ public sealed partial class DocumentSurfaceTests
                 github.Overrides["repos/else/renamed/issues/9"] = () => Fail(new CommandException($"gh: Not Found (HTTP 404) {leak}"));
                 break;
             case "auth":
-                github.Overrides["repositories/901"] = () => Fail(new GitHubAuthException("github.com", $"HTTP 401 {leak}"));
+                github.Overrides["repositories/901"] = () => Fail(new GitHubAuthException($"HTTP 401 {leak}"));
                 break;
             case "rate limit":
                 github.Overrides["repositories/901"] = () => Fail(new CommandException($"gh: API rate limit exceeded (HTTP 403) {leak}"));
@@ -2889,10 +2885,7 @@ public sealed partial class DocumentSurfaceTests
             };
             var result = failure.StartsWith("unsupported", StringComparison.Ordinal)
                 ? await window.OpenTargetInBrowserAsync("github.com", link, "else/renamed discussion 3")
-                : failure.StartsWith("unchosen host", StringComparison.Ordinal)
-                    ? await window.OpenGitHubTargetAsync(new("unknown.example.com", 901, 9, WorkspaceItemKind.Issue, "",
-                        "old/hint", failure.EndsWith("link", StringComparison.Ordinal) ? null : new Uri("https://unknown.example.com/old/hint/issues/9")))
-                    : await window.OpenGitHubTargetAsync(Target());
+                : await window.OpenGitHubTargetAsync(Target());
             await IdleAsync(window);
 
             Assert.AreEqual(expected, result.Outcome, result.Message);
@@ -2901,8 +2894,6 @@ public sealed partial class DocumentSurfaceTests
             StringAssert.Contains(DiscoveryStatusOf(window), message);
             Assert.IsFalse(DiscoveryStatusOf(window)!.Contains(TargetSecret, StringComparison.Ordinal), "gh's output isn't shown.");
             Assert.IsFalse(github.Commands.Any(command => command.Contains("issue view", StringComparison.Ordinal)));
-            if (failure.StartsWith("unchosen", StringComparison.Ordinal))
-                Assert.IsEmpty(github.Commands, "An unchosen host is never asked.");
             Assert.AreEqual(expected == TargetOpenOutcome.External || failure == "unsupported refused" ? 1 : 0, launched.Count);
             Assert.IsTrue(launched.All(uri => uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0));
             Assert.AreEqual(before, StoreBytes(database));
@@ -2967,7 +2958,7 @@ public sealed partial class DocumentSurfaceTests
         var leak = $"token {TargetSecret} https://x:{TargetSecret}@github.com/";
         var itemFailure = failure switch
         {
-            "auth" => new GitHubAuthException("github.com", $"HTTP 401 {leak}"),
+            "auth" => new GitHubAuthException($"HTTP 401 {leak}"),
             "network" => new CommandException($"dial tcp: no such host {leak}"),
             _ => new CommandException($"GraphQL: Could not resolve to an issue or pull request with the number of {number}. {leak}"),
         };
@@ -3233,13 +3224,13 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
-    public Task CheckoutOnAnotherHostIsNeverAsked() => s_session.Dispatch(async Task<bool> () =>
+    public Task CheckoutWithARemoteOffGitHubDotComIsNeverAsked() => s_session.Dispatch(async Task<bool> () =>
     {
         var root = Directory.CreateTempSubdirectory("target-remote-").FullName;
         var github = new TargetGitHub();
-        // The cataloged checkout's remote has since been pointed at a host the user never chose.
+        // The cataloged checkout's remote has since been pointed off GitHub.com.
         github.Remotes[root] = "https://unknown.example.com/else/renamed.git";
-        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "github.com", "else", "renamed", root, GitHubId: 901));
+        var (catalog, _) = WorkspaceCatalog.Empty.AddRepository(new(Guid.NewGuid(), "else", "renamed", root, GitHubId: 901));
         var (window, database) = TargetWindow(github, catalog);
         try
         {

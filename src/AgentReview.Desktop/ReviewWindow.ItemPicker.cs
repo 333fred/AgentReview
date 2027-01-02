@@ -41,8 +41,8 @@ public sealed partial class ReviewWindow
     private async Task<PreparedItem> PrepareItemAsync(ItemTarget target, CancellationToken cancellationToken = default)
     {
         var knownRepository = target.Repository is { } id ? _catalog.FindRepository(id) : null;
-        knownRepository ??= target.NewRepository is { Host: { } host, GitHubId: { } githubId } added
-                ? _catalog.FindRepositoryByIdentity(host, githubId) ?? added
+        knownRepository ??= target.NewRepository is { GitHubId: { } githubId } added
+                ? _catalog.FindRepositoryByIdentity(githubId) ?? added
                 : target.NewRepository;
         var identity = knownRepository?.GitHubIdentity;
         var live = identity is null ? null : ReviewFor(identity);
@@ -100,10 +100,10 @@ public sealed partial class ReviewWindow
         {
             // A handoff cancelled by leaving its page reports nothing, including a sign-in GitHub asked for meanwhile.
             cancellationToken.ThrowIfCancellationRequested();
-            if (error is GitHubAuthException auth)
-                ShowAuthExpired(auth.Host);
+            if (error is GitHubAuthException)
+                ShowAuthExpired();
             return new(itemId, repositoryItemId, identity, remembered, [], target.Origin.Subject is not null
-                ? $" Couldn't load linked issues from {knownRepository.Host}."
+                ? $" Couldn't load linked issues from {GitHubDotCom.Host}."
                 : $" Couldn't add linked issues: {OneLine(error.Message)}");
         }
     }
@@ -547,7 +547,7 @@ public sealed partial class ReviewWindow
         }
 
         static string RepositoryLabel(RepositoryEntry entry) =>
-            entry.Repository.Host is { } host ? $"{entry.Title} ({host})" : entry.Title;
+            entry.Repository.Slug is not null ? $"{entry.Title} ({GitHubDotCom.Host})" : entry.Title;
     }
 
     private static async Task<string?> PickFolderAsync(Window owner, string title)

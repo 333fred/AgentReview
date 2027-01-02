@@ -65,7 +65,7 @@ public sealed partial class ReviewWindow
             : null;
         ReviewOverview.Display(document.Request, document.Details, repository, surface, actions, threads,
             () => OpenPullRequestOnGitHubAsync(document),
-            document.Origin.Subject is { View: var view } ? $"Couldn't load linked issues from {view.Host}." : null);
+            document.Origin.Subject is not null ? $"Couldn't load linked issues from {GitHubDotCom.Host}." : null);
     }
 
     internal Func<Uri, Task<bool>>? LaunchPullRequestUri { get; init; }

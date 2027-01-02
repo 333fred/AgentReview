@@ -34,6 +34,36 @@ public sealed class ReviewStateStoreTests
     }
 
     [TestMethod]
+    public void BaseFormatReviewStateKeepsGitHubDotComAndLeavesOtherRowsAlone()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Root, "review-state.db");
+        using (var store = new ReviewStateStore(path))
+            store.SetSeenHead("github.com/42", 7, "abc");
+        using (var database = new SqliteDatabase(path, "review state"))
+        {
+            database.Connect(create: false);
+            database.Exec("INSERT INTO pull_requests (repository, number, seen_head) VALUES ('ghe.example.com/42', 7, 'foreign')");
+        }
+
+        using (var store = new ReviewStateStore(path))
+        {
+            Assert.AreEqual("abc", store.Load("github.com/42", 7).SeenHead);
+            store.SetViewed("github.com/42", 7, [("src/a.cs", "1")]);
+            Assert.ThrowsExactly<ArgumentException>(() => store.Load("ghe.example.com/42", 7));
+            Assert.ThrowsExactly<ArgumentException>(() => store.SetSeenHead("ghe.example.com/42", 7, "x"));
+            Assert.ThrowsExactly<ArgumentException>(() => store.Load("GITHUB.COM/042", 7));
+        }
+
+        using var reopened = new ReviewStateStore(path);
+        var state = reopened.Load("github.com/42", 7);
+        Assert.AreEqual(("abc", "1"), (state.SeenHead, state.ViewedFiles["src/a.cs"]));
+        var heads = reopened.LoadSeenHeads();
+        Assert.AreEqual("foreign", heads[("ghe.example.com/42", 7)], "Another host's row isn't rewritten.");
+        Assert.AreEqual("abc", heads[("github.com/42", 7)]);
+    }
+
+    [TestMethod]
     public void CheckoutsAreRememberedAfterAnOldDatabaseIsDiscarded()
     {
         using var directory = new TemporaryDirectory();

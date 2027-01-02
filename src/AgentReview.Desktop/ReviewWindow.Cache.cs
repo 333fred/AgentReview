@@ -250,9 +250,9 @@ public sealed partial class ReviewWindow
                     DisplayItemTabs();
                 }
 
-                if (error is GitHubAuthException auth)
+                if (error is GitHubAuthException)
                 {
-                    ShowAuthExpired(auth.Host);
+                    ShowAuthExpired();
                 }
             });
         }

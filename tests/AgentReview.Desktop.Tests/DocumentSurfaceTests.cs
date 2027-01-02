@@ -2251,7 +2251,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "interrupted-refresh");
         var pullRequest = new MovingPullRequest { Checkout = checkout };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2346,7 +2346,7 @@ public sealed partial class DocumentSurfaceTests
     public Task CachedListingsShowWhileTheyRefresh() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2431,7 +2431,7 @@ public sealed partial class DocumentSurfaceTests
         var expectedHead = visitHead;
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2605,7 +2605,7 @@ public sealed partial class DocumentSurfaceTests
         var newHead = new string('d', 40);
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
                 [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", []));
@@ -2709,7 +2709,7 @@ public sealed partial class DocumentSurfaceTests
         var newHead = new string('d', 40);
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2847,7 +2847,7 @@ public sealed partial class DocumentSurfaceTests
     public Task StartupPrunesOnlyStaleCacheRows() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 3)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -2899,7 +2899,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "moved-visit");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -2948,7 +2948,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "left-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3015,7 +3015,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "issue-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42), WorkspaceItem.ForIssue(main.Id, 7)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3084,7 +3084,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "hidden-review");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
             [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
@@ -3211,7 +3211,7 @@ public sealed partial class DocumentSurfaceTests
         var pullRequest = new MovingPullRequest { Checkout = checkout.FullName, Worktree = checkout.FullName, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout.FullName, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout.FullName, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3283,7 +3283,7 @@ public sealed partial class DocumentSurfaceTests
             TrackedFiles = "local.txt\0",
         };
         var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(
-            Guid.NewGuid(), "github.com", "org", "main", checkout.FullName, GitHubId: 101));
+            Guid.NewGuid(), "org", "main", checkout.FullName, GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -3341,7 +3341,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "older-reload");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3429,7 +3429,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "restored-pushes");
         var pullRequest = new MovingPullRequest { Checkout = checkout, ListedHead = '3' };
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
             .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Pins", [WorkspaceItem.ForPullRequest(main.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3487,7 +3487,7 @@ public sealed partial class DocumentSurfaceTests
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var statePath = Path.ChangeExtension(database, ".review-state.db");
         var cachePath = Path.ChangeExtension(database, ".cache.db");
-        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        var (seed, docs) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Docs",
             [WorkspaceItem.ForRepository(docs.Id), WorkspaceItem.ForPullRequest(docs.Id, 42)]));
         using (var store = new WorkspaceCatalogStore(database))
@@ -3694,8 +3694,8 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-checkout");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var seed = WorkspaceCatalog.Empty;
-        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+        (seed, var main) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         var mainId = Guid.NewGuid();
         var docsId = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(mainId, "Main", [WorkspaceItem.ForRepository(main.Id)]))
@@ -3771,7 +3771,7 @@ public sealed partial class DocumentSurfaceTests
         var second = Path.Combine(Path.GetTempPath(), "catalog-second");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", first, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", first, GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         var legacy = Path.Combine(Path.GetTempPath(), "catalog-legacy");
         (seed, var local) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), LocalPath: legacy));
@@ -3855,8 +3855,8 @@ public sealed partial class DocumentSurfaceTests
         var root = Path.Combine(Path.GetTempPath(), "catalog-repos");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", Path.Combine(root, "main"), GitHubId: 101));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", GitHubId: 102));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", Path.Combine(root, "main"), GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", GitHubId: 102));
         var docsWorkspace = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]))
             .AddWorkspace(new WorkspaceRecord(docsWorkspace, "Docs",
@@ -3935,8 +3935,8 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-groups");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
-        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "docs", null, GitHubId: 102));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
+        (seed, var docs) = seed.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "docs", null, GitHubId: 102));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Both", [
             WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForRepository(docs.Id),
             WorkspaceItem.ForPullRequest(main.Id, 1), WorkspaceItem.ForPullRequest(docs.Id, 8)]));
@@ -4044,7 +4044,7 @@ public sealed partial class DocumentSurfaceTests
             "Improve empty states", "Update release defaults"];
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, repository) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "fixture", "finished-pins", GitHubId: 108));
+            new RepositoryRecord(Guid.NewGuid(), "fixture", "finished-pins", GitHubId: 108));
         var first = new WorkspaceRecord(Guid.NewGuid(), "Feature work", [
             WorkspaceItem.ForRepository(repository.Id),
             WorkspaceItem.ForPullRequest(repository.Id, 1),
@@ -4236,7 +4236,7 @@ public sealed partial class DocumentSurfaceTests
         var checkout = Path.Combine(Path.GetTempPath(), "catalog-pins");
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
         var (seed, main) = WorkspaceCatalog.Empty.AddRepository(
-            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+            new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
         var workspaceId = Guid.NewGuid();
         seed = seed.AddWorkspace(new WorkspaceRecord(workspaceId, "Main", [
             WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 5), WorkspaceItem.ForIssue(main.Id, 4)]));
@@ -4413,7 +4413,7 @@ public sealed partial class DocumentSurfaceTests
         {
             store.Load();
             var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(
-                new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+                new RepositoryRecord(Guid.NewGuid(), "org", "main", checkout, GitHubId: 101));
             store.Save(catalog.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Links",
                 [WorkspaceItem.ForRepository(repository.Id), WorkspaceItem.ForPullRequest(repository.Id, 1),
                     WorkspaceItem.ForPullRequest(repository.Id, 2), WorkspaceItem.ForSession("topic", repository.Id),
@@ -4469,7 +4469,7 @@ public sealed partial class DocumentSurfaceTests
         const string slug = "github.com/org/main";
         const string issueUrl = "https://github.com/org/docs/issues/7";
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (catalog, repository) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         using (var store = new WorkspaceCatalogStore(database))
         {
             store.Load();
@@ -4613,7 +4613,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerAndPaletteAddItemsByReference() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -4684,12 +4684,20 @@ public sealed partial class DocumentSurfaceTests
             var hint = Find<SelectableTextBlock>("PickerHint");
             Assert.IsFalse(add.IsEnabled, "There's nothing to add until a reference is typed.");
 
-            await AddReference("org/main#abc", "'abc' isn't a pull request or issue number.");
+            await AddReference("org/main#abc", "That isn't a pull request or issue number.");
             Assert.AreEqual("org/main#abc", reference.Text, "A bad reference stays so it can be corrected.");
             await AddReference("org/main#404", "Couldn't add org/main#404: org/main#404 doesn't exist on github.com");
-            await AddReference("https://attacker.example/org/x/issues/1",
-                "Couldn't add attacker.example/org/x#1: attacker.example isn't a GitHub host you work with yet.");
-            Assert.IsFalse(asked.Any(args => args.Contains("attacker.example")), "An unknown host isn't contacted.");
+            var before = CatalogBytes(database);
+            var askedBefore = asked.Count;
+            await AddReference($"https://x:{TargetSecret}@attacker.example/org/x/issues/1?token={TargetSecret}#{TargetSecret}",
+                "That isn't on github.com. AgentReview works with GitHub.com only.");
+            await AddReference($"attacker.example/org/x#1", "That isn't on github.com. AgentReview works with GitHub.com only.");
+            await AddReference($"https://x:{TargetSecret}@github.com/org/x/issues/1", "GitHub URLs don't have a user name or port.");
+            Assert.AreEqual(askedBefore, asked.Count, "Nothing off GitHub.com is looked up.");
+            Assert.AreEqual(before, CatalogBytes(database), "A rejected reference changes nothing.");
+            Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible, "A rejected reference isn't a sign-in problem.");
+            Assert.IsFalse(EverythingShown(window).Concat(picker.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text))
+                .Any(text => text?.Contains(TargetSecret, StringComparison.Ordinal) == true), "Only the field the reference was typed in shows its credentials.");
             await AddReference("https://github.com/org/docs/issues/7", "Added issue org/docs#7 to Main.");
             Assert.AreEqual("", reference.Text);
             await AddReference("org/docs#7", "Issue org/docs#7 is already in Main.");
@@ -4713,12 +4721,26 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "org/main#x";
             await IdleAsync(window);
-            await WaitFor(() => FirstRow() is { Text: "Can't add org/main#x", Detail: "'x' isn't a pull request or issue number." }, window);
+            await WaitFor(() => FirstRow() is { Text: "Can't add that reference", Detail: "That isn't a pull request or issue number." }, window);
             var status = window.FindControl<TextBlock>("Status")!;
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
-            Assert.IsTrue(status.Text == "'x' isn't a pull request or issue number.");
+            Assert.IsTrue(status.Text == "That isn't a pull request or issue number.");
             await AssertFocusReturned();
+            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+            var paletteBefore = (Catalog: CatalogBytes(database), Asked: asked.Count);
+            palette.Query.Text = $"https://x:{TargetSecret}@ghe.example.com/org/x/pull/1?token={TargetSecret}#{TargetSecret}";
+            await IdleAsync(window);
+            await WaitFor(() => FirstRow() is { Text: "Can't add that reference",
+                Detail: "That isn't on github.com. AgentReview works with GitHub.com only." }, window);
+            KeyInput.Send(palette.Query, "<CR>");
+            await IdleAsync(window);
+            Assert.AreEqual("That isn't on github.com. AgentReview works with GitHub.com only.", status.Text);
+            await AssertFocusReturned();
+            Assert.AreEqual(paletteBefore.Asked, asked.Count, "The palette doesn't look up a reference off GitHub.com.");
+            Assert.AreEqual(paletteBefore.Catalog, CatalogBytes(database));
+            Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible);
+            AssertNoSecretShown(window);
             Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             palette.Query.Text = "https://github.com/org/main/pull/2";
             await IdleAsync(window);
@@ -4851,7 +4873,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerReferenceKeepsNewPasteAndResultDuringSlowWork() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -5025,7 +5047,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PickerReferenceSaysWhyRenameCheckFailedAndCanBeAbandoned() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
@@ -5144,7 +5166,7 @@ public sealed partial class DocumentSurfaceTests
     public Task PaletteReferenceWaitsForAnAddStillSaving() => s_session.Dispatch<bool>(async () =>
     {
         var database = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.db");
-        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", GitHubId: 101));
+        var (seed, main) = WorkspaceCatalog.Empty.AddRepository(new RepositoryRecord(Guid.NewGuid(), "org", "main", GitHubId: 101));
         seed = seed.AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main", [WorkspaceItem.ForRepository(main.Id)]));
         using (var store = new WorkspaceCatalogStore(database))
         {
