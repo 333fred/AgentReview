@@ -1782,12 +1782,19 @@ public sealed partial class DocumentSurfaceTests
             Click(add);
             await WaitForSignal(thread.Entered);
             Assert.IsTrue(review.Focused is null or TopLevel, "The disabled button leaves focus nowhere.");
+            var card = box.GetVisualAncestors().OfType<Border>().First(border => border.Classes.Contains("composer-card"));
 
             github.PendingId = "PRR_2";
             await review.Reload();
             await CommentFocusReview.Drain();
-            Assert.IsTrue(review.Composer is { } replacement && replacement != box && !box.IsAttachedToVisualTree(),
-                "The reload replaces the card.");
+            var replacement = review.Composer;
+            Assert.IsTrue(replacement is not null && replacement != box && !card.IsAttachedToVisualTree(), "The reload replaces the card.");
+            var rebuilt = replacement.GetVisualAncestors().OfType<Border>().First(border => border.Classes.Contains("composer-card"));
+            var buttons = rebuilt.GetVisualDescendants().OfType<Button>().ToList();
+            Assert.IsTrue(buttons.Count > 0 && buttons.All(button => !button.IsEnabled), "The rebuilt card's buttons are disabled while it posts.");
+            Assert.IsTrue(replacement.IsReadOnly);
+            Assert.IsTrue(rebuilt.GetVisualDescendants().OfType<TextBlock>().Any(text => text.Text == "Posting…" && text.IsVisible),
+                "The rebuilt card shows it's posting.");
             Assert.IsTrue(review.Focused is null or TopLevel, "Focus is still nowhere.");
 
             thread.Release.SetResult();
