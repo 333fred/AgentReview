@@ -329,6 +329,41 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task ARuleFieldIsntShownWhileSettingsScrollTheRulesOutOfView() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var api = new FakeNotificationsApi();
+        QueueLongHotlist(api, 3);
+        var (window, page, _) = HotlistWindow(api, otherRuleSets: 2);
+        try
+        {
+            window.Width = window.MinWidth;
+            window.Height = window.MinHeight;
+            await ShowNotifications(window, page);
+            await ShowSettingsPage(window, true);
+            var settings = window.FindControl<ScrollViewer>("SettingsScroll")!;
+            var rules = RulesScrollOf(window);
+            var editor = window.HotlistEditorForTesting!;
+            var field = HotlistBox(editor, editor.Drafts[0], "Eligibility team");
+
+            // The field at the top of the rules' view, and the rules below all of Settings' view.
+            settings.Offset = default;
+            rules.Offset = new(0, field.TranslatePoint(default, (Visual)rules.Content!)!.Value.Y);
+            await IdleAsync(window);
+            Assert.IsTrue(InWindow(rules, window).Top >= InWindow(settings, window).Bottom,
+                $"The rules at {InWindow(rules, window)} are below Settings' view at {InWindow(settings, window)}.");
+            Assert.AreEqual(InWindow(rules, window).Top, InWindow(field, window).Top, 1, "The field is at the top of the rules' view.");
+            Assert.IsFalse(FullyShown(window, field), "A field whose scroller is out of view isn't shown.");
+
+            await AssertReachable(window, field, "rule field brought into view");
+            return true;
+        }
+        finally
+        {
+            await CloseAsync(window);
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     [DataRow(false, DisplayName = "Refreshed")]
     [DataRow(true, DisplayName = "Polled")]
     public Task TheFilteredHotlistSurvivesItsNextLoad(bool poll) => s_session.Dispatch(async Task<bool> () =>

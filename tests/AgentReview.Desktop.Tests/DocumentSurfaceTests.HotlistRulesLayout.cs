@@ -36,6 +36,9 @@ public sealed partial class DocumentSurfaceTests
         var ports = control.GetVisualAncestors().OfType<ScrollViewer>().Select(scroll => InWindow(scroll, window)).ToArray();
         var top = ports.Select(port => port.Top).Append(0).Max();
         var bottom = ports.Select(port => port.Bottom).Append(window.ClientSize.Height).Min();
+        // Scrollers that don't overlap leave no room, and nothing outside the room that's left is shown.
+        if (bottom <= top || shown.Bottom <= top || shown.Top >= bottom)
+            return false;
         return shown.Top >= top - 1 && shown.Bottom <= bottom + 1
             || shown.Height > bottom - top && shown.Top <= top + 1 && shown.Bottom >= bottom - 1;
     }
