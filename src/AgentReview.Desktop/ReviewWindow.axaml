@@ -767,8 +767,8 @@
             <Border Grid.Row="1" Classes="card" Padding="18">
               <Grid RowDefinitions="Auto,*" RowSpacing="12">
                 <StackPanel Spacing="2">
-                  <TextBlock Text="Hotlist rules" FontWeight="SemiBold" FontSize="15" />
-                  <TextBlock Classes="muted" TextWrapping="Wrap" Text="Which pull requests the Notifications hotlist shows." />
+                  <SelectableTextBlock Text="Hotlist rules" FontWeight="SemiBold" FontSize="15" />
+                  <SelectableTextBlock Classes="muted" TextWrapping="Wrap" Text="Which pull requests the Notifications hotlist shows." />
                 </StackPanel>
                 <ScrollViewer x:Name="HotlistRulesScroll" Grid.Row="1" HorizontalScrollBarVisibility="Disabled" />
               </Grid>
