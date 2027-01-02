@@ -13,7 +13,7 @@ internal enum Rival
     CenterRun,
     CenterCursorRow,
     CenterLogicalRows,
-    CenterIntoNextFile,
+    RunIntoNextFile,
     CenterWithoutThreadsBetween,
     CenterWithTrailingThread,
     CenterFirstCountTarget,
@@ -21,6 +21,8 @@ internal enum Rival
     ThenScrolloff,
     RevealCurrentChange,
     ScrolloffCurrentRow,
+    StaysInFile,
+    StopsInFoldedFile,
 }
 
 /// <summary>
@@ -34,6 +36,8 @@ internal enum Rival
 /// <item>Oversized or Keep × the centering variants: neither placement centers, so how an extent is measured doesn't reach them.</item>
 /// <item>Clamps × the centering variants and ThenScrolloff: each also stops at the same end of the document.</item>
 /// <item>NoTarget × target rivals: there is no new target; only the current change's reveals are plausible.</item>
+/// <item>Keep, Oversized or clamps × StaysInFile and StopsInFoldedFile: the jumps between files these fixtures make all center.</item>
+/// <item>A rival required in one direction only: the wrong rule doesn't depend on direction, so one direction's step shows it.</item>
 /// </list>
 /// </remarks>
 internal sealed class PlacementLedger
@@ -42,32 +46,33 @@ internal sealed class PlacementLedger
     [
         .. new[]
         {
-            Rival.Keep, Rival.CenterCursorRow, Rival.CenterLogicalRows, Rival.CenterIntoNextFile,
-            Rival.CenterWithoutThreadsBetween, Rival.CenterWithTrailingThread, Rival.CenterFirstCountTarget, Rival.ThenScrolloff,
+            Rival.Keep, Rival.CenterCursorRow, Rival.RunIntoNextFile, Rival.CenterWithoutThreadsBetween,
+            Rival.CenterWithTrailingThread, Rival.CenterFirstCountTarget, Rival.ThenScrolloff, Rival.StaysInFile,
+            Rival.StopsInFoldedFile,
         }.Select(rival => Key(Placement.Center, down: true, rival)),
+        .. new[]
+        {
+            Rival.CenterLogicalRows, Rival.CenterFirstCountTarget, Rival.StaysInFile, Rival.StopsInFoldedFile,
+        }.Select(rival => Key(Placement.Center, down: false, rival)),
         Key(Placement.Keep, down: true, Rival.CenterRun),
         Key(Placement.Keep, down: true, Rival.ThenScrolloff),
         Key(Placement.OversizedMargin, down: true, Rival.CenterRun),
         Key(Placement.OversizedMargin, down: true, Rival.FixedMargin),
         Key(Placement.OversizedMargin, down: false, Rival.CenterRun),
         Key(Placement.OversizedMargin, down: false, Rival.FixedMargin),
-        Key(Placement.ClampStart, down: true, Rival.Keep),
+        Key(Placement.ClampStart, down: false, Rival.Keep),
         Key(Placement.ClampEnd, down: true, Rival.Keep),
         Key(Placement.NoTarget, down: true, Rival.RevealCurrentChange),
         Key(Placement.NoTarget, down: true, Rival.ScrolloffCurrentRow),
         Key(Placement.NoTarget, down: false, Rival.RevealCurrentChange),
         Key(Placement.NoTarget, down: false, Rival.ScrolloffCurrentRow),
-        "CrossFile↓", "CrossFile↑", "SkipsFolded↓", "SkipsFolded↑",
     ];
 
     private readonly HashSet<string> _covered = [];
 
-    internal void Add(string key) => _covered.Add(key);
+    internal void Add(Placement placement, bool down, Rival rival) => _covered.Add(Key(placement, down, rival));
 
-    internal static string Key(Placement placement, bool down, Rival rival) =>
-        placement is Placement.OversizedMargin or Placement.NoTarget
-            ? $"{placement}{(down ? "↓" : "↑")}×{rival}"
-            : $"{placement}×{rival}";
+    internal static string Key(Placement placement, bool down, Rival rival) => $"{placement}{(down ? "↓" : "↑")}×{rival}";
 
     internal void AssertCovered() =>
         Assert.AreEqual("", string.Join(", ", s_required.Where(key => !_covered.Contains(key))),
@@ -150,35 +155,54 @@ internal sealed class PlacementOracle
         if (placement == Placement.ClampEnd)
             Assert.IsGreaterThan(Max + 0.5, unclamped, $"The placement would go below the document {because}.");
 
-        var rivals = Rivals().ToList();
-        foreach (var (rival, offset) in rivals)
+        var rivals = Rivals().Select(rival => (Rival: rival.Item1, Target: target, Offset: rival.Item2))
+            .Concat(TargetRivals()).ToList();
+        foreach (var rival in rivals)
         {
-            if (Math.Abs(Clamp(offset) - expected) > 0.5)
-                _ledger.Add(PlacementLedger.Key(placement, down, rival));
-        }
-
-        if (placement != Placement.NoTarget && target.Block != from.Block)
-        {
-            var arrow = down ? "↓" : "↑";
-            _ledger.Add($"CrossFile{arrow}");
-            var between = Enumerable.Range(Math.Min(from.Block, target.Block) + 1, Math.Abs(target.Block - from.Block) - 1);
-            if (between.Any(block => _surface.Blocks[block].IsCollapsed))
-                _ledger.Add($"SkipsFolded{arrow}");
+            if (rival.Target != target || Math.Abs(Clamp(rival.Offset) - expected) > 0.5)
+                _ledger.Add(placement, down, rival.Rival);
         }
 
         _status = null;
         KeyInput.Send(_surface, keys);
-        Assert.AreEqual(target, _surface.CursorPosition, because);
+        var cursor = _surface.CursorPosition;
         var actual = _surface.Offset.Y;
-        var matching = string.Join(", ", rivals.Where(r => Math.Abs(Clamp(r.Item2) - actual) <= 0.5).Select(r => r.Item1));
-        Assert.AreEqual(expected, actual, 0.5,
-            $"The view is placed {because} (a {placement}{(down ? "↓" : "↑")} step; placed as: {(matching.Length > 0 ? matching : "no known rule")}).");
+        var matching = string.Join(", ", rivals
+            .Where(r => r.Target == cursor && Math.Abs(Clamp(r.Offset) - actual) <= 0.5)
+            .Select(r => r.Rival));
+        var step = $"a {placement}{(down ? "↓" : "↑")} step; placed as: {(matching.Length > 0 ? matching : "no known rule")}";
+        Assert.AreEqual(target, cursor, $"The cursor moves {because} ({step}).");
+        Assert.AreEqual(expected, actual, 0.5, $"The view is placed {because} ({step}).");
         var (rowTop, rowHeight) = _surface.RowExtent(target.Block, target.Row);
         Assert.IsTrue(rowTop >= _surface.Offset.Y - 0.5 && rowTop + rowHeight <= _surface.Offset.Y + View + 0.5,
             $"The cursor's row is shown {because}.");
         Assert.AreEqual(placement == Placement.NoTarget ? down ? "No later changes." : "No earlier changes." : null, _status,
             because);
         return _surface.Offset.Y;
+
+        // Searches that pick the wrong target, read only from the displayed rows and the order of the blocks.
+        IEnumerable<(Rival Rival, (int Block, int Row) Target, double Offset)> TargetRivals()
+        {
+            if (placement == Placement.NoTarget || target.Block == from.Block)
+                yield break;
+
+            yield return (Rival.StaysInFile, from, start);
+            var crossed = down
+                ? Enumerable.Range(from.Block + 1, target.Block - from.Block - 1)
+                : Enumerable.Range(target.Block + 1, from.Block - target.Block - 1).Reverse();
+            // A folded file shows only its first row, so a search ignoring the fold stops there only if that row changed.
+            foreach (var block in crossed)
+            {
+                if (_surface.Blocks[block] is DiffBlock { IsCollapsed: true } folded && folded.Lines.Count > 0
+                    && IsChanged(folded.Lines[0]))
+                {
+                    var (rowTop, rowHeight) = _surface.RowExtent(block, 0);
+                    var shown = rowTop >= start + View / 4 && rowTop + rowHeight <= start + View * 3 / 4;
+                    yield return (Rival.StopsInFoldedFile, (block, 0), shown ? start : (2 * rowTop + rowHeight - View) / 2);
+                    yield break;
+                }
+            }
+        }
 
         IEnumerable<(Rival, double)> Rivals()
         {
@@ -209,7 +233,7 @@ internal sealed class PlacementOracle
                 if (last == diff.Lines.Count - 1 && target.Block + 1 < _surface.Blocks.Count
                     && _surface.Blocks[target.Block + 1] is DiffBlock { IsCollapsed: false } next
                     && next.Lines.Count > 0 && IsChanged(next.Lines[0]))
-                    yield return (Rival.CenterIntoNextFile, (top + Run((target.Block + 1, 0)).Bottom - View) / 2);
+                    yield return (Rival.RunIntoNextFile, (top + Run((target.Block + 1, 0)).Bottom - View) / 2);
                 if (placement == Placement.Center && firstCountTarget is { } first)
                     yield return (Rival.CenterFirstCountTarget, Run(first) is var (firstTop, firstBottom)
                         ? (firstTop + firstBottom - View) / 2 : 0);

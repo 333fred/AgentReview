@@ -418,7 +418,10 @@ public sealed partial class DocumentSurfaceTests
                 $"{file} new {number}", number, number, DiffKind.Removed, DiffKind.Added)
             : new($"{file} {number}", $"{file} {number}", number, number, DiffKind.Context, DiffKind.Context);
         var first = new DiffBlock("a.cs", [.. Enumerable.Range(1, 40).Select(n => Line("a", n, n is 31 or 32))]);
-        var folded = new DiffBlock("b.cs", [.. Enumerable.Range(1, 20).Select(n => Line("b", n, n == 5))]) { IsCollapsed = true };
+        var patch = DiffProjection.Split(DiffProjection.Parse("@@ -1 +1 @@\n-b old 1\n+b new 1\n"));
+        var folded = new DiffBlock("b.cs", patch);
+        folded.ShowWholeFile(DiffProjection.ExpandToFile(patch, string.Join("\n", ["b new 1", .. Enumerable.Range(2, 19).Select(n => $"b {n}")]))!);
+        folded.IsCollapsed = true;
         var inline = new DiffBlock("c.cs", [.. Enumerable.Range(1, 80).Select(n => Line("c", n, n is 41 or 42))]);
         inline.SetView(new DiffViewOptions(Inline: true));
         var surface = new DocumentSurface();
@@ -440,6 +443,8 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(Enumerable.Range(start, last - start).Any(row => inline.AnnotationLines(row) * 21 > 1),
                 "A review thread between the change's rows moves its middle.");
             Assert.IsGreaterThan(0, inline.AnnotationLines(last), "A review thread also follows the change, outside it.");
+            Assert.IsTrue(!folded.Lines[0].IsHeader && PlacementOracle.IsChanged(folded.Lines[0]),
+                "The folded file, shown whole, starts with a changed row rather than a hunk header.");
 
             jumps.Step("\\j", (0, 30), Placement.Center, "in the first file");
             jumps.Step("\\j", (2, start), Placement.Center, "in the next file, past the folded one");
