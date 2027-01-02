@@ -120,11 +120,11 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     /// <summary>How many times rules were saved in the app, the last saved by <see cref="Signature"/>, or why they couldn't be read.</summary>
     private (long Saves, string? Signature, string? Error) _savedRules;
 
-    private readonly record struct HandoffKey(long AccountEpoch, string Thread, string Host, long RepositoryId,
-        WorkspaceItemKind Kind, int Number)
+    private readonly record struct HandoffKey(long AccountEpoch, string Thread, long RepositoryId, WorkspaceItemKind Kind,
+        int Number)
     {
         public HandoffKey(long epoch, string thread, GitHubItemTarget target)
-            : this(epoch, thread, target.Host, target.RepositoryId, target.Kind, target.Number)
+            : this(epoch, thread, target.RepositoryId, target.Kind, target.Number)
         {
         }
     }
@@ -752,7 +752,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     }
 
     private static string Label(NotificationThread thread, string noun) =>
-        ReviewWindow.TargetSubjectLabel("github.com", $"github.com/{thread.RepositoryFullName}", null, noun);
+        ReviewWindow.TargetSubjectLabel($"github.com/{thread.RepositoryFullName}", null, noun);
 
     /// <summary>Why the thread's subject can't be added to a workspace, or null when it can.</summary>
     internal static string? WorkspaceUnavailableReason(NotificationThread thread) => thread.Target switch

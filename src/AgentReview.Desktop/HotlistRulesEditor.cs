@@ -149,7 +149,7 @@ internal sealed class HotlistRulesEditor : UserControl
 
     internal void Add(RepositoryRecord repository)
     {
-        var key = new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value);
+        var key = new HotlistRepositoryKey(repository.GitHubId!.Value);
         var name = $"{repository.Owner}/{repository.Name}";
         var draft = key == HotlistRuleSet.Roslyn.Key
             ? RuleSetDraft.From(HotlistRuleSet.Roslyn, name)
@@ -207,7 +207,7 @@ internal sealed class HotlistRulesEditor : UserControl
         var ruleSets = new List<HotlistRuleSet>();
         foreach (var draft in _drafts)
         {
-            var ruleSet = HotlistRuleSet.Create(draft.Key.Host, draft.Key.Id, draft.Repository, draft.EligibilityTeam,
+            var ruleSet = HotlistRuleSet.Create(GitHubDotCom.Host, draft.Key.Id, draft.Repository, draft.EligibilityTeam,
                 draft.MentionAuthorTeams, draft.Titles.Select(title => new HotlistTitleEntry(title.Text, title.Match)),
                 out var errors);
             foreach (var error in errors)
@@ -246,9 +246,8 @@ internal sealed class HotlistRulesEditor : UserControl
         var selected = _addChoices.SelectedIndex is var index and >= 0 && index < _eligible.Count ? _eligible[index].GitHubId : null;
         var configured = _drafts.Select(draft => draft.Key).ToHashSet();
         _eligible = [.. _catalog
-            .Where(repository => string.Equals(repository.Host, HotlistRuleSet.GitHubHost, StringComparison.OrdinalIgnoreCase) &&
-                repository is { GitHubId: > 0, Owner: not null, Name: not null } &&
-                !configured.Contains(new(repository.Host!, repository.GitHubId.Value)))
+            .Where(repository => repository is { GitHubId: > 0, Owner: not null, Name: not null } &&
+                !configured.Contains(new(repository.GitHubId.Value)))
             .DistinctBy(repository => repository.GitHubId)
             .OrderBy(repository => $"{repository.Owner}/{repository.Name}", StringComparer.OrdinalIgnoreCase)];
         _addChoices.ItemsSource = _eligible.Select(repository => $"{repository.Owner}/{repository.Name}").ToArray();
@@ -258,9 +257,9 @@ internal sealed class HotlistRulesEditor : UserControl
 
         // Rules follow a repository by ID, so a renamed one is shown, and next saved, under its current name.
         var names = _catalog
-            .Where(repository => repository is { Host: not null, GitHubId: not null, Owner: not null, Name: not null })
-            .DistinctBy(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value))
-            .ToDictionary(repository => new HotlistRepositoryKey(repository.Host!, repository.GitHubId!.Value),
+            .Where(repository => repository is { GitHubId: not null, Owner: not null, Name: not null })
+            .DistinctBy(repository => repository.GitHubId)
+            .ToDictionary(repository => new HotlistRepositoryKey(repository.GitHubId!.Value),
                 repository => $"{repository.Owner}/{repository.Name}");
         foreach (var (draft, note) in _orphanNotes)
         {
