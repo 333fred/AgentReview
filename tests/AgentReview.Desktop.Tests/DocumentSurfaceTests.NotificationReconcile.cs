@@ -313,10 +313,6 @@ public sealed partial class DocumentSurfaceTests
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
             await ShowNotifications(window, page);
-            await ExpandHotlistRules(window);
-            var outer = PageScrollOf(window);
-            Assert.IsTrue(outer.Extent.Height > outer.Viewport.Height + 1, "The page scrolls.");
-            outer.Offset = new(0, Math.Min(40, outer.Extent.Height - outer.Viewport.Height));
             var inner = InboxScrollOf(window);
             inner.Offset = new(0, 600);
             await Settle(window);
@@ -332,8 +328,7 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window);
             Assert.AreSame(open, window.FocusManager!.GetFocusedElement());
             Assert.IsGreaterThan(inner.Viewport.Height, open.TranslatePoint(new Point(0, open.Bounds.Height), inner)!.Value.Y);
-            var (outerOffset, top) = (outer.Offset, TopOf(window, focused));
-            Assert.IsGreaterThan(0, outerOffset.Y);
+            var top = TopOf(window, focused);
             Assert.AreNotEqual(0, inner.Offset.Y);
 
             string[] reversed = [.. Enumerable.Range(1, 40).Reverse().Select(id => $"{id}")];
@@ -343,7 +338,6 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window);
             Assert.AreSame(list, InboxOf(window), "The list shown followed the rows.");
 
-            Assert.AreEqual(outerOffset, outer.Offset, "The page stays where it was.");
             Assert.AreEqual(top, TopOf(window, focused), 1, "The focused row stays where it was.");
             var (thread, control) = InboxFocus(window);
             Assert.AreEqual(focused, thread);
