@@ -399,10 +399,9 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "V");
             surface.Offset = new(0, surface.RowExtent(0, 19).Top - 2 * line);
             jumps.Step("\\j", (0, 19), Placement.Center, "while selecting rows");
-            var selected = surface.GetSelectedText().Split(Environment.NewLine);
-            Assert.AreEqual("-2\n+2", selected[0], "Selecting rows keeps its anchor while jumping to a change.");
-            Assert.AreEqual("-19\n+19", selected[^1]);
-            Assert.HasCount(18, selected);
+            var expectedSelection = string.Join(Environment.NewLine,
+                Enumerable.Range(2, 18).Select(row => IsChanged(row) ? $"-{row}\n+{row}" : $" {row}"));
+            Assert.AreEqual(expectedSelection, surface.GetSelectedText(), "Selecting rows keeps its anchor while jumping to a change.");
             KeyInput.Send(surface, "<Esc>");
 
             double Bottom(int row) => surface.RowExtent(0, row) is var (top, height) ? top + height : 0;
