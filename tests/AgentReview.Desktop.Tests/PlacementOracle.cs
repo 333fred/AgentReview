@@ -87,30 +87,46 @@ internal enum Edge { Top, Bottom, RowHeight }
 /// </remarks>
 internal sealed class PlacementLedger
 {
-    /// <summary>What each branch of <c>DocumentSurface.RevealChange</c> reads, in the order it reads them.</summary>
-    internal static readonly IReadOnlyDictionary<Placement, (DecisionPoint Point, Edge Edge)[]> Reads =
-        new Dictionary<Placement, (DecisionPoint, Edge)[]>
+    /// <summary>
+    /// What each branch of <c>DocumentSurface.RevealChange</c> reads, in the order it reads them; a branch reached by
+    /// more than one path lists each.
+    /// </summary>
+    internal static readonly IReadOnlyDictionary<Placement, (DecisionPoint Point, Edge Edge)[][]> Reads =
+        new Dictionary<Placement, (DecisionPoint, Edge)[][]>
         {
             // if (bottom - top > height) Offset = new(Offset.X, top - ScrollMargin(firstHeight));
             [Placement.OversizedMargin] =
             [
-                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
-                (DecisionPoint.OversizedTop, Edge.Top), (DecisionPoint.MarginRow, Edge.RowHeight),
+                [
+                    (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                    (DecisionPoint.OversizedTop, Edge.Top), (DecisionPoint.MarginRow, Edge.RowHeight),
+                ],
             ],
             // else if (top < Offset.Y + height / 4 || bottom > Offset.Y + height * 3 / 4)
             //     Offset = new(Offset.X, (top + bottom - height) / 2);
+            // A run reaching above the middle is centered without reading its bottom at the band.
             [Placement.Center] =
             [
-                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
-                (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
-                (DecisionPoint.Midpoint, Edge.Top), (DecisionPoint.Midpoint, Edge.Bottom),
+                [
+                    (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                    (DecisionPoint.BandTop, Edge.Top),
+                    (DecisionPoint.Midpoint, Edge.Top), (DecisionPoint.Midpoint, Edge.Bottom),
+                ],
+                [
+                    (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                    (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
+                    (DecisionPoint.Midpoint, Edge.Top), (DecisionPoint.Midpoint, Edge.Bottom),
+                ],
             ],
             [Placement.Keep] =
             [
-                (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
-                (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
+                [
+                    (DecisionPoint.Threshold, Edge.Bottom), (DecisionPoint.Threshold, Edge.Top),
+                    (DecisionPoint.BandTop, Edge.Top), (DecisionPoint.BandBottom, Edge.Bottom),
+                ],
             ],
         };
+
     private static readonly string[] s_required =
     [
         .. new[]
@@ -163,7 +179,7 @@ internal sealed class PlacementLedger
     private static IEnumerable<string> Required(Substitute substitute)
     {
         var (edge, grows) = Describe(substitute);
-        foreach (var point in Reads.Values.SelectMany(reads => reads).Where(read => read.Edge == edge)
+        foreach (var point in Reads.Values.SelectMany(paths => paths.SelectMany(reads => reads)).Where(read => read.Edge == edge)
             .Select(read => read.Point).Distinct())
         {
             yield return Key(point, substitute, point switch
@@ -378,14 +394,14 @@ internal sealed class PlacementOracle
         }
         else
         {
-            var above = Read(DecisionPoint.BandTop, Edge.Top) < start + View / 4;
-            var below = Read(DecisionPoint.BandBottom, Edge.Bottom) > start + View * 3 / 4;
-            (branch, offset) = above || below
+            (branch, offset) = Read(DecisionPoint.BandTop, Edge.Top) < start + View / 4
+                || Read(DecisionPoint.BandBottom, Edge.Bottom) > start + View * 3 / 4
                 ? (Placement.Center, (Read(DecisionPoint.Midpoint, Edge.Top) + Read(DecisionPoint.Midpoint, Edge.Bottom) - View) / 2)
                 : (Placement.Keep, start);
         }
 
-        CollectionAssert.AreEqual(PlacementLedger.Reads[branch], reads, $"The replay reads what the {branch} branch lists.");
+        Assert.IsTrue(PlacementLedger.Reads[branch].Any(path => path.SequenceEqual(reads)),
+            $"The replay reads what the {branch} branch lists: {string.Join(", ", reads)}.");
         return (branch, Clamp(offset));
     }
 
@@ -401,7 +417,7 @@ internal sealed class PlacementOracle
         foreach (var (substitute, value) in Measurements(target, top, bottom, firstHeight))
         {
             var edge = PlacementLedger.Describe(substitute).Edge;
-            var points = PlacementLedger.Reads.Values.SelectMany(reads => reads).Where(read => read.Edge == edge)
+            var points = PlacementLedger.Reads.Values.SelectMany(paths => paths.SelectMany(reads => reads)).Where(read => read.Edge == edge)
                 .Select(read => read.Point).Distinct();
             foreach (var point in points)
                 yield return (point, substitute,
