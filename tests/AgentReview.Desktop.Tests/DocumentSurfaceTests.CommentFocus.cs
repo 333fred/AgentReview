@@ -47,7 +47,7 @@ public sealed partial class DocumentSurfaceTests
         private readonly ConcurrentDictionary<string, (TaskCompletionSource Entered, TaskCompletionSource Release)> _holds = new();
         private bool _resolved;
 
-        /// <summary>Holds the next <paramref name="step"/> (details, load, start, thread, or comment) until released.</summary>
+        /// <summary>Holds the next <paramref name="step"/> (details, load, start, thread, comment, or resolve) until released.</summary>
         public (Task Entered, TaskCompletionSource Release) Hold(string step)
         {
             var hold = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
@@ -125,6 +125,7 @@ public sealed partial class DocumentSurfaceTests
 
                 if (call.Is("resolveReviewThread"))
                 {
+                    await Step("resolve");
                     _resolved = true;
                     return """{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_0","isResolved":true}}}}""";
                 }
@@ -1009,10 +1010,13 @@ public sealed partial class DocumentSurfaceTests
 
     /// <summary>
     /// Edits the diff while returning to its file re-checks the checkout, which then fails, so the diff stops editing the
-    /// file with the edit still unmatched. Saving can't place the line, so the cursor stays where it is.
+    /// file with the edit still unmatched. Saving can't place a head line, so the cursor stays where it is; a base line
+    /// doesn't move with edits, so saving returns to it.
     /// </summary>
     [TestMethod]
-    public Task SavingAfterTheFileDetachesWithAnUnmatchedEditLeavesTheCursor() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task SavingAfterTheFileDetachesWithAnUnmatchedEditLeavesTheCursor(bool left) => s_session.Dispatch(async Task<bool> () =>
     {
         using var worktree = new CommentFocusWorktree();
         var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
@@ -1021,8 +1025,8 @@ public sealed partial class DocumentSurfaceTests
         {
             var block = (DiffBlock)review.Diff.Blocks.Single();
             await WaitFor(() => block.File is not null, review.Window);
-            review.ReadSide(left: false);
-            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            review.ReadSide(left);
+            review.Diff.RestoreCursor((0, left ? block.RowOf(6, true) : block.RowOf(5, false)));
             KeyInput.Route(review.Window, review.Diff, "\\ca");
             var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             KeyInput.Type(box, "Detached");
@@ -1047,6 +1051,8 @@ public sealed partial class DocumentSurfaceTests
 
             var before = review.Diff.CursorPosition;
             Assert.AreNotEqual(0, before.Row);
+            var baseRow = block.RowOf(6, true);
+            Assert.AreNotEqual(baseRow, before.Row, "The cursor is away from the base line.");
             var composer = review.Composer!;
             composer.Focus();
             KeyInput.Send(composer, "<C-CR>");
@@ -1054,7 +1060,15 @@ public sealed partial class DocumentSurfaceTests
             await CommentFocusReview.Drain();
             Assert.IsNull(review.Composer, "The comment saved.");
             Assert.AreSame(review.Diff, review.Focused, "Saving returns focus to the changes pane.");
-            Assert.AreEqual(before, review.Diff.CursorPosition, "The cursor stays rather than jumping to the first line.");
+            if (!left)
+            {
+                Assert.AreEqual(before, review.Diff.CursorPosition, "The cursor stays rather than jumping to the first line.");
+                return true;
+            }
+
+            Assert.AreEqual((0, baseRow), review.Diff.CursorPosition, "Saving returns to the commented base line.");
+            Assert.AreEqual(6, block.Lines[baseRow].LeftNumber);
+            Assert.AreEqual(0, review.Diff.DiffSelection?.Side);
         }
         finally
         {
@@ -1612,6 +1626,286 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             load?.Release.TrySetResult();
+            await workspaces.DisposeAsync();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Asks for a comment again on the same line, then saves it while a reload replaces its card. Asking once more after
+    /// the save gets a new, empty text box whose undo can't bring back what was posted.
+    /// </summary>
+    [TestMethod]
+    public Task NewCommentAskedAgainAndSavedAcrossARebuildStartsEmpty() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Posted");
+            KeyInput.Send(box, "<Esc>");
+            review.StartComment(left: false);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Composer, "Asking again keeps the card.");
+            Assert.AreSame(box, review.Focused);
+
+            var thread = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(thread.Entered);
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            var replacement = review.Composer;
+            Assert.IsTrue(replacement is not null && replacement != box && !box.IsAttachedToVisualTree() && review.HasButton("Add to review"),
+                "The started review replaces the card while its comment posts.");
+            thread.Release.SetResult();
+            await WaitFor(() => review.Composer is null, review.Window);
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+
+            review.StartComment(left: false);
+            var next = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            Assert.AreNotSame(replacement, next, "The next comment gets a new text box.");
+            Assert.AreEqual("", next.Text);
+            KeyInput.Send(next, "<Esc>u");
+            Assert.AreEqual("", next.Text, "Undo can't bring back the posted comment.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// While a comment posts, moves to the diff and then clicks another thread's Resolve, which disables it and leaves
+    /// focus nowhere. The resolve finishes, with its refresh, before or after the comment does. Saving doesn't take focus
+    /// or the cursor back from where the user went.
+    /// </summary>
+    [TestMethod]
+    [DataRow("resolve first")]
+    [DataRow("write first")]
+    public Task SavingDoesNotTakeFocusFromAnotherThreadsResolve(string order) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        (Task Entered, TaskCompletionSource Release)? resolving = null;
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Why?");
+            var resolve = await FindButton(review.Diff, "Resolve");
+            box.Focus();
+            thread = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(thread.Value.Entered);
+
+            review.Diff.Focus();
+            KeyInput.Route(review.Window, review.Diff, "gg");
+            Assert.AreEqual((0, 0), review.Diff.CursorPosition);
+            var side = review.Diff.DiffSelection?.Side;
+            resolve.Focus();
+            Assert.AreSame(resolve, review.Focused);
+            if (order == "resolve first")
+            {
+                var reload = github.Hold("load");
+                Click(resolve);
+                await WaitForSignal(reload.Entered);
+                Assert.AreEqual(1, github.Written("resolveReviewThread").Length);
+                reload.Release.SetResult();
+                await WaitFor(() => !resolve.IsAttachedToVisualTree(), review.Window);
+            }
+            else
+            {
+                resolving = github.Hold("resolve");
+                Click(resolve);
+                await WaitForSignal(resolving.Value.Entered);
+            }
+
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(review.Focused is null or TopLevel, "The disabled Resolve leaves focus nowhere.");
+            thread.Value.Release.SetResult();
+            await WaitFor(() => review.Composer is null, review.Window);
+            await CommentFocusReview.Drain();
+            AssertStayed("after the comment posts");
+            if (resolving is { } held)
+            {
+                held.Release.SetResult();
+                await IdleAsync(review.Window);
+                await CommentFocusReview.Drain();
+                AssertStayed("after the resolve and its refresh");
+            }
+
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+
+            void AssertStayed(string when)
+            {
+                Assert.AreNotSame(review.Diff, review.Focused, $"Saving doesn't take focus back {when}.");
+                Assert.AreEqual((0, 0), review.Diff.CursorPosition, $"The cursor stays where the user left it {when}.");
+                Assert.AreEqual(side, review.Diff.DiffSelection?.Side);
+            }
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
+            resolving?.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Saves by clicking Add to review, which disables the button and leaves focus nowhere, then a reload replaces the card
+    /// before the comment posts. Focus never moved elsewhere, so saving returns to the commented line.
+    /// </summary>
+    [TestMethod]
+    public Task ClickedSaveAcrossARebuildReturnsToTheCommentedLine() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Clicked");
+            var add = await FindButton(review.Diff, "Add to review");
+            var thread = github.Hold("thread");
+            add.Focus();
+            Assert.AreSame(add, review.Focused);
+            Click(add);
+            await WaitForSignal(thread.Entered);
+            Assert.IsTrue(review.Focused is null or TopLevel, "The disabled button leaves focus nowhere.");
+
+            github.PendingId = "PRR_2";
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(review.Composer is { } replacement && replacement != box && !box.IsAttachedToVisualTree(),
+                "The reload replaces the card.");
+            Assert.IsTrue(review.Focused is null or TopLevel, "Focus is still nowhere.");
+
+            thread.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+            review.AssertOnCommentedLine(left: false, "after a clicked save across a rebuild");
+        }
+        finally
+        {
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Saves by clicking Add to review, then leaves for another file, after a reload replaced the card or not, before the
+    /// comment posts. Saving leaves focus and the cursor where they are in the other file.
+    /// </summary>
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task ClickedSaveAfterLeavingTheFileLeavesFocusThere(bool rebuilt) => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Away");
+            var add = await FindButton(review.Diff, "Add to review");
+            thread = github.Hold("thread");
+            add.Focus();
+            Click(add);
+            await WaitForSignal(thread.Value.Entered);
+            var card = box.GetVisualAncestors().OfType<Border>().First(border => border.Classes.Contains("composer-card"));
+            DraftEditor? replacement = null;
+            if (rebuilt)
+            {
+                github.PendingId = "PRR_2";
+                await review.Reload();
+                await CommentFocusReview.Drain();
+                replacement = review.Composer;
+                Assert.IsTrue(replacement is not null && replacement != box && !card.IsAttachedToVisualTree(), "The reload replaces the card.");
+            }
+
+            review.OpenFile("other.txt");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "other.txt" }], review.Window);
+            await CommentFocusReview.Drain();
+            Assert.IsFalse(card.IsAttachedToVisualTree() || replacement?.IsAttachedToVisualTree() == true, "No card for the comment shows.");
+            var (focused, cursor) = (review.Focused, review.Diff.CursorPosition);
+
+            thread.Value.Release.SetResult();
+            await WaitFor(() => github.Written("addPullRequestReviewThread").Length == 1, review.Window);
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(focused, review.Focused, "Saving leaves focus where it is in the other file.");
+            Assert.AreEqual(cursor, review.Diff.CursorPosition);
+            Assert.AreEqual("other.txt", review.Diff.Blocks.Single().Title);
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Saves by clicking Add to review, then switches to another workspace's pull request before the comment posts.
+    /// Saving leaves focus and the cursor where they are there.
+    /// </summary>
+    [TestMethod]
+    public Task ClickedSaveAfterLeavingTheWorkspaceLeavesFocusThere() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var workspaces = OpenCommentFocusWorkspaces();
+        var review = workspaces.Review;
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        try
+        {
+            review.Window.Show();
+            await IdleAsync(review.Window);
+            await workspaces.ShowAsync(0, open: true);
+            await IdleAsync(review.Window);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Away");
+            var add = await FindButton(review.Diff, "Add to review");
+            thread = workspaces.First.Hold("thread");
+            add.Focus();
+            Click(add);
+            await WaitForSignal(thread.Value.Entered);
+            var card = box.GetVisualAncestors().OfType<Border>().First(border => border.Classes.Contains("composer-card"));
+
+            await workspaces.ShowAsync(1, open: true);
+            await CommentFocusReview.Drain();
+            Assert.AreNotSame(block, review.Diff.Blocks.Single());
+            Assert.IsFalse(card.IsAttachedToVisualTree(), "The comment's card doesn't show.");
+            var (focused, cursor) = (review.Focused, review.Diff.CursorPosition);
+
+            thread.Value.Release.SetResult();
+            await WaitFor(() => workspaces.First.Written("addPullRequestReviewThread").Length == 1, review.Window);
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreSame(focused, review.Focused, "Saving leaves focus where it is in the other workspace.");
+            Assert.AreEqual(cursor, review.Diff.CursorPosition);
+            Assert.IsFalse(workspaces.Second.Writes.Any());
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
             await workspaces.DisposeAsync();
         }
 

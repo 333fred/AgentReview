@@ -89,6 +89,7 @@ public sealed partial class ReviewWindow : Window
         RegisterItemDrag(WorkspaceRail);
 
         Deactivated += (_, _) => EndItemDrag();
+        AddHandler(GotFocusEvent, (_, args) => _lastFocused = args.Source as Avalonia.Visual, RoutingStrategies.Bubble, handledEventsToo: true);
 
         Diff.HighlightRun = Chat.HighlightRun = OutputView.HighlightRun = GoTo.CodePreview.HighlightRun = _reviews.Run;
         Diff.StatusChanged += message => Status.Text = message;

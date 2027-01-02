@@ -315,7 +315,9 @@ public sealed partial class ReviewWindow
         var target = selection is { } selected
             ? ReviewCommentTarget.From(selected.Block, selected.StartRow, selected.EndRow, selected.Side)
             : new(new(page.Path, null), $"File comment on {page.Path}", null, null, false);
-        document.NewComment = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
+        NewReviewComment requested = new(target, page.Path, document.Diff?.Head ?? document.Details.Head);
+        // Asking again for the same comment keeps it, so its card, and any write from that card, stay its own.
+        document.NewComment = document.NewComment == requested ? document.NewComment : requested;
         _composerFocus = target.Refusal is null ? (document, page, document.NewComment, FocusManager?.GetFocusedElement()) : null;
         document.NewCommentShownLine = selection is { } at && target.Refusal is null ? NewCommentLine(at.Block, target) : null;
         UpdateInlineComments(force: true);
@@ -332,6 +334,12 @@ public sealed partial class ReviewWindow
     /// editor, which would lose its caret, mode, and undo.
     /// </summary>
     private (object Signature, NewReviewComment Comment, Border Card)? _newCommentCard;
+
+    /// <summary>
+    /// What last took focus, which tells whose control left focus nowhere when a write disables it: a new comment's save
+    /// returns focus only when the disabled control was its own.
+    /// </summary>
+    private Avalonia.Visual? _lastFocused;
 
     private void FocusRequestedComposer(ReviewDocument document)
     {
@@ -580,6 +588,7 @@ public sealed partial class ReviewWindow
             return reference is null ? text : $"{reference}\n\n{text}";
         }
         var key = DraftKey(document, comment);
+        Border? own = null;
         List<ComposerAction> actions = [];
         if (conversation.Pending is { } pending)
         {
@@ -623,7 +632,8 @@ public sealed partial class ReviewWindow
         panel.Children.Add(heading);
         panel.Children.Add(surface.Composer(key, "Write a review comment (Markdown)", actions, note,
             SuggestionBase(page, target.InDiff && !target.Anchor.LeftSide, target.StartLine, target.Line)));
-        return new Border { Classes = { "composer-card" }, Child = panel };
+        own = new Border { Classes = { "composer-card" }, Child = panel };
+        return own;
 
         void Finish()
         {
@@ -635,22 +645,25 @@ public sealed partial class ReviewWindow
         }
 
         // Saving returns to the commented line unless focus moved away from the card on screen, which may have replaced
-        // this one. Saving from a button disables it, which leaves focus nowhere rather than somewhere the user chose.
+        // this one. Saving from a button disables it, which leaves focus nowhere rather than somewhere the user chose,
+        // unless the disabled button was another card's.
         void Saved()
         {
             var focused = FocusManager?.GetFocusedElement();
             var returning = _newCommentCard is { } live && live.Comment == comment && live.Card.IsAttachedToVisualTree()
-                && (live.Card.IsKeyboardFocusWithin || focused is null or TopLevel)
-                && _shownReview == document && document.ActivePage.Path == comment.Page;
+                && _shownReview == document && document.ActivePage.Path == comment.Page
+                && (live.Card.IsKeyboardFocusWithin
+                    || focused is null or TopLevel && _lastFocused is { } last && own?.IsVisualAncestorOf(last) == true);
             Finish();
             if (!returning)
                 return;
 
-            // Edits awaiting a rediff can't place the line yet, so they're matched now; failing that, the caret stays.
+            // Edits awaiting a rediff can't place a head line yet, so they're matched now; failing that, the caret stays.
+            // Base lines don't move with edits.
             Diff.RediffNow();
             UpdateInlineComments(force: true);
             Diff.Focus();
-            if (document.ActivePage.Block is DiffBlock block && block.Anchors?.Unavailable is null
+            if (document.ActivePage.Block is DiffBlock block && (target.Anchor.LeftSide || block.Anchors?.Unavailable is null)
                 && NewCommentLine(block, target) is { } line)
                 Diff.RevealLine(block, line, target.Anchor.LeftSide);
         }
