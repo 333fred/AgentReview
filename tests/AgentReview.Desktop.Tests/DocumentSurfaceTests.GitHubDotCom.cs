@@ -117,9 +117,19 @@ public sealed partial class DocumentSurfaceTests
             ("Enterprise", "https://ghe.example.com/else/renamed/issues/5", false),
             ("Lookalike", "https://github.com.evil.example/else/renamed/issues/5", false),
             ("Api", "https://api.github.com/repos/else/renamed/issues/5", false),
-            ("Credentials", $"https://x:{TargetSecret}@github.com/else/renamed/issues/5", false),
+            ("UserInfo", "https://user@github.com/else/renamed/issues/5", false),
             ("Port", "https://github.com:8443/else/renamed/issues/5", false),
             ("Plain", "http://github.com/else/renamed/issues/5", false),
+            ("Profile", "https://github.com/else", false),
+            ("RelativeProfile", "/else", false),
+            ("Pull", "https://github.com/else/renamed/pull/5", false),
+            ("Blob", "https://github.com/else/renamed/blob/main/issues/5", false),
+            ("Root", "https://github.com/else/renamed", false),
+            ("Org", "/orgs/else", false),
+            ("Gist", "https://gist.github.com/else/5", false),
+            ("ApiIssue", "https://api.github.com/else/renamed/issues/5", false),
+            ("ForeignProtocolRelative", "//evil.example/else/renamed/issues/5", false),
+            ("ProtocolRelative", "//github.com/else/renamed/issues/5", true),
         ];
         var body = string.Join(" ", links.Select(link => $"[{link.Label}]({link.Href})"));
         var github = new TargetGitHub();
@@ -144,6 +154,12 @@ public sealed partial class DocumentSurfaceTests
             var buttons = content.GetVisualDescendants().OfType<Button>().Select(button => button.Content as string).ToHashSet();
             foreach (var (label, _, inApp) in links)
                 Assert.AreEqual(inApp, buttons.Contains(label), label);
+            var text = string.Join(" ", content.GetVisualDescendants().OfType<TextBlock>().Select(block => block.Inlines?.Text ?? block.Text));
+            foreach (var (label, _, inApp) in links.Where(link => !link.InApp))
+                StringAssert.Contains(text, label, "A link that doesn't open in the app keeps its text.");
+            Assert.IsTrue(ReviewWindow.TryIssueReference("//github.com/else/renamed/issues/5", "github.com/else/renamed",
+                out var protocolRelative, out var protocolRelativeNumber));
+            Assert.AreEqual(("github.com/else/renamed", 5), (protocolRelative, protocolRelativeNumber));
 
             var open = content.GetVisualDescendants().OfType<Button>()
                 .Single(button => button.Content is TextBlock { Text: "Open on GitHub ↗" });

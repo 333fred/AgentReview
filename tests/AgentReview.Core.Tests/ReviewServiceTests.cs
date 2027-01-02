@@ -281,6 +281,8 @@ public sealed class ReviewServiceTests
     [DataRow("ssh://git@github.com/org/main.git", "github.com/org/main")]
     [DataRow("ssh://git@ssh.github.com:443/org/main.git", "github.com/org/main")]
     [DataRow("git@ssh.github.com:org/main.git", "github.com/org/main")]
+    [DataRow("git@GitHub.COM:org/main.git", "github.com/org/main")]
+    [DataRow("ssh://git@github.com:22/org/main.git", "github.com/org/main")]
     public void GitHubDotComRemotesAreRead(string url, string repository) =>
         Assert.AreEqual(repository, GitHubRepository.ParseRemote("origin", url));
 
@@ -291,6 +293,18 @@ public sealed class ReviewServiceTests
     [DataRow("https://ssh.github.com/org/main.git", true)]
     [DataRow("https://api.github.com/org/main.git", true)]
     [DataRow("https://x:s3cr3t@ghe.example.com/org/main.git", true)]
+    [DataRow("https://github.com.evil.example/org/main.git", true)]
+    [DataRow("git@github.com.evil.example:org/main.git", true)]
+    [DataRow("ssh://git@github.com.evil.example/org/main.git", true)]
+    [DataRow("https://x:s3cr3t@github.com.evil.example/org/main.git", true)]
+    [DataRow("https://evilgithub.com/org/main.git", true)]
+    [DataRow("https://github.com@evil.example/org/main.git", true)]
+    [DataRow("ssh://github.com@evil.example/org/main.git", true)]
+    [DataRow("github.com@evil.example:org/main.git", true)]
+    [DataRow("git@ssh.github.com.evil.example:org/main.git", true)]
+    [DataRow("https://github.com./org/main.git", true)]
+    [DataRow("git@github.com.:org/main.git", true)]
+    [DataRow("ssh://git@github.com./org/main.git", true)]
     [DataRow("https://x:s3cr3t@github.com:8443/org/main.git", false)]
     [DataRow("https://github.com/org/main.git?token=s3cr3t", false)]
     [DataRow("https://github.com/org/main.git#s3cr3t", false)]

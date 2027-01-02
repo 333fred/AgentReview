@@ -4689,10 +4689,18 @@ public sealed partial class DocumentSurfaceTests
             await AddReference("org/main#404", "Couldn't add org/main#404: org/main#404 doesn't exist on github.com");
             var before = CatalogBytes(database);
             var askedBefore = asked.Count;
-            await AddReference($"https://x:{TargetSecret}@attacker.example/org/x/issues/1?token={TargetSecret}#{TargetSecret}",
-                "That isn't on github.com. AgentReview works with GitHub.com only.");
-            await AddReference($"attacker.example/org/x#1", "That isn't on github.com. AgentReview works with GitHub.com only.");
-            await AddReference($"https://x:{TargetSecret}@github.com/org/x/issues/1", "GitHub URLs don't have a user name or port.");
+            var foreignReferences = new[]
+            {
+                ($"https://x:{TargetSecret}@attacker.example/org/x/issues/1?token={TargetSecret}#{TargetSecret}",
+                    "That isn't on github.com. AgentReview works with GitHub.com only."),
+                ("attacker.example/org/x#1", "That isn't on github.com. AgentReview works with GitHub.com only."),
+                ($"https://x:{TargetSecret}@github.com/org/x/issues/1", "GitHub URLs don't have a user name or port."),
+            };
+            foreach (var (typed, message) in foreignReferences)
+            {
+                await AddReference(typed, message);
+                Assert.AreEqual(typed, reference.Text, "A rejected reference stays in the field so it can be corrected.");
+            }
             Assert.AreEqual(askedBefore, asked.Count, "Nothing off GitHub.com is looked up.");
             Assert.AreEqual(before, CatalogBytes(database), "A rejected reference changes nothing.");
             Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible, "A rejected reference isn't a sign-in problem.");
@@ -4726,17 +4734,23 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(palette.Query, "<CR>");
             await IdleAsync(window);
             Assert.IsTrue(status.Text == "That isn't a pull request or issue number.");
+            Assert.AreEqual("org/main#x", palette.Query.Text, "Enter on a rejected reference keeps what was typed.");
             await AssertFocusReturned();
-            Assert.IsTrue(window.OpenGoTo(GoToSources.All));
             var paletteBefore = (Catalog: CatalogBytes(database), Asked: asked.Count);
-            palette.Query.Text = $"https://x:{TargetSecret}@ghe.example.com/org/x/pull/1?token={TargetSecret}#{TargetSecret}";
-            await IdleAsync(window);
-            await WaitFor(() => FirstRow() is { Text: "Can't add that reference",
-                Detail: "That isn't on github.com. AgentReview works with GitHub.com only." }, window);
-            KeyInput.Send(palette.Query, "<CR>");
-            await IdleAsync(window);
-            Assert.AreEqual("That isn't on github.com. AgentReview works with GitHub.com only.", status.Text);
-            await AssertFocusReturned();
+            foreach (var typed in new[] { "ghe.example.com/org/x#1",
+                $"https://x:{TargetSecret}@ghe.example.com/org/x/pull/1?token={TargetSecret}#{TargetSecret}" })
+            {
+                Assert.IsTrue(window.OpenGoTo(GoToSources.All));
+                palette.Query.Text = typed;
+                await IdleAsync(window);
+                await WaitFor(() => FirstRow() is { Text: "Can't add that reference",
+                    Detail: "That isn't on github.com. AgentReview works with GitHub.com only." }, window);
+                KeyInput.Send(palette.Query, "<CR>");
+                await IdleAsync(window);
+                Assert.AreEqual("That isn't on github.com. AgentReview works with GitHub.com only.", status.Text);
+                Assert.AreEqual(typed, palette.Query.Text, "Enter on a rejected reference keeps what was typed.");
+                await AssertFocusReturned();
+            }
             Assert.AreEqual(paletteBefore.Asked, asked.Count, "The palette doesn't look up a reference off GitHub.com.");
             Assert.AreEqual(paletteBefore.Catalog, CatalogBytes(database));
             Assert.IsFalse(window.FindControl<Border>("AuthBar")!.IsVisible);
