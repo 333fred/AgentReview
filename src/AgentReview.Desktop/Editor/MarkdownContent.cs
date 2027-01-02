@@ -3,6 +3,7 @@ using System.Net;
 using System.Text.RegularExpressions;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
+using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using AgentReview.Core;
@@ -14,6 +15,26 @@ namespace AgentReview.Desktop.Editor;
 internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolveLink, List<MarkdownCodeFence>? fences,
     IReadOnlyList<string>? suggestionBase = null)
 {
+    private sealed class InlineLinkButton : Button
+    {
+        protected override Type StyleKeyOverride => typeof(Button);
+
+        protected override Avalonia.Size MeasureOverride(Avalonia.Size availableSize)
+        {
+            var size = base.MeasureOverride(availableSize);
+            if (Presenter is { Child: TextBlock label } presenter)
+            {
+                var border = presenter.BorderThickness;
+                if (presenter.UseLayoutRounding)
+                    border = LayoutHelper.RoundLayoutThickness(border, LayoutHelper.GetLayoutScale(presenter));
+
+                // An embedded control defaults to its bottom edge, not its label's text baseline.
+                TextBlock.SetBaselineOffset(this, border.Top + label.TextLayout.TextLines[0].Baseline);
+            }
+            return size;
+        }
+    }
+
     private static readonly MarkdownPipeline s_pipeline = new MarkdownPipelineBuilder()
         .UseEmphasisExtras(Markdig.Extensions.EmphasisExtras.EmphasisExtraOptions.Strikethrough)
         .UsePipeTables()
@@ -231,7 +252,7 @@ internal sealed partial class MarkdownContent(Func<string, Func<Task>?>? resolve
 
         if (node.Name == "a" && resolveLink?.Invoke(WebUtility.HtmlDecode(node.GetAttributeValue("href", ""))) is { } open)
         {
-            var link = new Button
+            var link = new InlineLinkButton
             {
                 Classes = { "ghost" }, Content = WebUtility.HtmlDecode(node.InnerText),
                 Padding = new Avalonia.Thickness(2, 0), MinHeight = 0,
