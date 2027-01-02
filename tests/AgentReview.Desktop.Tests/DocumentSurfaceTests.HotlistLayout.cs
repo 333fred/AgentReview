@@ -27,11 +27,16 @@ public sealed partial class DocumentSurfaceTests
             .Single(box => Avalonia.Automation.AutomationProperties.GetName(box) == "Filter notifications");
 
     private static ScrollViewer HotlistScrollOf(ReviewWindow window) =>
-        HotlistSectionOf(window)!.GetVisualDescendants().OfType<ScrollViewer>().First();
+        ShownHotlist(window)!.GetVisualDescendants().OfType<ScrollViewer>().First();
 
-    private static ScrollViewer InboxScrollOf(ReviewWindow window) =>
-        window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ScrollViewer>()
-            .Single(scroll => !scroll.GetVisualAncestors().Contains(HotlistSectionOf(window)!) && scroll.Content is ItemsControl);
+    /// <summary>The inbox's scroller, switched to with the hotlist's checkbox when the hotlist is shown.</summary>
+    private static ScrollViewer InboxScrollOf(ReviewWindow window)
+    {
+        if (HotlistToggle(window) is { IsChecked: true })
+            ShowHotlist(window, false);
+        return window.FindControl<ContentControl>("DiscoveryContent")!.GetVisualDescendants().OfType<ScrollViewer>()
+            .Single(scroll => scroll.Content is ItemsControl);
+    }
 
     private static Rect InWindow(Visual visual, ReviewWindow window) =>
         new(visual.TranslatePoint(default, window)!.Value, visual.Bounds.Size);
@@ -40,7 +45,7 @@ public sealed partial class DocumentSurfaceTests
 
     private static Control PageRow(ReviewWindow window, int row) => PageOf(window).Children.Single(child => Grid.GetRow(child) == row);
 
-    /// <summary>The space under the whole filter, its margin included, that the hotlist and the inbox share.</summary>
+    /// <summary>The space under the whole filter, its margin included, that the list has.</summary>
     private static double Remaining(ReviewWindow window)
     {
         var filter = PageRow(window, 0);
@@ -68,26 +73,22 @@ public sealed partial class DocumentSurfaceTests
 
     private static async Task AssertEverythingReachable(ReviewWindow window)
     {
-        await AssertLastReachable(HotlistScrollOf(window), () => HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>()
+        await AssertLastReachable(HotlistScrollOf(window), () => ShownHotlist(window)!.GetVisualDescendants().OfType<SelectableTextBlock>()
             .LastOrDefault(text => text.Text == "PR 40"), window, "hotlist entry");
         await AssertLastReachable(InboxScrollOf(window),
             () => InboxScrollOf(window).GetVisualDescendants().OfType<SelectableTextBlock>().LastOrDefault(text => text.Text == "PR 40"),
             window, "notification");
     }
 
-    private static void AssertBudget(ReviewWindow window)
+    /// <summary>Checks the filter is in the window, and the list, in either view, is under it and inside the page.</summary>
+    private static void AssertListFits(ReviewWindow window)
     {
-        var remaining = Remaining(window);
-        var region = HotlistSectionOf(window)!;
         var filter = InWindow(FilterOf(window), window);
         var content = InWindow(window.FindControl<ContentControl>("DiscoveryContent")!, window);
-        var inbox = InWindow(PageRow(window, 2), window);
+        var list = InWindow(PageRow(window, 1), window);
         Assert.IsTrue(filter.Top >= 0 && filter.Bottom <= window.ClientSize.Height, $"The filter at {filter} is outside the window.");
-        Assert.IsTrue(filter.Bottom <= InWindow(region, window).Top + 1, "The filter comes before the hotlist.");
-        Assert.IsTrue(region.Bounds.Height <= remaining / 2 + 1, $"The hotlist is {region.Bounds.Height} of {remaining}.");
-        Assert.IsTrue(inbox.Bottom <= content.Bottom + 1, $"The inbox at {inbox} runs past the page at {content}.");
-        // Half the space under the whole filter, less the hotlist's 16px margin.
-        Assert.IsTrue(inbox.Height >= remaining / 2 - 16 - 1, $"The inbox is {inbox.Height} of {remaining}.");
+        Assert.IsTrue(filter.Bottom <= list.Top + 1, "The filter comes before the list.");
+        Assert.IsTrue(list.Bottom <= content.Bottom + 1, $"The list at {list} runs past the page at {content}.");
     }
 
     [TestMethod]
@@ -103,19 +104,23 @@ public sealed partial class DocumentSurfaceTests
         {
             await ShowNotifications(small, smallPage);
             var filterTop = InWindow(FilterOf(small), small).Top;
-            Assert.IsTrue(HotlistSectionOf(small)!.Bounds.Height < Remaining(small) / 4, "A short hotlist is only as tall as its rows.");
+            Assert.IsTrue(ShownHotlist(small)!.Bounds.Height < Remaining(small) / 4, "A short hotlist is only as tall as its rows.");
 
             (window, var page, _) = HotlistWindow(api);
             await ShowNotifications(window, page);
             Assert.AreEqual(filterTop, InWindow(FilterOf(window), window).Top, 0.5, "The filter stays put however long the hotlist is.");
-            AssertBudget(window);
+            ShownHotlist(window);
+            AssertListFits(window);
             await AssertEverythingReachable(window);
+            AssertListFits(window);
 
             window.Height = 600;
             await IdleAsync(window);
             Assert.AreEqual(filterTop, InWindow(FilterOf(window), window).Top, 0.5);
-            AssertBudget(window);
+            ShownHotlist(window);
+            AssertListFits(window);
             await AssertEverythingReachable(window);
+            AssertListFits(window);
 
             Assert.AreEqual(HotlistScrollOf(small).Extent.Height, HotlistScrollOf(small).Viewport.Height, 1,
                 "A short hotlist isn't padded out to its limit.");
@@ -175,7 +180,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual(Math.Min(offset, scroll.Extent.Height - scroll.Viewport.Height), scroll.Offset.Y, 1,
                 "A successful retry doesn't move the hotlist.");
             Assert.IsTrue(scroll.Offset.Y > 0);
-            var title = HotlistSectionOf(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Last(text => text.Text == "PR 42");
+            var title = ShownHotlist(window)!.GetVisualDescendants().OfType<SelectableTextBlock>().Last(text => text.Text == "PR 42");
             var top = title.TranslatePoint(default, scroll)!.Value.Y;
             Assert.IsTrue(top >= 0 && top + title.Bounds.Height <= scroll.Viewport.Height + 1, "The marked row stays in view.");
             return true;

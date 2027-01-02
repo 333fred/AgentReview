@@ -78,10 +78,10 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     internal const string NoSignInMessage = "Couldn't mark as read: the GitHub sign-in isn't available. Reload notifications.";
 
     /// <summary>
-    /// The room under the filter that the hotlist and the inbox keep however short the window: what they have below the
-    /// unfiltered filter at the window's minimum size, so the page scrolls there before either list loses a row.
+    /// The room under the filter that the list keeps however short the window: what it has below the unfiltered filter at
+    /// the window's minimum size, so the page scrolls there before the list loses a row.
     /// </summary>
-    private const double MinimumListsHeight = 175;
+    private const double MinimumListsHeight = 239;
 
     /// <summary>The page the app ships, signed in as gh is on this computer.</summary>
     internal static NotificationsProvider Create(TimeProvider time, HotlistRulesStore rules)
@@ -106,6 +106,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     private readonly Dictionary<HandoffKey, NotificationHandoff> _handoffs = [];
     // The query typed on the page, for the account change it was typed in. Only the UI thread uses it.
     private (long AccountEpoch, string Text) _query = (-1, "");
+    // Whether the list shows the hotlist rather than the inbox, for as long as the app runs. Only the UI thread uses it.
+    private bool _showHotlist;
     // The page's minimum as last measured, with the account and query it was measured for. Only the UI thread uses it.
     private (long AccountEpoch, string Query, double Height)? _pageMinimum;
 
@@ -337,16 +339,8 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
             Content = itemsControl,
         };
-        var empty = new Border
-        {
-            Padding = new(12, 10),
-            Child = Muted(new SelectableTextBlock { Text = "No unread notifications." }),
-        };
-        var noMatch = new Border
-        {
-            Padding = new(12, 10),
-            Child = Muted(new SelectableTextBlock { Text = "No unread notifications match." }),
-        };
+        var empty = Message("No unread notifications.");
+        var noMatch = Message("No unread notifications match.");
         var count = new SelectableTextBlock { FontWeight = FontWeight.SemiBold };
         var header = new Border { Padding = new(12, 8), Child = count, [DockPanel.DockProperty] = Dock.Top };
         header.Bind(Border.BackgroundProperty, header.GetResourceObservable("Base01"));
@@ -364,17 +358,86 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             Child = new DockPanel { Children = { header, body } },
         };
         shown.Bind(Border.BorderBrushProperty, shown.GetResourceObservable("Line"));
+
+        // The hotlist shows in the same list in place of the inbox, with why it couldn't be refreshed above its rows.
+        var hotlistPart = hotlist is not null ? snapshot.Hotlist : null;
+        var hotlistRows = new StackPanel();
+        var hotlistScroll = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled,
+            Content = hotlistRows,
+        };
+        var hotlistBody = new ContentControl();
+        var bandText = Colored(new SelectableTextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center }, "Red");
+        var bandRetry = new Button
+        {
+            Content = "Retry", Classes = { "ghost" }, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, [Grid.ColumnProperty] = 1,
+        };
+        AutomationProperties.SetName(bandRetry, "Retry loading the hotlist");
+        bandRetry.Click += (_, _) => host.Refresh();
+        var band = new Border
+        {
+            Padding = new(12, 6),
+            BorderThickness = new(0, 0, 0, 1),
+            [DockPanel.DockProperty] = Dock.Top,
+            Child = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12, Children = { bandText, bandRetry } },
+        };
+        band.Bind(Border.BorderBrushProperty, band.GetResourceObservable("Line"));
+        var hotlistView = new DockPanel { Classes = { "hotlistView" }, Children = { band, hotlistBody } };
+        var noneNeeded = Message("No pull requests need you.");
+        var noHotlistMatch = Message("No hotlist pull requests match.");
+
+        int ShowHotlistRows(HotlistPart part, NotificationSession marks)
+        {
+            var current = UnderSavedRules(part);
+            band.IsVisible = current.Error is not null;
+            bandText.Text = current.Error is null ? null : HotlistStatus(current);
+            var rows = HotlistRows(current, query, marks, host);
+            hotlistRows.Children.Clear();
+            hotlistRows.Children.AddRange(rows);
+            hotlistBody.Content = rows.Count > 0 ? hotlistScroll
+                : current.Result is not { } result ? null
+                : result.Evaluation.Entries.IsEmpty && result.Evaluation.Unresolved.IsEmpty ? noneNeeded : noHotlistMatch;
+            return rows.Count;
+        }
+
         void ShowItems()
         {
             shown.IsVisible = query.Error is null;
+            if (hotlistPart is { } part && _showHotlist)
+            {
+                var rows = ShowHotlistRows(part, hotlist!.Session);
+                body.Content = hotlistView;
+                header.IsVisible = rows > 0;
+                count.Text = rows == 1 ? "1 pull request needs you"
+                    : $"{rows.ToString("N0", CultureInfo.CurrentCulture)} pull requests need you";
+                return;
+            }
             body.Content = items.Count > 0 ? list : query.IsEmpty ? empty : noMatch;
             header.IsVisible = items.Count > 0;
             count.Text = items.Count == 1 ? "1 notification" : $"{items.Count.ToString("N0", CultureInfo.CurrentCulture)} notifications";
         }
         ShowItems();
 
-        var input = new TextBox { Text = text, PlaceholderText = "Filter notifications" };
+        var input = new TextBox { Text = text, PlaceholderText = "Filter notifications", VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(input, "Filter notifications");
+        var toggle = new CheckBox
+        {
+            Content = "Hotlist",
+            IsChecked = _showHotlist,
+            IsVisible = hotlistPart is not null,
+            VerticalAlignment = VerticalAlignment.Center,
+            [Grid.ColumnProperty] = 1,
+        };
+        AutomationProperties.SetName(toggle, "Show hotlist");
+        toggle.IsCheckedChanged += (_, _) =>
+        {
+            if (_showHotlist == (toggle.IsChecked == true))
+                return;
+            _showHotlist = toggle.IsChecked == true;
+            ShowItems();
+        };
+        var search = new Grid { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 14, Children = { input, toggle } };
         var error = new SelectableTextBlock { Text = query.Error, IsVisible = query.Error is not null, TextWrapping = TextWrapping.Wrap };
         error.Bind(TextBlock.ForegroundProperty, error.GetResourceObservable("Red"));
         var help = Muted(new SelectableTextBlock { Text = NotificationQuery.Help, FontSize = 12, TextWrapping = TextWrapping.Wrap });
@@ -382,8 +445,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             Spacing = 6,
             Margin = new(0, 0, 0, 12),
-            [DockPanel.DockProperty] = Dock.Top,
-            Children = { input, help, error },
+            Children = { search, help, error },
         };
         input.TextChanged += (_, _) =>
         {
@@ -399,12 +461,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         // scroll position isn't clamped before this filter has been laid out; its own measurement replaces it.
         var page = new Grid
         {
-            RowDefinitions = new("Auto,Auto,*"),
+            RowDefinitions = new("Auto,*"),
             MinHeight = _pageMinimum is { } known && known.AccountEpoch == createdFrom.AccountEpoch && known.Query == text ? known.Height : 0,
             Children = { filter },
         };
-        // The window scrolls the page rather than squeezing the lists below this, so a taller filter or expanded rules
-        // don't leave them too short to read.
+        // The window scrolls the page rather than squeezing the list below this, so a taller filter doesn't leave it too
+        // short to read.
         // Set from a query's change until the filter has been laid out for it, so its old size isn't recorded as the new
         // query's; content built meanwhile doesn't match the query last recorded, and starts without a minimum.
         var relabel = false;
@@ -425,46 +487,27 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
             if (relabel && filter.IsMeasureValid && filter.IsArrangeValid)
                 Measured();
         };
-        shown[Grid.RowProperty] = 2;
+        shown[Grid.RowProperty] = 1;
         page.Children.Add(shown);
-        if (snapshot.Hotlist is { } part && hotlist is { } sources)
+        if (hotlistPart is not null && hotlist is { } sources)
         {
             // The rows are rebuilt as marks change, inside a scroller that stays, so its position does too.
-            var rows = new StackPanel { Spacing = 6 };
-            var heading = new SelectableTextBlock { Text = "Hotlist", FontWeight = FontWeight.SemiBold, Margin = new(0, 0, 0, 6),
-                [DockPanel.DockProperty] = Dock.Top };
-            var region = new DockPanel
+            void Marked() => Dispatcher.UIThread.Post(() =>
             {
-                Margin = new(0, 0, 0, 16),
-                [Grid.RowProperty] = 1,
-                Children =
-                {
-                    heading,
-                    new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled, Content = rows },
-                },
-            };
-            // Half the space under the filter, from sizes the hotlist doesn't affect, so it never crowds out the inbox.
-            void Budget(object? sender, SizeChangedEventArgs args) =>
-                region.MaxHeight = Math.Max(0, (page.Bounds.Height - filter.Bounds.Height - filter.Margin.Bottom) / 2);
-            page.SizeChanged += Budget;
-            filter.SizeChanged += Budget;
-            void ShowHotlist() => HotlistSection(rows, UnderSavedRules(part), sources.Session, host);
-            void Marked() => Dispatcher.UIThread.Post(ShowHotlist);
+                if (_showHotlist)
+                    ShowItems();
+            });
             // Only the status's age changes, so nothing focused or selected in the rows is replaced.
             void Aged() => Dispatcher.UIThread.Post(() =>
             {
-                foreach (var status in rows.Children.OfType<SelectableTextBlock>().Where(text => text.Tag is HotlistPart))
-                    status.Text = HotlistStatus(UnderSavedRules(part));
+                if (band.IsVisible)
+                    bandText.Text = HotlistStatus(UnderSavedRules(hotlistPart));
             });
-            ShowHotlist();
-            page.Children.Add(region);
             page.AttachedToVisualTree += (_, _) =>
             {
                 sources.Session.Changed += Marked;
                 HotlistLoaded += Aged;
                 HotlistRulesChanged += Marked;
-                // Marks may have settled while the page was away.
-                ShowHotlist();
             };
             page.DetachedFromVisualTree += (_, _) =>
             {
@@ -491,7 +534,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 Reconcile([.. Matching(snapshot.Items)]);
                 lock (_lock)
                     _synced.AddOrUpdate(createdFrom, new(snapshot, _bound.Epoch, _bound.Visit));
-                ShowItems();
+                // The hotlist's rows follow its own marks, so focus in them isn't lost to the inbox's changes.
+                if (hotlistPart is null || !_showHotlist)
+                    ShowItems();
             }), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
         // A few changed rows are updated in place. More are swapped in as one new collection, as a filter is, and the rows
@@ -512,6 +557,9 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             session.Changed += Follow;
             HandoffsChanged += Follow;
+            // The view chosen on other content, and marks settled while the page was away, show here too.
+            toggle.IsChecked = _showHotlist;
+            ShowItems();
             Follow();
         };
         page.DetachedFromVisualTree += (_, _) =>
@@ -521,6 +569,12 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         };
         return page;
     }
+
+    private static Border Message(string text) => new()
+    {
+        Padding = new(12, 10),
+        Child = Muted(new SelectableTextBlock { Text = text }),
+    };
 
     /// <summary>The most rows a sync replaces, inserts or removes in place; beyond it, the list is swapped as a whole.</summary>
     private const int MaxInPlaceChanges = 8;
@@ -887,13 +941,15 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
     }
 
     /// <summary>
-    /// Fills <paramref name="section"/> with the hotlist: its status, the pull requests that need the viewer, then those
-    /// that can't be decided yet. Opening one opens and marks only its newest thread.
+    /// The hotlist's rows that match <paramref name="query"/>: the pull requests that need the viewer, then those that
+    /// can't be decided yet. Opening one opens and marks only its newest thread.
     /// </summary>
-    private void HotlistSection(StackPanel section, HotlistPart part, NotificationSession marks, IDiscoveryHost host)
+    private List<Control> HotlistRows(HotlistPart part, NotificationQuery query, NotificationSession marks, IDiscoveryHost host)
     {
+        var shown = new List<Control>();
+        if (part.Result is not { } result)
+            return shown;
         var opener = host as IDiscoveryOpener;
-        section.Children.Clear();
         Button Retry(string name, Func<Task> retry)
         {
             var button = new Button { Content = "Retry", Classes = { "ghost" }, FontSize = 12, HorizontalAlignment = HorizontalAlignment.Left };
@@ -905,26 +961,17 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
         {
             Text = text, FontSize = 12, TextWrapping = TextWrapping.Wrap,
         }, color);
-        if (part.Error is not null)
-        {
-            var status = Line(HotlistStatus(part), "Red");
-            status.Tag = part;
-            section.Children.Add(status);
-            section.Children.Add(Retry("Retry loading the hotlist", () => { host.Refresh(); return Task.CompletedTask; }));
-        }
-        if (part.Result is not { } result)
-            return;
         // Marks made since the hotlist loaded, for the account it loaded for.
         var current = marks.Current;
         var rows = current.AccountEpoch == part.Epoch
             ? current.Rows.ToDictionary(row => row.Thread.Id, StringComparer.Ordinal) : [];
-        if (result.Evaluation.Entries.IsEmpty && result.Evaluation.Unresolved.IsEmpty)
-            section.Children.Add(Line("No pull requests need you.", "Base04"));
 
-        Control Row(HotlistGroup group, string? note, Control? action)
+        void Add(HotlistGroup group, string? note, Func<NotificationThread, Control>? action)
         {
             var row = rows.GetValueOrDefault(group.Newest.ThreadId);
             var thread = row?.Thread ?? result.Threads[group.Newest.ThreadId];
+            if (!query.Matches(thread))
+                return;
             var dot = new Ellipse { Width = 8, Height = 8,
                 IsVisible = thread.Unread };
             dot.Bind(Shape.FillProperty, dot.GetResourceObservable("Blue"));
@@ -944,7 +991,7 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 actions.Children.Add(Retry($"Retry marking {thread.Title} as read", () => MarkReadAsync(thread, marks)));
             }
             if (action is not null)
-                actions.Children.Add(action);
+                actions.Children.Add(action(thread));
             else if (opener is not null && thread.Target is NotificationTarget.Item)
             {
                 var open = new Button { Content = "Open", Classes = { "ghost" }, FontSize = 12,
@@ -954,17 +1001,23 @@ internal sealed class NotificationsProvider(GitHubCredentialSource credentials, 
                 actions.Children.Add(open);
             }
             var dotColumn = new Panel { Width = 8, Margin = new(0, 6, 0, 0), VerticalAlignment = VerticalAlignment.Top, Children = { dot } };
-            return new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 10, Children = { dotColumn, text, actions } };
+            var shownRow = new Border
+            {
+                Padding = new(12, 10), BorderThickness = new(0, 0, 0, 1),
+                Child = new Grid { ColumnDefinitions = new("Auto,*,Auto"), ColumnSpacing = 10, Children = { dotColumn, text, actions } },
+            };
+            shownRow.Bind(Border.BorderBrushProperty, shownRow.GetResourceObservable("Line"));
+            shown.Add(shownRow);
         }
 
         foreach (var entry in result.Evaluation.Entries)
-            section.Children.Add(Row(entry.Group, entry.MentionedUnreviewed ? "Mentioned by the team before you reviewed." : null, null));
+            Add(entry.Group, entry.MentionedUnreviewed ? "Mentioned by the team before you reviewed." : null, null);
         foreach (var unresolved in result.Evaluation.Unresolved)
         {
-            section.Children.Add(Row(unresolved.Group, $"Can't tell yet whether this needs you. {result.Reason(unresolved)}",
-                Retry($"Retry checking {result.Threads[unresolved.Group.Newest.ThreadId].Title}",
-                    () => { host.Refresh(); return Task.CompletedTask; })));
+            Add(unresolved.Group, $"Can't tell yet whether this needs you. {result.Reason(unresolved)}",
+                thread => Retry($"Retry checking {thread.Title}", () => { host.Refresh(); return Task.CompletedTask; }));
         }
+        return shown;
     }
 
     private string HotlistStatus(HotlistPart part) => part switch
