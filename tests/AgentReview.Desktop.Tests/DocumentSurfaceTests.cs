@@ -719,6 +719,58 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    [DataRow("", 900, false)]
+    [DataRow("# ", 900, false)]
+    [DataRow("An introduction just long enough ", 490, true)]
+    public Task CommentLinkSharesTheSurroundingTextBaseline(string prefix, int width, bool wraps) => s_session.Dispatch(() =>
+    {
+        const string url = "https://example.com";
+        string? opened = null;
+        var surface = new CommentSurface(Assert.Fail, new CommentDrafts())
+        {
+            ResolveLink = href => () =>
+            {
+                opened = href;
+                return Task.CompletedTask;
+            },
+        };
+        var card = surface.Card(new("Review comment", $"{prefix}Before {url} after", null, []));
+        var window = new Window { Width = width, Height = 180, Content = card };
+        window.Styles.Add(new Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://AgentReview.Desktop/"))
+        {
+            Source = new Uri("avares://AgentReview.Desktop/Editor/MarkdownStyles.axaml"),
+        });
+        window.Show();
+        try
+        {
+            Pump();
+            var paragraph = card.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Single(text => text.Classes.Contains("markdown"));
+            var button = paragraph.GetVisualDescendants().OfType<Button>().Single();
+            var label = Assert.IsInstanceOfType<TextBlock>(button.Presenter?.Child);
+            Assert.AreEqual(url, label.Text);
+            var text = paragraph.Inlines!.Text!;
+            var layout = paragraph.TextLayout;
+            var line = layout.GetLineIndexFromCharacterIndex(text.IndexOf('\uFFFC'), trailingEdge: false);
+            Assert.AreEqual(line, layout.GetLineIndexFromCharacterIndex(text.IndexOf("Before", StringComparison.Ordinal), trailingEdge: false),
+                $"Before, link and after must share a line (layout width {paragraph.Bounds.Width}, link width {button.Bounds.Width}).");
+            Assert.AreEqual(line, layout.GetLineIndexFromCharacterIndex(text.IndexOf("after", StringComparison.Ordinal), trailingEdge: false));
+            Assert.AreEqual(wraps, line > 0);
+
+            var adjacentBaseline = layout.TextLines.Take(line).Sum(textLine => textLine.Height) + layout.TextLines[line].Baseline;
+            var expected = paragraph.TranslatePoint(new(0, adjacentBaseline), window)!.Value.Y;
+            var actual = label.TranslatePoint(new(0, label.TextLayout.TextLines[0].Baseline), window)!.Value.Y;
+            button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Assert.AreEqual(url, opened);
+            Assert.AreEqual(expected, actual, 0.5, $"Link baseline delta on line {line + 1}: {actual - expected:F3} DIP.");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
     public Task HighlightedMarkdownFencePreservesSelectableCode() => s_session.Dispatch(() =>
     {
         List<MarkdownCodeFence> fences = [];
