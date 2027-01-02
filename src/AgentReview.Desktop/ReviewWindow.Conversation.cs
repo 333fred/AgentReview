@@ -634,13 +634,16 @@ public sealed partial class ReviewWindow
         return own;
 
         // A comment asked for again shares this one's draft and write even when its description differs, so it is done too.
-        // Another document can share the key, so only this document's is.
+        // Another document can share the key, so only this document's is. A refusal has no draft or write, so it is only
+        // done when it is this comment.
         void Finish()
         {
             var mine = DraftKey(document, comment);
-            if (document.NewComment is { } current && DraftKey(document, current) == mine)
+            bool Same(NewReviewComment other) => other == comment
+                || other.Target.Refusal is null && comment.Target.Refusal is null && DraftKey(document, other) == mine;
+            if (document.NewComment is { } current && Same(current))
                 document.NewComment = null;
-            if (_newCommentCard is { } card && card.Document == document && DraftKey(card.Document, card.Comment) == mine)
+            if (_newCommentCard is { } card && card.Document == document && Same(card.Comment))
                 _newCommentCard = null;
         }
 
@@ -650,7 +653,8 @@ public sealed partial class ReviewWindow
         void Saved()
         {
             var focused = FocusManager?.GetFocusedElement();
-            var returning = _newCommentCard is { } live && DraftKey(live.Document, live.Comment) == key && live.Card.IsAttachedToVisualTree()
+            var returning = _newCommentCard is { } live && live.Comment.Target.Refusal is null
+                && DraftKey(live.Document, live.Comment) == key && live.Card.IsAttachedToVisualTree()
                 && _shownReview == document && document.ActivePage.Path == comment.Page
                 && (live.Card.IsKeyboardFocusWithin
                     || focused is null or TopLevel && _lastFocused is { } last && own?.IsVisualAncestorOf(last) == true);

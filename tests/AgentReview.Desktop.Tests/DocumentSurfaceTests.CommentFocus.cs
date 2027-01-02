@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -1762,6 +1764,83 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual("", next.Text);
             KeyInput.Send(next, "<Esc>u");
             Assert.AreEqual("", next.Text, "Undo can't bring back the posted comment.");
+        }
+        finally
+        {
+            thread?.Release.TrySetResult();
+            await CloseAsync(review.Window);
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    /// <summary>
+    /// Saves a file comment, then, while it posts, asks for a comment on a line of the same file that has uncommitted
+    /// changes, which is refused, with focus on the refusal's Dismiss button or in the diff. Both name the file without a
+    /// line, yet the save neither closes the refusal nor takes focus or the cursor from it, and Dismiss still closes it.
+    /// </summary>
+    [TestMethod]
+    [DataRow("dismiss")]
+    [DataRow("diff")]
+    public Task RefusalShownWhileAFileCommentPostsStays(string focus) => s_session.Dispatch(async Task<bool> () =>
+    {
+        using var worktree = new CommentFocusWorktree();
+        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var review = await OpenCommentFocusReviewAsync(github);
+        (Task Entered, TaskCompletionSource Release)? thread = null;
+        try
+        {
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            object? Comment() => CurrentReviewDocument(review.Window).GetType().GetProperty("NewComment")!.GetValue(CurrentReviewDocument(review.Window));
+            int Column() => (int)typeof(DocumentSurface).GetField("_caretColumn", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(review.Diff)!;
+            review.ReadSide(left: false);
+            KeyInput.Route(review.Window, review.Diff, "\\cf");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "File");
+            thread = github.Hold("thread");
+            KeyInput.Send(box, "<C-CR>");
+            await WaitForSignal(thread.Value.Entered);
+
+            review.EditAt(block.RowOf(5, false), "A", "x");
+            review.Diff.RediffNow();
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(!block.NeedsRediff && block.Anchors is { Unavailable: null } && block.Anchors.ToHead(5) is null,
+                "Line 5 has uncommitted changes.");
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            const string refusal = "Line 5 has uncommitted changes, so the pull request doesn't have it yet. Comment on lines that "
+                + "match the pull request head, or push your changes first.";
+            Assert.IsTrue(review.Shows(refusal) && review.Composer is null, "The comment on line 5 is refused.");
+            var refused = Comment();
+            var dismiss = await FindButtonWhileHeld(review.Diff, "Dismiss");
+            if (focus == "dismiss")
+                dismiss.Focus();
+            else
+                review.Diff.Focus();
+            var focused = review.Focused;
+            Assert.AreSame(focus == "dismiss" ? dismiss : review.Diff, focused);
+            var cursor = (review.Diff.CursorPosition, Column(), review.Diff.DiffSelection?.Side);
+
+            thread.Value.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Written("addPullRequestReviewThread").Length);
+            Assert.IsTrue(review.Shows(refusal) && dismiss.IsEffectivelyVisible && ReferenceEquals(refused, Comment()),
+                "Saving the file comment leaves the refusal showing.");
+            Assert.IsNull(review.Composer);
+            Assert.AreSame(focused, review.Focused, "Saving the file comment leaves focus where it was.");
+            Assert.AreEqual(cursor, (review.Diff.CursorPosition, Column(), review.Diff.DiffSelection?.Side),
+                "Saving the file comment leaves the cursor where it was.");
+
+            review.Window.UpdateLayout();
+            var center = dismiss.TranslatePoint(new Point(dismiss.Bounds.Width / 2, dismiss.Bounds.Height / 2), review.Window)!.Value;
+            review.Window.MouseDown(center, MouseButton.Left, RawInputModifiers.None);
+            review.Window.MouseUp(center, MouseButton.Left, RawInputModifiers.None);
+            await CommentFocusReview.Drain();
+            Assert.IsTrue(!review.Shows(refusal) && Comment() is null, "Dismiss closes the refusal.");
+            Assert.AreSame(review.Diff, review.Focused, "Dismissing returns to the changes pane.");
         }
         finally
         {
