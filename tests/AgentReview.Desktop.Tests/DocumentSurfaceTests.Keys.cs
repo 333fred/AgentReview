@@ -352,6 +352,8 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "2\\j");
             AssertCentered(64, 65, "after a count, on the change it lands on");
 
+            Assert.IsLessThan(view / 4 - 0.5, surface.RowExtent(0, 60).Top - surface.Offset.Y,
+                "The wrapped change starts above the middle of the view before moving up to it.");
             KeyInput.Send(surface, "\\k");
             AssertCentered(60, 62, "moving up to a wrapped change");
             Assert.AreEqual(midpoint - view / 2, surface.Offset.Y, 0.5);
@@ -363,6 +365,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "\\j");
             Assert.AreEqual((0, 64), surface.CursorPosition);
             Assert.AreEqual(centered, surface.Offset.Y, 0.5, "A change already shown in the middle doesn't move the view.");
+            AssertCursorShown("in the middle");
 
             var tallTop = surface.RowExtent(0, 120).Top;
             surface.Offset = new(0, tallTop - view + 3 * line);
@@ -370,10 +373,12 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual((0, 120), surface.CursorPosition);
             Assert.AreEqual(tallTop - margin, surface.Offset.Y, 0.5,
                 "A tall change just coming into view starts near the top moving down.");
+            AssertCursorShown("on a tall change moving down");
 
             KeyInput.Send(surface, "\\j");
             Assert.AreEqual((0, 195), surface.CursorPosition);
             Assert.AreEqual(maxOffset, surface.Offset.Y, 0.5, "A change near the end can't scroll past the bottom.");
+            AssertCursorShown("at the end");
 
             status = null;
             KeyInput.Send(surface, "\\j");
@@ -386,6 +391,7 @@ public sealed partial class DocumentSurfaceTests
             Assert.AreEqual((0, 120), surface.CursorPosition);
             Assert.AreEqual(tallTop - margin, surface.Offset.Y, 0.5,
                 "A tall change whose start is scrolled past starts near the top moving up.");
+            AssertCursorShown("on a tall change moving up");
 
             KeyInput.Send(surface, "3\\k");
             Assert.AreEqual((0, 19), surface.CursorPosition);
@@ -394,6 +400,7 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "\\k");
             Assert.AreEqual((0, 2), surface.CursorPosition);
             Assert.AreEqual(0, surface.Offset.Y, 0.5, "Moving up to a change near the start stops at the top.");
+            AssertCursorShown("at the start");
 
             status = null;
             KeyInput.Send(surface, "\\k");
@@ -414,8 +421,17 @@ public sealed partial class DocumentSurfaceTests
             void AssertCentered(int first, int last, string because)
             {
                 Assert.AreEqual((0, first), surface.CursorPosition, because);
-                Assert.AreEqual(view / 2, (surface.RowExtent(0, first).Top + Bottom(last)) / 2 - surface.Offset.Y, 0.5,
-                    $"The change is centered {because}.");
+                var expected = (surface.RowExtent(0, first).Top + Bottom(last) - view) / 2;
+                Assert.IsTrue(expected > 1 && expected < maxOffset - 1, $"Centering {because} isn't limited by the document's ends.");
+                Assert.AreEqual(expected, surface.Offset.Y, 0.5, $"The change is centered {because}.");
+                AssertCursorShown(because);
+            }
+
+            void AssertCursorShown(string because)
+            {
+                var (top, height) = surface.RowExtent(0, surface.CursorPosition.Row);
+                Assert.IsTrue(top >= surface.Offset.Y - 0.5 && top + height <= surface.Offset.Y + view + 0.5,
+                    $"The cursor's row is shown {because}.");
             }
         }
         finally
@@ -447,12 +463,10 @@ public sealed partial class DocumentSurfaceTests
             KeyInput.Send(surface, "\\j");
             Assert.AreEqual((0, 30), surface.CursorPosition);
             AssertRunCentered(0, "in the first file");
-            Assert.AreEqual(0, surface.Offset.X, 0.5);
 
             KeyInput.Send(surface, "\\j");
             Assert.AreEqual(2, surface.CursorPosition.Block, "The folded file's change is skipped.");
             var last = AssertRunCentered(2, "in the next file");
-            Assert.AreEqual(0, surface.Offset.X, 0.5);
             var start = surface.CursorPosition.Row;
             Assert.IsGreaterThan(2, last - start + 1, "Inline, the changed lines stack as more rows.");
             Assert.IsTrue(Enumerable.Range(start + 1, last - start - 1).Any(row => surface.RowExtent(2, row).Height > 21),
@@ -460,6 +474,16 @@ public sealed partial class DocumentSurfaceTests
             Assert.IsTrue(Enumerable.Range(start, last - start).Any(row => inline.AnnotationLines(row) * 21 > 1),
                 "A review thread between the change's rows moves its middle.");
             Assert.IsGreaterThan(0, inline.AnnotationLines(last), "A review thread also follows the change, outside it.");
+
+            KeyInput.Send(surface, "\\k");
+            Assert.AreEqual((0, 30), surface.CursorPosition, "Moving up skips the folded file's change too.");
+            AssertRunCentered(0, "moving back up to the first file");
+
+            surface.Offset = new(0, surface.Offset.Y - 50);
+            var still = surface.Offset.Y;
+            KeyInput.Send(surface, "\\k");
+            Assert.AreEqual((0, 30), surface.CursorPosition);
+            Assert.AreEqual(still, surface.Offset.Y, 0.5, "With nothing earlier, the view stays where it was scrolled.");
 
             int AssertRunCentered(int block, string because)
             {
@@ -469,14 +493,166 @@ public sealed partial class DocumentSurfaceTests
                 while (end + 1 < diff.Lines.Count && IsChanged(diff.Lines[end + 1]))
                     end++;
                 var (endTop, endHeight) = surface.RowExtent(block, end);
-                Assert.AreEqual(surface.Viewport.Height / 2,
-                    (surface.RowExtent(block, row).Top + endTop + endHeight) / 2 - surface.Offset.Y, 0.5,
-                    $"The change is centered {because}.");
+                var middle = (surface.RowExtent(block, row).Top + endTop + endHeight) / 2;
+                var expected = middle - surface.Viewport.Height / 2;
+                Assert.IsTrue(expected > 1 && expected < surface.Extent.Height - surface.Viewport.Height - 1,
+                    $"Centering {because} isn't limited by the document's ends.");
+                Assert.AreEqual(expected, surface.Offset.Y, 0.5, $"The change is centered {because}.");
                 return end;
             }
 
             static bool IsChanged(ProjectedDiffLine line) =>
                 line.LeftKind is DiffKind.Added or DiffKind.Removed || line.RightKind is DiffKind.Added or DiffKind.Removed;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task JumpingToTheNextFilesChangeCentersEachFilesOwnRun() => s_session.Dispatch(() =>
+    {
+        ProjectedDiffLine Line(string file, int number, bool changed) => changed
+            ? new($"{file} old {number}", $"{file} new {number}", number, number, DiffKind.Removed, DiffKind.Added)
+            : new($"{file} {number}", $"{file} {number}", number, number, DiffKind.Context, DiffKind.Context);
+        var first = new DiffBlock("a.cs", [.. Enumerable.Range(1, 30).Select(n => Line("a", n, n >= 29))]);
+        var second = new DiffBlock("b.cs", [.. Enumerable.Range(1, 60).Select(n => Line("b", n, n <= 2))]);
+        var surface = new DocumentSurface();
+        surface.SetBlocks([first, second]);
+        var window = Show(surface);
+        string? status = null;
+        surface.StatusChanged += text => status = text;
+        try
+        {
+            surface.Focus();
+            const double line = 21;
+            var view = surface.Viewport.Height;
+            var maxOffset = surface.Extent.Height - view;
+            var firstTop = surface.RowExtent(0, 28).Top;
+            var firstBottom = Bottom(0, 29);
+            var secondTop = surface.RowExtent(1, 0).Top;
+            var secondBottom = Bottom(1, 1);
+            Assert.IsGreaterThan(firstBottom + 0.5, secondTop, "The next file's header lies between the two changes.");
+            Assert.IsGreaterThan(1.0, Math.Abs((firstTop + Bottom(1, 0)) / 2 - (firstTop + firstBottom) / 2),
+                "Running on into the next file would move the first change's middle.");
+
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual((0, 28), surface.CursorPosition);
+            AssertCentered(firstTop, firstBottom, "at the end of the first file");
+
+            surface.Offset = new(0, secondTop - line);
+            Assert.IsLessThan(view / 4 - 0.5, secondTop - surface.Offset.Y, "The next change starts above the middle of the view.");
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual((1, 0), surface.CursorPosition, "A change starting the next file is a change of its own.");
+            AssertCentered(secondTop, secondBottom, "at the start of the next file");
+
+            surface.Offset = new(0, surface.Offset.Y + 50);
+            var still = surface.Offset.Y;
+            Assert.IsTrue(still > 1 && still < maxOffset - 1);
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual("No later changes.", status);
+            Assert.AreEqual((1, 0), surface.CursorPosition);
+            Assert.AreEqual(still, surface.Offset.Y, 0.5, "With nothing later, the view stays where it was scrolled.");
+
+            double Bottom(int block, int row) => surface.RowExtent(block, row) is var (top, height) ? top + height : 0;
+
+            void AssertCentered(double top, double bottom, string because)
+            {
+                var expected = (top + bottom - view) / 2;
+                Assert.IsTrue(expected > 1 && expected < maxOffset - 1, $"Centering {because} isn't limited by the document's ends.");
+                Assert.AreEqual(expected, surface.Offset.Y, 0.5, $"The change is centered {because}.");
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task JumpingToChangesNearTheViewsSizeKeepsTheirPlacement() => s_session.Dispatch(() =>
+    {
+        const double line = 21;
+        bool IsChanged(int row) => row is 30 or 31 or (>= 100 and <= 124) or (>= 160 and <= 180);
+        var lines = Enumerable.Range(0, 220).Select(row =>
+        {
+            var kind = IsChanged(row) ? DiffKind.Added : DiffKind.Context;
+            return new ProjectedDiffLine($"{row}", $"{row}", row + 1, row + 1, kind, kind);
+        }).ToArray();
+        var surface = new DocumentSurface();
+        surface.SetBlocks([new DiffBlock("f.cs", lines)]);
+        var window = Show(surface);
+        try
+        {
+            surface.Focus();
+            var view = surface.Viewport.Height;
+            var nearFitTop = surface.RowExtent(0, 100).Top;
+            var nearFit = Bottom(124) - nearFitTop;
+            Assert.IsTrue(nearFit < view && nearFit > view - 2 * 5 * line,
+                "The change fits the view but not with the scroll margin around it.");
+            KeyInput.Send(surface, "2\\j");
+            Assert.AreEqual((0, 100), surface.CursorPosition);
+            var expected = nearFitTop - (view - nearFit) / 2;
+            Assert.IsTrue(expected > 1 && expected < surface.Extent.Height - view - 1);
+            Assert.AreEqual(expected, surface.Offset.Y, 0.5, "A change that nearly fills the view is still centered.");
+            AssertCursorShown("on a change nearly filling the view");
+            KeyInput.Send(surface, "k");
+            Assert.AreEqual((0, 99), surface.CursorPosition);
+            Assert.AreEqual(surface.RowExtent(0, 99).Top - 5 * line, surface.Offset.Y, 0.5,
+                "After a jump, moving the cursor keeps the usual scroll margin again.");
+
+            window.Height = 300;
+            Pump();
+            view = surface.Viewport.Height;
+            Assert.IsLessThan(4 * 5 * line, view, "A quarter of the view is less than the scroll margin.");
+            KeyInput.Send(surface, "gg");
+            var bandTop = surface.RowExtent(0, 30).Top;
+            surface.Offset = new(0, bandTop - 4 * line);
+            var still = surface.Offset.Y;
+            Assert.IsTrue(4 * line > view / 4 + 0.5 && Bottom(31) - still < view * 3 / 4 - 0.5 && 4 * line < 5 * line,
+                "The change is inside the middle of the view, but closer to its top than the scroll margin.");
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual((0, 30), surface.CursorPosition);
+            Assert.AreEqual(still, surface.Offset.Y, 0.5, "A change shown in the middle of a short view doesn't move it.");
+            AssertCursorShown("in a short view");
+            KeyInput.Send(surface, "k");
+            Assert.AreEqual((0, 29), surface.CursorPosition);
+            Assert.AreEqual(surface.RowExtent(0, 29).Top - 5 * line, surface.Offset.Y, 0.5,
+                "After the jump, moving the cursor keeps the usual scroll margin again.");
+
+            window.Height = 160;
+            Pump();
+            view = surface.Viewport.Height;
+            var margin = Math.Min(5 * line, (view - line) / 2);
+            Assert.IsLessThan(5 * line, margin, "The view is too short for the full scroll margin.");
+            surface.Offset = new(0, nearFitTop - view + 2 * line);
+            KeyInput.Send(surface, "2\\j");
+            Assert.AreEqual((0, 100), surface.CursorPosition);
+            Assert.AreEqual(nearFitTop - margin, surface.Offset.Y, 0.5, "Moving down, a tall change starts at the shrunk margin.");
+            AssertCursorShown("moving down in a very short view");
+
+            var tallTop = surface.RowExtent(0, 160).Top;
+            surface.Offset = new(0, tallTop - view + 2 * line);
+            KeyInput.Send(surface, "\\j");
+            Assert.AreEqual((0, 160), surface.CursorPosition);
+            Assert.AreEqual(tallTop - margin, surface.Offset.Y, 0.5, "Moving down again, the next tall change starts there too.");
+            AssertCursorShown("moving down again");
+
+            surface.Offset = new(0, nearFitTop + 4 * line);
+            KeyInput.Send(surface, "\\k");
+            Assert.AreEqual((0, 100), surface.CursorPosition);
+            Assert.AreEqual(nearFitTop - margin, surface.Offset.Y, 0.5, "Moving up, a tall change starts at the shrunk margin.");
+            AssertCursorShown("moving up in a very short view");
+
+            double Bottom(int row) => surface.RowExtent(0, row) is var (top, height) ? top + height : 0;
+
+            void AssertCursorShown(string because)
+            {
+                var (top, height) = surface.RowExtent(0, surface.CursorPosition.Row);
+                Assert.IsTrue(top >= surface.Offset.Y - 0.5 && top + height <= surface.Offset.Y + view + 0.5,
+                    $"The cursor's row is shown {because}.");
+            }
         }
         finally
         {

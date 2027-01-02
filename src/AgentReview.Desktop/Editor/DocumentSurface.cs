@@ -1565,27 +1565,32 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
     }
 
     /// <summary>
-    /// Scrolls a run of changed rows to the middle of the viewport. A run already shown in the middle half stays put,
-    /// so nearby changes don't make the view jump. A run taller than the viewport leaves its first row above the
-    /// scroll margin, so the cursor reveal that follows brings that row back down to it.
+    /// Scrolls a run of changed rows to the middle of the viewport, or its first row to the scroll margin when it's
+    /// taller than the viewport. A run already shown in the middle half stays put, so nearby changes don't make the
+    /// view jump. This takes the place of the cursor's usual reveal, whose margin would undo centering in short views.
     /// </summary>
     private void RevealChange(Position start)
     {
         if (_blocks[start.Block] is not DiffBlock diff)
+        {
+            RevealCursor();
             return;
+        }
 
         var last = start.Row;
         while (last + 1 <= LastRow(start.Block) && IsChangedRow(diff, last + 1))
             last++;
 
-        var top = RowExtent(start.Block, start.Row).Top;
+        var (top, firstHeight) = RowExtent(start.Block, start.Row);
         var (lastTop, lastHeight) = RowExtent(start.Block, last);
         var bottom = lastTop + lastHeight;
         var height = Viewport.Height;
-        if (top >= Offset.Y + height / 4 && bottom <= Offset.Y + height * 3 / 4)
-            return;
+        if (bottom - top > height)
+            Offset = new(Offset.X, top - ScrollMargin(firstHeight));
+        else if (top < Offset.Y + height / 4 || bottom > Offset.Y + height * 3 / 4)
+            Offset = new(Offset.X, (top + bottom - height) / 2);
 
-        Offset = new(Offset.X, (top + bottom - height) / 2);
+        InvalidateVisual();
     }
 
     private Position? FindChange(Position from, int direction)
@@ -1759,7 +1764,6 @@ public sealed partial class DocumentSurface : Control, ILogicalScrollable
         }
 
         _showKeyboardCursor = true;
-        RevealCursor();
         CaretMoved?.Invoke();
     }
 
