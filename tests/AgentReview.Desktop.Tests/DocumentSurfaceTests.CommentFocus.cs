@@ -21,6 +21,7 @@ public sealed partial class DocumentSurfaceTests
     {
         public string? PendingId;
         public bool FailDetails;
+        public bool FailPending;
 
         /// <summary>A local checkout of the pull request at its head, so the diff's right side is editable.</summary>
         public string? Worktree;
@@ -65,6 +66,8 @@ public sealed partial class DocumentSurfaceTests
                 if (call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal))
                 {
                     await Step("load");
+                    if (FailPending)
+                        throw new CommandException("GitHub is unavailable.");
                     var pending = PendingId is { } id ? $$$"""{"id":"{{{id}}}","viewerDidAuthor":true,"comments":{"totalCount":0}}""" : "";
                     return """{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[""" + pending + "]}}}}}";
                 }
@@ -101,6 +104,12 @@ public sealed partial class DocumentSurfaceTests
                 {
                     await Step("thread");
                     return """{"data":{"addPullRequestReviewThread":{"thread":{"id":"PRRT_1"}}}}""";
+                }
+
+                if (call.Is("unresolveReviewThread"))
+                {
+                    _resolved = false;
+                    return """{"data":{"unresolveReviewThread":{"thread":{"id":"PRRT_0","isResolved":false}}}}""";
                 }
 
                 if (call.Is("resolveReviewThread"))
@@ -1311,6 +1320,98 @@ public sealed partial class DocumentSurfaceTests
             await CommentFocusReview.Drain();
             Assert.AreSame(box, review.Composer, "A refresh that changes nothing the composer shows keeps its editor.");
             Assert.AreSame(start, review.Focused, "A refresh leaves focus on the button the user moved to.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    private const string UnknownPending =
+        "GitHub didn't say whether you have a pending review. Refresh before commenting so this doesn't start a second one.";
+
+    /// <summary>Resolves or reopens the thread on the first line with Vim keys, which refreshes the conversation.</summary>
+    private static async Task RefreshByResolvingAsync(CommentFocusReview review, bool resolved)
+    {
+        review.ReadSide(left: false);
+        var block = (DiffBlock)review.Diff.Blocks.Single();
+        review.Diff.RestoreCursor((0, block.Lines.ToList().FindIndex(line => line.RightNumber == 1)));
+        KeyInput.Route(review.Window, review.Diff, resolved ? "\\cr" : "\\cR");
+        await IdleAsync(review.Window);
+        await CommentFocusReview.Drain();
+    }
+
+    private static void AssertUnknownPendingCard(CommentFocusReview review, string when)
+    {
+        Assert.IsTrue(review.Shows(UnknownPending), $"The card asks for a refresh {when}.");
+        Assert.IsNull(review.Composer, $"The card has no text box {when}.");
+        Assert.IsFalse(review.HasButton("Start a review") || review.HasButton("Comment now") || review.HasButton("Add to review"),
+            $"The card offers no way to post {when}.");
+    }
+
+    private static void AssertNoPendingComposer(CommentFocusReview review, string when)
+    {
+        Assert.IsFalse(review.Shows(UnknownPending), $"The card no longer asks for a refresh {when}.");
+        Assert.IsNotNull(review.Composer, $"The card has a text box {when}.");
+        Assert.IsTrue(review.HasButton("Start a review") && review.HasButton("Comment now"), $"The card can start a review {when}.");
+    }
+
+    [TestMethod]
+    public Task NewCommentKeyFocusesTheComposerARefreshBroughtBack() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub { FailPending = true };
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            AssertUnknownPendingCard(review, "while GitHub didn't say");
+
+            github.FailPending = false;
+            await RefreshByResolvingAsync(review, resolved: true);
+            Assert.AreEqual(1, github.Written("resolveReviewThread").Length);
+            AssertNoPendingComposer(review, "once GitHub says there's no pending review");
+
+            review.StartComment(left: false);
+            await CommentFocusReview.Drain();
+            var box = review.Composer!;
+            Assert.AreSame(box, review.Focused, "\\ca focuses the text box the refresh brought.");
+            KeyInput.Type(box, "Why?");
+            Assert.AreEqual("Why?", box.Text, "The text box is ready for typing.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task FailedPendingCheckHidesTheComposerUntilARefreshBringsItBack() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Why?");
+            AssertNoPendingComposer(review, "before the failed check");
+
+            github.FailPending = true;
+            await RefreshByResolvingAsync(review, resolved: true);
+            Assert.AreEqual(1, github.Written("resolveReviewThread").Length);
+            AssertUnknownPendingCard(review, "after GitHub didn't say");
+
+            github.FailPending = false;
+            await RefreshByResolvingAsync(review, resolved: false);
+            Assert.AreEqual(1, github.Written("unresolveReviewThread").Length);
+            AssertNoPendingComposer(review, "once GitHub says again");
+            Assert.AreEqual("Why?", review.Composer!.Text, "The draft survives the failed check.");
         }
         finally
         {
