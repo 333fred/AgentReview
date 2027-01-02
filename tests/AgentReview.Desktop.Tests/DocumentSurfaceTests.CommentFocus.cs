@@ -871,7 +871,9 @@ public sealed partial class DocumentSurfaceTests
     /// waits for focus to leave the text box.
     /// </summary>
     [TestMethod]
-    public Task NewCommentCardReplacedWhileAnEditAwaitsMatchingStaysPut() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task NewCommentCardReplacedWhileAnEditAwaitsMatchingStaysPut(bool askedAgain) => s_session.Dispatch(async Task<bool> () =>
     {
         using var worktree = new CommentFocusWorktree();
         var github = new CommentFocusGitHub { Worktree = worktree.Root };
@@ -885,6 +887,15 @@ public sealed partial class DocumentSurfaceTests
             var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             KeyInput.Type(box, "Soon");
             Assert.IsTrue(review.HasButton("Start a review"));
+            if (askedAgain)
+            {
+                KeyInput.Send(box, "<Esc>");
+                review.ReadSide(left: false);
+                review.Diff.RestoreCursor((0, block.RowOf(5, false)));
+                KeyInput.Route(review.Window, review.Diff, "\\ca");
+                await CommentFocusReview.Drain();
+                Assert.AreSame(box, review.Composer, "Asking again keeps the card.");
+            }
 
             review.EditAt(0, "o", "added");
             review.HoldRediffTimer();

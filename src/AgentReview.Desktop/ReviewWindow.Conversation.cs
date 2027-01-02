@@ -410,8 +410,9 @@ public sealed partial class ReviewWindow
                     annotations.Add(new(ThreadCard(document, page, thread, surface), line, left));
             }
 
-            // The card shown before may be replaced below, as when the pending review changes.
-            var shownCard = _newCommentCard is { } previous && ReferenceEquals(previous.Comment, document.NewComment) ? previous.Card : null;
+            // The card shown before may be replaced below, as when the pending review changes. Asking again for the same
+            // comment keeps its card, so it's matched as the card cache matches it.
+            var shownCard = _newCommentCard is { } previous && previous.Comment == document.NewComment ? previous.Card : null;
             if (document.NewComment is { } comment && comment.Page == page.Path
                 && NewCommentCard(document, page, surface) is { } card)
             {
