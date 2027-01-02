@@ -1183,13 +1183,16 @@ public sealed partial class DocumentSurfaceTests
 
     /// <summary>
     /// Matches one edit above the comment, moving its card off the line it was asked for, then reloads while a second
-    /// edit awaits matching. The card stays where it last showed rather than going back to where it was asked for.
+    /// edit awaits matching, with the same pending review or a newly started one that replaces the card. The card stays
+    /// where it last showed rather than going back to where it was asked for.
     /// </summary>
     [TestMethod]
-    public Task NewCommentCardMovedByAMatchStaysThereWhileTheNextEditAwaitsMatching() => s_session.Dispatch(async Task<bool> () =>
+    [DataRow(false)]
+    [DataRow(true)]
+    public Task NewCommentCardMovedByAMatchStaysThereWhileTheNextEditAwaitsMatching(bool replaced) => s_session.Dispatch(async Task<bool> () =>
     {
         using var worktree = new CommentFocusWorktree();
-        var github = new CommentFocusGitHub { Worktree = worktree.Root, PendingId = "PRR_1" };
+        var github = new CommentFocusGitHub { Worktree = worktree.Root };
         var review = await OpenCommentFocusReviewAsync(github);
         try
         {
@@ -1211,8 +1214,12 @@ public sealed partial class DocumentSurfaceTests
             var held = review.CardRow;
             Assert.AreNotEqual(block.RowOf(5, false), held, "The card no longer shows where it was asked for.");
 
+            if (replaced)
+                github.PendingId = "PRR_2";
             await review.Reload();
             await CommentFocusReview.Drain();
+            Assert.AreEqual(replaced, !ReferenceEquals(box, review.Composer), "Only a newly started review replaces the card.");
+            Assert.AreEqual(replaced, review.HasButton("Add to review"));
             Assert.AreEqual(held, review.CardRow, "A reload before the match leaves the card where it shows.");
             Assert.AreEqual("Moved", review.Composer?.Text);
 
@@ -1481,9 +1488,10 @@ public sealed partial class DocumentSurfaceTests
             await workspaces.ShowAsync(1, open: true);
             var other = (DiffBlock)review.Diff.Blocks.Single();
             review.ReadSide(left: false);
-            review.Diff.RestoreCursor((0, other.RowOf(5, false)));
+            review.Diff.RestoreCursor((0, other.RowOf(3, false)));
             KeyInput.Route(review.Window, review.Diff, "\\ca");
             await WaitFor(() => review.Composer is { } box && box.IsAttachedToVisualTree(), review.Window);
+            Assert.AreEqual(other.RowOf(3, false), review.CardRow, "The second comment is on another line.");
             Assert.AreNotSame(first, CurrentReviewDocument(review.Window));
             Assert.IsFalse(load.Release.Task.IsCompleted, "The first workspace's conversation is still loading.");
 
@@ -1497,7 +1505,7 @@ public sealed partial class DocumentSurfaceTests
             review.HoldRediffTimer();
             Assert.IsTrue(block.NeedsRediff && block.Anchors?.Unavailable is not null, "The edit awaits matching.");
             var requested = block.RowOf(5, false);
-            Assert.IsTrue(requested > 1 && requested != block.RowOf(6, false));
+            Assert.IsTrue(requested > 1 && requested != block.RowOf(6, false) && requested != block.RowOf(3, false));
 
             load.Release.SetResult();
             resumed.Value.Release.SetResult();
