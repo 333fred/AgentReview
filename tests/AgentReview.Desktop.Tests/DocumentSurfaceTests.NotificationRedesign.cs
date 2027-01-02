@@ -507,13 +507,17 @@ public sealed partial class DocumentSurfaceTests
             await Settle(window, page);
             Assert.IsTrue(HotlistToggle(window)!.IsChecked == true && HotlistViewShown(window), "A failed refresh keeps the hotlist shown.");
             Assert.IsTrue(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist", StringComparison.Ordinal)));
-            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)},\"p43\":{HotlistPr(43)}", threads);
+            QueueHotlistLoad(api, $"\"p42\":{HotlistPr(42)},\"p43\":{HotlistPr(43)},\"p44\":{HotlistPr(44)}",
+                [.. threads, HotlistThread("13", "Added", "https://api.github.com/repos/else/renamed/pulls/44")]);
             var retry = DiscoveryContentOf(window).GetVisualDescendants().OfType<Button>()
                 .Single(button => AutomationProperties.GetName(button) == "Retry loading the hotlist" && button.IsEffectivelyVisible);
             await TabTo(window, retry);
+            asked = api.Sent.Count(url => url == FakeNotificationsApi.GraphQL);
             PressEnter(window);
+            await WaitFor(() => api.Sent.Count(url => url == FakeNotificationsApi.GraphQL) == asked + 1, window);
             await Settle(window, page);
             Assert.IsTrue(HotlistToggle(window)!.IsChecked == true && HotlistViewShown(window), "Retrying the load keeps the hotlist shown.");
+            Assert.Contains("Added", HotlistTexts(window), "The retried load's new pull request is shown.");
             Assert.IsFalse(HotlistTexts(window).Any(text => text.StartsWith("Couldn't refresh the hotlist", StringComparison.Ordinal)));
             return true;
         }
