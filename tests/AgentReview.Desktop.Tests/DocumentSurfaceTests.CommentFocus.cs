@@ -107,11 +107,11 @@ public sealed partial class DocumentSurfaceTests
 
             return (program, args) switch
             {
-                ("gh", ["pr", "view", "42" or "43", ..]) => $$"""
-                    {"id":"PR_{{args[2]}}","baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
+                ("gh", ["pr", "view", "42", ..]) => $$"""
+                    {"id":"PR_42","baseRefOid":"{{new string('a', 40)}}","headRefOid":"{{new string('b', 40)}}",
                      "baseRefName":"main","headRefName":"topic","state":"OPEN","body":"Fix."}
                     """,
-                ("gh", ["pr", "diff", "42" or "43", ..]) => """
+                ("gh", ["pr", "diff", "42", ..]) => """
                     diff --git a/src/app.txt b/src/app.txt
                     index 1111111..2222222 100644
                     --- a/src/app.txt
@@ -201,6 +201,15 @@ public sealed partial class DocumentSurfaceTests
         private void FocusPane(string pane) => typeof(ReviewWindow).GetMethod("FocusPane", BindingFlags.Instance | BindingFlags.NonPublic, [typeof(string)])!
             .Invoke(window, [pane]);
 
+        /// <summary>Reads one side of the split diff, from the diff.</summary>
+        public void ReadSide(bool left)
+        {
+            Diff.Focus();
+            KeyInput.Route(window, Diff, left ? "<C-w>h" : "<C-w>l");
+            // Reading the side the diff already reads moves to the neighboring pane instead.
+            Diff.Focus();
+        }
+
         /// <summary>
         /// Comments with <c>\ca</c> on the commented row, reading the given side of the split diff. With
         /// <paramref name="upward"/>, the comment covers the row above too, selected upward so the cursor ends away from
@@ -208,10 +217,7 @@ public sealed partial class DocumentSurfaceTests
         /// </summary>
         public void StartComment(bool left, bool upward = false)
         {
-            Diff.Focus();
-            KeyInput.Route(window, Diff, left ? "<C-w>h" : "<C-w>l");
-            // Reading the side the diff already reads moves to the neighboring pane instead.
-            Diff.Focus();
+            ReadSide(left);
             Diff.RestoreCursor((0, CommentedRow));
             Assert.AreSame(Diff, Focused);
             if (upward)
@@ -284,9 +290,14 @@ public sealed partial class DocumentSurfaceTests
         try
         {
             review.StartComment(left, upward);
+            Assert.AreEqual(left ? 0 : 1, review.Diff.DiffSelection?.Side, "The comment is on the side the diff reads.");
             var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
             Assert.AreSame(box, review.Focused, "\\ca focuses the new comment's text box.");
 
+            // Reading the other side while writing, then clicking back into the composer.
+            review.ReadSide(!left);
+            Assert.AreEqual(left ? 1 : 0, review.Diff.DiffSelection?.Side, "The diff reads the other side before saving.");
+            box.Focus();
             KeyInput.Type(box, "Why?");
             var refresh = github.Hold("load");
             KeyInput.Send(box, "<C-CR>");
@@ -545,6 +556,98 @@ public sealed partial class DocumentSurfaceTests
     }, TestContext.CancellationToken);
 
     [TestMethod]
+    public Task NewCommentKeyFromAThreadCardFocusesTheComposer() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.ReadSide(left: false);
+            review.Diff.RestoreCursor((0, review.CommentedRow));
+            var resolve = await FindButton(review.Diff, "Resolve");
+            resolve.Focus();
+            Assert.AreSame(resolve, review.Focused);
+
+            // Starting the comment rebuilds the thread's card, removing the button that had focus.
+            KeyInput.Route(review.Window, resolve, "\\ca");
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Focused, "\\ca from a thread's card focuses the new comment's text box.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task RefreshLeavesFocusOnTheComposersButton() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var box = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(box, "Why?");
+            var start = await FindButton(review.Diff, "Start a review");
+            start.Focus();
+            Assert.AreSame(start, review.Focused);
+
+            await review.Reload();
+            await CommentFocusReview.Drain();
+            Assert.AreSame(box, review.Composer, "A refresh that changes nothing the composer shows keeps its editor.");
+            Assert.AreSame(start, review.Focused, "A refresh leaves focus on the button the user moved to.");
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+
+    [TestMethod]
+    public Task SavingAnEarlierCommentLeavesFocusInANewerOne() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var github = new CommentFocusGitHub();
+        var review = await OpenCommentFocusReviewAsync(github);
+        try
+        {
+            review.StartComment(left: false);
+            var first = await Find<DraftEditor>(review.Diff, box => box.Placeholder == "Write a review comment (Markdown)");
+            KeyInput.Type(first, "First");
+            var send = await FindButton(review.Diff, "Comment now");
+            var write = github.Hold("comment");
+            send.Focus();
+            Click(send);
+            await WaitForSignal(write.Entered);
+
+            // While the first comment posts, the user comments on the line above it.
+            review.Diff.Focus();
+            review.Diff.RestoreCursor((0, review.CommentedRow - 1));
+            KeyInput.Route(review.Window, review.Diff, "\\ca");
+            var second = await FindWhileHeld<DraftEditor>(review.Diff,
+                box => box.Placeholder == "Write a review comment (Markdown)" && box != first && review.Focused == box);
+            KeyInput.Type(second, "Second");
+
+            write.Release.SetResult();
+            await IdleAsync(review.Window);
+            await CommentFocusReview.Drain();
+            Assert.AreEqual(1, github.Writes.Count(call => call.Query.Contains("event: COMMENT", StringComparison.Ordinal)));
+            Assert.AreSame(second, review.Focused, "Saving the earlier comment doesn't take focus from the newer one.");
+            Assert.AreEqual("Second", second.Text);
+        }
+        finally
+        {
+            review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+    [TestMethod]
     public Task RebuiltComposerLeavesFocusWhereTheUserMovedIt() => s_session.Dispatch(async Task<bool> () =>
     {
         var github = new CommentFocusGitHub();
@@ -585,7 +688,7 @@ public sealed partial class DocumentSurfaceTests
     [DataRow("sidebar and back")]
     [DataRow("page")]
     [DataRow("overview")]
-    [DataRow("other pull request")]
+    [DataRow("moved as it applies")]
     [DataRow("stale first")]
     [DataRow("stale last")]
     [DataRow("failed")]
@@ -627,20 +730,22 @@ public sealed partial class DocumentSurfaceTests
                     review.OpenFile("src/app.txt");
                     review.Diff.Focus();
                     break;
-                case "other pull request":
+                case "moved as it applies":
                 {
-                    await OpenFixturePullRequestAsync(review.Window, new("checkout", "origin", "github.com/org/main", [], []),
-                        new(43, "Another fix", "author", false));
-                    await WaitFor(() => review.Files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "src/app.txt"), review.Window);
-                    review.OpenFile("src/app.txt");
-                    await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "src/app.txt" }], review.Window);
-                    review.Diff.Focus();
-                    var other = review.Focused;
+                    // The newer load applies and posts the composer's focus, which runs at layout priority; the user
+                    // moves focus before it runs.
+                    var newer = review.Reload();
+                    await newer;
+                    Assert.IsNotNull(review.Composer, "The newer load showed the composer.");
+                    Assert.AreSame(review.Diff, review.Focused, "The composer's focus hasn't run yet.");
+                    review.FocusFiles();
+                    var moved = review.Focused;
+                    await CommentFocusReview.Drain();
+                    Assert.AreSame(moved, review.Focused, "Focus stays where the user moved it while the load applied.");
                     first.Release.SetResult();
                     await IdleAsync(review.Window);
                     await CommentFocusReview.Drain();
-                    Assert.AreSame(other, review.Focused, "The first pull request's load doesn't pull focus into the other one.");
-                    Assert.IsNull(review.Composer, "The other pull request has no new comment.");
+                    Assert.AreSame(moved, review.Focused, "The superseded load doesn't take focus either.");
                     return true;
                 }
                 case "stale first" or "stale last":
@@ -700,6 +805,99 @@ public sealed partial class DocumentSurfaceTests
         finally
         {
             review.Window.Close();
+        }
+
+        return true;
+    }, TestContext.CancellationToken);
+    [TestMethod]
+    public Task NewCommentKeyDoesNotFocusTheComposerAfterTheWorkspaceIsLeftAndReturnedTo() => s_session.Dispatch(async Task<bool> () =>
+    {
+        var checkout = Directory.CreateTempSubdirectory("comment-focus-workspace-").FullName;
+        var database = Path.Combine(checkout, "catalog.db");
+        var (catalog, main) = WorkspaceCatalog.Empty.AddRepository(
+            new RepositoryRecord(Guid.NewGuid(), "github.com", "org", "main", checkout, GitHubId: 101));
+        using (var store = new WorkspaceCatalogStore(database))
+        {
+            store.Load();
+            store.Save(catalog
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Main",
+                    [WorkspaceItem.ForRepository(main.Id), WorkspaceItem.ForPullRequest(main.Id, 42)]))
+                .AddWorkspace(new WorkspaceRecord(Guid.NewGuid(), "Other", [])));
+        }
+
+        // Each hold is installed once the loads before it have finished, so it holds the load that follows.
+        var holds = new ConcurrentQueue<(TaskCompletionSource Entered, TaskCompletionSource Release)>();
+        (Task Entered, TaskCompletionSource Release) Hold()
+        {
+            var hold = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            holds.Enqueue(hold);
+            return (hold.Item1.Task, hold.Item2);
+        }
+
+        var inner = new MovingPullRequest { Checkout = checkout, ListedHead = '3', HasIssue = true }.Service();
+        var service = new ReviewService(async (directory, program, args, token) =>
+        {
+            if (GraphQLCall.From(args) is { } call && call.Query.Contains("reviews(states: PENDING", StringComparison.Ordinal)
+                && holds.TryDequeue(out var hold))
+            {
+                hold.Entered.SetResult();
+                await hold.Release.Task;
+            }
+
+            return await inner.Run(directory, program, args, token);
+        });
+        var window = new ReviewWindow(null, service, new WorkspaceCatalogStore(database),
+            sessions: Sessions, watchers: Watches.Service, time: Time) { Width = 1200, Height = 800 };
+        var review = new CommentFocusReview(window);
+        var first = Hold();
+        (Task Entered, TaskCompletionSource Release)? second = null;
+        window.Show();
+        try
+        {
+            await IdleAsync(window);
+            var rail = window.FindControl<ListBox>("WorkspaceRail")!;
+            await OpenFixturePullRequestAsync(window, new(checkout, "origin", "github.com/org/main", [], []),
+                window.FindControl<ListBox>("ItemTabs")!.Items.OfType<PullRequest>().Single());
+            await WaitForSignal(first.Entered);
+            var document = CurrentReviewDocument(window);
+            await WaitFor(() => review.Files.Items.Cast<ReviewBrowserItem>().Any(item => item.Path == "app.txt"), window);
+            review.OpenFile("app.txt");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "app.txt" }], window);
+            var block = (DiffBlock)review.Diff.Blocks.Single();
+            review.Diff.Focus();
+            review.Diff.RestoreCursor((0, block.Lines.ToList().FindIndex(line => line.RightNumber == 1)));
+            KeyInput.Route(window, review.Diff, "\\ca");
+            await CommentFocusReview.Drain();
+            Assert.IsNull(review.Composer, "The composer waits for the conversation.");
+            Assert.AreSame(review.Diff, review.Focused);
+
+            rail.SelectedIndex = 1;
+            await WaitFor(() => window.FindControl<TextBlock>("WorkspaceTitle")!.Text == "Other", window);
+            // The first load isn't cancelled by leaving, so it applies to the cached document while it isn't shown.
+            first.Release.SetResult();
+            await IdleAsync(window);
+            await CommentFocusReview.Drain();
+
+            second = Hold();
+            rail.SelectedIndex = 0;
+            await WaitForSignal(second.Value.Entered);
+            Assert.AreSame(document, CurrentReviewDocument(window), "Returning shows the same cached document.");
+            await WaitFor(() => review.Diff.Blocks is [DiffBlock { Title: "app.txt" }], window);
+            review.Diff.Focus();
+            Assert.AreSame(review.Diff, review.Focused);
+            second.Value.Release.SetResult();
+            await IdleAsync(window);
+            await CommentFocusReview.Drain();
+            Assert.IsNotNull(review.Composer, "The resumed load shows the composer.");
+            Assert.AreSame(review.Diff, review.Focused, "The resumed load doesn't pull focus into a composer asked for before leaving.");
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            second?.Release.TrySetResult();
+            await CloseAsync(window);
+            Directory.Delete(checkout, recursive: true);
         }
 
         return true;

@@ -350,8 +350,12 @@ public sealed partial class ReviewWindow
             if (_composerFocus != request)
                 return;
             _composerFocus = null;
+            // Starting the comment rebuilds the thread cards, so focus on one of their buttons is cleared, not moved.
+            var focused = FocusManager?.GetFocusedElement();
+            var unmoved = focused == request.Focused
+                || focused is null && request.Focused is Avalonia.Visual recorded && !recorded.IsAttachedToVisualTree();
             if (_shownReview == document && document.ActivePage == request.Page && document.NewComment == request.Comment
-                && FocusManager?.GetFocusedElement() == request.Focused && _newCommentCard is { } card
+                && unmoved && _newCommentCard is { } card
                 && card.Comment == request.Comment && card.Card.IsAttachedToVisualTree()
                 && card.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } box)
                 box.Focus();
@@ -416,7 +420,7 @@ public sealed partial class ReviewWindow
         }
 
         Diff.SetAnnotations(block, annotations, marks);
-        if (handOff is { } old && _newCommentCard is { } current && current.Card != old.Card && current.Comment == old.Comment
+        if (handOff is { } old && _newCommentCard is { } current && current.Card != old.Card
             && current.Card.GetVisualDescendants().OfType<DraftEditor>().FirstOrDefault() is { } replacement)
             replacement.Focus();
         if (document.Conversation is not null)
@@ -622,8 +626,8 @@ public sealed partial class ReviewWindow
         {
             var focused = FocusManager?.GetFocusedElement();
             var returning = _newCommentCard is { } live && live.Comment == comment && live.Card.IsAttachedToVisualTree()
-                && (live.Card.IsKeyboardFocusWithin || focused is null or TopLevel || focused == DiffScroll)
-                && DiffPane.IsVisible && _shownReview == document && document.ActivePage.Path == comment.Page;
+                && (live.Card.IsKeyboardFocusWithin || focused is null or TopLevel)
+                && _shownReview == document && document.ActivePage.Path == comment.Page;
             Finish();
             if (!returning)
                 return;
